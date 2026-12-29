@@ -8,6 +8,7 @@ import {
   decideCheckoutReservation,
   readCheckoutReservation,
 } from "../../src/subscriptions/checkout-reservation";
+import { mapInOrder } from "../../src/subscriptions/grants/in-order";
 import { invalidReturns, unsafeCallbacks } from "./invalid-returns";
 import { offers as discountedOffers } from "../../../../scripts/discounted-pro-offers";
 import * as React from "react";
@@ -70,6 +71,18 @@ vi.mock("../../src/subscriptions/team", () => ({ getOwnedTeamSubscription: mocks
 vi.mock("../../src/subscriptions/billing", () => ({
   membershipIntervalLabel: (interval: string) => interval,
 }));
+// The real form, and what the pricing page gave it.
+const forms = vi.hoisted(() => new Array<{ readonly returnTo?: string | null }>());
+vi.mock("../../src/app/pricing/native-signup-form", async (importOriginal) => {
+  const { NativeSignupForm } =
+    await importOriginal<typeof import("../../src/app/pricing/native-signup-form")>();
+  return {
+    NativeSignupForm: (props: Parameters<typeof NativeSignupForm>[0]) => {
+      forms.push(props);
+      return NativeSignupForm(props);
+    },
+  };
+});
 vi.mock("../../src/subscriptions/catalog", () => ({
   getActiveMembershipProducts: mocks.products,
   membershipPrices: (product: { prices: unknown[] }) => product.prices,
@@ -120,6 +133,13 @@ async function login(callbackUrl: string | string[]) {
   await stream.allReady;
   return new Response(stream).text();
 }
+/** Where each link on the sign-in page leads, and what it says. */
+async function loginLinks(callbackUrl: string | string[]) {
+  const links = (await login(callbackUrl)).matchAll(/<a [^>]*href="([^"]*)"[^>]*>([^<]*)</g);
+  return Array.from(links, (link) => link.slice(1));
+}
+/** The one link for someone signed in without access whose callback leads nowhere. */
+const accountLink = ["/profile", "View your account and billing"];
 function form(plan: string, amount: number) {
   const values = new FormData();
   values.set("checkout", "individual");
@@ -310,6 +330,71 @@ it.each([
     expect(html).not.toContain("Back to pricing");
   },
 );
+const LESSON = "/lessons/intro~123";
+/** Where the page sends somebody who presses the button in a tab from before. */
+async function pressed(fields: FormData) {
+  mocks.start.mockResolvedValue({ status: "refused", reason: "existing" });
+  const sent = await startSubscriptionCheckout(fields).then(
+    () => "",
+    (error: unknown) => (error instanceof Error ? error.message : ""),
+  );
+  expect(sent).toMatch(/^redirect:\/pricing/);
+  const url = new URL(sent.slice("redirect:".length), "https://egghead-web.vercel.app");
+  return { url, html: await page(Object.fromEntries(url.searchParams)) };
+}
+it.each([
+  ["their payment failed", "past_due", false, "Your membership has a payment problem."],
+  ["they have access", "active", true, "Your account already has access."],
+])(
+  "a button in an old tab sells nothing to a subscriber, and says why: %s",
+  async (_when, status, access, says) => {
+    // Only there does the plain page sell, too.
+    apex();
+    mocks.headers.mockResolvedValue(new Headers({ host: "egghead.io" }));
+    mocks.user.mockResolvedValue({ id: "member", email: "test@example.invalid" });
+    mocks.current.mockResolvedValue({ id: "own", status });
+    mocks.coverage.mockResolvedValue(access);
+    const fields = form("monthly", 25);
+    fields.set("returnTo", LESSON);
+    const { url, html } = await pressed(fields);
+    expect(Object.fromEntries(url.searchParams)).toEqual({
+      checkout: "individual",
+      plan: "monthly",
+      returnTo: "/lessons/intro~123",
+    });
+    expect(html).toContain(says);
+    expect(html).not.toMatch(NOTICE);
+    expect(html).not.toContain('name="priceId"');
+    if (access) expect(html).toContain('href="/lessons/intro~123"');
+    // The form of the plain page, without either.
+    const plain = form("monthly", 25);
+    plain.delete("checkout");
+    const back = await pressed(plain);
+    expect(back.url.search).toBe("");
+    expect(back.html).toContain(says);
+    expect(back.html).not.toContain('name="priceId"');
+  },
+);
+it.each([
+  ["the individual page", {}, "?checkout=individual&plan=monthly&"],
+  ["the plain page", { checkout: null }, "?"],
+  [
+    "the plain page, from a lesson",
+    { checkout: null, returnTo: LESSON },
+    "?checkout=individual&plan=monthly&returnTo=%2Flessons%2Fintro~123&",
+  ],
+  ["a plan we don't know", { priceId: "price_unknown" }, "?checkout=individual&"],
+])("any other refusal comes back with its reason: %s", async (_where, changes, address) => {
+  mocks.user.mockResolvedValue({ id: "member", email: "test@example.invalid" });
+  mocks.start.mockResolvedValue({ status: "refused", reason: "checkout-retry" });
+  const fields = form("monthly", 25);
+  for (const [name, value] of Object.entries(changes))
+    if (value === null) fields.delete(name);
+    else fields.set(name, value);
+  await expect(startSubscriptionCheckout(fields)).rejects.toThrow(
+    new Error(`redirect:/pricing${address}error=checkout-retry`),
+  );
+});
 const NOTICE = /<output[^>]*>([^<]*)<\/output>/;
 it("the notice names a way on only when it stands below it", async () => {
   apex();
@@ -504,6 +589,18 @@ it("an expired login on a pending checkout keeps the plan without offering anoth
   expect(resumed).not.toContain("checkout=classic");
 });
 
+it("signed in, the sign-in page leads on: to the courses with access, to the account without", async () => {
+  mocks.user.mockResolvedValue({ id: "member", access: { granted: true } });
+  expect(await loginLinks("/")).toEqual([["/courses", "Browse courses"], accountLink]);
+  // They came for a page, so that is the way on.
+  expect(await loginLinks("/lessons/intro~123")).toEqual([["/lessons/intro~123", "Continue"]]);
+  // A team's owner without a seat looks like this too. Never a second plan for them.
+  mocks.user.mockResolvedValue({ id: "owner", access: { granted: false } });
+  expect(await loginLinks("/")).toEqual([accountLink]);
+  expect(await loginLinks("//example.invalid")).toEqual([accountLink]);
+  expect(await loginLinks("/profile")).toEqual([["/profile", "Continue"]]);
+});
+
 function apex() {
   vi.stubEnv("EGGHEAD_RUNTIME", "production");
   vi.stubEnv("NEXT_PUBLIC_APP_URL", "https://egghead.io");
@@ -518,6 +615,30 @@ it("on egghead.io, sign-in says who gets a link and where new people go", async 
   const html = await login("/some-course/some-lesson");
   expect(html).toContain(note);
   expect(html).toMatch(/href="\/pricing"[^>]*>See membership plans</);
+});
+
+it("the way from sign-in to the plans keeps the lesson, and nothing else", async () => {
+  apex();
+  const plans = async (callback: string) =>
+    /href="([^"]*)"[^>]*>See membership plans</.exec(await login(callback))?.[1];
+  const kept = "/pricing?checkout=individual&amp;returnTo=%2Flessons%2Fintro~123";
+  expect(await plans(lesson)).toBe(kept);
+  expect(await plans(individualPricing("monthly", "start", lesson))).toBe(kept);
+  expect(await plans(individualPricing("monthly", "resume", lesson))).toBe(kept);
+  expect(await plans(individualPricing("monthly", "start", lesson) + "&ppp=1")).toBe(kept);
+  // Whichever page names one, only a lesson, a course or a playlist counts.
+  expect(await plans(`/profile?returnTo=${lesson}`)).toBe(kept);
+  const others = [
+    "/",
+    "/profile",
+    "/profile?returnTo=/profile",
+    "/some-course/some-lesson",
+    lesson + "?next=/profile",
+    individualPricing("monthly"),
+    individualPricing("monthly") + "&returnTo=%2F%2Fexample.invalid",
+  ];
+  const seen = await mapInOrder(others, (other) => plans(other));
+  expect(new Set(seen)).toEqual(new Set(["/pricing"]));
 });
 
 it("opens bare apex pricing, preserving the plan and eligibility through sign-in", async () => {
@@ -553,6 +674,9 @@ it("lets a new buyer sign up from an old classic link on the apex", async () => 
 
 it("tells everyone who asked for a link where to write if nothing comes", () => {
   const html = renderToStaticMarkup(<CheckEmailPage />);
+  expect(html).toContain(
+    "We limit how often we send these emails. If you’ve asked more than once, wait 15 minutes and try again.",
+  );
   expect(html).toContain("Nothing after a few minutes? Email");
   expect(html).toContain('href="mailto:support@egghead.io"');
 });
@@ -751,7 +875,6 @@ it("does not attach a guest checkout to a different signed-in account", async ()
     "redirect:" + individualPricing("monthly"),
   );
   expect(mocks.user).toHaveBeenCalledOnce();
-  expect(mocks.headers).not.toHaveBeenCalled();
   expect(mocks.start).not.toHaveBeenCalled();
 });
 
@@ -797,6 +920,54 @@ it("keeps the lesson through plan choice, login, an expired session, checkout an
   expect(mocks.start).toHaveBeenCalledWith(expect.objectContaining({ returnTo: lesson }));
   mocks.coverage.mockResolvedValue(true);
   expect(await page(query)).toContain('href="' + lesson + '"');
+});
+
+it("the pricing page gives the email form the lesson they came from", async () => {
+  apex();
+  vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", "1");
+  const given = async (query: Record<string, string | string[]>) => {
+    forms.length = 0;
+    expect(await page(query)).toContain('id="native-signup-email"');
+    expect(forms).toHaveLength(1);
+    return forms[0]?.returnTo;
+  };
+  const pages = [{}, { checkout: "individual" }, { checkout: "classic", plan: "monthly" }];
+  await mapInOrder(pages, async (query) => {
+    expect(await given({ ...query, returnTo: lesson })).toBe(lesson);
+    expect(await given(query)).toBeNull();
+    expect(await given({ ...query, returnTo: [lesson, lesson] })).toBeNull();
+  });
+  await mapInOrder(invalidReturns, async (value) => {
+    expect(await given({ returnTo: value })).toBeNull();
+  });
+});
+
+it("the page behind the emailed link keeps the lesson, and so does every way back from it", async () => {
+  apex();
+  vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", "1");
+  const open = (query: Record<string, string | string[]>) =>
+    markup(<SignupCheckoutPage searchParams={Promise.resolve({ plan: "monthly", ...query })} />);
+  const pricing = individualPricing("monthly", "start", lesson);
+  const back = `href="${pricing.replaceAll("&", "&amp;")}"`;
+  const field = `name="returnTo" value="${lesson}"`;
+  expect(await open({ t: "synthetic", returnTo: lesson })).toContain(field);
+  expect(await open({ returnTo: lesson, expired: "1" })).toContain(back);
+  expect(await open({ returnTo: lesson })).toContain(back);
+  const plain = await open({ t: "synthetic", returnTo: [lesson, lesson] });
+  expect(plain).toContain("Continue to payment");
+  expect(plain).not.toContain("returnTo");
+  // Signed in since, on another account.
+  mocks.user.mockResolvedValue({ id: "other" });
+  const fields = new FormData();
+  fields.set("plan", "monthly");
+  fields.set("returnTo", lesson);
+  await expect(continueNativeSignupCheckout(fields)).rejects.toThrow(
+    new Error("redirect:" + pricing),
+  );
+  fields.append("returnTo", lesson);
+  await expect(continueNativeSignupCheckout(fields)).rejects.toThrow(
+    new Error("redirect:" + individualPricing("monthly")),
+  );
 });
 
 it("does not reuse a Stripe attempt with different return URLs", () => {
@@ -857,7 +1028,7 @@ it.each(unsafeCallbacks)("rejects unsafe callbacks at both sign-in entries %#", 
   );
   expect(link).toContain('name="next" value="/"');
   mocks.user.mockResolvedValue({ id: "buyer", access: { granted: false } });
-  expect(await login(value)).not.toContain("<a ");
+  expect(await loginLinks(value)).toEqual([accountLink]);
 });
 
 it.each(invalidReturns)(
@@ -873,13 +1044,16 @@ it.each(invalidReturns)(
       <SignupCheckoutPage searchParams={Promise.resolve({ t: "synthetic", ...query })} />,
     );
     expect(guest).toContain("Continue to payment");
-    expect(guest).not.toMatch(/name="(callbackUrl|next|returnTo)"/);
+    expect(guest).not.toMatch(/callbackUrl|name="next"|returnTo/);
+    const spent = await markup(<SignupCheckoutPage searchParams={Promise.resolve(query)} />);
+    expect(spent).toContain("Back to pricing");
+    expect(spent).not.toContain("returnTo");
     mocks.user.mockResolvedValue({
       id: "buyer",
       email: "buyer@example.invalid",
       access: { granted: false },
     });
-    expect(await login(nested)).not.toContain("<a ");
+    expect(await loginLinks(nested)).toEqual([accountLink]);
     expect(await page({ checkout: "individual", ...query })).not.toContain('name="returnTo"');
     const fields = form("annual", 150);
     fields.set("returnTo", value);

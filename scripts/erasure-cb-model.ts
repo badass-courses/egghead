@@ -13,6 +13,7 @@ import {
   legacyIndexMarkers,
   legacyIndexRowMatches,
   legacyIndexSubject,
+  railsIdOf,
   type LegacyIndexAccess,
 } from "./erasure-cb-legacy-index";
 import { reviewedUnknownAccount, type ReviewedBlockerException } from "./erasure-cb-exceptions";
@@ -21,7 +22,9 @@ import {
   NATIVE_REQUEST_AUTHORITY,
   NATIVE_REQUEST_INELIGIBLE,
   NATIVE_REQUEST_SOURCE,
+  railsIdOfFacts,
 } from "./erasure-cb-native-request";
+import { SHARED_ADDRESS_UNCLEAR, type Neighbour } from "./erasure-cb-shared-address";
 import { scrubSubscriptionFields } from "./erasure-cb-subscription-fields";
 import {
   NATIVE_SIGNUP_INTENT_TABLE,
@@ -89,9 +92,12 @@ export type Candidate = {
   authoritySource?: AuthoritySource;
   holdReason?: PreAxiomHold | "AUTHORITY_SOURCE_CONFLICT";
   blockers: string[];
+  unprovenProfileRows?: string[];
   changes: Change[];
   /** Erased-Rails-id markers to record (index-key digests); omitted when none. */
   legacyIndexMarkers?: string[];
+  /** Other old accounts whose index rows at this address stay; omitted when none. */
+  legacyIndexStays?: string[];
   /** Rails ids that have this address today and aren't this person; omitted when none. */
   newerRailsUserIds?: string[];
   /** Only when they'd be `paid` without erasure-cb-earlier-payment.ts. */
@@ -133,6 +139,7 @@ export type RailsFacts = {
   custodyUnresolvedUpperBound?: boolean | undefined;
   resolvedRailsUserId?: string | null | undefined;
   railsUserCount?: number | undefined;
+  loginAtAddress?: boolean | undefined;
   onlyOwnScrambledAddress?: boolean | undefined;
   ownRailsUserId?: string | undefined;
   newerRailsAccounts?: NewerRailsAccount[] | undefined;
@@ -182,6 +189,7 @@ export const deleteTables = [
   "Invite",
   "NativeSignupIntent",
   "MemberEmailChange",
+  "MarketingOptOut",
 ] as const;
 export const moneyTables = [
   "Purchase",
@@ -335,7 +343,37 @@ function strings(value: Cell | undefined): string[] {
     return [value];
   }
 }
+const marketingProfileKey = (row: Row) => JSON.stringify([row["kind"], row["identifier"]]);
+
+/** Only direct member rows establish profile ownership. Copies neither
+ * add an owner nor cancel another member's claim. */
+function marketingProfileOwners(stops: Row[]) {
+  const direct = new Map<string, Set<string>>();
+  for (const row of stops) {
+    if (row["kind"] !== "user" || row["originalId"] !== null) continue;
+    const event = z.string().parse(row["eventKey"]);
+    const members = direct.get(event) ?? new Set<string>();
+    members.add(z.string().parse(row["identifier"]));
+    direct.set(event, members);
+  }
+  const owners = new Map<string, Set<string>>();
+  const verified = new Map<string, Set<string>>();
+  for (const row of stops) {
+    if (row["kind"] !== "contact" && row["kind"] !== "cio") continue;
+    const members = direct.get(z.string().parse(row["eventKey"]));
+    if (!members) continue;
+    const links = row["source"] === "operator-link" ? verified : owners;
+    const key = marketingProfileKey(row);
+    const linked = links.get(key) ?? new Set<string>();
+    for (const member of members) linked.add(member);
+    links.set(key, linked);
+  }
+  return (row: Row) =>
+    verified.get(marketingProfileKey(row)) ?? owners.get(marketingProfileKey(row));
+}
+
 export async function buildPlan(input: {
+  marketingKey?: string | undefined;
   snapshot: Snapshot;
   columns: Column[];
   key: string;
@@ -348,6 +386,12 @@ export async function buildPlan(input: {
   payloadMatches?: readonly { hmac: string; table: string; key: Row }[];
   /** The custody decision for the legacy identity index; required when the table exists. */
   legacyIndex?: LegacyIndexAccess;
+  /** By account id: the other old accounts at their address. Any other row there holds them. */
+  neighbours?: ReadonlyMap<string, readonly Neighbour[]>;
+  /** Rails ids that aren't whoever's has the address now: they moved away or are deleted. */
+  leftRailsIds?: ReadonlySet<string>;
+  /** Hashes of addresses somebody left, and nothing says any more who. */
+  leftByNobodyKnown?: ReadonlySet<string>;
 }): Promise<{ candidates: Candidate[]; blockers: string[] }> {
   const { snapshot, columns, key, asOf, stripe } = input;
   const blockers: string[] = [];
@@ -410,6 +454,16 @@ export async function buildPlan(input: {
     ),
   );
   const digest = (email: string) => digestCache.get(normalizeSuppressionEmail(email)) ?? "";
+  const addressByBlock = new Map<string, string>();
+  const marketingKey = input.marketingKey;
+  if (marketingKey) {
+    await Promise.all(
+      [...digestCache].map(async ([address, hash]) => {
+        if (tombstones.has(hash))
+          addressByBlock.set(hash, await suppressionHmac(address, marketingKey));
+      }),
+    );
+  }
   const candidates: Candidate[] = [];
   const primaryByTable = new Map(
     [...new Set(columns.map((column) => column.table))].map((table) => [
@@ -447,6 +501,7 @@ export async function buildPlan(input: {
               user,
               rawEmails: match?.rawEmails ?? [],
               rail,
+              neighbours: input.neighbours?.get(id) ?? [],
             });
             const markers = await legacyIndexMarkers(legacyIndex, subject);
             return [id, { subject, markers }] as const;
@@ -610,6 +665,7 @@ export async function buildPlan(input: {
       ),
     );
     // The subject's index rows: by Rails id or by email HMAC under the index key.
+    // What becomes of another old account at the address: erasure-cb-shared-address.ts.
     const indexSubject = indexSubjects.get(id)?.subject;
     const indexMarkers = indexSubjects.get(id)?.markers ?? [];
     if (indexMarkers.length) candidate.legacyIndexMarkers = indexMarkers;
@@ -620,12 +676,29 @@ export async function buildPlan(input: {
           legacyIndexRowMatches(row, indexSubject),
         ),
       );
+      const neighbours = input.neighbours?.get(id) ?? [];
+      for (const { hold } of neighbours) if (hold) candidate.blockers.push(hold);
+      const known = new Set([
+        ...indexSubject.railsUserIds,
+        ...neighbours.map(({ railsUserId }) => railsUserId),
+      ]);
+      const others = (snapshot[LEGACY_INDEX_TABLE] ?? []).filter(
+        (row) =>
+          typeof row["emailHmac"] === "string" &&
+          indexSubject.emailHmacs.includes(row["emailHmac"]),
+      );
+      if (others.some((row) => !known.has(railsIdOf(row))))
+        candidate.blockers.push(SHARED_ADDRESS_UNCLEAR);
+      const stays = indexSubject.stays.filter((railsUserId) =>
+        others.some((row) => railsIdOf(row) === railsUserId),
+      );
+      if (stays.length) candidate.legacyIndexStays = stays;
     }
-    // A native request covers only a subject Rails never knew: its suppression
-    // row came from a native request, its user has no Rails id, and the legacy
-    // identity index has no row for it. Anything else holds. Don't look at
-    // `rail?.erasureAt` here: an accepted request always brings its own, so
-    // every native request would hold.
+    // The suppression row of a native request came from one, too. Its user has the
+    // Rails id its facts are about, or none if Rails never knew them. Anything else
+    // holds. Don't look at `rail?.erasureAt` here: an accepted request always
+    // brings its own, so every native request would hold.
+    const railsUserId = rail?.resolvedRailsUserId ?? null;
     if (
       native &&
       (!rows(snapshot, "ErasureSuppression").some(
@@ -634,12 +707,11 @@ export async function buildPlan(input: {
           row["liftedAt"] === null &&
           row["source"] === NATIVE_REQUEST_SOURCE,
       ) ||
-        (user["legacyRailsUserId"] ?? null) !== null ||
-        boundRailsId(user) !== null ||
-        // With the index table present, only a keyed read that finds no row
-        // proves Rails never knew the address; with no table there is no row.
-        (columns.some((column) => column.table === LEGACY_INDEX_TABLE) && !indexSubject) ||
-        (selected.get(LEGACY_INDEX_TABLE) ?? []).length > 0) &&
+        (user["legacyRailsUserId"] ?? null) !== railsUserId ||
+        boundRailsId(user) !== railsUserId ||
+        // With the index table present, only a keyed read says who else is at the
+        // address; with no table there is no row.
+        (columns.some((column) => column.table === LEGACY_INDEX_TABLE) && !indexSubject)) &&
       !candidate.blockers.includes(NATIVE_REQUEST_INELIGIBLE)
     )
       candidate.blockers.push(NATIVE_REQUEST_INELIGIBLE);
@@ -682,6 +754,68 @@ export async function buildPlan(input: {
       if (row && !current.includes(row)) current.push(row);
       selected.set(hit.table, current);
     }
+    const marketing = "egghead_MarketingOptOut";
+    const stops = (snapshot[marketing] ?? []).filter((row) => row["kind"] !== "key");
+    const keepHashes = new Set<Row>();
+    if (marketingKey) {
+      const verified = addressByBlock.get(hmac);
+      // The same event ties an original to all its copies. Only the exact
+      // block just read under lock can take the place of an address refusal.
+      const matched = stops.filter(
+        (r) =>
+          (r["kind"] === "user" && r["identifier"] === id) ||
+          (verified && r["kind"] === "address" && r["identifier"] === verified),
+      );
+      // A signup copy cannot claim a direct member's other addresses.
+      const direct = new Set(
+        stops
+          .filter((r) => r["kind"] === "user" && r["originalId"] === null)
+          .map((r) => r["eventKey"]),
+      );
+      const ownEvents = new Set(
+        matched
+          .filter(
+            (r) => r["kind"] === "user" && (r["originalId"] === null || !direct.has(r["eventKey"])),
+          )
+          .map((r) => r["eventKey"]),
+      );
+      const events = new Set(matched.map((r) => r["eventKey"]));
+      const otherMembers = new Set(
+        stops
+          .filter((r) => r["kind"] === "user" && r["identifier"] !== id)
+          .map((r) => r["eventKey"]),
+      );
+      const owners = marketingProfileOwners(stops);
+      // Follow every occurrence of a profile tied to this person. A copy
+      // made at signup alone says nothing about who owns a profile.
+      for (const row of stops) if (owners(row)?.has(id)) events.add(row["eventKey"]);
+      const unproven: string[] = [];
+      selected.set(
+        marketing,
+        stops.filter((row) => {
+          if (row["kind"] === "user") return row["identifier"] === id;
+          if (row["kind"] === "address") {
+            if (verified && verified === row["identifier"]) return true;
+            // A shared profile or mailbox gives no claim on another member's address.
+            if (
+              ownEvents.has(row["eventKey"]) ||
+              (events.has(row["eventKey"]) && !otherMembers.has(row["eventKey"]))
+            ) {
+              keepHashes.add(row);
+              return true;
+            }
+            return false;
+          }
+          if (!events.has(row["eventKey"])) return false;
+          const linked = owners(row);
+          if (linked?.size === 1) return linked.has(id);
+          unproven.push(z.string().parse(row["id"]));
+          return false;
+        }),
+      );
+      if (unproven.length) candidate.blockers.push("MARKETING_PROFILE_OWNERSHIP_UNPROVEN");
+      candidate.unprovenProfileRows = unproven.toSorted();
+    } else if (stops.length) candidate.blockers.push("MARKETING_LIST_UNAVAILABLE");
     const sessions = rows(snapshot, "Session").filter(owns);
     // Session has no createdAt, so an extant session is unprovable historical
     // activity: preserve. A native subject's own sessions are deleted with it.
@@ -802,7 +936,8 @@ export async function buildPlan(input: {
     if (rail && afterErasure(date(rail.lastSignInAt)) && !signInFromDeletion(rail)) returned = true;
     // A browser or an app that was still signed in needs no new sign-in.
     if ((rail?.activityAfterDeletion ?? 0) > 0) returned = true;
-    // Rails never knew a native subject, so there's nothing to count for one.
+    // A request has no deletion in Rails to count from. Rails either never knew this
+    // person, or its last sign-in (above) says whether they came back.
     if (!native && !timeUnknown && rail?.activityAfterDeletion === undefined)
       candidate.blockers.push("RAILS_ACTIVITY_NOT_READ");
     if (
@@ -880,9 +1015,7 @@ export async function buildPlan(input: {
           subscriptions,
         })
       : null;
-    const paid = native
-      ? candidate.liveSubscriptions > 0 || cbLive
-      : livePlan || (paidRecently && !earlierPayment);
+    const paid = native ? livePlan || cbLive : livePlan || (paidRecently && !earlierPayment);
     const older = olderPurchases({ asOf, rails: rail, purchases, charges });
     if (older.length) candidate.olderPurchases = older;
     const reviewedGroup =
@@ -899,7 +1032,8 @@ export async function buildPlan(input: {
     // Scan email columns using the same HMAC, never SQL collation/equality. JSON strings are
     // matched exactly to known IDs/emails, not substrings or LIKE. Unmapped matches stop apply.
     for (const [table, source] of Object.entries(snapshot)) {
-      if (!isOwnedTable(table) || table === "egghead_ErasureSuppression") continue;
+      if (!isOwnedTable(table) || table === "egghead_ErasureSuppression" || table === marketing)
+        continue;
       if (retainedWriterPolicies.has(table)) {
         if (
           source.some((row) =>
@@ -971,7 +1105,15 @@ export async function buildPlan(input: {
           )
         )
           candidate.blockers.push("NON_PERSONAL_ORGANIZATION");
-        let set: Row | null = null;
+        // An address without its own verified block keeps only an independent refusal.
+        let set: Row | null =
+          marketingKey && keepHashes.has(row)
+            ? {
+                originalId: null,
+                endingKey: null,
+                eventKey: keyed(["detached", row["id"]], marketingKey),
+              }
+            : null;
         if (
           typeof row["userId"] === "string" &&
           row["userId"] !== id &&
@@ -1122,6 +1264,19 @@ export async function buildPlan(input: {
         candidate.changes.push({ table, key: keyRow, before: row, set });
       }
     }
+    // Rails deleted somebody who had moved off this address, or may have: a move is on
+    // record and no longer whose. Whoever has it now didn't ask for that, and evidence
+    // without bindings wouldn't say so below.
+    const deletedInRails = railsIdOfFacts(rail);
+    if (
+      !native &&
+      (deletedInRails === null || boundRailsId(user) !== deletedInRails) &&
+      (input.leftByNobodyKnown?.has(hmac) ||
+        (deletedInRails !== null && input.leftRailsIds?.has(deletedInRails)))
+    ) {
+      candidate.blockers.push("RAILS_ACCOUNT_LEFT_ADDRESS");
+      if (reviewedGroup === "delete") candidate.group = "held: unresolved coverage";
+    }
     const bindingConflict =
       rail?.resolvedRailsUserId &&
       boundRailsId(user) &&
@@ -1153,8 +1308,7 @@ export async function buildPlan(input: {
         if (reviewedGroup === "delete") candidate.group = "held: unresolved coverage";
       }
     } else if (
-      // A native subject has no Rails id by definition; its own rules above
-      // require that the CB user carries no Rails binding either.
+      // A native subject's own rules above say which Rails id it has, if any.
       !native &&
       !timeUnknown &&
       rail?.preAxiomBindings !== undefined &&
@@ -1367,6 +1521,9 @@ export function publicReceipt(input: {
     legacyIndexMarkers: plan.candidates
       .filter((candidate) => candidate.group === "delete")
       .reduce((sum, candidate) => sum + (candidate.legacyIndexMarkers?.length ?? 0), 0),
+    legacyIndexStays: plan.candidates
+      .filter((candidate) => candidate.group === "delete")
+      .reduce((sum, candidate) => sum + (candidate.legacyIndexStays?.length ?? 0), 0),
     newerRailsAccounts: plan.candidates.reduce(
       (sum, c) => sum + (c.newerRailsUserIds?.length ?? 0),
       0,
@@ -1383,6 +1540,7 @@ export function publicReceipt(input: {
       paidChargesAfterErasure: c.paidChargesAfterErasure,
       blockers: [...new Set(c.blockers)].toSorted(),
       legacyIndexMarkers: c.group === "delete" ? (c.legacyIndexMarkers?.length ?? 0) : 0,
+      legacyIndexStays: c.group === "delete" ? (c.legacyIndexStays?.length ?? 0) : 0,
       newerRailsAccounts: c.newerRailsUserIds?.length ?? 0,
       unfinishedEmailChanges: unfinishedEmailChanges(c),
       tables: Object.fromEntries(

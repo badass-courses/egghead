@@ -1,25 +1,35 @@
 import { setTimeout } from "node:timers/promises";
 import type { SuppressionCheck } from "@egghead/core/erasure-suppression";
-import { runtimeSuppressionCheck } from "../access/erasure-suppression";
+import {
+  accountMailSuppressionCheck,
+  runtimeSuppressionCheck,
+} from "../access/erasure-suppression";
 import { getEnv } from "../env";
 import { isLoginOnlyCanary } from "./login-only-canary";
 import { getEggheadRuntime, isReadOnlyBeta } from "../runtime";
 
 const POSTMARK_EMAIL_ENDPOINT = "https://api.postmarkapp.com/email";
 
-/** Postmark answered that it won't send this email. After any other failure it may
- * have gone out. */
-export class EmailRefusedError extends Error {
-  constructor(status: number) {
-    super(`Postmark request failed with status ${status}`);
-    this.name = "EmailRefusedError";
+/** Postmark was asked, and we can't tell whether the email went. After any other failure
+ * it certainly didn't: Postmark was never asked, or it refused. */
+export class EmailUnansweredError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "EmailUnansweredError";
   }
 }
-export function assertPostmarkAccepted({ ok, status }: Pick<Response, "ok" | "status">) {
+/** Ask Postmark once. Nothing but this call may fail with an EmailUnansweredError, and
+ * nobody may wrap one in another error: the limit would then not count an email that may
+ * have gone. */
+export async function askPostmark(request: () => Promise<Pick<Response, "ok" | "status">>) {
+  const { ok, status } = await request().catch((cause: unknown) => {
+    throw new EmailUnansweredError("Postmark request failed without an answer", { cause });
+  });
   if (ok) return;
+  const message = `Postmark request failed with status ${status}`;
   // 408 says only that something on the way stopped waiting.
-  if (status >= 400 && status < 500 && status !== 408) throw new EmailRefusedError(status);
-  throw new Error(`Postmark request failed with status ${status}`);
+  if (status >= 400 && status < 500 && status !== 408) throw new Error(message);
+  throw new EmailUnansweredError(message);
 }
 
 export type OutboundEmail = {
@@ -64,6 +74,17 @@ export async function sendEmail(email: OutboundEmail, options: SendEmailOptions)
       return requiredCheck(recipient);
     },
   });
+}
+
+/** Mail that someone with an account here just asked for, and the invitation a team owner
+ * sends them. It alone also reaches an address whose suppression was lifted. Never use it
+ * for anything else. */
+export async function sendAccountEmail(
+  email: OutboundEmail,
+  options: Omit<SendEmailOptions, "isSuppressed">,
+) {
+  if (isReadOnlyBeta()) return { status: "disabled" } as const;
+  return deliverEmail(email, { ...options, isSuppressed: accountMailSuppressionCheck() });
 }
 
 /** Shared fixture-only refusal; no storage access and never provider HTTP. */
@@ -111,23 +132,24 @@ async function deliverEmail(
 
   await refuseSyntheticLoginOnlyDelivery(email.to);
 
-  const response = await fetchEmail(POSTMARK_EMAIL_ENDPOINT, {
-    method: "POST",
-    headers: {
-      Accept: "application/json",
-      "Content-Type": "application/json",
-      "X-Postmark-Server-Token": apiKey,
-    },
-    body: JSON.stringify({
-      From: email.from,
-      To: email.to,
-      Subject: email.subject,
-      TextBody: email.text,
-      HtmlBody: email.html,
-      MessageStream: "outbound",
-    }),
+  const body = JSON.stringify({
+    From: email.from,
+    To: email.to,
+    Subject: email.subject,
+    TextBody: email.text,
+    HtmlBody: email.html,
+    MessageStream: "outbound",
   });
-
-  assertPostmarkAccepted(response);
+  await askPostmark(() =>
+    fetchEmail(POSTMARK_EMAIL_ENDPOINT, {
+      method: "POST",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+        "X-Postmark-Server-Token": apiKey,
+      },
+      body,
+    }),
+  );
   return { status: "sent" } as const;
 }

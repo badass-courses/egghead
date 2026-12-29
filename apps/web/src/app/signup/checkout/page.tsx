@@ -1,5 +1,11 @@
+import { contentReturnPath } from "@egghead/core/content-return";
+import { PendingDetails } from "../../loading-states";
 import { getMembershipDatabase } from "../../../subscriptions/database";
-import { discountCountry, displayDiscount } from "../../../subscriptions/discount-pricing";
+import {
+  discountCountry,
+  displayDiscount,
+  keptDiscount,
+} from "../../../subscriptions/discount-pricing";
 import { resolveDiscount } from "@egghead/discounts/catalog";
 import {
   hasSignupQuote,
@@ -27,6 +33,7 @@ import { getCurrentUser } from "../../../coursebuilder/current-user";
 import { isEggheadFreeMode } from "../../../free-mode";
 import { getActiveMembershipProducts, membershipPrices } from "../../../subscriptions/catalog";
 import { subscriptionCheckoutReady } from "../../../subscriptions/configuration";
+import { discountQuery } from "@egghead/core/membership-offer";
 import { individualPlan, individualPricing } from "../../../subscriptions/individual-pricing";
 import { proOffer, proSeatCents } from "../../../subscriptions/public-offer";
 import { isNativeSignupEnabled } from "../../../signup/signup-route";
@@ -103,9 +110,12 @@ async function SignupCheckoutBody({ searchParams }: Props) {
     );
   }
   const plan = individualPlan(query["plan"]);
-  if (!subscriptionCheckoutReady() || !isNativeSignupEnabled(process.env))
-    redirect(individualPricing(plan));
-  if ((await getCurrentUser())?.id) redirect(individualPricing(plan));
+  const returnTo = contentReturnPath(query["returnTo"]);
+  const country = discountCountry(await headers());
+  const pricing =
+    individualPricing(plan, "start", returnTo) + discountQuery(keptDiscount(query, plan, country));
+  if (!subscriptionCheckoutReady() || !isNativeSignupEnabled(process.env)) redirect(pricing);
+  if ((await getCurrentUser())?.id) redirect(pricing);
   const token = typeof query["t"] === "string" ? query["t"] : null;
   if (!token || query["expired"] !== undefined)
     return (
@@ -115,18 +125,17 @@ async function SignupCheckoutBody({ searchParams }: Props) {
           Links work once and only for a short time. Start again from pricing and we&rsquo;ll send
           you a fresh one.
         </p>
-        <Link className="underline" href={individualPricing(plan)}>
+        <Link className="underline" href={pricing}>
           Back to pricing
         </Link>
       </>
     );
-  const changed = individualPricing(plan) + "&error=offer-changed";
+  const changed = pricing + "&error=offer-changed";
   const discounted = hasSignupQuote(token);
   const quote =
     discounted && signupDiscountEnabled()
       ? await reviewSignupQuote(getMembershipDatabase(), token, new Date())
       : null;
-  const country = discountCountry(await headers());
   // A discounted link sent while this guest's team checkout held the row never
   // stored its offer. Show the current one for its selection, as pricing does;
   // the click checks it again before anything closes and emails a new link.
@@ -152,7 +161,7 @@ async function SignupCheckoutBody({ searchParams }: Props) {
   );
   const chosen = offers.find((offer) => offer.volume === plan) ?? offers.at(0);
   if (terms && chosen?.volume !== terms.interval) redirect(changed);
-  if (!chosen) redirect(individualPricing(plan));
+  if (!chosen) redirect(pricing);
   const quotedCents = terms?.total ?? proSeatCents(chosen.volume, 1);
   const total = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" }).format(
     quotedCents / 100,
@@ -184,6 +193,8 @@ async function SignupCheckoutBody({ searchParams }: Props) {
         <input name="plan" type="hidden" value={chosen.volume} />
         <input name="priceId" type="hidden" value={chosen.priceId} />
         <input name="quotedCents" type="hidden" value={quotedCents} />
+        {returnTo ? <input name="returnTo" type="hidden" value={returnTo} /> : null}
+        {terms ? <input name="keptDiscount" type="hidden" value={terms.selection} /> : null}
         {current ? (
           <>
             <input name="discountSelection" type="hidden" value={current.selection} />
@@ -205,7 +216,7 @@ export default function SignupCheckoutPage({ searchParams }: Props) {
   if (isEggheadFreeMode()) redirect("/courses");
   return (
     <Panel>
-      <Suspense fallback={<p className="font-semibold text-muted-foreground">Loading…</p>}>
+      <Suspense fallback={<PendingDetails label="Loading checkout details" />}>
         <SignupCheckoutBody searchParams={searchParams} />
       </Suspense>
     </Panel>

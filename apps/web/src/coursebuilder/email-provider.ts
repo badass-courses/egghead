@@ -12,8 +12,8 @@ import { normalizeBetaAuthEmail } from "./beta-auth-email-identity";
 import { isAuthEnabled, isBetaAuthEnabled, requireBetaAuthSuppressionKey } from "./auth-capability";
 import { getEnv } from "../env";
 import {
-  assertPostmarkAccepted,
-  EmailRefusedError,
+  askPostmark,
+  EmailUnansweredError,
   formatMagicSignInLink,
   isEmailDeliveryEnabled,
   refuseSyntheticLoginOnlyDelivery,
@@ -103,23 +103,25 @@ export function createPostmarkEmailProvider(
     }
     if (!apiKey) throw new Error("SEND_EMAILS=true requires POSTMARK_API_KEY");
     await refuseSyntheticLoginOnlyDelivery(identifier);
-    const response = await fetch("https://api.postmarkapp.com/email", {
-      method: "POST",
-      headers: {
-        Accept: "application/json",
-        "Content-Type": "application/json",
-        "X-Postmark-Server-Token": apiKey,
-      },
-      body: JSON.stringify({
-        From: from,
-        To: identifier,
-        Subject: EGGHEAD_SIGN_IN_SUBJECT,
-        TextBody: textBody,
-        HtmlBody: htmlBody,
-        MessageStream: "outbound",
-      }),
+    const body = JSON.stringify({
+      From: from,
+      To: identifier,
+      Subject: EGGHEAD_SIGN_IN_SUBJECT,
+      TextBody: textBody,
+      HtmlBody: htmlBody,
+      MessageStream: "outbound",
     });
-    assertPostmarkAccepted(response);
+    await askPostmark(() =>
+      fetch("https://api.postmarkapp.com/email", {
+        method: "POST",
+        headers: {
+          Accept: "application/json",
+          "Content-Type": "application/json",
+          "X-Postmark-Server-Token": apiKey,
+        },
+        body,
+      }),
+    );
   }
   async function sendSignInEmail(identifier: string, url: string) {
     return deliverWithStorage(identifier, url);
@@ -131,11 +133,12 @@ export function createPostmarkEmailProvider(
     requireConstrainedAuth();
     // Join Auth.js's parallel provider/adapter calls in the current request.
     // Its one after task commits token + binding before rendering or sending.
-    deferLoginOnlyDelivery(async (storage) => {
+    // `storage` is optional so that the delivery itself refuses when it's missing.
+    deferLoginOnlyDelivery(async (storage?: DeferredLoginOnlyStorage) => {
       try {
         await deliverWithStorage(request.identifier, request.url, storage);
       } catch (error) {
-        if (error instanceof EmailRefusedError) await storage.giveBackEmail();
+        if (!(error instanceof EmailUnansweredError)) await storage?.giveBackEmail();
         throw error;
       }
     });

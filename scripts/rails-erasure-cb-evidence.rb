@@ -202,9 +202,9 @@ begin
           ErasureCbSupport.fact_family('account_subscriptions')
           AccountSubscription.where(account_id: account.id).find_each do |subscription|
             subscription_ids << subscription.stripe_subscription_id if subscription.stripe_subscription_id.to_s.start_with?('sub_')
-            live_subscription_count += 1 unless %w[canceled incomplete_expired].include?(subscription.status.to_s)
+            live_subscription_count += 1 unless %w[canceled cancelled incomplete_expired].include?(subscription.status.to_s)
             complete = false if subscription.created_at.nil?
-            subscriptions << { createdAt: iso.call(subscription.created_at), live: !%w[canceled incomplete_expired].include?(subscription.status.to_s) } if subscription.created_at
+            subscriptions << { createdAt: iso.call(subscription.created_at), live: !%w[canceled cancelled incomplete_expired].include?(subscription.status.to_s) } if subscription.created_at
           end
         end
         ErasureCbSupport.fact_family('purchases')
@@ -258,6 +258,8 @@ begin
         extra[:lastDeletionCompletedAt] = source_record['lastCompletedAt']
       end
       extra.merge!(ownRailsUserId: own.id.to_s, newerRailsAccounts: newer_accounts) if apart
+      # An opt-out or a contact can lead here too. Only the login says who has the address.
+      extra[:loginAtAddress] = users.length == 1 && live_users[digest].include?(users.first.id)
       extra[:onlyOwnScrambledAddress] = users.length == 1 && only_own_scrambled_address.call(users.first)
       # Rails keeps the latest sign-in and the one before it, each with its IP address.
       # The addresses themselves stay here.

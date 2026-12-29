@@ -4,7 +4,6 @@ import { revalidatePath, revalidateTag } from 'next/cache'
 import { db } from '@/db'
 import { requireCanManageResource } from '@/server/require-editor'
 import {
-	contentContributions,
 	contentResource,
 	tag,
 	contentResourceTag as contentResourceTagTable,
@@ -21,22 +20,20 @@ import { getServerAuthSession } from '@/server/auth'
 import { requireAttachableVideo } from '@/server/video-parent-access'
 import { subject } from '@casl/ability'
 import { and, asc, eq, isNull } from 'drizzle-orm'
-import { guid } from '@coursebuilder/utils/guid'
 
 import 'server-only'
 
 import { POST_CREATED_EVENT } from '@/inngest/events/post-created'
 import { inngest } from '@/inngest/inngest.server'
-import { refreshPostInTypeSense } from '../typesense/post'
+import {
+	refreshPostInTypeSense,
+} from '../typesense/post'
 
 import {
-	syncEggheadResourceInstructor,
 	writeLegacyTaggingsToEgghead,
 } from '../egghead'
 import {
 	newPostSchema,
-	requireAuthor,
-	requirePostCreationOpen,
 	usesCourseBuilderPosts,
 	writeNewPostToDatabase,
 } from '../posts-new-query'
@@ -46,6 +43,7 @@ import {
 	trustedPostUpdate,
 	type ClientPostUpdate,
 } from './client-update'
+import { writePostInstructor } from './write-instructor'
 import { getPost } from './read'
 import { refreshWeb } from './refresh-web'
 import {
@@ -138,7 +136,9 @@ export async function updatePost(
 		throw new Error('Invalid post update')
 	}
 
-	const currentPost = await getPost(parsedInput.data.id)
+	const currentPost = await getPost(parsedInput.data.id, {
+		initializeVersion: !usesCourseBuilderPosts(),
+	})
 
 	if (!currentPost) {
 		throw new Error(`Post with id ${parsedInput.data.id} not found.`)
@@ -353,92 +353,5 @@ export async function updatePostInstructor(postId: string, userId: string) {
 		throw new Error('Unauthorized')
 	}
 
-	requirePostCreationOpen()
-	if (usesCourseBuilderPosts()) {
-		await db.transaction(async (tx) => {
-			const [post] = await tx
-				.select()
-				.from(contentResource)
-				.where(
-					and(
-						eq(contentResource.id, postId),
-						eq(contentResource.type, 'post'),
-						isNull(contentResource.deletedAt),
-					),
-				)
-				.for('update')
-			if (!post || post.id !== postId) throw new Error('Post unavailable')
-			const contributionTypeId = await requireAuthor(tx, userId)
-			const authors = await tx.query.contentContributions.findMany({
-				where: and(
-					eq(contentContributions.contentId, postId),
-					eq(contentContributions.contributionTypeId, contributionTypeId),
-					eq(contentContributions.active, true),
-					isNull(contentContributions.deletedAt),
-				),
-			})
-			// Preserve coauthors and credits such as editor or producer.
-			const previous = authors.filter(
-				(credit) => credit.userId === post.createdById,
-			)
-			if (previous.length > 1) throw new Error('Ambiguous owner credits')
-			const credit = previous[0]
-			if (authors.some((author) => author.userId === userId)) {
-				if (credit && post.createdById !== userId) {
-					await tx
-						.delete(contentContributions)
-						.where(eq(contentContributions.id, credit.id))
-				}
-			} else if (credit) {
-				await tx
-					.update(contentContributions)
-					.set({ userId })
-					.where(eq(contentContributions.id, credit.id))
-			} else {
-				await tx
-					.insert(contentContributions)
-					.values({
-						id: `cc-${guid()}`,
-						contentId: postId,
-						userId,
-						contributionTypeId,
-					})
-			}
-			await tx
-				.update(contentResource)
-				.set({ createdById: userId })
-				.where(eq(contentResource.id, postId))
-		})
-		revalidateTag('posts', 'max')
-		refreshWeb([postId])
-		await refreshPostInTypeSense(postId)
-		return
-	}
-
-	const originalPost = await getPost(postId)
-
-	await db
-		.update(contentResource)
-		.set({
-			createdById: userId,
-		})
-		.where(eq(contentResource.id, postId))
-	// Runs after the answer, so also after the way back below.
-	refreshWeb([postId])
-
-	try {
-		await syncEggheadResourceInstructor(postId, userId)
-	} catch (error) {
-		console.error(
-			`Error syncing egghead resource instructor with id ${userId} for post ${postId}, rolling db back to id ${originalPost?.createdById}`,
-			error,
-		)
-
-		await db
-			.update(contentResource)
-			.set({
-				createdById: originalPost?.createdById,
-			})
-			.where(eq(contentResource.id, postId))
-	}
+	return writePostInstructor(postId, userId)
 }

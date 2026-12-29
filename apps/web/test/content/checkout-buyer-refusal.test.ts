@@ -37,6 +37,7 @@ vi.mock("../../src/signup/signup-route", async (original) => ({
 }));
 import { parseRailsUserId } from "../../src/signup/legacy-identity-index";
 import { membershipBuyerRefusal } from "../../src/subscriptions/checkout";
+import { EndedPlanUnreadError } from "../../src/subscriptions/pilot";
 
 const email = "buyer@example.invalid";
 const user = { id: "user-synthetic", email };
@@ -49,18 +50,30 @@ type Known = {
   live?: boolean;
   ids?: readonly string[];
   suppressed?: boolean;
+  lifted?: boolean;
   /** The account the address belongs to, as routing reads it. */
   account?: boolean;
   heldByOther?: boolean;
   completedAt?: number;
   failing?: boolean;
+  /** The index is sealed. Asked about a marked address: does the old plan run? */
+  sealed?: () => Promise<boolean>;
 };
 function readers(known: Known = {}): SignupRouteReaders {
+  const { sealed } = known;
   return {
+    ...(sealed && {
+      seal: {
+        run: async () => ({ seq: 1, completedAt: 0, keyFingerprint: "fixture" }),
+        hasRunningOldPlan: sealed,
+        releasedRailsIds: async () => new Set(),
+      },
+    }),
     isSuppressed: async () => {
       if (known.failing) throw new Error("lost buyer@example.invalid");
       return known.suppressed ?? false;
     },
+    isLifted: async () => known.lifted ?? false,
     cbUserExists: async () => known.account ?? true,
     isFormerAddress: async () => false,
     railsIdHeldByOtherCbUser: async () => known.heldByOther ?? false,
@@ -119,6 +132,13 @@ it("sells to one whose address has an old-site account without a running plan", 
   f.readers.mockReturnValue(readers({ ids: ["105"] }));
   expect(await membershipBuyerRefusal(user)).toBeNull();
 });
+it("sells to one whose suppressed address was lifted, and not when the old site still bills it", async () => {
+  const lifted = { suppressed: true, lifted: true };
+  f.readers.mockReturnValue(readers(lifted));
+  expect(await membershipBuyerRefusal(user)).toBeNull();
+  f.readers.mockReturnValue(readers({ ...lifted, ids: ["105"], live: true }));
+  await expectRefused("billing-elsewhere", "live_rails_subscription");
+});
 it("sells to an imported account as before, without asking by address", async () => {
   f.account.mockResolvedValue([imported]);
   f.readers.mockReturnValue(readers({ failing: true }));
@@ -146,6 +166,22 @@ it("asks to try again when the address can't be checked, and never sells", async
   f.readers.mockReturnValue(readers({ failing: true }));
   await expectRefused("checkout-retry", "old-site-unread");
   expect(errors.mock.calls).toEqual([["[billing] Old-site plan was not read", "other"]]);
+});
+
+it("a year after the seal, sells on the old index, and asks about a marked address first", async () => {
+  const sealed = vi.fn<() => Promise<boolean>>();
+  const known = { completedAt: 0, ids: ["105"], live: true, sealed };
+  f.readers.mockReturnValue(readers({ ...known, ids: [] }));
+  expect(await membershipBuyerRefusal(user)).toBeNull();
+  expect(sealed).not.toHaveBeenCalled();
+  f.readers.mockReturnValue(readers(known));
+  sealed.mockResolvedValueOnce(false);
+  expect(await membershipBuyerRefusal(user)).toBeNull();
+  sealed.mockResolvedValueOnce(true);
+  await expectRefused("billing-elsewhere", "live_rails_subscription");
+  warnings.mockClear();
+  sealed.mockRejectedValueOnce(new EndedPlanUnreadError("plans", null));
+  await expectRefused("checkout-retry", "old-site-unread");
 });
 
 // The other rules hold for every account, with a Rails id or without.
@@ -196,6 +232,15 @@ for (const [kind, account] of [
     "billing-elsewhere",
     "old-site-plan",
   );
+  it(`sends an ${kind} account to Support when Stripe doesn't have the old plan it names`, async () => {
+    f.account.mockResolvedValue([account]);
+    f.oldSite.mockRejectedValue(
+      Object.assign(new Error("No such subscription: 'sub_gone'"), { code: "resource_missing" }),
+    );
+    // Not "try again": that would never end.
+    await expectRefused("contact-support", "old-plan-missing");
+    expect(errors.mock.calls).toEqual([["[egghead-subscriptions] alert=old-plan-missing {}"]]);
+  });
   holds(
     "the old plan can't be read",
     () => f.oldSite.mockRejectedValue(new Error("lost buyer@example.invalid")),

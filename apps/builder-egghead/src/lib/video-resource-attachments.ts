@@ -1,7 +1,7 @@
 import 'server-only'
 
 import { db } from '@/db'
-import { contentResource, contentResourceResource } from '@/db/schema'
+import { contentResourceResource } from '@/db/schema'
 import {
 	VIDEO_ATTACHED_EVENT,
 	VIDEO_DETACHED_EVENT,
@@ -10,7 +10,8 @@ import { inngest } from '@/inngest/inngest.server'
 import { refreshWeb } from '@/lib/posts/refresh-web'
 import { requireCanUpdateContent } from '@/server/require-content-update'
 import { requireAttachableVideo } from '@/server/video-parent-access'
-import { and, eq, sql } from 'drizzle-orm'
+import { and, eq } from 'drizzle-orm'
+import { replacePostVideo } from './posts/post-video'
 
 /**
  * Video attach and detach for posts. Server-only, so neither becomes a Next
@@ -34,65 +35,20 @@ export async function attachVideoResourceToPost(
 	await requireAttachableVideo(ability, videoResourceId)
 
 	try {
-		// First, check if the post already has a video resource attached
-		const existingVideoResources =
-			await db.query.contentResourceResource.findMany({
-				where: and(
-					eq(contentResourceResource.resourceOfId, postId),
-					eq(
-						sql`(SELECT type FROM ${contentResource} WHERE id = ${contentResourceResource.resourceId})`,
-						'videoResource',
-					),
-				),
-				with: {
-					resource: true,
-				},
-			})
-
-		// If there are existing video resources, detach them
-		if (existingVideoResources.length > 0) {
-			for (const existingResource of existingVideoResources) {
-				await db
-					.delete(contentResourceResource)
-					.where(
-						and(
-							eq(contentResourceResource.resourceOfId, postId),
-							eq(
-								contentResourceResource.resourceId,
-								existingResource.resourceId,
-							),
-						),
-					)
-
-				console.log('post.video.detached', {
-					postId,
-					videoResourceId: existingResource.resourceId,
+		// The commit can succeed even if its reply is lost.
+		const removed = await db
+			.transaction((tx) => replacePostVideo(tx, postId, videoResourceId))
+			.finally(() => refreshWeb([postId]))
+		for (const id of removed) {
+			try {
+				await inngest.send({
+					name: VIDEO_DETACHED_EVENT,
+					data: { postId, videoResourceId: id },
 				})
-
-				// Send Inngest event for video detachment
-				try {
-					await inngest.send({
-						name: VIDEO_DETACHED_EVENT,
-						data: {
-							postId,
-							videoResourceId: existingResource.resourceId,
-						},
-					})
-				} catch (error) {
-					console.error('post.video.detach.inngest.failed', {
-						error: error instanceof Error ? error.message : String(error),
-						stack: error instanceof Error ? error.stack : undefined,
-						postId,
-						videoResourceId: existingResource.resourceId,
-					})
-				}
+			} catch {
+				console.error('post.video.detach.inngest.failed', { postId, videoResourceId: id })
 			}
 		}
-
-		// Now attach the new video resource
-		await db
-			.insert(contentResourceResource)
-			.values({ resourceOfId: postId, resourceId: videoResourceId })
 
 		console.log('post.video.attached', {
 			postId,
@@ -126,9 +82,6 @@ export async function attachVideoResourceToPost(
 			videoResourceId,
 		})
 		return false
-	} finally {
-		// Also after a failure: the old video may be gone by then.
-		refreshWeb([postId])
 	}
 }
 

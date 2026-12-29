@@ -1,3 +1,4 @@
+import { markerSql, markerMatches } from "../apps/web/src/marketing/marker";
 import { isImportedOrganization, organizationLinks } from "./erasure-cb-organization";
 import { suppressionHmac, normalizeSuppressionEmail } from "@egghead/core/erasure-suppression";
 import { z } from "zod";
@@ -43,6 +44,7 @@ import {
   type LegacyIndexAccess,
 } from "./erasure-cb-legacy-index";
 import { fenceLegacyIndexWriter } from "./erasure-cb-legacy-index-db";
+import type { Neighbour } from "./erasure-cb-shared-address";
 import {
   NATIVE_SIGNUP_INTENT_TABLE,
   SIGNUP_LINK_TOKEN_NAMESPACE,
@@ -217,6 +219,8 @@ export async function discover(
     fullPayloads?: boolean;
     references?: Map<string, Set<string>>;
     expectedCandidateSha?: string;
+    /** Hashes the evidence has to cover besides everyone found here. */
+    alsoInCandidates?: readonly string[];
     requiredHashes?: string[];
     /** People already deleted, with the ids of their deleted memberships. */
     requiredSubjects?: { id: string; hmac: string; memberships: string[] }[];
@@ -352,7 +356,10 @@ export async function discover(
   await sequence(["egghead_User", "egghead_Account"], (table) => scan(table, true));
   const matchedHashes = new Set([...result.matches.values()].map((m) => m.hmac));
   const candidateSha = sha(
-    JSON.stringify({ version: 2, hmacs: [...matchedHashes].toSorted() }) + "\n",
+    JSON.stringify({
+      version: 2,
+      hmacs: [...new Set([...matchedHashes, ...(options.alsoInCandidates ?? [])])].toSorted(),
+    }) + "\n",
   );
   if (options.expectedCandidateSha && candidateSha !== options.expectedCandidateSha)
     refuse("RAILS_CANDIDATE_SET_MISMATCH");
@@ -479,6 +486,7 @@ export async function lockPrimaryRows(
   return result;
 }
 export async function targeted(input: {
+  marketingKey: string | undefined;
   db: Db;
   columns: Column[];
   id: string;
@@ -487,8 +495,12 @@ export async function targeted(input: {
   lock?: boolean;
   deadlineAt?: number;
   onLocks?: (cost: { rows: number; roundTrips: number }) => void;
-  /** The index custody decision and this subject's Rails facts. */
-  legacyIndex?: { access: LegacyIndexAccess; rail: RailsFacts | undefined };
+  /** The index custody decision, this subject's Rails facts and who else is at their address. */
+  legacyIndex?: {
+    access: LegacyIndexAccess;
+    rail: RailsFacts | undefined;
+    neighbours: readonly Neighbour[];
+  };
 }): Promise<Snapshot> {
   const { db, columns: allColumns, id, match, discovery, lock } = input;
   const columns = allColumns.filter((column) => isOwnedTable(column.table));
@@ -556,6 +568,63 @@ export async function targeted(input: {
   data["egghead_User"] = [];
   await read("egghead_ErasureSuppression", "hmac", [match.hmac]);
   await read("egghead_User", "id", [id]);
+  const marketing = "egghead_MarketingOptOut";
+  const { marketingKey } = input;
+  if (columns.some((c) => c.table === marketing) !== Boolean(marketingKey))
+    refuse("MARKETING_LIST_UNAVAILABLE");
+  if (marketingKey) {
+    if (
+      lock &&
+      !markerMatches(
+        await queryRows(
+          db,
+          markerSql + " FOR SHARE",
+          [],
+          deadlineTimeout(readDeadline, "TRANSACTION_READ_BUDGET_EXCEEDED"),
+        ),
+        marketingKey,
+      )
+    )
+      refuse("MARKETING_LIST_UNAVAILABLE");
+    const email = data["egghead_User"]?.[0]?.["email"];
+    const addresses = [...match.rawEmails, ...(typeof email === "string" ? [email] : [])];
+    const hashes = await Promise.all(
+      addresses.map((address) => suppressionHmac(address, marketingKey)),
+    );
+    await read(marketing, "identifier", [id, ...hashes]);
+    const found = data[marketing] ?? [];
+    // Expand just the newly discovered rows. Every read uses the same
+    // primary-key checks and locks as the initial lookup.
+    const expand = async (offset: number, round: number): Promise<void> => {
+      if (offset === found.length) return;
+      if (round === 16) refuse("MARKETING_PROFILE_READ_LIMIT");
+      const end = found.length;
+      const next = found.slice(offset, end).filter((row) => row["kind"] !== "key");
+      await read(
+        marketing,
+        "id",
+        next.map((row) => row["originalId"] ?? null),
+      );
+      await read(
+        marketing,
+        "originalId",
+        next.map((row) => row["id"] ?? null),
+      );
+      await read(
+        marketing,
+        "eventKey",
+        next.map((row) => row["eventKey"] ?? null),
+      );
+      const profiles = next.filter((row) => row["kind"] === "contact" || row["kind"] === "cio");
+      await read(
+        marketing,
+        "identifier",
+        profiles.map((row) => row["identifier"] ?? null),
+      );
+      return expand(end, round + 1);
+    };
+    await expand(0, 0);
+  }
   // Direct user-owned customer rows precede grants. Financial edge expansion follows later;
   // this is not global mapping-first ordering. A writer taking the same rows in another
   // order can deadlock with this one: MySQL stops one side, and either is safe to rerun.
@@ -575,6 +644,7 @@ export async function targeted(input: {
       user: (data["egghead_User"] ?? []).find((row) => row["id"] === id),
       rawEmails: match.rawEmails,
       rail: input.legacyIndex.rail,
+      neighbours: input.legacyIndex.neighbours,
     });
     await read(LEGACY_INDEX_TABLE, "railsUserId", [...subject.railsUserIds]);
     await read(LEGACY_INDEX_TABLE, "emailHmac", [...subject.emailHmacs]);
@@ -717,6 +787,7 @@ export function findingsFor(discovery: Discovery) {
             userColumns.has(hit.column) ||
             ["fields", "payload", "metadata"].includes(hit.column) ||
             (hit.table === "egghead_User" && hit.column === "id") ||
+            (hit.table === "egghead_MarketingOptOut" && hit.column === "identifier") ||
             // A native sign-in link stores the CB user id it signs in as its token.
             (hit.table === "egghead_VerificationToken" &&
               hit.column === "token" &&

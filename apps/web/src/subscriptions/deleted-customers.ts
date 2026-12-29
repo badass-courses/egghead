@@ -2,6 +2,7 @@ import { eq, inArray, sql } from "drizzle-orm";
 import { z } from "zod";
 
 import { getMembershipDatabase } from "./database";
+import { mapInOrder } from "./grants/in-order";
 import { merchantCustomer, merchantSubscription, subscription } from "../db/schema";
 import {
   OWNER_GENERATION_METADATA_KEY,
@@ -77,21 +78,18 @@ export async function recordDeletedCustomer(
       .from(subscription)
       .where(inArray(subscription.id, ids))
       .for("update");
-    // One connection: the updates run in order inside the transaction.
-    await Promise.all(
-      locked.map((row) => {
-        const fields = fieldsSchema.safeParse(row.fields ?? {});
-        return transaction
-          .update(subscription)
-          .set({
-            fields: {
-              ...(fields.success ? fields.data : {}),
-              [DELETED_CUSTOMER_MARKER_FIELD]: marker,
-            },
-          })
-          .where(eq(subscription.id, row.id));
-      }),
-    );
+    await mapInOrder(locked, async (row) => {
+      const fields = fieldsSchema.safeParse(row.fields ?? {});
+      await transaction
+        .update(subscription)
+        .set({
+          fields: {
+            ...(fields.success ? fields.data : {}),
+            [DELETED_CUSTOMER_MARKER_FIELD]: marker,
+          },
+        })
+        .where(eq(subscription.id, row.id));
+    });
   });
   return ids.length;
 }

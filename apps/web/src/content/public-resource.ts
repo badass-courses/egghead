@@ -3,6 +3,7 @@ import { cacheLife, cacheTag } from "next/cache";
 
 import { createLocalMysqlConnection } from "../db/local-docker";
 import { descriptionField, fieldsFromJson, markdownField, stringField } from "./fields";
+import { instructorsForPage, type RecordedInstructor } from "./instructors";
 import { isUnlisted, publishedResourceSql } from "./publication";
 import { contentResourceSlugSql } from "./resource-slug";
 import {
@@ -21,6 +22,13 @@ type PublicContentRow = RowDataPacket & {
   fields: unknown;
 };
 
+/** The kinds of page that name who made it, and what that person is called there. For any other
+ * kind nobody has looked yet whether its records say that. */
+export const PERSON_TITLES: Partial<Record<PublicContentFamily, string>> = {
+  article: "Author",
+  talk: "Speaker",
+};
+
 export type PublicContentResource = {
   id: string;
   family: PublicContentFamily;
@@ -28,6 +36,8 @@ export type PublicContentResource = {
   slug: string;
   description: string;
   body: string | null;
+  /** Who is recorded for it. Never who created the entry, and nobody for a kind without a title. */
+  people: RecordedInstructor[];
   canonicalPath: string;
   unlisted: boolean;
   imageUrl: string | null;
@@ -95,6 +105,9 @@ export async function getPublicContentBySlug(
     const resourceSlug = stringField(fields, "slug") ?? slug;
     // The address as stored, for when it was asked for in capitals.
     cacheTag(`egghead-public-content:${resourceSlug}`);
+    const people = PERSON_TITLES[resource.family]
+      ? await instructorsForPage(connection, resource.id)
+      : [];
     const contentResourceKind = stringField(fields, "contentResourceKind");
     const podcastShowSlug = stringField(fields, "podcastShowSlug");
     const path =
@@ -108,6 +121,7 @@ export async function getPublicContentBySlug(
       slug: resourceSlug,
       description: descriptionField(fields),
       body: markdownField(fields),
+      people,
       canonicalPath:
         resource.family === "podcast"
           ? canonicalPodcastPath(resourceSlug, podcastShowSlug, contentResourceKind)

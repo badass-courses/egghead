@@ -1,3 +1,4 @@
+import { ProfileLoading } from "../../profile-loading";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
@@ -60,32 +61,6 @@ export async function generateMetadata({
   };
 }
 
-function PublicProfileFallback() {
-  return (
-    <main>
-      <Container as="div" className="gap-y-6 sm:gap-y-8" size="wide">
-        <output
-          aria-label="Loading learner profile"
-          className={`${profilePanelClassName} animate-pulse p-5 motion-reduce:animate-none sm:p-8`}
-        >
-          <div className="flex items-center gap-4 sm:gap-5">
-            <div className="size-16 rounded-2xl bg-well shadow-well sm:size-20" />
-            <div className="grid flex-1 gap-3">
-              <div className="h-9 w-full max-w-sm rounded-lg bg-well" />
-              <div className="h-3 w-36 rounded-full bg-border-strong" />
-            </div>
-          </div>
-          <span className="sr-only">Loading learner profile</span>
-        </output>
-        <div
-          aria-hidden
-          className="h-56 animate-pulse rounded-2xl bg-well shadow-well motion-reduce:animate-none"
-        />
-      </Container>
-    </main>
-  );
-}
-
 export default function PublicProfilePage({
   params,
   searchParams,
@@ -94,7 +69,7 @@ export default function PublicProfilePage({
   searchParams: Promise<{ completion?: string }>;
 }) {
   return (
-    <Suspense fallback={<PublicProfileFallback />}>
+    <Suspense fallback={<ProfileLoading label="Loading learner profile" />}>
       <PublicProfileContent params={params} searchParams={searchParams} />
     </Suspense>
   );

@@ -12,6 +12,8 @@ import {
   classifyTenantCheck,
   disputeCancelPlan,
   disputeIdOf,
+  type AskBuilderToEnd,
+  type DisputeCancelRequest,
 } from "../subscriptions/dispute-cancel";
 
 const TRAILING_SLASH = /\/$/;
@@ -85,8 +87,8 @@ class EggheadStripePaymentAdapter extends StripePaymentAdapter {
     });
   }
 
-  cancelDisputedSubscription(subscriptionId: string) {
-    return cancelDisputedSubscription(this.stripe, subscriptionId);
+  cancelDisputedSubscription(request: DisputeCancelRequest, askBuilder: AskBuilderToEnd) {
+    return cancelDisputedSubscription(this.stripe, request, askBuilder);
   }
 
   /** The dispute's id, and which subscriptions to cancel (see dispute-cancel.ts). */
@@ -170,12 +172,13 @@ export async function planStripeDisputeCancel(
 /** CB's immediate cancel for a disputed subscription it owns (see dispute-cancel.ts). */
 export async function cancelDisputedStripeSubscription(
   provider: PaymentsProviderConfig,
-  subscriptionId: string,
+  request: DisputeCancelRequest,
 ) {
   const paymentsAdapter = provider.options.paymentsAdapter;
   if (!(paymentsAdapter instanceof EggheadStripePaymentAdapter))
     throw new Error("Stripe is not configured.");
-  return paymentsAdapter.cancelDisputedSubscription(subscriptionId);
+  const { endDisputedPlan } = await import("../subscriptions/builder-payments");
+  return paymentsAdapter.cancelDisputedSubscription(request, endDisputedPlan);
 }
 
 export async function retrieveStripeEventCreatedAt(
@@ -230,7 +233,8 @@ export function getStripeProvider() {
   return configuredProvider(getEnv("STRIPE_SECRET_TOKEN"), getEnv("STRIPE_WEBHOOK_SECRET"));
 }
 
-/** Keep the live membership key out of generic checkout and workshop handlers. */
+/** Keep the live membership key out of generic checkout and workshop sales. Only a sold
+ * workshop's invoice reads with it, through its own reader (workshops/invoice-reader.ts). */
 export function getMembershipStripeProvider() {
   if (!productionWriterRequested()) return getStripeProvider();
   subscriptionWriterOptions();

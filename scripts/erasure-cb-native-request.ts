@@ -1,8 +1,9 @@
-// CourseBuilder-native erasure requests (Piston, 3n4r7w65kru5s and 3n4r7yccaduor).
+// Reviewed direct erasure requests (Piston, 3n4r7w65kru5s and 3n4r7yccaduor).
 //
 // A person who only ever had a CourseBuilder account has no Rails erasure, so
-// no Axiom event or custody receipt can certify one. The desk reviews their
-// direct request instead. This module owns that reviewed file, the suppression
+// no Axiom event or custody receipt can certify one. Neither can one for a member
+// from Rails once Rails deletes nobody any more. The desk reviews their direct
+// request instead. This module owns that reviewed file, the suppression
 // rows it adds, and the seam that lets an eligible request stand in for the
 // missing erasure time. It never touches custody, Axiom or the Rails contract.
 //
@@ -57,6 +58,20 @@ const nativeRequestSchema = z.strictObject({
   reviewer: z.string().trim().min(1).max(120),
   /** The desk's case reference; never an address, name or provider id. */
   supportReference: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
+  /**
+   * How they showed that the account is theirs:
+   * - `own-address`: they wrote from the account's address and answered there;
+   * - `answered-mail`: they wrote from another one, and said yes to the deletion in
+   *   their answer to a mail we sent to the account's address.
+   * A sign-in proves nothing: the real member can sign in while somebody else asks.
+   */
+  provenBy: z.enum(["own-address", "answered-mail"]),
+  /** The account came from Rails. Its own Rails id, never its address, says who it
+   * is there. Left out, the run accepts only someone Rails never knew. */
+  oldMember: z.literal(true).optional(),
+  /** They have an account on the old site and none here. Only `erasure:old-site-only`
+   * takes such a request: the pass works by accounts here. */
+  onlyOnOldSite: z.literal(true).optional(),
   /** The exact account, when the address alone could mean someone else. */
   userId: z.string().min(1).max(255).optional(),
   /** With `userId` only: the HMAC of the address the person first asked about.
@@ -65,7 +80,7 @@ const nativeRequestSchema = z.strictObject({
 });
 export type NativeRequest = z.infer<typeof nativeRequestSchema>;
 export const nativeRequestFileSchema = z.strictObject({
-  version: z.literal(1),
+  version: z.literal(2),
   approval: z.string().trim().min(1).max(200),
   requests: z.array(nativeRequestSchema).min(1).max(100),
 });
@@ -78,14 +93,17 @@ export function canonicalNativeRequests(file: NativeRequestFile): string {
     version: parsed.version,
     approval: parsed.approval,
     requests: parsed.requests
-      .map(({ hmac, requestedAt, reviewer, supportReference, userId, askedHmac }) => ({
-        hmac,
-        requestedAt,
-        reviewer,
-        supportReference,
-        // JSON leaves absent ones out, so a file without them keeps its bytes.
-        userId,
-        askedHmac,
+      .map((request) => ({
+        hmac: request.hmac,
+        requestedAt: request.requestedAt,
+        reviewer: request.reviewer,
+        supportReference: request.supportReference,
+        provenBy: request.provenBy,
+        // JSON leaves absent ones out.
+        oldMember: request.oldMember,
+        onlyOnOldSite: request.onlyOnOldSite,
+        userId: request.userId,
+        askedHmac: request.askedHmac,
       }))
       .toSorted((a, b) => a.hmac.localeCompare(b.hmac)),
   })}\n`;
@@ -121,14 +139,28 @@ const isExactTime = (requestedAt: string) =>
 export function parseNativeRequests(bytes: string): NativeRequestFile {
   let file: NativeRequestFile;
   try {
-    file = nativeRequestFileSchema.parse(JSON.parse(bytes));
-  } catch {
-    return refuse("NATIVE_REQUEST_FILE_INVALID");
+    const parsed: unknown = JSON.parse(bytes);
+    // It doesn't say how anybody proved their account.
+    if (z.object({ version: z.literal(1) }).safeParse(parsed).success)
+      return refuse("NATIVE_REQUEST_FILE_OLD_VERSION");
+    file = nativeRequestFileSchema.parse(parsed);
+  } catch (error) {
+    return refuse(
+      errorCode(error) === "NATIVE_REQUEST_FILE_OLD_VERSION"
+        ? "NATIVE_REQUEST_FILE_OLD_VERSION"
+        : "NATIVE_REQUEST_FILE_INVALID",
+    );
   }
   if (new Set(file.requests.map((request) => request.hmac)).size !== file.requests.length)
     refuse("NATIVE_REQUEST_FILE_INVALID");
   // An account and the address it is claimed from only mean something together.
   if (file.requests.some(({ userId, askedHmac }) => (userId === undefined) !== !askedHmac))
+    refuse("NATIVE_REQUEST_FILE_INVALID");
+  if (
+    file.requests.some(
+      ({ onlyOnOldSite, oldMember, userId }) => onlyOnOldSite && (oldMember || userId),
+    )
+  )
     refuse("NATIVE_REQUEST_FILE_INVALID");
   if (file.requests.some((request) => request.userId && !isExactTime(request.requestedAt)))
     refuse("NATIVE_REQUEST_TIME_REQUIRED");
@@ -143,6 +175,14 @@ export function readNativeRequests(path: string | undefined, expected: string | 
   const raw = readFileSync(path);
   if (nativeRequestSha(raw) !== expected) refuse("NATIVE_REQUEST_PIN_REQUIRED");
   return { file: parseNativeRequests(decodeNativeRequestBytes(raw)), sha256: expected };
+}
+
+/** For the pass and its writer: somebody without an account here isn't theirs. */
+export function readPassRequests(path: string | undefined, expected: string | undefined) {
+  const requests = readNativeRequests(path, expected);
+  if (requests.file.requests.some((request) => request.onlyOnOldSite))
+    refuse("NATIVE_REQUEST_ONLY_ON_OLD_SITE");
+  return requests;
 }
 
 /** The writer reads only these fields of the pass's preflight dry-run receipt. */
@@ -253,18 +293,19 @@ export function requestedAtMs(request: NativeRequest): number {
 }
 
 /** True only when Rails has no trace of this subject at all. The model still
- * checks the CB side (no Rails binding on the user, no index row, the
- * suppression row's source).
+ * checks the CB side (no Rails binding on the user, what happens to any other
+ * account's index row, the suppression row's source).
  *
  * The exporter's `coverage` is `complete` only for exactly one Rails user, so a
  * subject with none is always `partial`; and `resolvedRailsUserId` is null for
  * none or several. Only `railsUserCount === 0` proves none, so it is required,
- * and `partial` is accepted only then. Evidence without the count never
- * qualifies. */
+ * and `partial` is accepted only then. `preAxiomReadComplete` says that the
+ * exporter read everything. Evidence without either never qualifies. */
 export function railsNeverKnew(rail: RailsFacts | undefined): boolean {
   return (
     rail !== undefined &&
     rail.railsUserCount === 0 &&
+    rail.preAxiomReadComplete === true &&
     (rail.coverage === "complete" || rail.coverage === "partial") &&
     rail.erasureAt === null &&
     rail.authoritySource === undefined &&
@@ -283,6 +324,130 @@ export function railsNeverKnew(rail: RailsFacts | undefined): boolean {
   );
 }
 
+/** Somebody an operator moved off `former`, by hash, and the address they have now. */
+export type MovedMember = {
+  readonly former: string;
+  readonly now: string;
+  readonly railsUserId: string;
+  /** The address they left was opened to somebody else. */
+  readonly released: boolean;
+};
+
+/** What Rails says about somebody it never knew. */
+const UNKNOWN_TO_RAILS: RailsFacts = {
+  coverage: "partial",
+  railsUserCount: 0,
+  resolvedRailsUserId: null,
+  preAxiomReadComplete: true,
+  preAxiomLiveSubscriptions: 0,
+  preAxiomUnresolvedBindings: 0,
+  preAxiomBindings: [],
+  authorityConflict: false,
+  custodyUnresolvedUpperBound: false,
+  erasureAt: null,
+  userCreatedAt: null,
+  lastSignInAt: null,
+  importedAt: null,
+  customerIds: [],
+  subscriptionIds: [],
+  subscriptions: [],
+  purchases: [],
+};
+
+/** These facts are one Rails account's, whole and unmixed. Returns its id. */
+export function onlyRailsAccount(rail: RailsFacts): string | null {
+  const id = rail.resolvedRailsUserId ?? null;
+  return id !== null &&
+    rail.railsUserCount === 1 &&
+    rail.coverage === "complete" &&
+    rail.authorityConflict !== true &&
+    rail.custodyUnresolvedUpperBound !== true &&
+    rail.newerRailsAccounts === undefined &&
+    rail.preAxiomUnresolvedBindings === 0 &&
+    rail.preAxiomBindings?.every((binding) => binding.railsUserId === id) === true
+    ? id
+    : null;
+}
+
+/** Whose deletion or account this evidence is about. Once a newer account has the
+ * address, the exporter resolves nobody and names the deleted one apart. */
+export const railsIdOfFacts = (rail: RailsFacts | undefined): string | null =>
+  rail?.ownRailsUserId ?? rail?.resolvedRailsUserId ?? null;
+
+/** What one account's facts say about its deletion and its plans. */
+const deletionAndPlans = (facts: RailsFacts) =>
+  JSON.stringify([
+    facts.erasureAt,
+    facts.subscriptions.map(({ createdAt, live }) => `${createdAt} ${live}`).toSorted(),
+    (facts.subscriptionIds ?? []).toSorted(),
+    facts.customerIds.toSorted(),
+  ]);
+
+const loginIsHere = (facts: RailsFacts) => facts.loginAtAddress === true;
+
+/** One account's facts from more than one address: Rails can have the login at one
+ * and a contact at another. The login's count, if both say the same. */
+function oneSetOf(found: readonly RailsFacts[]): RailsFacts | undefined {
+  if (found.length < 2) return found[0];
+  return found.filter(loginIsHere).length === 1 && new Set(found.map(deletionAndPlans)).size === 1
+    ? found.find(loginIsHere)
+    : undefined;
+}
+
+/** If Rails deleted them itself, that deletion is the authority, not a request. */
+const notDeleted = (facts: RailsFacts | undefined) =>
+  facts?.erasureAt === null ? facts : undefined;
+
+/**
+ * The Rails facts that are this person's, or undefined if that isn't certain.
+ *
+ * Evidence comes by address, and Rails never hears of a change an operator made
+ * here. So a moved member's facts stand under an address they left, and whoever
+ * has that address now would get them: the wrong plan would hold them, and the
+ * wrong Rails id would be deleted with them.
+ */
+function railsFactsOf(
+  request: Pick<NativeRequest, "hmac" | "oldMember">,
+  input: {
+    readonly rails: ReadonlyMap<string, RailsFacts>;
+    readonly moved: readonly MovedMember[];
+    readonly deleted: ReadonlySet<string>;
+    readonly listed: ReadonlyMap<string, string>;
+  },
+): RailsFacts | undefined {
+  const { rails, moved } = input;
+  const rail = rails.get(request.hmac);
+  if (!rail) return undefined;
+  const id = onlyRailsAccount(rail);
+  // Rails has nobody here, or somebody else whose rows are settled apart from this
+  // person: they left this address and it was released, they are deleted already and
+  // the record of their move went with them, or the index has them right here, and then
+  // erasure-cb-shared-address.ts says what becomes of them.
+  const nothingHere =
+    railsNeverKnew(rail) ||
+    (id !== null &&
+      (input.deleted.has(id) ||
+        input.listed.get(request.hmac) === id ||
+        moved.some(
+          (member) =>
+            member.released && member.former === request.hmac && member.railsUserId === id,
+        )));
+  if (!request.oldMember) {
+    if (railsNeverKnew(rail)) return rail;
+    return nothingHere ? UNKNOWN_TO_RAILS : undefined;
+  }
+  const theirs = moved.filter((member) => member.now === request.hmac);
+  const [own, ...others] = new Set(theirs.map((member) => member.railsUserId));
+  if (own === undefined) return id === null ? undefined : notDeleted(rail);
+  // They moved here, so the facts at this address can be somebody else's. Their own
+  // are the ones with their own Rails id, wherever Rails still has them.
+  if (others.length || (id !== own && !nothingHere)) return undefined;
+  const facts = [
+    ...new Set([request.hmac, ...theirs.map((member) => member.former)].map((at) => rails.get(at))),
+  ].flatMap((found) => (found && onlyRailsAccount(found) === own ? [found] : []));
+  return notDeleted(oneSetOf(facts));
+}
+
 /**
  * Lets each eligible request supply its subject's erasure time: the request
  * moment becomes `erasureAt`, so Stripe evidence and activity checks use it as
@@ -296,6 +461,11 @@ export function applyNativeRequests(input: {
   requests: readonly NativeRequest[];
   rails: ReadonlyMap<string, RailsFacts>;
   candidates: ReadonlySet<string>;
+  moved?: readonly MovedMember[];
+  /** Rails ids with a deletion mark. */
+  deleted?: ReadonlySet<string>;
+  /** By request: the Rails id its facts name, if the sign-up index has it there too. */
+  listed?: ReadonlyMap<string, string>;
   asOf: number;
 }): { rails: Map<string, RailsFacts>; findings: Map<string, string[]> } {
   const rails = new Map(input.rails);
@@ -304,15 +474,21 @@ export function applyNativeRequests(input: {
     if (!input.candidates.has(request.hmac)) refuse("NATIVE_REQUEST_SUBJECT_NOT_DISCOVERED");
     const at = requestedAtMs(request);
     if (!Number.isFinite(at) || at > input.asOf) refuse("NATIVE_REQUEST_DATE_INVALID");
-    const rail = rails.get(request.hmac);
-    if (!rail || !railsNeverKnew(rail)) {
+    const rail = railsFactsOf(request, {
+      rails: input.rails,
+      moved: input.moved ?? [],
+      deleted: input.deleted ?? new Set(),
+      listed: input.listed ?? new Map(),
+    });
+    if (!rail) {
       findings.set(request.hmac, [NATIVE_REQUEST_INELIGIBLE]);
       continue;
     }
     rails.set(request.hmac, {
       ...rail,
       // The exporter's `partial` here only means "not exactly one user"; with a
-      // count of zero, Rails holds no user and so no Rails money to miss.
+      // count of zero, Rails holds no user and so no Rails money to miss. An old
+      // member's facts are complete already.
       coverage: "complete",
       erasureAt: new Date(at).toISOString(),
       authoritySource: NATIVE_REQUEST_AUTHORITY,
@@ -371,6 +547,9 @@ function cameBack(undone: RecordedMove, moves: readonly RecordedMove[]) {
  * (egghead_MemberEmailChange). The pass finds people by the address they have
  * now, and addresses are reassigned, so it must not guess:
  * - nobody has the address now: the request could be from its former owner;
+ * - the address was opened to someone new (`released`), and the request names no
+ *   account: the one who left can still ask from it, or about it. Support says
+ *   which of the two it is, so the new owner's request needs their account id;
  * - another member left it after the request was made: the request is that
  *   member's, and the pass would erase the new owner;
  * - anyone was moved onto it after the request was made: whoever has it now
@@ -386,9 +565,11 @@ function cameBack(undone: RecordedMove, moves: readonly RecordedMove[]) {
  *
  * That account must exist and be the only one with the address, and it must
  * have had the address first asked about when the request was made. Its first
- * move since then says so: that move must be off that address. No other member
- * may have moved off or onto that address since the request either, because
- * then it was theirs for part of that time. Naming the account answers for its
+ * move since then says so: that move must be off that address. Without one, the
+ * account must be asking about the address it has now, and that address must have
+ * been opened again; the pass holds an account made after the request. No other
+ * member may have moved off or onto that address since the request either,
+ * because then it was theirs for part of that time. Naming the account answers for its
  * own changes only: another member's move to or from the address it has now,
  * after the request, still refuses. Without an id, two accounts on one address are
  * never erased together: resolveHolds holds both (SHARED_TOMBSTONE_HMAC).
@@ -438,6 +619,7 @@ export async function refuseWrongAccount(
       return true;
     const nobody = holders(hmac).length === 0;
     return moves.some((move) => {
+      if (userId === undefined && move.state === "released" && move.oldHmac === hmac) return true;
       // An undone change says nothing by itself: its `moved_back` row has the time.
       if (move.userId === userId || UNDONE.has(move.state)) return false;
       const since = movedSince(move, requestedAt);
@@ -445,7 +627,7 @@ export async function refuseWrongAccount(
     });
   });
   if (unclear) refuse("NATIVE_REQUEST_FORMER_ADDRESS");
-  for (const { requestedAt, userId, askedHmac } of requests) {
+  for (const { hmac, requestedAt, userId, askedHmac } of requests) {
     if (userId === undefined) continue;
     // Whoever else had the address asked about since then may be who asked.
     // Undone changes count here too: that member did have it for a while.
@@ -461,6 +643,9 @@ export async function refuseWrongAccount(
       refuse("NATIVE_REQUEST_ACCOUNT_UNPROVEN");
     // Undone changes count here: the member really was away until the undo.
     const own = moves.filter((move) => move.userId === userId && movedSince(move, requestedAt));
+    // Asked from the address they still have, which was opened to them.
+    const opened = moves.some((move) => move.state === "released" && move.oldHmac === askedHmac);
+    if (opened && askedHmac === hmac && !own.length) continue;
     const first = Math.min(...own.map((move) => move.movedAt));
     // Nothing since, a tie or an unreadable date proves nothing.
     const had = own.filter((move) => move.movedAt === first).map((move) => move.oldHmac);
@@ -582,7 +767,7 @@ async function main() {
   // would reject) means this process must not write. Checked before anything else.
   if (values.apply && (process.env["EGGHEAD_DB_READ_ONLY"] ?? "").trim() !== "")
     refuse("NATIVE_REQUEST_READ_ONLY");
-  const { file, sha256 } = readNativeRequests(values.requests, values["requests-sha"]);
+  const { file, sha256 } = readPassRequests(values.requests, values["requests-sha"]);
   const hmacs = file.requests.map((request) => request.hmac);
   // Sol r1: eligibility first, read-only. Without a passing preflight, write nothing.
   const preflightBytes = values.preflight ? readFileSync(values.preflight) : null;

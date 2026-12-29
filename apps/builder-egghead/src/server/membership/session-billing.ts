@@ -4,8 +4,9 @@ import { isSessionSettled, readSessionBilling, type SessionBilling } from '@eggh
 import type { Client } from './requests'
 
 /** Fixed lines. `payable`: a closed checkout may still take money, so someone
- * should look at it. `forbidden`: this app's Stripe key lacks read access to
- * Invoices, so no session with a tried card can be closed. `unchecked`: this
+ * should look at it. `forbidden`: this app's Stripe key is refused or lacks read
+ * access to Invoices, so no session with a tried card can be closed, and nobody
+ * whose plan has ended can buy again. `unchecked`: this
  * request closed a session, or may have (its close failed and so did the read
  * after), or found it just closed, and that read failed, so nothing says
  * whether money can still come in. Or its close may still land (Stripe's
@@ -42,11 +43,15 @@ type Session = Parameters<typeof readSessionBilling>[1] & { id: string }
 export const supportReference = (sessionId: string) =>
 	createHash('sha256').update(sessionId).digest('hex').slice(0, 12)
 
+const KEY_FAULTS = new Set<unknown>(['StripePermissionError', 'StripeAuthenticationError'])
+/** Trying again can't help until a person fixes the key. Anything else passes. */
+export function reportForbidden(flow: Flow, error: unknown) {
+	if (error instanceof Error && 'type' in error && KEY_FAULTS.has(error.type))
+		console.error(BILLING_ALERTS[flow].forbidden)
+}
+
 export const readBilling = (stripe: Client, session: Session, flow: Flow) =>
-	readSessionBilling(stripe, session, (error) => {
-		if (error instanceof Error && 'type' in error && error.type === 'StripePermissionError')
-			console.error(BILLING_ALERTS[flow].forbidden)
-	})
+	readSessionBilling(stripe, session, (error) => reportForbidden(flow, error))
 
 export function logUnchecked(flow: Flow, sessionId: string, closeError?: unknown) {
 	const close = closeError === undefined ? '' : ' ' + closeFields(closeError)

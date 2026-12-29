@@ -2,8 +2,10 @@
 // the seat claim that creates the account under the team's row lock, and the
 // mint. Run with pnpm subscription:team-proof:mysql-test, which pushes the
 // schema first, on an empty loopback *_test database.
+import { markerRow } from "../src/marketing/marker";
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { inspect } from "node:util";
 import { afterAll, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
@@ -17,7 +19,7 @@ import {
   type LimitedEmail,
 } from "../src/coursebuilder/send-window";
 import { closeEggheadDatabase } from "../src/db/adapter";
-import { getAuthMysqlPool } from "../src/db/auth-database";
+import { getAuthMysqlPool, type AuthStatements } from "../src/db/auth-database";
 import { AUTH_QUERY_FINGERPRINTS } from "../src/db/auth-query-fingerprints";
 import { ConsumedTeamInviteLink } from "../src/server/login-only-token";
 import {
@@ -44,14 +46,23 @@ import {
 vi.mock("../src/db/auth-database", async () => {
   const { default: mysql } = await import("mysql2/promise");
   const { mysqlConnectionOptionsFromUrl } = await import("../src/db/local-docker");
-  let authPool: ReturnType<typeof mysql.createPool> | undefined;
+  let authPool: unknown;
   return {
     getAuthMysqlPool: () => {
       localOnly();
-      authPool ??= mysql.createPool({
-        ...mysqlConnectionOptionsFromUrl(z.string().parse(process.env["SUBSCRIPTION_MYSQL_URL"])),
-        timezone: "Z",
-      });
+      authPool ??= Object.assign(
+        mysql.createPool({
+          ...mysqlConnectionOptionsFromUrl(z.string().parse(process.env["SUBSCRIPTION_MYSQL_URL"])),
+          timezone: "Z",
+        }),
+        // Without the limit itself: login-only-canary.mysql.ts has the real pool. On a
+        // pool that a test breaks, the work meets the broken statements too.
+        {
+          within<T>(this: AuthStatements, _ms: number, work: (own: AuthStatements) => Promise<T>) {
+            return work(this);
+          },
+        },
+      );
       return authPool;
     },
   };
@@ -233,6 +244,74 @@ describe("invitee link binding", () => {
 });
 
 describe("invitee seat claim", () => {
+  it("seats a new member through a missing list and retries the whole claim after a real copy deadlock", async () => {
+    const key = "synthetic-marketing";
+    process.env["EGGHEAD_MARKETING_OPT_OUT"] = "true";
+    process.env["EGGHEAD_MARKETING_HMAC_KEY"] = key;
+    const warn = vi.spyOn(console, "error").mockImplementation(() => {});
+    const holder = await pool().getConnection();
+    try {
+      const missing = await team(2);
+      expect((await claimTeamInviteSeat(missing, deps(cbNew))).status).toBe("assigned");
+      expect(warn).toHaveBeenCalledWith("marketing_copy_failed count=1 alert=marketing-copy");
+      await pool().query(
+        readFileSync(
+          new URL("../src/marketing/migrations/0001-marketing-opt-out.sql", import.meta.url),
+          "utf8",
+        ),
+      );
+      await pool().query("INSERT INTO egghead_MarketingOptOut SET ?", [markerRow(key)]);
+      const t = await team(2);
+      const full = await team(1);
+      const seed =
+        "INSERT INTO egghead_MarketingOptOut (id,eventKey,kind,identifier,source,refusedAt) VALUES (?,?,'address',?,'test',UTC_TIMESTAMP(3))";
+      await pool().execute(seed, ["invited", "first", await suppressionHmac(t.email, key)]);
+      await pool().execute(seed, ["full", "second", await suppressionHmac(full.email, key)]);
+      expect(await claimTeamInviteSeat(full, deps(cbNew))).toEqual({ status: "full" });
+      expect(await rows("SELECT id FROM egghead_MarketingOptOut WHERE kind='user'")).toEqual([]);
+      await holder.beginTransaction();
+      // Give the rival more writes, so MySQL rolls back the claim when the locks cross.
+      await mapInOrder(
+        Array.from({ length: 24 }, () => randomUUID()),
+        async (id) => holder.execute(seed, [id, id, id]),
+      );
+      await holder.query("SELECT id FROM egghead_MarketingOptOut WHERE id='invited' FOR UPDATE");
+      let attempts = 0;
+      const result = claimTeamInviteSeat(t, {
+        ...deps(cbNew),
+        newUserId: () => {
+          attempts++;
+          return randomUUID();
+        },
+      });
+      await vi.waitFor(
+        async () =>
+          expect(
+            (await rows("SELECT 1 FROM information_schema.innodb_trx WHERE trx_state='LOCK WAIT'"))
+              .length,
+          ).toBeGreaterThan(0),
+        { interval: 150, timeout: 5000 },
+      );
+      await holder.execute("SELECT id FROM egghead_Subscription WHERE id=? FOR UPDATE", [
+        t.subscriptionId,
+      ]);
+      await holder.rollback();
+      const assigned = await result;
+      assert.ok("userId" in assigned);
+      expect(attempts).toBe(2);
+      expect(await usersWith(t.email)).toEqual([assigned.userId]);
+      expect(await seated(t.subscriptionId)).toEqual([t.ownerId, assigned.userId]);
+      expect(
+        await rows("SELECT identifier,originalId FROM egghead_MarketingOptOut WHERE kind='user'"),
+      ).toEqual([{ identifier: assigned.userId, originalId: "invited" }]);
+    } finally {
+      delete process.env["EGGHEAD_MARKETING_OPT_OUT"];
+      delete process.env["EGGHEAD_MARKETING_HMAC_KEY"];
+      await holder.rollback();
+      holder.release();
+      warn.mockRestore();
+    }
+  }, 15000);
   it("creates the invited account with its personal organization and seats it, then mints once", async () => {
     const t = await team(3);
     const invite = { subscriptionId: t.subscriptionId, email: t.email };
@@ -1155,6 +1234,25 @@ describe("checkout link, sign-in link and payment note limit", () => {
       const sent = z.object({ To: z.literal(email), Subject: z.literal(who.subject) });
       for (const [, request] of post.mock.calls)
         sent.parse(JSON.parse(z.string().parse(request?.body)));
+    });
+
+    it("an email that fails before the mail service is asked uses up nothing", async () => {
+      const { email, post, failed, press } = starts({ kind: "cb_new" });
+      vi.stubEnv("POSTMARK_API_KEY", undefined);
+      const names = Array.from({ length: 4 }, (_, index) => `press-without-a-key-${index}`);
+      expect(await mapInOrder(names, press)).toEqual([false, false, false, false]);
+      expect(failed.mock.calls).toEqual(
+        names.map(() => ["[signup] Native signup email failed alert=signup-email-failed"]),
+      );
+      const mine = identityTokenIdentifiers(await signupIdentityHmac(email));
+      const left = await rows(
+        "SELECT identifier FROM egghead_VerificationToken WHERE identifier LIKE '%-send:%'",
+      );
+      expect(left.filter(({ identifier }) => mine.some((one) => one === identifier))).toEqual([]);
+      // The same press goes on as soon as the key is back.
+      vi.stubEnv("POSTMARK_API_KEY", "synthetic");
+      expect(await press("press-without-a-key-0")).toBe(true);
+      expect(post).toHaveBeenCalledOnce();
     });
 
     it("a server that dies after a slow first read leaves the press to the browser's next request", async () => {

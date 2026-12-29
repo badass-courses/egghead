@@ -702,6 +702,14 @@ const checks = [
     "https://d2eip9sf3oo6c2.cloudfront.net/instructors/avatars/000/000/611/medium/b.png",
   ),
   assertEqual(
+    "a picture made from an email address falls back to initials",
+    searchResultFromLegacyDocument({
+      ...legacyLesson,
+      instructor_avatar_url: "https://www.gravatar.com/avatar/made-from-an-address",
+    })?.instructor?.avatarUrl === null,
+    true,
+  ),
+  assertEqual(
     "unknown avatar hosts fall back to initials",
     searchResultFromLegacyDocument({
       ...legacyLesson,

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // Change one member's email on the new site, or undo a change this script made.
+// `--release` opens a former address again: member-email-change-release.ts.
 // Dry run unless `--apply`. Steps and refusal codes: docs/runbooks/member-email-change.md.
 //
 // Order of an apply, so a stop anywhere can be finished by running it again:
@@ -14,6 +15,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { StripePaymentAdapter } from "@coursebuilder/commerce/stripe-provider";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
+import { drizzle } from "drizzle-orm/mysql2";
 import mysql, { type Connection } from "mysql2/promise";
 import { z } from "zod";
 import { bridgeHash, canonicalBridge } from "../apps/web/src/access/access-bridge-model";
@@ -23,10 +25,12 @@ import {
   getDatabaseUrl,
   mysqlConnectionOptionsFromUrl,
 } from "../apps/web/src/db/local-docker";
+import { copyAddressRefusals } from "../apps/web/src/marketing/copy";
 import { suppressionKeyFingerprint } from "../apps/web/src/signup/legacy-identity-hmac";
 import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
 import { readPaidPrivate, writeBridgePrivate } from "./access-bridge-private";
 import { sourceFingerprint } from "./erasure-cb-evidence";
+import { checkMarketingList, refuseMarketing } from "./member-email-change-marketing";
 import {
   draftPlan,
   EmailChangeRefused,
@@ -57,9 +61,16 @@ import {
   readSuppressed,
   type StripeClient,
 } from "./member-email-change-read";
+import {
+  applyRelease,
+  parseReleasePlan,
+  planRelease,
+  releasePlanText,
+  releaseRequestSchema,
+} from "./member-email-change-release";
 
 const HELP =
-  "usage: member:email-change (--request <file> | --undo <receipt>) --plan <file> --database <name> --branch <name> [--apply --expect-plan <sha256> --confirm-linked-accounts <n> --receipt <file>]";
+  "usage: member:email-change (--request <file> | --undo <receipt> | --release <file>) --plan <file> --database <name> --branch <name> [--apply --expect-plan <sha256> --confirm-linked-accounts <n> --receipt <file>]";
 
 export type ChangeDeps = {
   readonly db: Connection;
@@ -96,6 +107,7 @@ export async function planChange(
   await db.beginTransaction();
   let database: DatabaseFacts;
   try {
+    await checkMarketingList(db);
     database = await readDatabase(db, id, move);
   } finally {
     await db.rollback();
@@ -150,6 +162,7 @@ async function moveAccount(
       customers,
     );
     if (planText(now) !== planText(plan)) refuseChange("PLAN_MISMATCH");
+    await copyAddressRefusals(drizzle(db), move.userId, move.from).catch(refuseMarketing);
     // Unverified until the member signs in through the new address.
     await db.query("UPDATE egghead_User SET email = ?, emailVerified = NULL WHERE id = ?", [
       move.to,
@@ -158,9 +171,14 @@ async function moveAccount(
     const ended = await endOldAccess(db, move);
     recording = true;
     if (move.undo) {
-      await db.query("UPDATE egghead_MemberEmailChange SET state = 'undo_pending' WHERE id = ?", [
-        plan.id,
-      ]);
+      const [marked] = await db.query(
+        "UPDATE egghead_MemberEmailChange SET state = 'undo_pending' WHERE id = ? AND state = 'done'",
+        [plan.id],
+      );
+      // `readDatabase` holds this row, so it can't have changed. If it ever could,
+      // the address may be somebody else's by now.
+      if (z.object({ affectedRows: z.number() }).parse(marked).affectedRows !== 1)
+        refuseChange("CHANGED_SINCE");
       // The move back gets its own row, for its time. The erasure pass needs it.
       await db.query(
         "INSERT INTO egghead_MemberEmailChange (id, userId, oldHmac, newHmac, state, createdAt) VALUES (?, ?, ?, ?, 'moved_back', UTC_TIMESTAMP(3))",
@@ -254,7 +272,8 @@ export async function applyChange(
     : (["stripe_pending", "done"] as const);
   const state = await readRecord(db, plan.id, move);
   const summary = { undo, id: plan.id };
-  if (state === settled) {
+  // A released change is a finished one: only its old address is open again.
+  if (state === settled || (!undo && state === "released")) {
     // Finished, but a later change can have moved the member on. Then a slow
     // write from this one may have reached Stripe last, so don't call it done.
     if ((await readDatabase(db, plan.id, move)).user?.email !== "to") refuseChange("CHANGED_SINCE");
@@ -266,6 +285,8 @@ export async function applyChange(
   if (state !== pending) {
     // Only the first write: a change that stopped partway must still finish.
     if (!(Date.now() - Date.parse(plan.createdAt) <= PLAN_MAX_AGE_MS)) refuseChange("PLAN_EXPIRED");
+    // Pending changes already copied refusals in the account transaction.
+    await checkMarketingList(db);
     // Stripe is read before the lock, so no row is held while it answers. The
     // transaction then compares everything with the approved plan.
     const { mappedCustomers } = await readDatabase(db, plan.id, move);
@@ -319,6 +340,9 @@ function report(result: Awaited<ReturnType<typeof planChange>>) {
     planSha256: refusals.length ? null : bridgeHash(planText(plan)),
     accountAlreadyMoved: plan.accountAlreadyMoved,
     onRails: plan.railsUserId !== null,
+    sealed: database.sealed,
+    otherRailsAccounts: database.otherRailsAccounts.found,
+    otherRailsAccountsHere: database.otherRailsAccounts.here,
     linkedAccounts: plan.accounts.map(({ provider, ref }) => ({ provider, ref: ref.slice(0, 12) })),
     customersToChange: plan.customers.filter((row) => row.action === "change").length,
     customersLeft: plan.customers.filter((row) => row.action === "leave").length,
@@ -342,6 +366,7 @@ export async function runMemberEmailChange(
     options: {
       request: { type: "string" },
       undo: { type: "string" },
+      release: { type: "string" },
       plan: { type: "string" },
       receipt: { type: "string" },
       "expect-plan": { type: "string" },
@@ -351,8 +376,31 @@ export async function runMemberEmailChange(
       apply: { type: "boolean", default: false },
     },
   });
-  if (Boolean(values.request) === Boolean(values.undo)) refuseChange("INPUT_INVALID");
+  if ([values.request, values.undo, values.release].filter(Boolean).length !== 1)
+    refuseChange("INPUT_INVALID");
   const planPath = required(values.plan);
+  const connected = () =>
+    connect({
+      database: required(values.database),
+      branch: required(values.branch),
+      apply: values.apply,
+    });
+  if (values.release) {
+    const releasing = await load(values.release, releaseRequestSchema);
+    const approved = values.apply
+      ? parseReleasePlan(await usable(readPaidPrivate(planPath)), values["expect-plan"])
+      : null;
+    const releaseDeps = await connected();
+    try {
+      if (approved) return await applyRelease(releaseDeps, { plan: approved, request: releasing });
+      const drafted = await planRelease(releaseDeps, releasing);
+      if (!drafted.refusals.length)
+        await usable(writeBridgePrivate(planPath, releasePlanText(drafted.plan)));
+      return drafted.report;
+    } finally {
+      await releaseDeps.db.end();
+    }
+  }
   const receipt = values.undo ? await load(values.undo, receiptSchema) : null;
   const request = receipt?.request ?? (await load(required(values.request), requestSchema));
   const plan = values.apply
@@ -361,11 +409,7 @@ export async function runMemberEmailChange(
   if (plan && values["confirm-linked-accounts"] !== String(plan.accounts.length))
     refuseChange("LINKED_ACCOUNTS_UNCONFIRMED");
   const receiptPath = plan && !receipt ? required(values.receipt) : null;
-  const deps = await connect({
-    database: required(values.database),
-    branch: required(values.branch),
-    apply: values.apply,
-  });
+  const deps = await connected();
   try {
     if (!plan) {
       const drafted = await planChange(deps, { request, receipt });

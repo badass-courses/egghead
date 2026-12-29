@@ -1,10 +1,12 @@
 import { createHash } from "node:crypto";
+import { unstable_rethrow } from "next/navigation";
 import type { Session } from "next-auth";
 
 import { evaluateContentAccessForUser, normalizeRequestCountry } from "../access/evaluate";
 import { auth } from "../server/auth";
 import { isLoginOnlyCanary } from "./login-only-canary";
 import { withLoginOnlyRequestPhase } from "./login-only-deferred-work";
+import { sessionReadFailed } from "./session-read";
 
 type CurrentUserContext = {
   legacyRailsPlaylistId?: number | null;
@@ -49,12 +51,23 @@ function requestCountryFromHeaders(headers: Headers): string | null {
   );
 }
 
+/** Next stops a page that it only tries out, in a build say, with an error of its own. */
+function isNextsOwn(error: unknown) {
+  try {
+    unstable_rethrow(error);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
 export async function getCurrentUser() {
   let session: Session | null = null;
 
   try {
     session = await (isLoginOnlyCanary() ? withLoginOnlyRequestPhase(() => auth()) : auth());
-  } catch {
+  } catch (error) {
+    if (!isNextsOwn(error)) sessionReadFailed("other");
     session = null;
   }
 
@@ -68,6 +81,7 @@ export async function getCurrentUserWithAccess() {
   const access = await evaluateContentAccessForUser({ userId: sessionUser.id });
 
   return {
+    userId: sessionUser.id,
     displayName: sessionUser.name?.trim() || "Account",
     hasProSubscription: access.granted,
   };

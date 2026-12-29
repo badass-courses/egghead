@@ -4,7 +4,7 @@ import {
   deferLoginOnlyToken,
   withLoginOnlyDeferredWork,
 } from "../coursebuilder/login-only-deferred-work";
-import { sendEmail } from "../coursebuilder/email-delivery";
+import { sendAccountEmail, sendEmail } from "../coursebuilder/email-delivery";
 import { getAuthMysqlPool } from "../db/auth-database";
 import { getEnv } from "../env";
 import { existingUserId, issueSignInLink } from "../signup/signin-link";
@@ -14,7 +14,11 @@ import {
   type TeamInviteNoteKind,
 } from "../signup/signup-emails";
 import type { RailsRouteReason, SignupRoute } from "../signup/signup-route";
-import { mysqlSignupRouteReaders, resolvePaidSignupRoute } from "../signup/signup-route";
+import {
+  mysqlSignupRouteReaders,
+  resolvePaidSignupRoute,
+  routeOrOldPlanUnread,
+} from "../signup/signup-route";
 import { getMembershipSqlClient } from "./database";
 import type { InviteSeatState } from "./lifecycle";
 import { getSubscriptionStore } from "./store";
@@ -60,8 +64,9 @@ export type TeamInviteSignInDeps = {
 
 /** The note for an invitee we can't place. A new route reason has to choose one. */
 const NOTES: Record<Exclude<RailsRouteReason, "suppressed">, TeamInviteNoteKind> = {
-  // Ours: these pass once we fix something.
+  // Ours: these pass on their own or once we fix something.
   index_unavailable: "team_invite_unavailable",
+  old_plan_unread: "team_invite_unavailable",
   flag_off: "team_invite_unavailable",
   // Their address: it can only work with another one, or with Support's help.
   live_rails_subscription: "team_invite_help",
@@ -134,10 +139,13 @@ export async function planTeamInviteSignIn(
 
 export type TeamInviteSignInSend = (plan: TeamInviteSignInPlan, to: string) => Promise<void>;
 
-/** Postmark through the shared delivery path, which re-checks suppression. */
+/** Postmark through the shared delivery path, which re-checks suppression. All but the first
+ * link for somebody new also reach a lifted address: its route finds the account first, or
+ * there is no email. */
 export const sendTeamInviteSignInEmail: TeamInviteSignInSend = async (plan, to) => {
   const from = getEnv("POSTMARK_FROM_EMAIL") ?? "egghead <no-reply@egghead.local>";
-  await sendEmail(signupEmail({ ...plan, to, from }), { apiKey: getEnv("POSTMARK_API_KEY") });
+  const send = plan.kind === "team_invite_join" ? sendEmail : sendAccountEmail;
+  await send(signupEmail({ ...plan, to, from }), { apiKey: getEnv("POSTMARK_API_KEY") });
 };
 
 /**
@@ -199,7 +207,9 @@ export function runtimeTeamInviteSignInDeps(): TeamInviteSignInDeps {
       return (await getSubscriptionStore().owns({ subscriptionId })) ? details.inviteState : null;
     },
     route: (emailNormalized) =>
-      resolvePaidSignupRoute({ emailNormalized, now: Date.now() }, mysqlSignupRouteReaders(sql)),
+      routeOrOldPlanUnread(() =>
+        resolvePaidSignupRoute({ emailNormalized, now: Date.now() }, mysqlSignupRouteReaders(sql)),
+      ),
     existingUserId: (emailNormalized) => existingUserId(auth(), emailNormalized),
     holdsSeat: async (userId, subscriptionId) =>
       (await getTeamMembershipForUser(userId))?.subscriptionId === subscriptionId,

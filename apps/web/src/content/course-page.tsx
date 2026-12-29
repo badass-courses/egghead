@@ -1,51 +1,13 @@
-import Image from "next/image";
 import { isEggheadFreeMode } from "../free-mode";
 import { Suspense, type ReactNode } from "react";
 import { Container } from "@egghead/ui/container";
 import { ResourceListLabel } from "@egghead/ui/resource-list";
 import { SectionHeader, Stack } from "@egghead/ui/structure";
 
-import { safePublicAvatarUrl } from "../profile/contracts";
 import type { CourseForPage } from "./course";
 import { CourseCurriculum } from "./course-lesson-list";
+import { InstructorNames } from "./instructor-names";
 import { MarkdownContent } from "./markdown-content";
-
-function instructorInitials(name: string) {
-  const words = name.trim().split(/\s+/).filter(Boolean);
-  const firstInitial = words[0]?.slice(0, 1) ?? "";
-  const lastInitial = words.length > 1 ? (words.at(-1)?.slice(0, 1) ?? "") : "";
-
-  return `${firstInitial}${lastInitial}`.toUpperCase();
-}
-
-function CourseInstructor({
-  instructorImage,
-  instructorName,
-}: {
-  instructorImage: string | null;
-  instructorName: string | null;
-}) {
-  if (!instructorName) return null;
-  const safeInstructorImage = safePublicAvatarUrl(instructorImage);
-
-  return (
-    <div
-      aria-label={`Instructor: ${instructorName}`}
-      className="inline-flex min-w-0 max-w-full items-center gap-2 text-sm font-extrabold text-foreground"
-    >
-      <span
-        aria-hidden="true"
-        className="relative grid size-8 shrink-0 place-items-center overflow-hidden rounded-full border border-border-strong bg-surface text-xs font-black tracking-tight"
-      >
-        {instructorInitials(instructorName)}
-        {safeInstructorImage ? (
-          <Image alt="" className="object-cover" fill sizes="32px" src={safeInstructorImage} />
-        ) : null}
-      </span>
-      <span className="truncate">{instructorName}</span>
-    </div>
-  );
-}
 
 export async function CoursePageStatic({
   course,
@@ -62,7 +24,7 @@ export async function CoursePageStatic({
         <div className="egghead-collection-lesson-main">
           <Stack gap="loose">
             <div
-              className="grid gap-3"
+              className="grid grid-cols-1 gap-3"
               data-course-access={isEggheadFreeMode() ? "free" : course.access}
             >
               <SectionHeader
@@ -70,10 +32,7 @@ export async function CoursePageStatic({
                 eyebrow={`Course / ${isEggheadFreeMode() || course.access === "free" ? "Free" : "Pro"}`}
                 title={course.title}
               />
-              <CourseInstructor
-                instructorImage={course.instructorImage}
-                instructorName={course.instructorName}
-              />
+              <InstructorNames instructors={course.instructors} />
             </div>
             <MarkdownContent label="Course body">{course.body}</MarkdownContent>
           </Stack>

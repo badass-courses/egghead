@@ -1,5 +1,7 @@
 import 'server-only'
 
+import { isDeepStrictEqual } from 'node:util'
+import { isListedResource } from '@egghead/core/publication'
 import { EGGHEAD_TYPESENSE_COLLECTION_SCHEMA } from '@egghead/core/typesense-schema'
 import { db } from '@/db'
 import {
@@ -9,15 +11,26 @@ import {
 	contentResourceTag,
 } from '@/db/schema'
 import { and, asc, eq, isNull } from 'drizzle-orm'
+import * as z from 'zod'
 import {
 	instructorMatchKey,
 	normalizeInstructorDisplayName,
 } from '@egghead/core/instructor-encoding'
 import { getEggheadResource, getEggheadUserProfile } from '@/lib/egghead'
 import { Post, PostAction } from '@/lib/posts'
+import { activeCredits, teacherCredits } from '@/lib/posts/credits'
 import { getCoursesForPost } from '@/lib/posts/read'
+import { siteAccess } from '@/lib/posts/site-access'
 
 import { createTypesenseClient, getTypesenseCollectionName } from './client'
+import {
+	entriesFilter,
+	kindOf,
+	oldEntry,
+	type Placed,
+	removeOldEntries,
+	writeOldEntry,
+} from './old-entries'
 import {
 	TypesenseInstructorSchema,
 	SearchPostFields,
@@ -32,8 +45,13 @@ import {
  */
 export async function upsertPostToTypeSense(post: Post, action: PostAction) {
 	if (usesCourseBuilderIndex()) {
-		await refreshPostInTypeSense(post.id)
-		if (post.fields.postType === 'course') await refreshCourseChildren(post.id)
+		// Its lessons too when the course itself didn't get in everywhere.
+		await eachInTurn([
+			() => refreshPostInTypeSense(post.id),
+			...(post.fields.postType === 'course'
+				? [() => refreshCourseChildren(post.id)]
+				: []),
+		])
 		return
 	}
 	requireIndexOpen()
@@ -48,16 +66,6 @@ export async function upsertPostToTypeSense(post: Post, action: PostAction) {
 	} else {
 		// eggheadResource is either a lesson or a playlist
 		const eggheadResource = await getEggheadResource(post)
-		const eggheadUser = await getEggheadUserProfile(post.createdById)
-		const typeSenseInstructor = TypesenseInstructorSchema.parse({
-			id: eggheadUser.id,
-			name: eggheadUser.full_name,
-			first_name: eggheadUser.instructor?.first_name,
-			last_name: eggheadUser.instructor?.last_name,
-			url: eggheadUser.instructor?.website,
-			avatar_url: eggheadUser.instructor?.avatar_url,
-		})
-
 		const primaryTagDbRow = post?.tags?.find(
 			(tagRow) => post?.fields?.primaryTagId === tagRow.tagId,
 		)
@@ -69,6 +77,7 @@ export async function upsertPostToTypeSense(post: Post, action: PostAction) {
 		const courses = await getCoursesForPost(post.id)
 
 		const resourceId = eggheadResource ? String(eggheadResource.id) : postGuid
+		const teacher = await teacherOf(post, resourceId)
 
 		const resource = TypesensePostSchema.safeParse({
 			id: resourceId,
@@ -90,10 +99,6 @@ export async function upsertPostToTypeSense(post: Post, action: PostAction) {
 				...(primaryTagDbRow.tag.fields?.image_url && {
 					primary_tag_image_url: primaryTagDbRow.tag.fields.image_url,
 				}),
-			}),
-			...(eggheadUser && {
-				instructor_name: eggheadUser.instructor?.full_name,
-				instructor: typeSenseInstructor,
 			}),
 			...(eggheadResource?.published_at && {
 				published_at_timestamp: eggheadResource.published_at
@@ -144,6 +149,7 @@ export async function upsertPostToTypeSense(post: Post, action: PostAction) {
 				.documents()
 				.upsert({
 					...resource.data,
+					...teacher,
 					...(action === 'publish' && {
 						published_at_timestamp: post.updatedAt?.getTime() ?? Date.now(),
 					}),
@@ -169,39 +175,97 @@ export async function upsertPostToTypeSense(post: Post, action: PostAction) {
 	}
 }
 
+/** What an entry says about its teacher, as it is: the import wrote more than we do. */
+const EntryTeacher = z.object({
+	id: z.string(),
+	instructor_name: z.string().nullish(),
+	instructor: z.unknown().optional(),
+})
+
+/** Undefined when the post isn't in search. Fails when that can't be read. */
+async function teacherInSearch(post: Post, id?: string) {
+	const { hits = [] } = await createTypesenseClient()
+		.collections(getTypesenseCollectionName())
+		.documents()
+		.search({ q: '*', filter_by: entriesFilter(post) })
+	const entries = hits.map(({ document }) => EntryTeacher.parse(document))
+	const entry =
+		entries.find((found) => found.id === id && found.instructor_name) ??
+		entries.find((found) => found.instructor_name) ??
+		entries[0]
+	return (
+		entry && {
+			instructor_name: entry.instructor_name,
+			instructor: entry.instructor,
+		}
+	)
+}
+
+async function railsTeacher(userId: string) {
+	const user = await getEggheadUserProfile(userId)
+	return {
+		instructor_name: user.instructor?.full_name ?? undefined,
+		instructor: TypesenseInstructorSchema.parse({
+			id: user.id,
+			name: user.full_name,
+			first_name: user.instructor?.first_name,
+			last_name: user.instructor?.last_name,
+			url: user.instructor?.website,
+			avatar_url: user.instructor?.avatar_url,
+		}),
+	}
+}
+
 /**
- * Where a post can be in the old index: by its number from Rails, also under the
- * old site's names like `lesson_10`, or by the last part of its own id.
- *
- * Its kind can be changed, and its numbers stay. So this goes by what the post
- * has, not by what it is now.
- *
- * The old site numbered lessons (talks among them), playlists, podcasts and series
- * each from 1, so one number can stand for any of them. An id of our own can be
- * all digits too. The kinds keep to our own entries.
+ * The teacher to write into search. Whoever is recorded as such, else the one who
+ * is there already. The post's owner is only the last resort: an import made many
+ * posts, and it didn't teach them.
  */
-function searchEntries({ id, fields }: Post) {
-	const numbered = (key: unknown, kinds: string[]) =>
-		key
-			? [{ kinds, ids: [`${key}`, ...kinds.map((kind) => `${kind}_${key}`)] }]
-			: []
-	return [
-		...numbered(fields.eggheadLessonId, ['lesson', 'talk']),
-		...numbered(fields.eggheadPlaylistId, ['playlist']),
-		{ kinds: ['article', 'podcast'], ids: [`${id.split('_').pop()}`] },
-	]
+async function teacherOf(post: Post, entryId?: string) {
+	const recorded = teacherCredits(
+		await db.query.contentContributions.findMany({
+			where: and(eq(contentContributions.contentId, post.id), activeCredits()),
+			with: {
+				contributionType: { columns: { slug: true } },
+				user: { columns: { name: true } },
+			},
+		}),
+		post.createdById,
+	)
+	const known = await teacherInSearch(post, entryId)
+	const inSearch = known?.instructor_name && instructorMatchKey(known.instructor_name)
+	const isInSearch = (credit: (typeof recorded)[number]) =>
+		Boolean(credit.user?.name && instructorMatchKey(credit.user.name) === inSearch)
+
+	const [first] = recorded
+	if (!first) return known ?? railsTeacher(post.createdById)
+	// Several, and none of them owns the post: the order of the ids says nothing
+	// about who leads it. Search may know.
+	const teacher =
+		first.userId === post.createdById
+			? first
+			: (recorded.find(isInSearch) ?? first)
+	try {
+		const found = await railsTeacher(teacher.userId)
+		if (found.instructor_name) return found
+	} catch (error) {
+		console.error(`Teacher of post ${post.id} not read from egghead.io`, error)
+	}
+	// Never someone else than the record says. The site shows this name too.
+	if (known && isInSearch(teacher)) return known
+	const name =
+		teacher.user?.name && normalizeInstructorDisplayName(teacher.user.name)
+	if (name) return { instructor_name: name, instructor: { name } }
+	if (!known) throw new Error(`Post ${post.id} has a teacher without a name`)
+	console.error(
+		`Post ${post.id}: the recorded teacher ${teacher.userId} has no name, search keeps ${known.instructor_name ? `"${known.instructor_name}"` : 'naming nobody'}`,
+	)
+	return known
 }
 
 /** Takes a post's entries out, but not `kept`. An index that is down is no reason to fail. */
 async function removeEntries(post: Post, kept?: string) {
-	const filter_by = searchEntries(post)
-		.map(({ kinds, ids }) => ({ kinds, ids: ids.filter((id) => id !== kept) }))
-		.filter(({ ids }) => ids.length)
-		.map(
-			({ kinds, ids }) =>
-				`(id:=[${ids.map((id) => `\`${id}\``).join(', ')}] && type:=[${kinds.join(', ')}])`,
-		)
-		.join(' || ')
+	const filter_by = entriesFilter(post, kept)
 	if (!filter_by) return
 	try {
 		await createTypesenseClient()
@@ -215,7 +279,7 @@ async function removeEntries(post: Post, kept?: string) {
 
 /** Takes a post out of search, also when its row is gone. */
 export async function removePostFromTypeSense(post: Post) {
-	if (usesCourseBuilderIndex()) return refreshPostInTypeSense(post.id)
+	if (usesCourseBuilderIndex()) return refreshPostInTypeSense(post.id, post)
 	requireIndexOpen()
 	await removeEntries(post)
 }
@@ -294,30 +358,11 @@ async function stagedCollection() {
 
 type Resource = typeof contentResource.$inferSelect
 
-const blockedVisibilityStates = new Set([
-	'private',
-	'draft',
-	'deleted',
-	'archived',
-	'unpublished',
-	'trash',
-	'trashed',
-])
-
-function blockedVisibilityState(value: unknown) {
-	return typeof value === 'string' && blockedVisibilityStates.has(value.toLowerCase())
-}
-
+/** Whether search may lead to it. The same rule as egghead.io's lists. */
 function publicResource(
 	row: Pick<Resource, 'deletedAt' | 'fields'> | null | undefined,
 ) {
-	return (
-		row &&
-		!row.deletedAt &&
-		row.fields?.state === 'published' &&
-		row.fields.visibility === 'public' &&
-		!blockedVisibilityState(row.fields.visibilityState)
-	)
+	return row && !row.deletedAt && isListedResource(row.fields ?? {})
 }
 
 async function parentCourses(id: string) {
@@ -344,13 +389,7 @@ async function parentCourses(id: string) {
 			if (!parent || parent.deletedAt) return []
 			if (parent.type !== 'section') return [edge]
 			// Sections commonly have no independent publication metadata.
-			const state = parent.fields?.state ?? 'published'
-			const visibility = parent.fields?.visibility ?? 'public'
-			return state === 'published' &&
-				visibility === 'public' &&
-				!blockedVisibilityState(parent.fields?.visibilityState)
-				? parent.resourceOf
-				: []
+			return isListedResource(parent.fields ?? {}) ? parent.resourceOf : []
 		})
 		.flatMap(({ resourceOf: parent, position }) => {
 			if (
@@ -389,18 +428,18 @@ async function parentCourses(id: string) {
 	]
 }
 
-async function searchDocument(id: string) {
-	// Avoid getPost's version initialization and its stripping of publication
-	// and access metadata. Only select the public name from the creator.
-	const row = await db.query.contentResource.findFirst({
+/**
+ * The row with what search says about it. Avoid getPost's version initialization
+ * and its stripping of publication and access metadata. Only select the public
+ * name from the creator.
+ */
+async function searchRow(id: string) {
+	return db.query.contentResource.findFirst({
 		where: eq(contentResource.id, id),
 		with: {
 			createdBy: { columns: { name: true } },
 			contributions: {
-				where: and(
-					eq(contentContributions.active, true),
-					isNull(contentContributions.deletedAt),
-				),
+				where: activeCredits(),
 				with: {
 					contributionType: { columns: { slug: true } },
 					user: { columns: { name: true } },
@@ -409,6 +448,10 @@ async function searchDocument(id: string) {
 			tags: { with: { tag: true }, orderBy: asc(contentResourceTag.position) },
 		},
 	})
+}
+
+async function searchDocument(id: string) {
+	const row = await searchRow(id)
 	if (!row || !publicResource(row)) return null
 	if (row.id !== id || row.type !== 'post')
 		throw new Error('Invalid post identity')
@@ -427,17 +470,9 @@ async function searchDocument(id: string) {
 		article: [`/blog/${slug}`],
 		podcast: [`/podcasts/${slug}`],
 	}
-	const credits = row.contributions.filter(
-		(credit) => credit.contributionType?.slug === 'author',
-	)
+	const credits = teacherCredits(row.contributions, row.createdById)
 	const names = credits.length
-		? credits
-				.sort(
-					(a, b) =>
-						Number(b.userId === row.createdById) -
-							Number(a.userId === row.createdById) || a.id.localeCompare(b.id),
-				)
-				.map((credit) => credit.user?.name)
+		? credits.map((credit) => credit.user?.name)
 		: [row.createdBy?.name]
 	const instructors = new Map<string, string>()
 	for (const value of names) {
@@ -516,42 +551,164 @@ async function removePost(
 	}
 }
 
-async function refreshCurrentPost(id: string) {
-	const collection = await stagedCollection()
-	const document = await searchDocument(id)
-	// Parent lookups can overlap an unpublish in another worker.
-	if (!document || !(await isPublicPost(id))) return removePost(collection, id)
+type PostRow = Placed & { type: string }
 
-	try {
-		await collection.documents().upsert(document)
-	} finally {
-		// A timed-out write may have landed. Verify even on failure and
-		// remove the hit if we can no longer confirm public visibility.
+/** One of the indexes a post is in. */
+type Index = {
+	/** The row as it is now, and what belongs in the index for it: null for nothing. */
+	prepare: (id: string) => Promise<{
+		row?: PostRow
+		next: { entry: object; write: () => Promise<unknown> } | null
+	}>
+	/** `gone` is what the post was, for when its row can't say that any more. */
+	remove: (id: string, gone?: PostRow) => Promise<unknown>
+}
+
+/** The new collection, once there is one. */
+async function stagedIndex(): Promise<Index> {
+	const collection = await stagedCollection()
+	return {
+		prepare: async (id) => {
+			const entry = await searchDocument(id)
+			return {
+				next: entry && { entry, write: () => collection.documents().upsert(entry) },
+			}
+		},
+		remove: (id) => removePost(collection, id),
+	}
+}
+
+/** The index the old site left. egghead.io still searches it. */
+const oldIndex: Index = {
+	prepare: async (id) => {
+		const row = await searchRow(id)
+		if (!row || !publicResource(row)) return { row, next: null }
+		const lesson = kindOf(row.fields) === 'lesson'
+		const [courses, access, children] = await Promise.all([
+			lesson ? parentCourses(id) : [],
+			siteAccess([row]),
+			lesson ? childrenOf(id) : [],
+		])
+		const video = children.find(
+			({ resource }) => resource?.type === 'videoResource' && !resource.deletedAt,
+		)?.resource
+		const duration = video?.fields?.duration
+		const entry = await oldEntry(row, {
+			access: access.get(id),
+			courses,
+			duration: typeof duration === 'number' ? duration : undefined,
+		})
+		return { row, next: { entry, write: () => writeOldEntry(row, entry) } }
+	},
+	// By its numbers, so from the row, also when that is deleted. An imported row has
+	// none, and its entry isn't ours to touch.
+	remove: async (id, gone) => {
+		const row =
+			(await db.query.contentResource.findFirst({
+				where: eq(contentResource.id, id),
+				columns: { id: true, type: true, fields: true },
+			})) ?? gone
+		if (!row || row.type === 'post') await removeOldEntries(row ?? { id, fields: null })
+	},
+}
+
+/**
+ * Both, so that neither gets older when search moves from one to the other. One
+ * that fails doesn't keep the other from its turn, and the caller hears of it.
+ */
+async function refreshIndexes(id: string, gone?: PostRow) {
+	requireIndexOpen()
+	const staged = process.env.BUILDER_TYPESENSE_STAGED_COLLECTION?.trim()
+	const results = await Promise.allSettled([
+		refreshCurrentPost(id, async () => oldIndex, gone),
+		...(staged ? [refreshCurrentPost(id, stagedIndex, gone)] : []),
+	])
+	const failed = results.flatMap((result, i) =>
+		result.status === 'rejected'
+			? [{ index: i ? 'staged' : 'old', reason: result.reason }]
+			: [],
+	)
+	const [first] = failed
+	if (!first) return
+	console.error(
+		JSON.stringify({
+			event: 'builder_index_refresh_failed',
+			resourceId: id,
+			indexes: failed.map(({ index }) => index),
+		}),
+	)
+	throw first.reason
+}
+
+/** As they go over the wire. What comes back can have its keys in another order. */
+const sameEntry = (one: object, other: object) =>
+	isDeepStrictEqual(JSON.parse(JSON.stringify(one)), JSON.parse(JSON.stringify(other)))
+
+async function refreshCurrentPost(
+	id: string,
+	open: () => Promise<Index>,
+	gone?: PostRow,
+	retries = 1,
+): Promise<void> {
+	const index = await open()
+	let { row = gone, next } = await index.prepare(id)
+
+	async function removeAndRecheck() {
+		await index.remove(id, row)
+		// Another worker may have published while our delete was in flight.
+		// Rebuild from the latest row without queuing behind this refresh.
+		if (!(await isPublicPost(id))) return
+		if (retries === 0)
+			throw new Error('Post changed again during search refresh')
+		await refreshCurrentPost(id, open, row, retries - 1)
+	}
+
+	// Remove the hit if we can no longer confirm public visibility.
+	async function staysPublic() {
 		const visible = await isPublicPost(id).catch(async (error: unknown) => {
-			await removePost(collection, id)
+			await removeAndRecheck()
 			throw error
 		})
-		if (!visible) await removePost(collection, id)
+		if (!visible) await removeAndRecheck()
+		return visible
+	}
+
+	// Parent lookups can overlap an unpublish in another worker.
+	if (!next || !(await isPublicPost(id))) return removeAndRecheck()
+
+	for (let rewrites = 2; ; rewrites--) {
+		try {
+			await next.write()
+		} catch (error) {
+			// A timed-out write may have landed. Verify even on failure.
+			await staysPublic()
+			throw error
+		}
+		if (!(await staysPublic())) return
+		// Another worker may have saved since we read. If ours landed last, search would
+		// keep what the post was before, say "Free" on a lesson for members.
+		const now = await index.prepare(id)
+		row = now.row ?? row
+		if (!now.next) return removeAndRecheck()
+		if (sameEntry(next.entry, now.next.entry)) return
+		if (rewrites === 0)
+			throw new Error('Post changed again during search refresh')
+		next = now.next
 	}
 }
 
 const refreshes = new Map<string, Promise<void>>()
 
 /** Serialize reads and writes per CB ID in this worker, including deletes. */
-export async function refreshPostInTypeSense(id: string) {
+export async function refreshPostInTypeSense(id: string, gone?: PostRow) {
 	if (!usesCourseBuilderIndex()) return
 	const previous = refreshes.get(id) ?? Promise.resolve()
 	// A failed refresh still reports to its caller without blocking a replay.
-	const run = () => refreshCurrentPost(id)
+	const run = () => refreshIndexes(id, gone)
 	const current = previous.then(run, run)
 	refreshes.set(id, current)
 	try {
 		await current
-	} catch (error) {
-		console.error(
-			JSON.stringify({ event: 'builder_index_refresh_failed', resourceId: id }),
-		)
-		throw error
 	} finally {
 		if (refreshes.get(id) === current) refreshes.delete(id)
 	}
@@ -565,6 +722,20 @@ async function childrenOf(parentId: string) {
 		),
 		with: { resource: true },
 	})
+}
+
+/** One that fails doesn't keep the others from their turn. The first failure is thrown. */
+async function eachInTurn(steps: (() => Promise<unknown>)[]) {
+	const failures: { error: unknown }[] = []
+	for (const step of steps) {
+		try {
+			await step()
+		} catch (error) {
+			failures.push({ error })
+		}
+	}
+	const [first] = failures
+	if (first) throw first.error
 }
 
 /** After course or section edits, rebuild canonical lesson paths by CB ID. */
@@ -585,7 +756,7 @@ export async function refreshCourseChildren(parentId: string) {
 					: [],
 			),
 		)
-		for (const id of ids) await refreshPostInTypeSense(id)
+		await eachInTurn([...ids].map((id) => () => refreshPostInTypeSense(id)))
 	} catch (error) {
 		console.error(
 			JSON.stringify({

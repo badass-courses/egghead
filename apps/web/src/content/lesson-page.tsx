@@ -1,3 +1,4 @@
+import { SkeletonBox } from "skullet/react";
 import { headers } from "next/headers";
 import { freeModeLessonAccess, isEggheadFreeMode } from "../free-mode";
 import Link from "next/link";
@@ -16,10 +17,14 @@ import { isMembershipApex } from "../membership-host";
 import { subscriptionCheckoutReady } from "../subscriptions/configuration";
 import { individualPricing } from "../subscriptions/individual-pricing";
 import { getCurrentUserFromRequest } from "../coursebuilder/current-user";
-import { LessonProgressProvider } from "../progress/lesson-progress-provider";
+import {
+  CoursePlaybackProvider,
+  LessonProgressProvider,
+} from "../progress/lesson-progress-provider";
 import type { CourseForPage } from "./course";
 import { CourseCurriculum, courseDurationLabel } from "./course-lesson-list";
 import { isHlsStream } from "./hls-stream";
+import { InstructorNames } from "./instructor-names";
 import { lessonRequiresAccess } from "./lesson-access";
 import { LessonHtmlVideo } from "./lesson-html-video";
 import { LessonMuxPlayer } from "./lesson-mux-player";
@@ -54,7 +59,20 @@ function LessonVideoPlaceholder({
         lesson.videoPosterUrl ? { backgroundImage: `url(${lesson.videoPosterUrl})` } : undefined
       }
     >
-      {children}
+      {videoState === "pending" ? (
+        <output className="flex h-full items-end bg-linear-to-t from-black/70 to-transparent p-4 [--skullet-base:rgb(255_255_255/0.28)]">
+          <span className="sr-only">Loading lesson video…</span>
+          <span aria-hidden className="flex w-full items-center gap-3">
+            <SkeletonBox width={16} height={16} />
+            <SkeletonBox width={44} height={10} />
+            <SkeletonBox className="flex-1" height={4} />
+            <SkeletonBox width={16} height={16} />
+            <SkeletonBox width={16} height={16} />
+          </span>
+        </output>
+      ) : (
+        children
+      )}
     </div>
   );
 }
@@ -130,15 +148,15 @@ const resolveLessonAccess = cache(async (lesson: LessonForPage) => {
       { legacyRailsPlaylistId: lesson.parentCourseLegacyRailsPlaylistId },
     );
     const accessGranted = currentUser.contentAccess?.granted === true;
+    const canBuy = subscriptionCheckoutReady();
 
     return {
       accessGranted,
       accessReason: currentUser.contentAccess?.reason ?? "denied",
-      // On the apex, signed-out viewers sign in first on the canonical lesson.
-      offerMembership:
-        !accessGranted &&
-        (!isMembershipApex() || Boolean(currentUser.user)) &&
-        subscriptionCheckoutReady(),
+      offerMembership: !accessGranted && canBuy,
+      // Only for someone signed out. On the apex they may be new or a member, so they get
+      // both ways on. Elsewhere it is the one way left when nothing is on sale.
+      offerSignIn: !accessGranted && !currentUser.user && (isMembershipApex() || !canBuy),
       accessRequired,
     };
   }
@@ -151,7 +169,8 @@ export async function LessonPlayerExperience({ lesson }: { lesson: LessonForPage
   // Defence in depth: free mode never opens non-published rows. Staff previews
   // remain in the authenticated builder, not this public player.
   if (isEggheadFreeMode() && !freeModeLessonAccess(lesson.state)) return null;
-  const { accessGranted, accessRequired, offerMembership } = await resolveLessonAccess(lesson);
+  const { accessGranted, accessRequired, offerMembership, offerSignIn } =
+    await resolveLessonAccess(lesson);
   // Access first, sources second: Mux playback is unsigned, so the playback
   // id (and any Mux poster or stream URL) is read only for a granted viewer.
   const playback = lesson.hasVideo && accessGranted ? await getLessonPlayback(lesson.id) : null;
@@ -198,21 +217,30 @@ export async function LessonPlayerExperience({ lesson }: { lesson: LessonForPage
             <div className="egghead-video-placeholder-content">
               <p className="egghead-eyebrow">Access required</p>
               <p>This lesson is available with an active egghead membership.</p>
-              {offerMembership ? (
-                <Link
-                  data-access-cta="pro-upgrade"
-                  href={individualPricing(null, "start", lesson.legacyPath)}
-                >
-                  Get Pro
-                </Link>
-              ) : (
-                <Link
-                  data-access-cta="login-or-subscribe"
-                  href={`/login?${new URLSearchParams({ callbackUrl: lesson.canonicalPath }).toString()}`}
-                >
-                  Sign in or subscribe
-                </Link>
-              )}
+              <div className="flex flex-wrap justify-center gap-x-6 gap-y-2">
+                {offerMembership ? (
+                  <Link
+                    data-access-cta={offerSignIn ? "see-plans" : "pro-upgrade"}
+                    href={individualPricing(null, "start", lesson.legacyPath)}
+                  >
+                    {offerSignIn ? "See membership plans" : "Get Pro"}
+                  </Link>
+                ) : null}
+                {offerSignIn ? (
+                  <Link
+                    data-access-cta="sign-in"
+                    // The lesson's lasting address, like the plans: pricing takes no other.
+                    href={`/login?${new URLSearchParams({ callbackUrl: lesson.legacyPath }).toString()}`}
+                  >
+                    Sign in
+                  </Link>
+                ) : null}
+                {offerMembership || offerSignIn ? null : (
+                  <Link data-access-cta="browse" href="/courses">
+                    Browse courses
+                  </Link>
+                )}
+              </div>
             </div>
           ) : videoState === "unavailable" ? (
             <div className="egghead-video-placeholder-content">
@@ -275,21 +303,23 @@ export async function LessonAccessExperience({
   );
 }
 
-export function CourseLessonLayout({
+export function CourseLessonDetails({
   header,
+  instructors,
   navigation,
-  player,
 }: {
   header: ReactNode;
+  instructors: LessonForPage["instructors"];
   navigation: ReactNode;
-  player: ReactNode;
 }) {
   return (
-    <div className="grid gap-8 min-[960px]:grid-cols-[minmax(0,1fr)_minmax(260px,340px)] min-[960px]:gap-x-0 min-[960px]:gap-y-flow">
-      <div className="egghead-lesson-player-cell min-w-0">{player}</div>
+    <>
       {navigation}
-      <div className="order-2 min-[960px]:order-3 min-[960px]:col-span-2">{header}</div>
-    </div>
+      <div className="order-2 grid grid-cols-1 gap-3 min-[960px]:order-3 min-[960px]:col-span-2">
+        {header}
+        <InstructorNames instructors={instructors} />
+      </div>
+    </>
   );
 }
 
@@ -350,7 +380,10 @@ function LessonMain({
   return (
     <MuxPlayerProvider>
       <Stack gap="loose">
-        <SectionHeader description={lesson.description} eyebrow={eyebrow} title={lesson.title} />
+        <div className="grid grid-cols-1 gap-3">
+          <SectionHeader description={lesson.description} eyebrow={eyebrow} title={lesson.title} />
+          <InstructorNames instructors={lesson.instructors} />
+        </div>
         <Suspense fallback={<LessonAccessFallback lesson={lesson} />}>{accessComponent}</Suspense>
         <MarkdownContent label="Lesson body">{lesson.body}</MarkdownContent>
         <Suspense>
@@ -380,12 +413,14 @@ export async function StandaloneLessonPageStatic({
 export async function CourseLessonPageStatic({
   course,
   factsComponent,
-  learningComponent,
+  player,
+  progressComponent,
   lesson,
 }: {
   course: CourseForPage;
   factsComponent: ReactNode;
-  learningComponent: ReactNode;
+  player: ReactNode;
+  progressComponent: ReactNode;
   lesson: LessonForPage;
 }) {
   "use cache";
@@ -394,25 +429,40 @@ export async function CourseLessonPageStatic({
     <Container as="main" size="wide" className="pt-4">
       <MuxPlayerProvider>
         <Stack gap="loose">
-          <Suspense
-            fallback={
-              <CourseLessonLayout
-                header={
-                  <SectionHeader
-                    description={lesson.description}
-                    eyebrow="Course lesson"
-                    title={lesson.title}
+          <CoursePlaybackProvider key={lesson.id} courseSlug={course.slug}>
+            <div className="grid gap-8 min-[960px]:grid-cols-[minmax(0,1fr)_minmax(260px,340px)] min-[960px]:gap-x-0 min-[960px]:gap-y-flow">
+              <div className="egghead-lesson-player-cell min-w-0">
+                <Suspense fallback={<LessonVideoPlaceholder lesson={lesson} />}>{player}</Suspense>
+              </div>
+              <Suspense
+                fallback={
+                  <CourseLessonDetails
+                    header={
+                      <SectionHeader
+                        description={lesson.description}
+                        eyebrow="Course lesson"
+                        title={lesson.title}
+                        titleLeading={
+                          <span
+                            aria-hidden
+                            className="-mx-2 inline-grid size-11 shrink-0 place-items-center"
+                          >
+                            <SkeletonBox width={28} height={28} radius="50%" />
+                          </span>
+                        }
+                      />
+                    }
+                    instructors={lesson.instructors}
+                    navigation={
+                      <CourseLessonNavigation activeLessonSlug={lesson.slug} course={course} />
+                    }
                   />
                 }
-                navigation={
-                  <CourseLessonNavigation activeLessonSlug={lesson.slug} course={course} />
-                }
-                player={<LessonVideoPlaceholder lesson={lesson} />}
-              />
-            }
-          >
-            {learningComponent}
-          </Suspense>
+              >
+                {progressComponent}
+              </Suspense>
+            </div>
+          </CoursePlaybackProvider>
           <Suspense
             fallback={
               <LessonFacts

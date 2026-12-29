@@ -34,7 +34,11 @@ vi.mock("mysql2/promise", () => {
   return {
     default: {
       createConnection: async () => connection,
-      createPool: () => ({ ...connection, getConnection: async () => connection }),
+      createPool: () => ({
+        ...connection,
+        getConnection: async () => connection,
+        pool: { on: () => {} },
+      }),
     },
   };
 });
@@ -259,6 +263,44 @@ describe("beta read-only boundaries", () => {
     await auth.POST(write);
     expect(mocks.authGet.mock.calls).toEqual([[read]]);
     expect(mocks.authPost.mock.calls).toEqual([[write]]);
+  });
+
+  it("keeps the cookie of a session that couldn't be read in beta sign-in too", async () => {
+    vi.stubEnv("EGGHEAD_RUNTIME", "beta");
+    vi.stubEnv("EGGHEAD_AUTH_ENABLED", "1");
+    const auth = await import("./app/api/auth/[...nextauth]/route");
+    const { noteSessionReadFailed } = await import("./coursebuilder/session-read");
+    const headers = { "set-cookie": "authjs.session-token=; Max-Age=0" };
+    mocks.authGet.mockImplementationOnce(() => {
+      noteSessionReadFailed();
+      return Response.json(null, { headers });
+    });
+    const unread = await auth.GET(req("/api/auth/session"));
+    expect([unread.status, unread.headers.getSetCookie()]).toEqual([503, []]);
+    mocks.authGet.mockImplementationOnce(() => Response.json(null, { headers }));
+    const gone = await auth.GET(req("/api/auth/session"));
+    expect([gone.status, gone.headers.getSetCookie().length]).toEqual([200, 1]);
+  });
+
+  it("leaves every other Auth.js answer alone after a failed session read", async () => {
+    vi.stubEnv("EGGHEAD_RUNTIME", "beta");
+    vi.stubEnv("EGGHEAD_AUTH_ENABLED", "1");
+    const auth = await import("./app/api/auth/[...nextauth]/route");
+    const { noteSessionReadFailed } = await import("./coursebuilder/session-read");
+    const headers = { "set-cookie": "authjs.session-token=; Max-Age=0" };
+    const answer = () => {
+      noteSessionReadFailed();
+      return Response.json(null, { headers });
+    };
+    mocks.authGet.mockImplementationOnce(answer);
+    mocks.authPost.mockImplementationOnce(answer).mockImplementationOnce(answer);
+    const answers = await Promise.all([
+      auth.GET(req("/api/auth/csrf")),
+      auth.POST(req("/api/auth/signout", "POST")),
+      auth.POST(req("/api/auth/callback/postmark", "POST")),
+    ]);
+    expect(answers.map(({ status }) => status)).toEqual([200, 200, 200]);
+    expect(answers.map(({ headers: sent }) => sent.getSetCookie().length)).toEqual([1, 1, 1]);
   });
 
   it("disables GitHub and magic links with keys present without dropping session reads", async () => {

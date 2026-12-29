@@ -140,7 +140,7 @@ vi.mock("../../src/coursebuilder/auth-config", () => ({
   isGithubAuthConfigured: () => false,
 }));
 vi.mock("../../src/server/self-service-sign-in", () => ({ signInEmailAction: vi.fn() }));
-vi.mock("next/cache", () => ({ cacheLife: vi.fn(), cacheTag: vi.fn() }));
+vi.mock("next/cache", () => ({ io: async () => undefined, cacheLife: vi.fn(), cacheTag: vi.fn() }));
 vi.mock("next/headers", () => ({
   headers: async () => new Headers({ host: "egghead.io", origin: "https://egghead.io" }),
 }));
@@ -457,8 +457,9 @@ describe("Classic links on egghead.io", () => {
     ["/egghead-for-teams", "/pricing"],
     ["/user/subscription", "/profile"],
     ["/user/team", "/team"],
-    ["/signup", "/login"],
-    ["/signup/react", "/login"],
+    ["/signup", "/pricing"],
+    ["/signup/react", "/pricing"],
+    ["/users/sign_up", "/pricing"],
     ["/confirm", "/profile"],
     ["/confirm/membership", "/profile"],
     ["/update_billing.html", "/profile"],
@@ -546,6 +547,7 @@ describe("Classic links on egghead.io", () => {
 function readers(completedAt: number, existing = false): SignupRouteReaders {
   return {
     isSuppressed: async () => false,
+    isLifted: async () => false,
     cbUserExists: async () => existing,
     isFormerAddress: async () => false,
     railsIdHeldByOtherCbUser: async () => false,
@@ -1082,12 +1084,16 @@ describe("Apex checkout with synthetic Builder and Stripe responses", () => {
     expect(await checkPlayback("pro-lesson", false)).toContain(
       'href="/pricing?checkout=individual&amp;returnTo=%2Flessons%2Fpro-lesson"',
     );
-    const callback = 'href="/login?callbackUrl=%2Fsynthetic-course%2Fpro-lesson"';
+    // Nothing on sale: they are signed in, so another sign-in wouldn't help them.
     vi.stubEnv("EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED", "0");
-    expect(await checkPlayback("pro-lesson", false)).toContain(callback);
+    const paused = await checkPlayback("pro-lesson", false);
+    expect(paused).toContain('<a data-access-cta="browse" href="/courses">Browse courses</a>');
+    expect(paused).not.toContain('href="/login');
     vi.stubEnv("EGGHEAD_SUBSCRIPTION_CHECKOUT_ENABLED", "1");
     viewer(null);
-    expect(await checkPlayback("pro-lesson", false)).toContain(callback);
+    expect(await checkPlayback("pro-lesson", false)).toContain(
+      'href="/login?callbackUrl=%2Flessons%2Fpro-lesson"',
+    );
   });
   it("keeps the lesson through live Builder checkout, cancellation and retry", async () => {
     commerceStore();
@@ -1199,12 +1205,13 @@ describe("Apex checkout with synthetic Builder and Stripe responses", () => {
     Object.assign(ports.services().payments.stripe.customers, writes);
     return { ...store, writes };
   }
-  function railsAliveAgain(reason: "live" | "suppressed") {
+  function railsAliveAgain(reason: "live" | "suppressed" | "lifted") {
     ports.identity.mockImplementation(() => {
       const data = readers(Date.now(), true);
       return {
         ...data,
-        isSuppressed: async () => reason === "suppressed",
+        isSuppressed: async () => reason !== "live",
+        isLifted: async () => reason === "lifted",
         legacyIndex: {
           ...data.legacyIndex,
           lookup: vi.fn(async () =>
@@ -1216,8 +1223,12 @@ describe("Apex checkout with synthetic Builder and Stripe responses", () => {
       };
     });
   }
-  it("a lapsed Rails payer buys on CB and is fulfilled, leaving the Rails customer alone", async () => {
+  it.each([
+    ["a lapsed Rails payer", false],
+    ["a lapsed payer whose suppressed address was lifted", true],
+  ])("%s buys on CB and is fulfilled, leaving the Rails customer alone", async (_who, lifted) => {
     const store = lapsedReturner();
+    if (lifted) railsAliveAgain("lifted");
     const orders = simulateBuilder();
     const form = checkoutForm(await pricing());
     await expect(startSubscriptionCheckout(form)).rejects.toThrow("redirect " + session.url);
@@ -1499,6 +1510,35 @@ describe("Apex checkout with synthetic Builder and Stripe responses", () => {
       }
     },
   );
+  it("sealed, a stamped fulfilment that can't read the old plan is tried again, not held", async () => {
+    const { store, signed, expanded, snapshot } = await stampedOrder();
+    const hasRunningOldPlan = vi.fn<() => Promise<boolean>>();
+    const marked = [{ railsUserId: parseRailsUserId("105"), hasLiveRailsSubscription: true }];
+    ports.identity.mockImplementation(() => {
+      // Loaded 400 days ago, under the seal.
+      const data = readers(Date.now() - 400 * 24 * 60 * 60 * 1000, true);
+      return {
+        ...data,
+        legacyIndex: { ...data.legacyIndex, lookup: async () => marked },
+        seal: {
+          run: data.legacyIndex.newestCompletedRun,
+          hasRunningOldPlan,
+          releasedRailsIds: async () => new Set(),
+        },
+      };
+    });
+    const { captureDataError } = await import("../../src/inngest/subscription-billing");
+    const { EndedPlanUnreadError } = await import("../../src/subscriptions/pilot");
+    const deliver = () =>
+      captureDataError(() => fulfillMembershipCheckout(signed, snapshot, expanded));
+    hasRunningOldPlan.mockRejectedValueOnce(new EndedPlanUnreadError("plans", null));
+    // Thrown past the handler's wrapper, so the event comes again.
+    await expect(deliver()).rejects.toThrow(EndedPlanUnreadError);
+    expect(store.subscriptions).toHaveLength(0);
+    hasRunningOldPlan.mockResolvedValue(false);
+    expect(await deliver()).toMatchObject({ ok: true });
+    expect(store.subscriptions).toHaveLength(1);
+  });
   // PR 230 r5 (Astra B1): a drift in case alone is a different Stripe list.
   it("a live plan listed only under a case-drifted Stripe address refuses", async () => {
     const store = commerceStore();
@@ -1797,7 +1837,7 @@ describe("Apex checkout with synthetic Builder and Stripe responses", () => {
       "a live Rails subscription in the legacy index",
       { live: true, suppressed: false, stale: false },
     ],
-    ["a suppression row, lifted or not", { live: false, suppressed: true, stale: false }],
+    ["a suppression row nobody lifted", { live: false, suppressed: true, stale: false }],
     ["a stale legacy index", { live: false, suppressed: false, stale: true }],
   ])("refuses an ended plan when routing finds %s", async (_name, options) => {
     lapsedReturner();
@@ -1837,8 +1877,23 @@ describe("Apex checkout with synthetic Builder and Stripe responses", () => {
     expect(store.invoices).not.toHaveBeenCalled();
     expect(ports.identity).not.toHaveBeenCalled();
   });
-  it("refuses an ended plan whose customer still owes an invoice", async () => {
+  it.each([false, true])(
+    "a lifted address (%s) buys nothing while a plan still runs elsewhere, or after its lift ended",
+    async (ended) => {
+      const running = { ...endedRailsPlan, status: "active", ended_at: null };
+      const store = lapsedReturner(ended ? [endedRailsPlan] : [running]);
+      railsAliveAgain(ended ? "suppressed" : "lifted");
+      await refusedForBilling();
+      expect(ports.individual).not.toHaveBeenCalled();
+      expect(store.subscriptions).toHaveLength(0);
+    },
+  );
+  it.each([
+    ["", false],
+    [" on a lifted address", true],
+  ])("refuses an ended plan whose customer still owes an invoice%s", async (_where, lifted) => {
     const store = lapsedReturner();
+    if (lifted) railsAliveAgain("lifted");
     store.invoices.mockImplementation(async (query) => ({
       data: query?.status === "uncollectible" ? [{ id: "in_old" }] : [],
       has_more: false,

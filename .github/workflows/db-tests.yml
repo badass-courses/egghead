@@ -85,6 +85,10 @@ jobs:
         env:
           GITHUB_LINKS_TEST_PG_URL: postgresql://postgres:postgres@localhost:5432/rails_export_test
         run: pnpm github:links:pg-test
+      - name: Kept file Rails export (psql)
+        env:
+          KEPT_FILE_TEST_PG_URL: postgresql://postgres:postgres@localhost:5432/rails_export_test
+        run: pnpm erasure:kept-file:pg-test
       - name: Builder saves and the access in Rails (Postgres)
         working-directory: apps/builder-egghead
         env:
@@ -132,6 +136,14 @@ jobs:
         env:
           SIGNUP_MYSQL_TEST_URL: mysql://root:root@127.0.0.1:3306/
         run: pnpm signup:mysql-test
+      - name: Marketing opt-outs (native MySQL)
+        env:
+          MARKETING_MYSQL_URL: mysql://root:root@127.0.0.1:3306/marketing_test
+          TMPDIR: ${{ runner.temp }}
+        run: |
+          node -e "require('mysql2/promise').createConnection('mysql://root:root@127.0.0.1:3306/').then(async (c) => { await c.query('CREATE DATABASE marketing_test'); await c.end(); })"
+          TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test scripts/marketing-opt-out.mysql.test.ts
+          TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test scripts/marketing-import.mysql.test.ts
       - name: Operator email changes (native MySQL)
         env:
           MEMBER_EMAIL_CHANGE_MYSQL_URL: mysql://root:root@127.0.0.1:3306/

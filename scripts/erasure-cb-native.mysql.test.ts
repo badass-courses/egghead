@@ -298,7 +298,13 @@ async function seedBuyer(input: {
   stripe.set(id, { live: 0, latest: Date.parse("2026-11-01T00:00:00Z"), complete: true });
   rails.set(hmac, input.facts ?? unknownToRails());
   if (input.request ?? true)
-    requests.push({ hmac, requestedAt, reviewer: "desk-fixture", supportReference: `case-${id}` });
+    requests.push({
+      hmac,
+      requestedAt,
+      reviewer: "desk-fixture",
+      supportReference: `case-${id}`,
+      provenBy: "own-address" as const,
+    });
   return hmac;
 }
 
@@ -503,15 +509,22 @@ const subscriptionChange = (candidate: Candidate) =>
 
 void test("the request file is canonical, pinned by its bytes, and unique per subject", async () => {
   const file = {
-    version: 1 as const,
+    version: 2 as const,
     approval: "desk-review-fixture",
     requests: [
-      { hmac: "b".repeat(64), requestedAt, reviewer: "desk", supportReference: "case-2" },
+      {
+        hmac: "b".repeat(64),
+        requestedAt,
+        reviewer: "desk",
+        supportReference: "case-2",
+        provenBy: "own-address" as const,
+      },
       {
         hmac: "a".repeat(64),
         requestedAt: "2026-12-01",
         reviewer: "desk",
         supportReference: "case-1",
+        provenBy: "own-address" as const,
       },
     ],
   };
@@ -534,7 +547,13 @@ void test("the request file is canonical, pinned by its bytes, and unique per su
 });
 
 void test("a request naming no selected subject, or dated after the run, refuses the run", () => {
-  const request = { hmac: "c".repeat(64), requestedAt, reviewer: "desk", supportReference: "case" };
+  const request = {
+    hmac: "c".repeat(64),
+    requestedAt,
+    reviewer: "desk",
+    supportReference: "case",
+    provenBy: "own-address" as const,
+  };
   assert.throws(
     () => applyNativeRequests({ requests: [request], rails, candidates: new Set(), asOf }),
     /NATIVE_REQUEST_SUBJECT_NOT_DISCOVERED/,
@@ -684,6 +703,20 @@ void test("a request naming an address a member has left stops for review, whate
   await sequence(["a", "b", "d"], async (name) => {
     await assert.rejects(checkOwner(`${name}@example.invalid`), FORMER, name);
   });
+  // Open to a new person, but the one who asks can still be the one who left.
+  await plantEmailChange("opened", "o@example.invalid", "p@example.invalid", "released");
+  await assert.rejects(checkOwner("o@example.invalid"), FORMER);
+  // Nor does an account there settle it: the one who left can still ask from it.
+  const o = { owner: "holder", asked: "o@example.invalid" };
+  await assert.rejects(checkOwner("o@example.invalid", { owner: "holder" }), FORMER);
+  // Once Support knows it is the new person, their request names their account.
+  await checkOwner("o@example.invalid", { ...o, userId: "holder" });
+  await assert.rejects(
+    checkOwner("o@example.invalid", { ...o, userId: "holder", asked: "p@example.invalid" }),
+    UNPROVEN,
+  );
+  await assert.rejects(checkOwner("o@example.invalid", { ...o, userId: "opened" }), MISMATCH);
+  await checkOwner("p@example.invalid");
   // The address each undo gave up has no holder, so it may be the member asking.
   await sequence(["g", "i"], async (name) => {
     await assert.rejects(checkOwner(`${name}@example.invalid`), FORMER, name);
@@ -700,8 +733,44 @@ void test("a request naming an address a member has left stops for review, whate
     UNPROVEN,
   );
   await db.execute(
-    "DELETE FROM egghead_MemberEmailChange WHERE userId IN ('moved', 'half', 'undoing', 'back')",
+    "DELETE FROM egghead_MemberEmailChange WHERE userId IN ('moved', 'half', 'undoing', 'back', 'opened')",
   );
+});
+
+void test("a released address: the new owner's request passes with their account, the leaver's never does", async () => {
+  const [o, p] = [mail("o"), mail("p")];
+  await plantEmailChange("opened", o, p, "released", october(3));
+  const named = (at: string) => checkOwner(o, { at, owner: "holder", userId: "holder", asked: o });
+  await named("2026-10-04");
+  // Asked while the member who left still had it.
+  await assert.rejects(named("2026-10-02"), FORMER);
+  await assert.rejects(named("2026-10-03"), FORMER);
+  // The leaver's own request, from before the move: filed under their address now.
+  const leaver = { owner: "opened", userId: "opened", asked: o };
+  await checkOwner(p, { ...leaver, at: "2026-10-02" });
+  await assert.rejects(checkOwner(p, { ...leaver, at: "2026-10-04" }), UNPROVEN);
+  // An account moved onto it since then can't be the one that asked. The pass itself holds
+  // one made since then: "an account made after the request is never erased for it".
+  await plantEmailChange("holder", mail("q"), o, "done", october(5));
+  await assert.rejects(named("2026-10-04"), UNPROVEN);
+  await named("2026-10-06");
+  // Somebody else moved off it, or onto it, after the request: it was theirs too. A second
+  // release doesn't change that.
+  const third = [
+    [o, mail("r"), "done"],
+    [o, mail("r"), "released"],
+    [mail("r"), o, "done"],
+  ] as const;
+  await sequence(third, async ([from, to, state]) => {
+    await plantEmailChange("third", from, to, state, october(7));
+    await assert.rejects(named("2026-10-06"), FORMER, `${state} ${from}`);
+    await db.execute("DELETE FROM egghead_MemberEmailChange WHERE userId = 'third'");
+  });
+  await named("2026-10-06");
+  // Only a release opens it. A former address that is still closed proves nothing.
+  await db.execute("UPDATE egghead_MemberEmailChange SET state = 'done' WHERE userId = 'opened'");
+  await assert.rejects(named("2026-10-06"), UNPROVEN);
+  await db.execute("DELETE FROM egghead_MemberEmailChange WHERE userId IN ('opened', 'holder')");
 });
 
 void test("a request made before its address changed hands never erases the new owner", async () => {
@@ -858,7 +927,7 @@ void test("a named account never answers for someone else who had the address si
 
 const namedFile = (requested: string, named: boolean) =>
   `${JSON.stringify({
-    version: 1,
+    version: 2,
     approval: "desk-review-fixture",
     requests: [
       {
@@ -866,6 +935,7 @@ const namedFile = (requested: string, named: boolean) =>
         requestedAt: requested,
         reviewer: "desk",
         supportReference: "case-1",
+        provenBy: "own-address" as const,
         ...(named ? { userId: "uma", askedHmac: "a".repeat(64) } : {}),
       },
     ],
@@ -1198,10 +1268,12 @@ void test("a native buyer with a live subscription holds as paid; activity after
 
 void test("a request for anyone Rails knew holds, and a native row without a request is never deleted", async () => {
   const plan = await capture();
-  for (const id of ["linked", "railsrow", "railsknown", "indexed"]) {
+  for (const id of ["linked", "railsrow", "railsknown"]) {
     const candidate = find(plan, id);
     assert.ok(candidate.blockers.includes(NATIVE_REQUEST_INELIGIBLE), id);
   }
+  // Rails has nobody there now, and the index still has an old account at the address.
+  assert.deepEqual(find(plan, "indexed").blockers, ["SHARED_ADDRESS_UNCLEAR"]);
   // Rails knew it: the request never supplies an erasure time.
   assert.equal(find(plan, "railsknown").group, "erasure-time-unknown");
   const norequest = find(plan, "norequest");
@@ -1453,9 +1525,17 @@ void test("an email change saved at the same moment is seen, or sees the rows", 
 void test("the request pin covers raw bytes: a BOM or an invalid UTF-8 byte refuses even when pinned", async () => {
   const dir = await mkdtemp(path.join(process.env["TMPDIR"] ?? tmpdir(), "native-request-"));
   const canonical = canonicalNativeRequests({
-    version: 1,
+    version: 2,
     approval: "desk-review-fixture",
-    requests: [{ hmac: "d".repeat(64), requestedAt, reviewer: "desk", supportReference: "case" }],
+    requests: [
+      {
+        hmac: "d".repeat(64),
+        requestedAt,
+        reviewer: "desk",
+        supportReference: "case",
+        provenBy: "own-address" as const,
+      },
+    ],
   });
   const good = path.join(dir, "good.json");
   await writeFile(good, canonical);
@@ -1493,24 +1573,28 @@ void test("the writer's preflight check passes only a fresh, matching receipt wh
     requestedAt,
     reviewer: "d",
     supportReference: "case-ok",
+    provenBy: "own-address" as const,
   };
   const held = {
     hmac: `${"2".repeat(16)}${"0".repeat(48)}`,
     requestedAt,
     reviewer: "d",
     supportReference: "case-held",
+    provenBy: "own-address" as const,
   };
   const missing = {
     hmac: `${"3".repeat(16)}${"0".repeat(48)}`,
     requestedAt,
     reviewer: "d",
     supportReference: "case-missing",
+    provenBy: "own-address" as const,
   };
   const paid = {
     hmac: `${"4".repeat(16)}${"0".repeat(48)}`,
     requestedAt,
     reviewer: "d",
     supportReference: "case-paid",
+    provenBy: "own-address" as const,
   };
   const receipt = (overrides: Record<string, unknown> = {}) => {
     const bytes = Buffer.from(
@@ -1585,6 +1669,9 @@ void test("native eligibility needs a Rails user count of exactly zero; partial 
   // Older evidence has no count, so it never qualifies.
   const { railsUserCount: _omitted, ...older } = none;
   assert.equal(railsNeverKnew(older), false);
+  // Nor does a read that didn't say it saw everything.
+  assert.equal(railsNeverKnew({ ...none, preAxiomReadComplete: undefined }), false);
+  assert.equal(railsNeverKnew({ ...none, preAxiomReadComplete: false }), false);
   assert.equal(railsNeverKnew({ ...none, railsUserCount: 1 }), false);
   assert.equal(railsNeverKnew({ ...none, railsUserCount: 2 }), false);
   // One user with every date null: the exporter calls that complete.

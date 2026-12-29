@@ -36,6 +36,67 @@ import contentGaps from "./content-gap-redirects.json";
 import { COURSE_HOME_LINKS } from "./course-home-links";
 import { formerInstructorSlugPattern } from "./former-instructor-slugs";
 
+// Both hosts send these links straight to the same page. Only the public site
+// carries the reader's query along.
+type ContentForward = { readonly destination: string; readonly status: 307 | 308 };
+
+const contentForwards = new Map<string, ContentForward>([
+  [
+    "/lessons/react-creating-a-d3-force-layout-in-react",
+    { destination: "/creating-a-d3-force-layout-in-react-eba76101", status: 308 },
+  ],
+]);
+
+function forwardCourse(source: string, destination: string) {
+  const forward = { destination, status: 307 } as const;
+  contentForwards.set(source, forward);
+  contentForwards.set(source.replace("/courses/", "/playlists/"), forward);
+}
+
+forwardCourse("/courses/manage-styles-in-react-with-styled-components", "/q?q=styled+components");
+forwardCourse("/courses/build-an-elm-application-with-style-elements", "/q/elm");
+
+for (const source of [
+  "/courses/build-an-app-with-the-aws-cloud-development-kit",
+  "/courses/getting-started-with-eleventy-53c2",
+  "/courses/use-webpack-2-for-production-javascript-applications",
+  "/courses/use-typescript-to-develop-react-applications",
+] as const) {
+  forwardCourse(source, contentGaps.targets[source]);
+}
+
+const suffixedLessons = [
+  [
+    "combine-deep-seek-r1-reasoning-with-gpt-3-5-turbo-for-the-cheapest-fastest-and-best-ai",
+    "24oy1",
+  ],
+  ["configure-a-vite-react-type-script-application-on-a-basic-nitro-server", "17qxf"],
+  ["let-ai-watch-your-screen-build-next-js-pages-with-ai-studios-stream-realtime", "5fcvt"],
+  ["karabiner-rethinking-right-click-as-a-macro-command-center", "targ7"],
+  ["easy-mcp-server-setup-in-cursor-ide-with-bundled-executables", "zrhl5"],
+  [
+    "automate-creating-a-local-react-project-git-hub-repository-and-live-hosted-demo-in-a-single-command",
+    "e9esz",
+  ],
+  ["build-mcp-tools-using-project-context-for-custom-cursor-ide-automation", "ites0"],
+] as const;
+
+for (const [slug, suffix] of suffixedLessons) {
+  const forward = { destination: `/${slug}~${suffix}`, status: 308 } as const;
+  contentForwards.set(`/${slug}`, forward);
+  contentForwards.set(`/lessons/${slug}`, forward);
+}
+
+const forwardPaths = [...contentForwards.keys()].map((path) => path.slice(1));
+const forwardedPlaylists = forwardPaths
+  .filter((path) => path.startsWith("playlists/"))
+  .map((path) => path.slice("playlists/".length));
+
+export function contentForward(pathname: string) {
+  const path = pathname.endsWith("/") ? pathname.slice(0, -1) : pathname;
+  return contentForwards.get(path.toLowerCase());
+}
+
 // Finite public content gaps captured from the live sitemaps and 720h request
 // paths on 2026-11-30. The public proxy uses this lookup after Next's existing
 // redirects, but before generic content pages can return a 404. Keeping the
@@ -151,14 +212,16 @@ export const LEGACY_REDIRECTS = [
   { id: "egghead-for-teams", source: "/egghead-for-teams", destination: "/pricing" },
   { id: "pricing-email", source: "/pricing/email", destination: "/pricing" },
 
-  // Sign-in: Auth.js owns /login; Rails Devise and egghead-next signup pages go there.
-  { id: "signup", source: "/signup", destination: "/login" },
+  // Joining: the old sign-up pages lead to the plans. /login only lets members in.
+  { id: "signup", source: "/signup", destination: "/pricing" },
   // Native signup's own pages (/signup/checkout, /signup/thanks) are CourseBuilder routes.
   {
     id: "signup-topic",
     source: "/signup/:topic((?!(?:checkout|thanks)(?:/|$))[^/]+)",
-    destination: "/login",
+    destination: "/pricing",
   },
+  { id: "rails-sign-up", source: "/users/sign_up", destination: "/pricing" },
+  // Sign-in: Auth.js owns /login; Rails' other account pages go there.
   { id: "rails-users", source: "/users/:all*", destination: "/login" },
   { id: "post-login-redirect", source: "/redirect", destination: "/" },
 
@@ -340,8 +403,12 @@ export const LEGACY_REDIRECTS = [
   },
 
   // Rails playlists and collections were course aliases in egghead-next.
-  // /playlists/new is retired below, so the alias skips it.
-  { id: "playlist", source: "/playlists/:slug((?!new$)[^/]+)", destination: "/courses/:slug" },
+  // Leave named playlists to the proxy and /playlists/new to the retire rule.
+  {
+    id: "playlist",
+    source: `/playlists/:slug((?!new$)(?!(?:${forwardedPlaylists.join("|")})/?$)[^/]+)`,
+    destination: "/courses/:slug",
+  },
   { id: "collection", source: "/collections/:slug", destination: "/courses/:slug" },
   { id: "series", source: "/series/:slug", destination: "/courses/:slug" },
   { id: "rails-article-index", source: "/articles", destination: "/blog" },
@@ -678,19 +745,10 @@ export const OLD_MAIL_ORIGIN = "https://beta.egghead.io";
 const oldMailPages = ["unsubscribed", "confirmed"];
 const oldMailPattern = new RegExp(`^/(${oldMailPages.join("|")})/?$`, "i");
 
-// Mail about a workshop links to its invoice, which the old app still shows. It
-// takes only this shape of ID (isChargeId in egghead-next) and sends every other
-// address back to this site, so those must stay with the recovery links.
-const oldInvoicePattern = /^\/(workshop\/(?:(?:claude-code|cursor)\/)?invoice)\/([^/]+)\/?$/i;
-const chargeIdPattern = /^(?:ch|py)_[A-Za-z0-9]+$/;
-
-/** The same page on the old app. `search` is passed on as it came, but an invoice has none. */
+/** The same page on the old app. `search` is passed on as it came. */
 export function oldMailDestination(pathname: string, search: string) {
   const page = oldMailPattern.exec(pathname)?.[1]?.toLowerCase();
-  if (page) return `${OLD_MAIL_ORIGIN}/${page}${search}`;
-  const [, invoice, id] = oldInvoicePattern.exec(pathname) ?? [];
-  if (!invoice || !id || !chargeIdPattern.test(id)) return null;
-  return `${OLD_MAIL_ORIGIN}/${invoice.toLowerCase()}/${id}`;
+  return page ? `${OLD_MAIL_ORIGIN}/${page}${search}` : null;
 }
 
 // Keep the generic slash redirect after the specific legacy twins. It must
@@ -698,6 +756,7 @@ export function oldMailDestination(pathname: string, search: string) {
 // Next matches case-insensitively, so the proxy normalizes case siblings too.
 const proxySlashPaths = [
   "forever",
+  ...forwardPaths,
   ...oldMailPages,
   ...Array.from(movedPages.keys(), (path) =>
     path.slice(1).replaceAll(".", "\\.").replaceAll("~", "(?:~|%7E)"),

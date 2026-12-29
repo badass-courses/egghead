@@ -4,8 +4,9 @@ import { Container } from "@egghead/ui/container";
 import { SectionHeader } from "@egghead/ui/structure";
 
 import { isHlsStream } from "./hls-stream";
+import { InstructorNames } from "./instructor-names";
 import { MarkdownContent } from "./markdown-content";
-import type { PublicContentResource } from "./public-resource";
+import { PERSON_TITLES, type PublicContentResource } from "./public-resource";
 import { PublicStreamPlayer } from "./public-stream-player";
 
 export async function PublicContentPage({
@@ -19,10 +20,20 @@ export async function PublicContentPage({
 
   const videoUrl = resource.videoHlsUrl ?? resource.videoDashUrl;
   const poster = resource.thumbnailUrl ?? resource.imageUrl;
+  const header = (
+    <SectionHeader description={resource.description} eyebrow={eyebrow} title={resource.title} />
+  );
 
   return (
     <Container as="main" size="narrow">
-      <SectionHeader description={resource.description} eyebrow={eyebrow} title={resource.title} />
+      {resource.people.length > 0 ? (
+        <div className="grid grid-cols-1 gap-3">
+          {header}
+          <InstructorNames instructors={resource.people} title={PERSON_TITLES[resource.family]} />
+        </div>
+      ) : (
+        header
+      )}
       {videoUrl && isHlsStream(videoUrl) ? (
         <PublicStreamPlayer key={videoUrl} poster={poster} src={videoUrl} title={resource.title} />
       ) : videoUrl ? (

@@ -26,7 +26,7 @@ ADR-0006 note: grants follow Rails `is_pro?` today. Live legacy backing (an acti
 
 ## Desk commands
 
-The export needs a Rails read connection, and the dry run needs a CourseBuilder read connection. Neither prints secrets. Keep every output folder in a private directory outside any git work tree (`$WORK` below). The tool refuses an `--out` inside a work tree and sets every `--out` to mode 0700, including existing folders. Without `--out`, a dry run writes to a new folder under `$XDG_STATE_HOME/egghead-access-delta` (default `~/.local/state`). `plan.json` holds customer emails and names; it must never leave that directory.
+The export needs a Rails read connection, and the dry run needs a CourseBuilder read connection. Neither prints secrets. Keep every output folder in a private directory outside any git work tree (`$WORK` below). The tool refuses an `--out` inside a work tree and sets every `--out` to mode 0700, including existing folders. A dry run refuses a folder that holds an apply, halfway or finished: writing over its `plan.json` would leave that import without a resume or an undo. When a folder's `cursor.json` is there but can't be read, nothing runs in that folder. Keep it as it is, because an undo needs that file, and tell Piston. Without `--out`, a dry run writes to a new folder under `$XDG_STATE_HOME/egghead-access-delta` (default `~/.local/state`). `plan.json` holds customer emails and names; it must never leave that directory.
 
 1. Count the legacy backing paths (once per rehearsal; aggregates only):
 
@@ -72,7 +72,7 @@ The export needs a Rails read connection, and the dry run needs a CourseBuilder 
    - there are identity conflicts (`identityConflicts`): Rails emails the column collation treats as one, emails owned by another Rails user, or held email updates. If the plan has `user_email_update` or `user_link` ops, run the identity pass (step 5) first;
    - there are held bare `pro` holders (`proCrossCheck.bareProHolders`): Rails holds `pro`, and nothing else grants the user (no special role, `basic`, member seat, membership purchase or live backing), and they did not sign in within `--bare-pro-active-days` (default 365) of the export. Recently active ones are granted instead (`bareProActive`). The receipt lists every held id, a `sample` of 20 spread across the list, and `bareProSignIn` buckets. Accepting means no new grant for the held ones; their existing rows and seats are kept. Once a person has ruled, pass `--accept-bare-pro <bareProHolders.sha256>`. The sha covers the exact set, so a changed list fails again even at the same size;
    - somebody Rails calls pro signed in within `--bare-pro-active-days` and would have no Pro access from anything after this plan (`proCrossCheck.activeWithoutAccess`). It looks at the grants as they would be, not at the plan, and also at people the plan leaves out. An account linked to another Rails id counts for that person only, whatever its address. Check each one, put those who keep Pro on `--carry-bare-pro` (see [People a person checked](#people-a-person-checked)), dry-run again, and accept the rest with `--accept-active-without-access <activeWithoutAccess.sha256>`. The sha covers exactly those people. Active holders with access on one CourseBuilder account of theirs and none on another are on a list of their own, `proCrossCheck.partlyServed` (`accounts`, `accountsWithAccess`), also when they are on `--carry-bare-pro`. It stops nothing and `--carry-bare-pro` doesn't help them: they may sign in with the account that has nothing, so look at it;
-   - people have an address on the block list and the run doesn't say yes to leaving exactly them alone (`--accept-blocked-people <blocked.sha256>`), one of them has a running plan in Rails, or nobody could be looked up (`proCrossCheck.blocked`; see [People on the block list](#people-on-the-block-list)). This holds for an identity pass too;
+   - people have an address on the block list and the run doesn't say yes to leaving exactly them alone (`--accept-blocked-people <blocked.sha256>`), one of them has a running plan in Rails, nobody could be looked up, or the list has entries and nobody in the export is on it (`proCrossCheck.blocked`; see [People on the block list](#people-on-the-block-list)). This holds for an identity pass too;
    - somebody on `--carry-bare-pro` can't be carried (`proCrossCheck.carried.problems`). There is no flag for that: take them off the list or settle it, then dry-run again;
    - there are held stale legacy subscriptions (`heldLegacySubscriptions`): a pro holder's legacy subscription whose `currentPeriodEnd` is more than `--legacy-stale-days` (default 45) before the export, or missing, because Stripe stopped renewing it without a cancel. A holder whose only backing is such a subscription is bare `pro` with dead billing, so the same sign-in window decides: inside `--bare-pro-active-days` they get `rails_bare_pro_active` (counted in `grantedInWindow` and the first-backing count); outside it the subscription is held. A holder granted another way is on no list, and a stale-only holder is never also on the bare list. `holderSignIn` buckets every stale-only holder. Accepting means no new grant; existing rows are kept. Accept the held set with `--accept-stale-legacy <heldLegacySubscriptions.sha256>`;
    - there are held managed subscriptions (`heldManagedSubscriptions`): managed-only holders on a team that cancelled or stopped paying, when Rails has no paid-to date for it or they have no live row to put the date on. A live row without a paid-to date is on this list too when something else grants the person: only that row is kept. Each entry shows its `reason`, whether there is a live row (`liveRow`) and that row's end (`expiresAt`, null for none), and whether anything else gives the person Pro after this plan (`proElsewhere`). **Read the ones with a live row and no other Pro first**: that row alone keeps their access. All of it is in the hash, so the approval stops fitting when one of them changes. Accept with `--accept-stale-managed <heldManagedSubscriptions.sha256>`. Acceptance grants nothing, creates no user and keeps existing access. Another independent source can still grant a holder; those are not managed-only holds;
@@ -136,7 +136,7 @@ The export needs a Rails read connection, and the dry run needs a CourseBuilder 
    - `--expect-plan` is missing or names a different plan;
    - the plan came from another export, or targets another database name, host or database user (plans and receipts store sha256s of the host and user, never the values). A PlanetScale branch shares its production host, and each branch password has its own user, so a branch-reviewed plan refuses production. A beta or production `DATABASE_URL` without a user name is refused outright;
    - the plan is an identity pass and `--identity-pass` is missing, or the reverse;
-   - any gate input differs from the reviewed dry run's (`plan.json` records them as `gateInputs`): `--allow-large-revoke`, `--accept-bare-pro`, `--accept-stale-legacy`, `--accept-orphan-grants`, `--accept-held-org-reach`, `--accept-covered-by-account-grant`, `--accept-legacy-not-given`, the `--give-legacy-grant` names, the sha256 of the `--exhausted` file, the `--mapped-plan` rulings, the sha256 and the count of the `--carry-bare-pro` file, `--accept-carry-not-signed-in`, `--accept-active-without-access`, `--accept-blocked-people`, `--accept-managed-ends`, `--accept-first-backing`, `--allow-backing-growth`, the sha256 of the `--previous-receipt` file, the `--held-seat-flag` rulings, `--max-identity-ops`, `--legacy-stale-days` and `--bare-pro-active-days`. The refusal names the fields;
+   - any gate input differs from the reviewed dry run's (`plan.json` records them as `gateInputs`): `--allow-large-revoke`, `--accept-bare-pro`, `--accept-stale-legacy`, `--accept-orphan-grants`, `--accept-held-org-reach`, `--accept-covered-by-account-grant`, `--accept-legacy-not-given`, the `--give-legacy-grant` names, the sha256 of the `--exhausted` file, the `--mapped-plan` rulings, the sha256 and the count of the `--carry-bare-pro` file, `--accept-carry-not-signed-in`, `--accept-active-without-access`, `--accept-blocked-people`, `--accept-managed-ends`, `--accept-first-backing`, `--allow-backing-growth`, the sha256 of the `--previous-receipt` file, the `--held-seat-flag` rulings, `--max-identity-ops`, `--legacy-stale-days` and `--bare-pro-active-days`. The refusal names the fields. Only `--accept-no-block-list-match` may be added later: somebody can come onto the block list while an import is halfway;
    - the export is older than `--max-export-age` (default `2h`; accepts `90m`, `2h`, `1d`) or dated in the future;
    - a fresh read of CourseBuilder no longer produces the same plan, or other rows and seats are left to the grant writer than in the reviewed run (`writerPlans.kept.sha256`);
    - the gate fails.
@@ -153,6 +153,8 @@ The export needs a Rails read connection, and the dry run needs a CourseBuilder 
    ```
 
    `--resume` runs every check `--apply` runs: the sha, the export age, the gate, and a fresh read. The fresh read may lack ops the stopped run already applied, but any op it plans that the saved plan does not have refuses the resume. Apply and resume write `apply-receipt.json` and `resume-receipt.json`; they never overwrite the reviewed `receipt.json`.
+
+   **Don't resume a plan that an older version of this command made.** Make a new dry run in a new folder, because an older plan doesn't say who loses access.
 
 ### Order for the last import
 
@@ -219,13 +221,37 @@ The target must match runtime, database, host hash and database-user hash. Write
 
 `access:delta:rollback` gives people back the access they had before the import. It works in batches of `--batch-size` rows (default 10), one transaction each, because PlanetScale ends a transaction after 20 seconds.
 
-**Before you start:** write down who at the desk you can call, and that they are there now. Most repairs after an undo are theirs, and somebody on the block list can keep access until one is done. Stop the import, if it still runs. Then set these in one shell, the way the import had them when it was applied:
+**Before you start:** write down who at the desk you can call, and that they are there now. Most repairs after an undo are theirs, and somebody on the block list can keep access until one is done. Stop the import, if it still runs.
+
+**No lift from the block list while an undo runs.** Ask whoever applies lifts (`returned:lift --command apply`) to stop, and wait until they confirm that none is running and that none will be started. Only then start the real run. Tell them when a real run has ended with 0 (everybody has their old access) or 2 (it is through, and some rows need the desk); the table below has both. After any other exit code nobody applies one, also not between two runs. If the undo is given up, Piston says when lifts can go on. The undo starts by ending the seats the import opened for people on the list, and it doesn't open one again when they come off it later. A lift from a sign-in changes nothing here, because it names no Rails account.
+
+**After the sign-up index is sealed, look at the released addresses first.** The undo also takes off a Rails id that this import gave to an account. For a member who left an address that was released since, that id is what keeps their old row from counting. Without it, whoever has the address now is taken for the old member. The real run has to wait for the answer, so ask Lockjaw to read it with a read-only login:
+
+```sql
+SELECT c.userId, c.createdAt
+FROM egghead_MemberEmailChange AS c
+JOIN egghead_User AS u ON u.id = c.userId
+WHERE c.state = 'released'
+  AND u.fields->>'$.legacyRailsUserLinkedBy' = 'rails_access_delta';
+```
+
+The table has no date for the release, so check everybody the query finds. If the plan of this import has a `user_link` for one of them, don't undo it, and ask Piston. If it finds nobody, go on.
+
+**If a lift was applied anyway,** tell Piston and the Egghead desk who it was. That person can be without their team seat or another grant, and the undo may not list it. Let the undo run on. Before it takes anything more from that person, it looks at everything again. What it already took of the import's access stays gone; their old access comes back only if the undo can still restore it. The next import gives them back what Rails still has for them. Don't open anything by hand.
+
+Then set these in one shell, the way the import had them when it was applied:
 
 ```sh
 OUT="$WORK/flip"        # the --out folder of the import you want to undo
 export TZ=UTC EGGHEAD_RUNTIME=production DATABASE_URL="$PRODUCTION_DATABASE_URL"
-# EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY has to be set too: the same key as for the import.
+# EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY has to be set too: the key the live site has.
 ```
+
+The undo refuses in three cases. For each, first [compare your key with the live site's](#compare-the-key-without-showing-it). Only if they are the same, add `--block-list-key-checked <key mark>` to both commands below; the refusal names the mark. That yes is for this one key, and with another key it is refused. If they aren't the same, set the live site's key and run the undo again.
+
+- **It isn't the key the import had.** If yours is the live site's, the import had the wrong one: tell Piston and the Egghead desk, because it may have let people on the block list in. Then add the flag. If yours isn't the live site's, set the live one and run the undo again.
+- **The plan is too old to say which key it was.** Add the flag once the two are the same.
+- **It is the import's key, but the import found nobody on the block list to leave alone.** Then nothing shows that the key was right: the import and the undo can have the same wrong one. Add the flag once the two are the same. If you have to set the live site's key instead, the first case applies.
 
 Use the same database user as the import. If that one no longer exists, ask the desk: the command refuses any other, and says which part of the target differs. Use the import's own folder, and don't copy the cursor.
 
@@ -320,7 +346,7 @@ The other steps are only for rows with `blocked: false`:
 
 **`group_too_large`** means more than 40 rows would have to change in one transaction, and PlanetScale could end that. Nothing is written for anybody. Don't work around it by changing rows. Give the list to the desk, it is in `<cursor>.rollback-check.json`. The limit is `UNDO_MAX_GROUP`, and raising it needs a timing on a test database first, because forty rows took about ten of the 20 seconds.
 
-**Then compare with Stripe.** The grant writer skips an event when it thinks the end is already right, so after an undo it doesn't repair an old end by itself. Run `pnpm exec tsx apps/web/src/subscriptions/grants/compare-stripe.ts --out '<private file>'` and take what it finds to the desk, but nothing about somebody on the block list goes back to them. Compare with Rails as well, with a new dry run of the import. **The undo only knows the import's own rows.** Two things it can't see: a grant the import never touched that ran out by itself since, and something that was taken away by hand after the import had already closed it. The undo opens such a row again.
+**Then compare with Stripe.** The grant writer skips an event when it thinks the end is already right, so after an undo it doesn't repair an old end by itself. Run `pnpm exec tsx apps/web/src/subscriptions/grants/compare-stripe.ts --out '<private file>'` and take what it finds to the desk, but nothing about somebody on the block list goes back to them. Compare with Rails as well, with a new dry run of the import in a new folder. **The undo only knows the import's own rows.** Two things it can't see: a grant the import never touched that ran out by itself since, and something that was taken away by hand after the import had already closed it. The undo opens such a row again.
 
 **One at a time.** Don't run an undo beside an apply, a resume or another undo. There is no lock for that, only two checks. The undo looks at the import's cursor before every batch and once more at the end, and stops with exit 3 when it changed. The import looks for the undo's file (`<cursor>.rollback.json`) before it starts and at every batch, and stops when it is there. Both only work in the same folder, and nothing notices a second undo.
 
@@ -373,12 +399,49 @@ Expected rows preserve the July projection's ids and keys. Subscription metadata
 Somebody is blocked when their address in Rails is on that list, or the address of a CourseBuilder account of theirs. A lift opens an address for exactly the Rails account it was made for, and not after a new erasure.
 
 - **`EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY` is needed for every run,** a dry run and an identity pass too. Without it nobody can be looked up, and the gate fails.
+- **It has to be the key the list was written with, and that is the one the live site has.** With another key nobody is found, and everybody on the list whose address is still in the export, or on an account of somebody in it, would be let in again. So the gate fails when the list has entries, lifted ones too, and nobody in the whole export is on it (`noneMatches`; the summary has a line `block_list_no_match`). [Compare the key with the live site's](#compare-the-key-without-showing-it) first. Only when it is the same one, and really nobody is on the list, pass `--accept-no-block-list-match <key mark>`; the failure names the mark. That yes is for this one key: with another key it is refused, and so it never carries over to a run where nobody compared. If the list gets its first entry while an import is halfway, a resume asks for the same yes, and you can add it there.
+- The plan keeps a mark of the key, the start of a one-way fingerprint. It doesn't give away a long random key, but somebody who has it can test guesses, so the plan stays private. An apply or a resume with another key is refused. If the reviewed run had the live site's key, set that one and run the same command again; if it had another one, dry-run again in a new folder. A plan from before the mark is refused too: dry-run again. An undo refuses in more cases, until a person has compared the key ([Undo an import](#undo-an-import)).
+- **These checks notice a wrong key, but they don't prove the right one.** The proof would be to compare its fingerprint with the one the deletion pass keeps, `egghead_LegacyIdentityIndexLock.suppressionKeyFingerprint`. For that, the import's database user has to be allowed to read that table.
+- **Never change this key without a plan for the rows already on the list.** They hold hashes made with it, so they can't be converted. The live site reads the same list with the same key: with a new one, sign-in, mail and every import stop recognising those people.
 - `proCrossCheck.blocked` lists them (`people`), with `runningPlans` and whether Rails calls them pro with a recent sign-in (`activePro`). `lifted` lists the people whose address is lifted for them.
-- **Somebody with a running plan stops the run, and no flag accepts that.** They may be paying: it is a plan they own or have a seat on, or an old subscription of their own. Find out what they asked for, lift the address or end the plan, then export and dry-run again.
+- **Lift an address only when the person has asked to come back,** never to get a clean dry run. A lift lets the import write for somebody who asked to be deleted.
+- **Somebody with a running plan stops the run, and no flag accepts that.** They may be paying: it is a plan they own or have alone, or an old subscription of their own. Find out what they asked for. End the plan only if nobody else is on it. `runningPlansWithOthers` names the plans that have other people: give those another owner in Rails and take this person off them, so nobody else loses access. Then export and dry-run again.
+- **A seat on a running plan with other people stops it too** (`seatsOnRunningPlans`). Don't end that plan: take their seat away in Rails, then export and dry-run again. Usually Rails shows somebody else as the owner. `seatsWithoutOwner` names the plans where it shows nobody, so find out who pays before you change anything.
+- `openGrants` lists their other grants and purchases that haven't ended, such as a course they bought. A `legacy_subscription` there has no end date or one ahead, so check in Stripe that nobody still pays for it. They stop nothing; look at them before you say yes.
 - A seat on a managed team that pays doesn't stop the run, because the team pays and not they. They don't get it, and one they have stays as it is. The gate's message and `onPaidManagedTeams` name each person and team, so look at them before you say yes.
-- For the rest, check the list and pass `--accept-blocked-people <blocked.sha256>`. A changed list needs a new yes.
+- For the rest, check the list and pass `--accept-blocked-people <blocked.sha256>`. It covers who is left alone and who loses Pro access by this plan (`access.losses`), so a change in either needs a new yes. The dates aren't part of it: if a resume finds that somebody loses it earlier than reviewed, its receipt shows the earlier date.
 
-The saved plan names them (`blockedRailsUserIds`). Before its first write, an apply or a resume looks everybody up again and refuses when somebody is on the block list whom the plan doesn't name, or when it would write for one of them. Every batch looks once more for the accounts it writes. If somebody is erased while an apply runs, their batch rolls back and the run stops: dry-run into a new folder, review it and apply that plan.
+The gate also fails, without a flag for it, when:
+
+- **an op touches one of them** (`ops.onBlocked`). That is a bug. Don't apply, and report it;
+- **an account here could be theirs or somebody else's** (`ops.onShared`), and the plan writes to it or it would get Pro access (`access.sharedGains`), for example through a seat on a team that is renewed. Both people have the same address and the account is linked to nobody. A person says whose it is and links it to that Rails account, then dry-run again;
+- **an op is for an account that an erasure emptied,** here or in Rails, or brings the address it leaves (`ops.onEmptied`). The block list has the address they had before, so it doesn't find them. Never put the old address back. Find what Rails or this site still has for them, have that removed there, then export and dry-run again;
+- **one of them would get Pro access or keep it longer** (`access.gains`), for example through a seat they still have here when the team's own row is renewed. Take that person's seat away on this site and leave the team's grant alone, then dry-run again. A loss (`access.losses`) needs nothing changed, only your yes: the message names each person, and `blocked.sha256` covers them. `at` is the first moment that differs;
+- **an apply would refuse the plan before its first write** (`refusedAtApply`):
+  - `railsUserIds`: they came onto the list while the plan was made. Dry-run again;
+  - `opKeys`: ops for an address on the list. Dry-run again. If they are still there, the address is lifted for somebody and the op doesn't name that Rails account: report it;
+  - `accountOpKeys`: ops for an account that is gone, was emptied or has no address. Dry-run again. If an account still only lacks its address, give it the one Rails has, but never when that person is on the block list or is being erased. Report the others.
+
+The saved plan names them (`blockedRailsUserIds`). Before its first write, an apply or a resume looks everybody up again and refuses when somebody is on the block list whom the plan doesn't name, or when it would write for one of them. Every batch looks once more, for the accounts it writes and for the owners of the rows it closes.
+
+**When somebody is erased while an apply runs,** it depends on which comes first:
+
+- the erasure is recorded before their batch looks: that batch rolls back and the run stops. The batches before it stay. Dry-run into a new folder, review it and apply that plan;
+- their batch has already looked: the erasure waits for the batch, then finds what it wrote and deletes it. The apply goes on.
+
+An address that is lifted for one Rails account and also new in the same plan can pass the dry run and still stop a later batch. Nothing is written for it; dry-run again in a new folder.
+
+Adding many addresses to the list and a batch can also wait for each other. MySQL then ends one of the two, and that one has written nothing. If it is the import, it exits 75: go on with `--resume`. If it is the command that adds the addresses, run it again. The deletion pass keeps that person for a later pass.
+
+#### Compare the key without showing it
+
+Print the start of its hash in the shell that has it:
+
+```sh
+printf %s "$EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY" | sha256sum | cut -c1-12
+```
+
+Ask whoever keeps the live site's secrets to do the same with the live key, and compare the 12 characters. One space or line end more makes it another key. `e3b0c44298fc` means that the key is empty in that shell. These 12 characters aren't the key mark that the commands name, and can't be compared with it. Never send the key itself.
 
 ### People a person checked
 
@@ -390,7 +453,7 @@ One person per line, with single spaces:
 <rails user id>[ <rails plan id>...]
 ```
 
-**A plan on the line means that a person saw it as `canceled` at Stripe.** The import can't see that itself: Rails can call such a plan `past_due` for years, and leaves a canceled one out of the export. Name every plan of theirs that Stripe shows as `canceled`, and no other. A plan that is `past_due`, `unpaid` or not found at Stripe never goes on the line.
+**A plan on the line means that a person checked that it is over.** Either Stripe shows it as `canceled`, or it is a stand-in: its Stripe number in Rails is one we made up (`sub_…not_in_stripe_…`), so it never was a plan at Stripe, and it ended more than 60 days ago. The import can't see that itself: Rails can call such a plan `past_due` or `active` for years, and leaves a canceled one out of the export. Name every plan of theirs that is over in that sense, and no other. A plan that is `past_due` or `unpaid` at Stripe, or has a real number that Stripe can't find, never goes on the line.
 
 The import believes nothing on the list. It fails the gate and says why (`proCrossCheck.carried.problems`) for somebody who:
 
@@ -411,10 +474,10 @@ The import believes nothing on the list. It fails the gate and says why (`proCro
 
 **No recent sign-in.** `carried.notSignedIn` lists the people whose line would pass except for the sign-in, with their number and a sha256. They get the grant only with `--accept-carry-not-signed-in <carried.notSignedIn.sha256>`, a yes to exactly those people. With one person more or fewer, or any other sha256, none of them is given and the gate fails. The yes opens nothing else: another reason still refuses, and the dry run shows it before anybody says yes (`carried.problems`). Settle those first, because taking somebody off the list changes the sha256. The dry run with the yes is a plan of its own: read all of it before the apply, also what it says about people off the list. It also leaves `--bare-pro-active-days` alone, so nobody off the list gets a grant from it and `activeWithoutAccess` stays the same.
 
-**When a plan is over.** The import looks at every plan of theirs: each one in the export, with or without a seat, and each one it only knows from a grant, open or closed. No plan passes while a grant of it is open, also a colleague's, while it is on the exhausted list, or while Rails has it as `active` or `trialing` with its period end ahead. Naming it doesn't change that. Apart from that, a plan passes in one of two ways:
+**When a plan is over.** The import looks at every plan of theirs: each one in the export, with or without a seat, and each one it only knows from a grant, open or closed. A grant is theirs when it has their Rails id, when its account is linked to them, or when it names nobody and its account has their address and no link to somebody else. A grant in a team is also theirs when they have a seat in that team here, by the same three ways, and the export names nobody on the plan: it doesn't have the plan, or has it without an account or without any members. A closed seat counts too, because it can have closed with the plan. It is still there to count: neither the import nor the daily bridge deletes a seat, they only mark it as closed. No plan passes while a grant of it is open, also a colleague's, while it is on the exhausted list, or while Rails has it as `active` or `trialing` with its period end ahead. Naming it doesn't change that. Apart from that, a plan passes in one of two ways:
 
-- the line names it as canceled at Stripe;
-- Rails calls it `active`, its period ended more than 60 days ago, and the grant writer doesn't have it (no `GrantSubscriptionMap` row). The 60 days leave room for Stripe's renewal retries, during which Rails can still say `active`.
+- the line names it, because a person checked that it is over as described above. Naming a plan skips the check of 60 days below, so that person also looks at the made-up number and the end date;
+- Rails calls it `active`, its period ended more than 60 days ago, and the grant writer doesn't have it (no `GrantSubscriptionMap` row). Most stand-ins are in that table, so they have to be named. The 60 days leave room for Stripe's renewal retries, during which Rails can still say `active`.
 
 A plan on a line that neither the export nor any grant knows opens nothing and refuses nobody. `proCrossCheck.carried.unknownPlans` lists those. `carried.given` counts the grants as they are after this plan.
 

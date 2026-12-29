@@ -85,16 +85,28 @@ void test("it reads every suite the workflows run, not an empty list", () => {
     "apps/builder-egghead/test/auth/account-token-refresh.test.ts",
     "apps/builder-egghead/test/auth/device-token-lifecycle.test.ts",
     "apps/builder-egghead/test/auth/staff-sign-in.mysql.test.ts",
+    "apps/builder-egghead/test/auth/staff-sign-in.test.ts",
+    "apps/builder-egghead/test/content/builder-create-index.test.ts",
+    "apps/builder-egghead/test/content/builder-job-registry.test.ts",
+    "apps/builder-egghead/test/content/builder-profiles-tags.test.ts",
+    "apps/builder-egghead/test/content/builder-publication.test.ts",
     "apps/builder-egghead/test/content/invite-identity.mysql.test.ts",
+    "apps/builder-egghead/test/content/invite-rails-identity.test.ts",
+    "apps/builder-egghead/test/content/old-index.mysql.test.ts",
     "apps/builder-egghead/test/content/post-version-race.mysql.test.ts",
     "apps/builder-egghead/test/content/refresh-web.mysql.test.ts",
     "apps/builder-egghead/test/content/site-access.mysql.test.ts",
     // A schema file the loader script gets as an argument.
     "apps/builder-egghead/test/fixtures/live-schema.sql",
     "apps/builder-egghead/test/schema/live-schema.test.ts",
+    // From the include list of its own config, in single quotes.
+    "apps/builder-egghead/test/switchb/machine-routes.test.ts",
+    "apps/builder-egghead/test/switchb/outage-rehearsal.test.ts",
+    "apps/builder-egghead/test/switchb/whole-way.test.ts",
     "apps/builder-egghead/test/workshops-mysql/actor.test.ts",
     "apps/builder-egghead/test/workshops-mysql/content-store.test.ts",
     "apps/builder-egghead/test/workshops-mysql/store.test.ts",
+    "apps/builder-egghead/vitest.switchb.config.ts",
     "apps/builder-egghead/vitest.workshops-mysql.config.ts",
     "apps/builder-egghead/vitest.workshops.config.ts",
     // `vitest run <file>` from a root package.json script.
@@ -507,6 +519,7 @@ void test("a path taken out of the list names the files it covered", () => {
   const files = workflowFiles(".github/workflows/db-tests.yml");
   assert.deepEqual(uncovered([...files, ...directImports(files)], paths), [
     "scripts/member-email-change.mysql.test.ts",
+    "scripts/member-email-change-marketing.ts",
     "scripts/member-email-change-model.ts",
     "scripts/member-email-change-read.ts",
     "scripts/member-email-change.ts",

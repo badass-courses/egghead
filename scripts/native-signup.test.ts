@@ -25,10 +25,7 @@ import {
   SIGNIN_LINK_TTL_MS,
   signInLinkNext,
 } from "../apps/web/src/signup/signin-link";
-import {
-  assertPostmarkAccepted,
-  EmailRefusedError,
-} from "../apps/web/src/coursebuilder/email-delivery";
+import { askPostmark, EmailUnansweredError } from "../apps/web/src/coursebuilder/email-delivery";
 import { LINK_WINDOW_MS } from "../apps/web/src/coursebuilder/send-window";
 import { expireLocalSignupSession } from "../apps/web/src/signup/native-signup-checkout-runtime";
 import { resolvePaidSignupRoute } from "../apps/web/src/signup/signup-route";
@@ -137,6 +134,7 @@ const REASONS: readonly RailsRouteReason[] = [
   "index_unavailable",
   "ambiguous_index",
   "live_rails_subscription",
+  "old_plan_unread",
   "rails_id_already_linked",
   "former_address",
 ];
@@ -430,7 +428,7 @@ const heldLine = (reason: string, team = "no") =>
 
 void test("once this site is egghead.io, every held address gets a way forward, and never a classic link", async (t) => {
   const warned = t.mock.method(console, "warn", () => {});
-  const later = new Set<RailsRouteReason>(["index_unavailable", "flag_off"]);
+  const later = new Set<RailsRouteReason>(["index_unavailable", "old_plan_unread", "flag_off"]);
   await mapInOrder(REASONS, async (reason) => {
     const [member, stranger] = [
       await heldAfterSwitch(reason),
@@ -905,6 +903,37 @@ for (const [selection, query] of [
   });
 }
 
+void test("both emailed links keep the lesson beside the offer, and a team's has none", async () => {
+  const input = {
+    emailNormalized: EMAIL,
+    plan: "monthly",
+    origin: ORIGIN,
+    quote: { selection: "ppp", key: "a".repeat(64), interval: "monthly", total: 1375 },
+    returnTo: "/courses/react/intro",
+  } as const;
+  const link = async (route: SignupRoute, extra: object = {}) => {
+    const mail = await planSignupStartEmail({ ...input, ...extra }, fakeDeps(route).deps);
+    const { searchParams } = new URL(urlOf(mail) ?? "");
+    searchParams.delete("t");
+    return Object.fromEntries(searchParams);
+  };
+  assert.deepEqual(await link({ kind: "cb_new" }), {
+    plan: "monthly",
+    ppp: "1",
+    returnTo: "/courses/react/intro",
+  });
+  assert.deepEqual(await link({ kind: "existing_cb_account" }), {
+    next: "/pricing?checkout=individual&plan=monthly&resume=1&returnTo=%2Fcourses%2Freact%2Fintro&ppp=1",
+  });
+  const team = { quote: undefined, team: { interval: "monthly", quantity: 5 } };
+  const forTeam = await Promise.all([
+    link({ kind: "cb_new" }, team),
+    link({ kind: "existing_cb_account" }, team),
+  ]);
+  assert.match(forTeam[1]?.["next"] ?? "", /team/);
+  for (const query of forTeam) assert.doesNotMatch(JSON.stringify(query), /returnTo/);
+});
+
 // The sign-in link is built on the sign-in origin (the one its click checks),
 // never input.origin. Checkout and support links stay on input.origin.
 const signInOrigin = async () => "https://auth.egghead.example";
@@ -1121,6 +1150,7 @@ function checkoutDeps(
     },
     reissue: async (input) => {
       calls.push(`reissue:${input.emailNormalized === EMAIL}:${input.plan}:${input.quote.key}`);
+      if (input.returnTo) calls.push(input.returnTo);
       if (lost?.sent === "throws") throw new Error("Postmark is unavailable");
       return lost?.sent ?? "sent";
     },
@@ -1142,6 +1172,7 @@ function checkoutDeps(
     },
     restart: async (input) => {
       calls.push(`restart:${input.emailNormalized === EMAIL}:${input.plan}`);
+      if (input.returnTo) calls.push(input.returnTo);
     },
     open: async (_claimed, selection) => {
       calls.push(`open:${selection.priceId}`);
@@ -1181,6 +1212,16 @@ void test("checkout click: a link that lost its offer is sent a new one, checked
     "take:true",
     `reissue:true:monthly:${QUOTE.key}`,
   ]);
+});
+
+void test("checkout click: a new email sent by the click keeps the lesson", async () => {
+  const returnTo = "/lessons/intro~123";
+  const lost = checkoutDeps({ kind: "cb_new" }, CLAIMED, undefined, "proceed", {});
+  await continueSignupCheckout({ ...lostClick(), returnTo }, lost.deps);
+  assert.equal(lost.calls.at(-1), returnTo);
+  const moved = checkoutDeps({ kind: "existing_cb_account" });
+  await continueSignupCheckout({ linkToken: LINK, selection: SELECTION, returnTo }, moved.deps);
+  assert.equal(moved.calls.at(-1), returnTo);
 });
 
 void test("checkout click: a lost offer that no longer holds leaves the team checkout alone", async () => {
@@ -2594,6 +2635,7 @@ void test("PR 172 H3: the start refuses every non-ASCII address with the same fi
               { emailNormalized: email, now: Date.now() },
               {
                 isSuppressed: async () => false,
+                isLifted: async () => false,
                 isFormerAddress: async () => false,
                 cbUserExists: async () => true,
                 railsIdHeldByOtherCbUser: async () => false,
@@ -2756,7 +2798,7 @@ void test("send now: a checkout link counts as sent only once delivery sent it",
 });
 
 const failsWith = (message: string) => () => Promise.reject(new Error(message));
-const refusedDelivery = async () => Promise.reject(new EmailRefusedError(422));
+const unanswered = async () => Promise.reject(new EmailUnansweredError("synthetic"));
 void test("send now: an email that certainly didn't go isn't counted", async () => {
   const start = async (fail: () => Promise<never>, at: "link" | "delivery") => {
     const { deps, calls } = fakeDeps(
@@ -2769,25 +2811,37 @@ void test("send now: an email that certainly didn't go isn't counted", async () 
         deps,
         at === "delivery" ? fail : async () => ({ status: "sent" }),
       ),
-      /synthetic|status 422/,
+      /synthetic/,
     );
     return calls.filter((call) => call === "given back" || call === "marked sent");
   };
   assert.deepEqual(await start(failsWith("synthetic"), "link"), ["given back"]);
-  assert.deepEqual(await start(refusedDelivery, "delivery"), ["marked sent", "given back"]);
+  // Refused, or the mail service was never asked.
+  assert.deepEqual(await start(failsWith("synthetic"), "delivery"), ["marked sent", "given back"]);
   // No answer: it may have gone.
-  assert.deepEqual(await start(failsWith("synthetic"), "delivery"), ["marked sent"]);
+  assert.deepEqual(await start(unanswered, "delivery"), ["marked sent"]);
 });
 
-const answer = (status: number) => () => assertPostmarkAccepted({ ok: status < 300, status });
-void test("only a refusal from the mail service proves an email didn't go", () => {
-  assert.doesNotThrow(answer(200));
-  for (const status of [401, 406, 422, 429]) assert.throws(answer(status), EmailRefusedError);
-  for (const status of [408, 500, 503])
-    assert.throws(
-      answer(status),
-      (error: unknown) => error instanceof Error && !(error instanceof EmailRefusedError),
-    );
+const asked = (reply: () => Promise<Response>) =>
+  askPostmark(reply).then(
+    () => "sent",
+    (error: unknown) => (error instanceof EmailUnansweredError ? "may have gone" : "didn't go"),
+  );
+void test("only the mail service's own refusal proves that an email it was asked for didn't go", async () => {
+  const answers = [
+    [200, "sent"],
+    [401, "didn't go"],
+    [406, "didn't go"],
+    [408, "may have gone"],
+    [422, "didn't go"],
+    [429, "didn't go"],
+    [500, "may have gone"],
+    [503, "may have gone"],
+  ] as const;
+  await mapInOrder(answers, async ([status, expected]) => {
+    assert.equal(await asked(async () => new Response(null, { status })), expected, `${status}`);
+  });
+  assert.equal(await asked(failsWith("socket hang up")), "may have gone");
 });
 
 void test("send now: any other route sends nothing here, and the buyer starts again from pricing", async () => {

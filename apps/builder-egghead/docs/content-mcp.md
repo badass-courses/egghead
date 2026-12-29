@@ -1,146 +1,222 @@
-# Content MCP: read and draft
+# Publish a lesson from the command line
 
-`POST /api/content-mcp` is a stateless Streamable HTTP MCP endpoint. Vercel Deployment Protection stays enabled. The endpoint requires its own bearer device token even when the caller has a browser session or a protection bypass.
+Start with the final video file and an editor account. Contributors manage their own posts. Admins can manage any post. The program acts with the current rights of the person who approves it. Only publish content you have permission to put on egghead.io.
 
-Headers:
+## 1. Sign in
 
-- `Authorization: Bearer <device-token>`
-- `X-Actor-Label: <agent-name>` (1–100 ASCII characters; letters, numbers, spaces, `.`, `_`, `/`, `-`; starts with a letter or number)
-- `Content-Type: application/json`
-- `Accept: application/json, text/event-stream`
-- The MCP protocol header negotiated by the SDK
-- `x-vercel-protection-bypass` when required by the deployment
-
-The label is caller-supplied attribution, not an authorization claim. Device tokens remain person-bound. Active database role assignments determine CASL permissions. Missing, unknown, revoked, expired, unverified and no-role tokens are refused. Legacy tokens with a NULL expiry keep the existing Workshop policy (no expiry). Inactive or deleted assignments and roles grant nothing. Authentication does not require creation permission. Each tool checks its own CASL ability: broad `read Content` before listing, `read` on the post for a single read, `create Content` for creation, and `manage` on the post for editing. Read-only and manage-only identities can use their authorized operations without gaining creation permission.
-
-## Owned contract
-
-`@egghead/core` is a private workspace package (`private: true`), not a published package. The `@egghead/core/contracts/content` subpath defines Effect Schema inputs, outputs and typed failures. `@egghead/core/content` implements the four capabilities:
-
-| Tool           | Arguments                                | Permission                                                                                                     |
-| -------------- | ---------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
-| `list_posts`   | `limit` (1–50), optional `cursor`        | Requires `read Content`. Admins list all native posts; other callers list their own. Every result must also pass `read` on the post. |
-| `get_post`     | `id`                                     | `read Content` on that post                                                                                    |
-| `create_draft` | `title`, `body`, `postType`, `fields`    | `create Content`                                                                                               |
-| `update_draft` | `id`, optional `title`, `body`, `fields` | `manage Content` on that post, and its current state must be `draft`                                           |
-
-`postType` is `lesson`, `article`, `podcast` or `course`. Allowed `fields` are `description`, `summary`, `image`, `ogImage`, `github` and `gitpod`. An empty fields object is valid. Fields patch existing values; an empty string clears a text field. State, visibility, access, ownership, tags, integration IDs and audit data cannot be supplied. Unknown properties are rejected, including nested properties.
-
-No publish, unpublish, delete, tagging, placement, video or instructor tools exist here. Writes do not require a second confirmation; the editor's bearer token authorizes this draft-only surface. Create is not idempotent: do not blindly retry an uncertain response; inspect the author's recent drafts first.
-
-## Persistence and audit
-
-The store creates native `ContentResource` rows through the published CourseBuilder adapter. IDs and slugs follow the builder's post conventions. New resources are `type=post`, `state=draft`, `visibility=unlisted`, and retain the builder's `access=pro` metadata. That metadata is not an entitlement grant.
-
-Edits target the same native rows. The adapter's current field-update method has no conditional update facility, so the store uses a small SQL boundary on the same table. It atomically compares the full stored fields snapshot, owner, draft state, resource type and deletion status before patching. A concurrent publication, deletion, transfer or edit makes the write fail with `Conflict`. Unknown stored fields are preserved. A client that races another writer must read again.
-
-Every successful create or edit appends `{userId, actorLabel, tokenId, at}` to `fields.contentMcpAudit` in the same statement as the content write. `DeviceAccessToken` has no separate row ID: its primary key is the bearer secret. Accordingly `tokenId` is the SHA-256 digest of that key, never the credential itself. Clients cannot replace the history through this contract. The audit is not tamper-proof against other privileged database writers.
-
-This slice writes CourseBuilder drafts only. It does not create Rails resources, call external lesson synchronization, index search, or publish. Those workflows are outside these tools. It does not create UI version rows; its per-write history is `contentMcpAudit`.
-
-`getUserAbilityForRequest` and the local Workshop actor use the same token validity and active-role policy. The Workshop endpoint remains local-only.
-
-## Verification
-
-Use Node 24 and pnpm 11.29.1:
+Use Node 24, pnpm and `jq` from the repository root with dependencies installed. Run the examples in a fresh Bash shell. Choose a new private folder for each lesson. If you already started this lesson, skip the first block and use **Resume in a new shell** below.
 
 ```sh
-mise exec node@24 pnpm@11.29.1 -- pnpm check
-cd apps/builder-egghead
-mise exec node@24 pnpm@11.29.1 -- pnpm typecheck:workshops
-mise exec node@24 pnpm@11.29.1 -- pnpm exec vitest run --config vitest.workshops.config.ts
+set -e
+builder="$PWD/apps/builder-egghead"
+content() { (cd "$builder" && pnpm exec tsx scripts/content.ts "$@"); }
+umask 077
+work="$HOME/egghead-publishing/filter-by-property"
+mkdir -p "$HOME/egghead-publishing"
+mkdir "$work"
+content --help
+content login
 ```
 
-If an inherited PATH selects another Node inside scripts, prepend the Node 24 bin directory within the mise shell before invoking pnpm. Confirm `pnpm exec node --version` prints v24.
+Login shows a verification address and a short code on standard error. Open the address, sign in and approve that code within ten minutes. Wait for `ok: true`. No browser session or token argument is needed for later commands. The command writes one JSON object to standard output. With `set -e`, a failed command closes this shell. If you redirected output, open that file to read `error`, `fix` and `next_actions`.
 
-The root fence intentionally excludes legacy builder files from lint and format. The focused TypeScript configuration and Workshop test command include the new content implementation and tests. Run formatting and syntax lint from `apps/builder-egghead` on the changed content files as well.
+The default server is `https://builder.egghead.io`. Use `EGGHEAD_BUILDER_URL` only for another trusted HTTPS builder origin. Login stores the device token in `$XDG_CONFIG_HOME/egghead/<host>/token` (default `~/.config/egghead/<host>/token`) with mode `0600`. Keep token files and upload receipts private. Tokens expire after 30 days. A new login saves the new token and then requests revocation of the old one. If `previousTokenRevoked` is false, the new login worked but revocation was unconfirmed. Use `content logout` before switching users.
 
-The existing isolated MySQL harness includes `test/workshops-mysql/content-store.test.ts`. Set `EGGHEAD_RUNTIME=local` and `WORKSHOP_TEST_DATABASE_URL` to a local test database accepted by the runtime guard, then run:
+### Resume in a new shell
+
+From the repository root, point `work` at the same folder. This restores saved IDs without creating another post or uploading again.
 
 ```sh
-pnpm exec vitest run --config vitest.workshops-mysql.config.ts test/workshops-mysql/content-store.test.ts
+set -e
+builder="$PWD/apps/builder-egghead"
+content() { (cd "$builder" && pnpm exec tsx scripts/content.ts "$@"); }
+umask 077
+work="$HOME/egghead-publishing/filter-by-property"
+unset id video
+if [[ -s "$work/post.json" ]]; then
+  id=$(jq -er '.id | strings | select(length > 0 and . != "null")' "$work/post.json")
+fi
+if [[ -s "$work/upload.json" ]] && jq -e '.ok == true' "$work/upload.json" >/dev/null; then
+  video=$(jq -er '.result.videoResourceId | strings | select(length > 0 and . != "null")' "$work/upload.json")
+fi
 ```
 
-This uses uniquely prefixed fixture tables, the published CourseBuilder adapter for creation, the production draft-update SQL, and the same capability/store layer. It exercises create, read, list, edit, audit persistence, stale-snapshot refusal and published-post refusal. It drops only its own fixture tables. Do not point it at a shared or production database.
+If you used `attach_video`, set `video` by hand to the attached ID. Check the current video with `content call get_post "$work/post.json"` before continuing. If an ID is missing, check the saved reply for that step before retrying.
 
-## Desk live proof
+### Check the mode before creating a post
 
-Deployment and production writes are separate approvals. This implementation does not run them.
+Publishing needs all four settings together. The CLI never switches them on.
 
-1. Connect an MCP SDK client to the deployed `/api/content-mcp` with the protection bypass header, a valid editor device token and `X-Actor-Label` identifying the proof agent. Keep both secrets in the process environment, not a checked-in file or command argument.
-2. Call `tools/list`. Confirm exactly `list_posts`, `get_post`, `create_draft`, `update_draft`.
-3. Call `create_draft` with `{title: "Content MCP proof draft", body: "Original proof body", postType: "article", fields: {description: "Draft-only proof"}}`. Retain the returned ID.
-4. Call `update_draft` with that ID and `{title: "Content MCP proof draft edited", body: "Edited proof body"}`.
-5. Call `get_post` with the ID. Confirm the edited title and body and `state=draft`. Call `list_posts` as the same person and follow cursors if needed to find it.
-6. Inspect the native row privately: confirm two audit entries with the expected user, label and hashed token identity. Do not copy credentials or customer rows into PRs or fixtures.
-7. Confirm a revoked device token cannot use the content endpoint or create through `/api/posts`. Restore or replace the dedicated proof token only through its normal token lifecycle.
+- `EGGHEAD_BUILDER_NATIVE_STAFF_LOGIN=true` enables native staff sign-in.
+- `BUILDER_CB_POSTS=true` selects CourseBuilder post writers.
+- `BUILDER_CB_INDEX=true` updates search from CourseBuilder records, without Rails. It keeps the index egghead.io searches (`TYPESENSE_COLLECTION_NAME`) current. With `BUILDER_TYPESENSE_STAGED_COLLECTION` set, every save also goes to that new collection. If one of the two fails, the other is still written and the save answers `SavedIncomplete`; sending `update_post` with only the ID puts it right.
+- `BUILDER_HEADLESS_PUBLISHING=true` exposes the publishing tools.
 
-Run this from `apps/builder-egghead` only after the desk has authorized the target deployment and draft write. Supply secrets through the process environment: `CONTENT_MCP_DEVICE_TOKEN`, `CONTENT_MCP_REVOKED_TOKEN` (a dedicated token already revoked through its normal lifecycle), and `VERCEL_AUTOMATION_BYPASS_SECRET`. Set `CONTENT_MCP_BASE_URL` to the exact authorized deployment origin. The script leaves one draft and prints only its new resource ID.
+If any setting is off, `create_post` below returns `UnknownTool`. Stop and check the settings. MCP lists only `list_posts`, `get_post`, `create_draft` and `update_draft`. The original draft store creates unlisted drafts without a retry key. After a lost `create_draft` reply, check `list_posts` first. The post and upload APIs keep their previous behavior. The CLI refuses upload in this mode. Existing pauses on creation, publishing, indexing and course editing still apply.
+
+## 2. Create and edit a draft
+
+Generate `create.json` once per new lesson. If the response is lost, repeat only the `content call create_post` line with the same file. Generating the file again makes a new key and can create a second lesson.
 
 ```sh
-pnpm exec tsx --input-type=module <<'JS'
-import assert from 'node:assert/strict'
-import { Client } from '@modelcontextprotocol/sdk/client/index.js'
-import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
-const required = (key) => {
-  const value = process.env[key]
-  assert(value, `Missing ${key}`)
-  return value
+cat > "$work/lesson.json" <<'JSON'
+{
+  "postType": "lesson",
+  "title": "Filter an array by a property",
+  "body": "Here's how to keep the records that match a condition with `Array.filter`.",
+  "fields": { "description": "Use Array.filter to select active records." }
 }
-const base = new URL(required('CONTENT_MCP_BASE_URL'))
-assert.equal(base.protocol, 'https:')
-const token = required('CONTENT_MCP_DEVICE_TOKEN')
-const revoked = required('CONTENT_MCP_REVOKED_TOKEN')
-assert.notEqual(token, revoked)
-const bypass = required('VERCEL_AUTOMATION_BYPASS_SECRET')
-const headers = {
-  Authorization: `Bearer ${token}`,
-  'X-Actor-Label': 'desk-content-proof',
-  'x-vercel-protection-bypass': bypass,
-}
-const client = new Client({ name: 'desk-content-proof', version: '1' })
-try {
-  await client.connect(new StreamableHTTPClientTransport(new URL('/api/content-mcp', base), {
-    requestInit: { headers },
-  }))
-  assert.deepEqual((await client.listTools()).tools.map(({ name }) => name),
-    ['list_posts', 'get_post', 'create_draft', 'update_draft'])
-  const call = async (name, args) => {
-    const result = await client.callTool({ name, arguments: args })
-    assert.notEqual(result.isError, true, 'Content tool refused the proof operation')
-    assert(result.structuredContent)
-    return result.structuredContent
-  }
-  const created = await call('create_draft', {
-    title: 'Content MCP proof draft', body: 'Original proof body', postType: 'article', fields: {},
-  })
-  assert.equal(typeof created.id, 'string')
-  console.log(`Proof draft ID: ${created.id}`)
-  await call('update_draft', { id: created.id, title: 'Content MCP proof draft edited', body: 'Edited proof body' })
-  const read = await call('get_post', { id: created.id })
-  assert.equal(read.fields.title, 'Content MCP proof draft edited')
-  assert.equal(read.fields.body, 'Edited proof body')
-  assert.equal(read.fields.state, 'draft')
-  const revokedHeaders = {
-    ...headers, Authorization: `Bearer ${revoked}`, 'Content-Type': 'application/json',
-    Accept: 'application/json, text/event-stream',
-  }
-  const deniedMcp = await fetch(new URL('/api/content-mcp', base), {
-    method: 'POST', headers: revokedHeaders,
-    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
-  })
-  assert.equal(deniedMcp.status, 401)
-  const deniedPosts = await fetch(new URL('/api/posts', base), {
-    method: 'POST', headers: revokedHeaders,
-    body: JSON.stringify({ title: 'Must never be created', postType: 'article' }),
-  })
-  assert.equal(deniedPosts.status, 401)
-} finally {
-  await client.close()
-}
-JS
+JSON
+jq --arg key "$(node -p 'crypto.randomUUID()')" '. + {idempotencyKey: $key}' \
+  "$work/lesson.json" > "$work/create.json"
+content call create_post "$work/create.json" > "$work/created.json"
+jq '{created: .result.created, post: .result.fields}' "$work/created.json"
+if ! jq -e '.ok and .result.created == true' "$work/created.json" >/dev/null; then
+  echo "Stop and check created.json before using this post." >&2
+  exit 1
+fi
+id=$(jq -er '.result.id | strings | select(length > 0 and . != "null")' "$work/created.json")
+jq -n --arg id "$id" '{id: $id}' > "$work/post.json"
 ```
 
-Using the desk's read-only database access, inspect only `fields.contentMcpAudit` on that returned resource ID. Require exactly two entries with the expected person, `actorLabel=desk-content-proof`, and `tokenId` equal to SHA-256 of the proof token; never paste the token into SQL. Retain a redacted pass/fail receipt rather than the raw row. HTTP success alone does not prove this audit check.
+**If `created` is false and you aren't repeating a lost call, stop. This is an older post.** Both create tools share keys per person. For a deliberate retry, check the returned ID, text and draft state before running the final two lines above. A new draft has public visibility and defaults to Pro. It stays out of search until published.
 
-Leave the proof as a draft. Do not publish or delete it through this slice.
+The example keeps the lesson members-only when published. Choose `free` only if everyone should be able to watch it.
+
+```sh
+jq '. + {fields: {access: "pro", visibility: "public"}}' "$work/post.json" > "$work/edit.json"
+content call update_post "$work/edit.json"
+```
+
+- `create_post` accepts `lesson`, `article`, `podcast` or `course`, a title of 2–90 characters, optional `body`, `fields` and `videoResourceId`. Draft fields are `description`, `summary`, `image`, `ogImage`, `github` and `gitpod`.
+- `update_post` changes only supplied fields, including `title`, `body`, `access` and `visibility` (public, unlisted or private). Send the last read `version` alongside `id` to check for text changes. Use state-changing tools to publish or withdraw.
+- `create_draft` requires `title`, `postType`, `body`, `fields` and, in publishing mode, `idempotencyKey`. Empty body and `{}` are valid. `update_draft` takes `id` and optional `title`, `body` and `fields`. It checks the post is still a draft.
+- To find a post again, call `list_posts` with `{"limit":10}`. Pass `nextCursor` as `cursor` until it is null. Limits range from 1 to 50.
+
+## 3. Upload and check the video
+
+Use an absolute path to a finished file up to 5 GB (5,000,000,000 bytes) for one PUT. Don't edit, rename or replace the file during the upload. Uploads replace the video link. The CLI checks for a draft before uploading and again before submitting the upload. If you intend to change a non-draft post, check `get_post` and explicitly add `--replace-published`.
+
+```sh
+content upload "$HOME/Videos/filter.mp4" --post "$id" > "$work/upload.json"
+video=$(jq -er '.result.videoResourceId | strings | select(length > 0 and . != "null")' "$work/upload.json")
+content call get_post "$work/post.json" > "$work/read.json"
+jq --arg video "$video" '.result.video | {id, state, ready, matching: (.id == $video)}' "$work/read.json"
+```
+
+The upload reply confirms the request. The worker attaches the video later. Repeat the read until the returned video ID matches and `ready` is true. To reuse an existing video, call `attach_video` with `id` and `videoResourceId`. You need access to the video and all its parent posts. Set the shell variable `video` to the attached ID before reviewing the transcript and publishing.
+
+The CLI streams the file, saves the file address and retry key beside the token, then submits the upload. It reuses that receipt for identical bytes and the same post. Changing the bytes starts a new upload.
+
+- To resume an interrupted upload, repeat the command as the same editor on the same machine.
+- To start over after processing failed, or restore this file after another video replaced it, add `--new`. Run only one `--new` upload per post at a time.
+- If a run with `--new` is interrupted, check `get_post` and the CLI's `fix`. The CLI removes the old receipt just before the PUT. Retry **with `--new`** if it stopped before that point and **without `--new`** from that point on. If you got no reply, try without the flag first.
+- Before using `--new`, note the video IDs from earlier uploads to this post, because each upload overwrites `upload.json`. If a retry without `--new` returns one of those earlier IDs, it used an old receipt. Run the upload again with `--new`.
+
+A retry during processing or duplicate delivery of a job can leave an unused copy at Mux. The post ends up with one video.
+
+## 4. Set tags, author and course
+
+Call `list_tags` with `{}`. Choose existing IDs and send the complete list. The primary ID must be one of them. To clear tags, send `[]` and `null`.
+
+```sh
+printf '{}\n' > "$work/empty.json"
+content call list_tags "$work/empty.json"
+# Replace the example ID with one returned above.
+jq '. + {tagIds: ["tag-id"], primaryTagId: "tag-id"}' "$work/post.json" > "$work/tags.json"
+content call set_tags "$work/tags.json"
+```
+
+An admin can use `set_author` with `id` and `userId` for an active contributor with a display name. The author credit and search change together. Coauthors keep their credits. Talks require a manual change.
+
+To include the lesson in a course, read `get_course` with its `id`. Keep the whole `order` array, including empty sections. For example, to insert a lesson second after a direct lesson, use `set_course_lessons` with a file like this, substituting the actual IDs and the exact order read.
+
+```json
+{
+  "id": "course-id",
+  "lastKnown": [{ "id": "first" }, { "id": "section", "lessonIds": ["third"] }],
+  "order": [{ "id": "first" }, { "id": "lesson-id" }, { "id": "section", "lessonIds": ["third"] }]
+}
+```
+
+Keep every existing section and use each lesson once at most. Omitted lessons leave this course only. The reply lists `removedLessonIds`. Reordering within one parent needs permission on the course. Adding, removing or changing parents also needs permission on each affected lesson and parent. A lesson you cannot read shows only ID and kind. Course tools omit text versions. Use `get_post` for the course text before publishing it.
+
+If the order would change who can watch a lesson, the entire change is refused. Review `changes` and set each affected lesson's access explicitly with `update_post` first. Then retry the same order. Imported lessons require separate editing. Publishing, withdrawing, archiving, deleting or changing a course's visibility can also change lesson access. Those actions succeed with `warnings`. A draft warning describes future access. If a warning gives only the lesson ID, tell its owner.
+
+## 5. Review the transcript
+
+```sh
+jq -n --arg video "$video" '{videoResourceId: $video}' > "$work/video.json"
+content call get_transcript "$work/video.json"
+jq '. + {timestamps: true}' "$work/video.json" > "$work/timed.json"
+content call get_transcript "$work/timed.json" > "$work/transcript.json"
+jq '.result | {videoResourceId, version, deepgramResults}' "$work/transcript.json" > "$work/correction.json"
+```
+
+Edit `correction.json` before calling `content call set_transcript "$work/correction.json"`. In `deepgramResults.channels[0].alternatives[0]`, both caption formats use `words[].punctuated_word`. The page uses `paragraphs.paragraphs[].sentences[].text`, falling back to `transcript` without paragraphs. Correct both places. Changing `word` alone has no visible effect. Keep the other results and original times unless correcting timing. Changed times must be ordered and stay within the larger of the duration and the latest stored end time. Read back the text and keep the new transcript version for further edits.
+
+If there are no words, use `content call redo_transcript "$work/video.json"`. The video must belong to exactly one post you manage. A link only to an event does not qualify. The new transcription replaces every correction, even edits saved while it runs. Wait for completion before editing again.
+
+## 6. Publish and verify
+
+Read the post again. Check the actual title, body, description, address, access, visibility, video, tags and courses. Confirm the audio, screen and text are ready. Review every warning.
+
+```sh
+content call get_post "$work/post.json" > "$work/review.json"
+jq '.result' "$work/review.json"
+jq -e --arg video "$video" '
+  .result | select(.fields.state == "draft" and .fields.visibility == "public"
+    and .video.id == $video and .video.ready == true and .version != null)
+  | {id, version, lastKnownState: .fields.state}
+' "$work/review.json" > "$work/publish.json"
+```
+
+Stop if the checks fail. After reviewing the content, run the following commands.
+
+```sh
+content call publish_post "$work/publish.json"
+content call get_post "$work/post.json" > "$work/published.json"
+jq -e '.result | select(.fields.state == "published") | {url, fields, tags, video, courses}' "$work/published.json"
+```
+
+Open the returned `url` and verify the lesson, playback and free or members-only access. Publishing checks the required `lastKnownState` and `version`. The version covers title, body, description and address only. Access, visibility, tags, video, lesson membership and order can change independently. A lesson needs a ready video with a playback ID.
+
+Use `unpublish_post` with `post.json` to return to draft, or `archive_post` with that file to retire the post. Finish with `content logout`. It revokes the token before removing the file. Keep input files and upload receipts until all writes are confirmed.
+
+## API reference
+
+`POST /api/content-mcp` is stateless. Send the device token as a Bearer header, `X-Actor-Label`, JSON content type, `Accept: application/json, text/event-stream` and the MCP protocol version. Labels start with a letter or digit and use 1–100 ASCII letters, digits, spaces, dots, underscores, slashes or hyphens. The CLI uses `content-cli`. Send JSON-RPC `tools/list` or `tools/call` with `params.name` and `params.arguments`. Read `result.structuredContent` on success. If `result.isError` is true, read `result.content[0].text`. Deployment protection is separate from device authorization.
+
+The device API uses the same token. `X-Actor-Label` defaults to `device-api`. With publishing enabled, `POST /api/posts` accepts the `create_post` body and returns 201 for a new post or 200 on replay. Read with `GET /api/posts?id=…` or `?slug=…`. Send `PUT /api/posts` with `id` and optional `fields`, `version` and `videoResourceId`. Use `?action=publish`, `?action=unpublish` or `?action=archive` to change state. Publishing also requires `lastKnownState` and `version`. `DELETE /api/posts?id=…` deletes a post. The post writers keep the device audit private and omit `post/created` because its only listener sends a Slack message to the author.
+
+For direct uploads, request `GET /api/uploads/signed-url?objectName=…`, PUT the bytes to `signedUrl` without the device token, then POST `/api/uploads/new` with `file.url` set to `publicUrl`, optional `file.name`, `metadata.parentResourceId` and an optional top-level `idempotencyKey` (1–200 characters). The server derives `videoResourceId` from caller, post, key and file address. Repeat all four values. A stored ID returns immediately without another job. Without a key the existing upload behavior applies.
+
+## When a call fails
+
+| Code or response | What to do |
+| --- | --- |
+| `Usage`, `InputFile`, `InvalidOrigin`, `PrivateFile` | Check `--help`, file permissions, JSON object shape and the HTTPS origin. Use regular files owned by you. |
+| `DeviceUnavailable`, `too_many_requests`, `server_error` | Wait a minute before starting login again. |
+| `authorization_pending` | Finish approval. The CLI waits between polls. |
+| `LoginFailed`, `expired_token`, `access_denied`, `invalid_request`, `unsupported_grant_type`, `temporarily_unavailable` | Start login again. Direct clients must send the device code in form data using the device grant type. |
+| `LoginRequired`, `invalid_token`, HTTP 401 | Check editor access and sign in again. Check the actor label for direct calls. |
+| `LogoutFailed` | Revocation was unconfirmed. The CLI kept the file. Retry logout. The token may already have expired and expires at most 30 days after sign-in. A new `login` replaces the file. |
+| `PublishingOff`, `UnknownTool` | Verify the tool name and ask the operator to check all four settings. |
+| `NotDraft` | Check the post and only use `--replace-published` if you intend to replace its video. |
+| `StorageRefused` | Check the HTTP status and file size. Ask the operator about storage permissions if needed. |
+| `UploadInterrupted` | Check `get_post` and any HTTP status. Follow `fix` for whether to include `--new`. Retry with the same file, machine, editor and post. |
+| `InvalidInput`, HTTP 400 | Correct missing, invalid or extra fields. Keep the original retry key. |
+| `Forbidden`, `Unauthorized`, `ApprovalDenied`, HTTP 403 | Check the caller's current role and permissions. Ask the owner or an admin for help. |
+| `NotFound` | Check the ID and whether the caller can read or manage that content. |
+| `UnsupportedPost`, `UnsupportedCredits`, `AuthorUnavailable` | Use a supported native post, resolve unusual credits manually, or pick an active contributor. |
+| `Conflict`, `post_state_conflict` | Read the post, transcript or course again and review changes. Check the video, tag IDs and any `currentState`. Only use a new create key for an intentionally new post. |
+| `VersionCollision` | Stop and ask the operator to check version history. |
+| `UnsupportedCourse`, `StructurePaused` | Keep one level of existing sections and native lesson posts. Ask the operator about paused changes, imports or shared sections. |
+| `LessonAccessChange` | Follow each lesson's `next` step. No order change was saved. |
+| `TranscriptUnavailable`, `VideoParentConflict` | Wait for processing, check for exactly one parent post and request a new transcript if needed. |
+| `InvalidTranscript` | Start from timestamped results. Match caption words to sentence text and check times. |
+| `TranscriptSavedIncomplete` | Read the saved correction and resubmit with the new version to refresh captions. |
+| `SavedIncomplete`, `post_saved_update_incomplete` | The save committed. Check the post or order. Refresh with `update_post` using just the ID for each affected post or `failedIds` entry you manage. Ask other owners to refresh theirs. Repeat a delete only to finish your own confirmed deletion. |
+| `StoreUnavailable`, `RequestFailed`, `InvalidOutput`, HTTP 5xx | Check the stored result before retrying a write. For `create_draft`, look with `list_posts` first. In publishing mode repeat creation with the same key. After an uncertain restart wait a few minutes, then call `get_transcript`. Retry `redo_transcript` if the version is unchanged or there is still no transcript. |
+
+The post API also uses `unsupported_post`, `unsupported_credits`, `author_unavailable`, `invalid_transcript`, `transcript_unavailable`, `video_parent_conflict`, `transcript_saved_incomplete`, `unsupported_course`, `structure_paused`, `lesson_access_change` and `post_version_collision` for the corresponding tool errors.

@@ -1,6 +1,7 @@
+import { postVersion } from "@/lib/posts/utils";
 import { Effect, Layer, Schema } from "effect";
 import { ContentStore, type ContentAudit } from "@egghead/core/content";
-import { ContentFailure, ContentPost } from "@egghead/core/contracts/content";
+import { ContentFailure, DraftPost } from "@egghead/core/contracts/content";
 import { guid } from "@coursebuilder/utils/guid";
 import slugify from "@sindresorhus/slugify";
 
@@ -38,13 +39,14 @@ const decode = (post: StoredPost) => {
   const fields = Object.fromEntries(
     Object.entries(post.fields).filter(([, value]) => value !== null),
   );
-  return Schema.decodeUnknown(ContentPost)({ ...post, fields }).pipe(
+  return Schema.decodeUnknown(DraftPost)({ ...post, fields }).pipe(
     Effect.mapError(
       () => new ContentFailure({ code: "StoreUnavailable", message: "Invalid stored post" }),
     ),
   );
 };
-export function contentStoreLayer(persistence: ContentPersistence) {
+export type PublishingStore = Omit<typeof ContentStore.Service, "list" | "create">;
+export function contentStoreLayer(persistence: ContentPersistence, publishing?: PublishingStore) {
   const read = (id: string) => operation(() => persistence.read(id));
   return Layer.succeed(ContentStore, {
     get: (id) =>
@@ -56,7 +58,11 @@ export function contentStoreLayer(persistence: ContentPersistence) {
       Effect.gen(function* () {
         const rows = yield* operation(() => persistence.list(input));
         const page = rows.slice(0, input.limit);
-        const posts = yield* Effect.forEach(page, decode);
+        const posts = yield* Effect.forEach(page, (row) =>
+          decode(row).pipe(
+            Effect.map((post) => (publishing ? { ...post, version: postVersion(post) } : post)),
+          ),
+        );
         return { posts, nextCursor: rows.length > input.limit ? (page.at(-1)?.id ?? null) : null };
       }),
     create: (input, audit) =>
@@ -110,5 +116,6 @@ export function contentStoreLayer(persistence: ContentPersistence) {
           );
         return yield* decode({ ...snapshot, fields: { ...snapshot.fields, ...changes } });
       }),
+    ...publishing,
   });
 }

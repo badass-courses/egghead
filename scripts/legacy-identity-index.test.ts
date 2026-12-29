@@ -44,13 +44,24 @@ import {
 import {
   LEGACY_INDEX_MAX_AGE_MS,
   LEGACY_INDEX_MAX_SKEW_MS,
+  LEGACY_INDEX_SEAL_ENV,
   SignupRouteReadFailed,
   isNativeSignupEnabled,
   mysqlSignupRouteReaders,
+  resolvePaidSignupRoute,
   resolveSignupRoute,
   type SignupRouteReaders,
 } from "../apps/web/src/signup/signup-route";
+import { EndedPlanUnreadError } from "../apps/web/src/subscriptions/pilot";
 import { connectionTarget, databaseTarget } from "./legacy-identity-index";
+import {
+  deletedPeople,
+  judgeSeal,
+  readSealFacts,
+  sealReport,
+  type SealFacts,
+  type SealTerms,
+} from "./legacy-identity-seal";
 import {
   EXPECTED_COUNTS,
   LEGACY_KEY,
@@ -205,6 +216,7 @@ void test("key fingerprint: HMAC-SHA256 of the fixed label under the index key, 
 
 type Fake = {
   suppressed?: boolean;
+  lifted?: boolean;
   existing?: boolean;
   former?: boolean;
   linkedElsewhere?: boolean;
@@ -213,13 +225,37 @@ type Fake = {
   indexError?: boolean;
   /** This process's key fingerprint; defaults to the run's. */
   keyFingerprint?: string;
+  /** The seal setting is there: the load it names, and whether an old plan runs. */
+  seal?: {
+    run: CompletedRun | null;
+    oldPlan?: boolean | "unread";
+    /** Rails ids of members who left the address before it was opened again. */
+    released?: readonly string[] | "unread";
+  };
 };
 
 function fakeReaders(fake: Fake) {
   const calls: string[] = [];
   const floors: number[] = [];
+  const { seal } = fake;
   const readers: SignupRouteReaders = {
+    ...(seal && {
+      seal: {
+        run: async () => (calls.push("seal"), seal.run),
+        hasRunningOldPlan: async ({ emailNormalized, railsUserId }) => {
+          calls.push(`old-plan ${emailNormalized} ${railsUserId}`);
+          if (seal.oldPlan === "unread") throw new EndedPlanUnreadError("plans", null);
+          return seal.oldPlan ?? false;
+        },
+        releasedRailsIds: async () => {
+          calls.push("released");
+          if (seal.released === "unread") throw new Error("released read failed");
+          return new Set(seal.released ?? []);
+        },
+      },
+    }),
     isSuppressed: async () => (calls.push("suppression"), fake.suppressed ?? false),
+    isLifted: async () => (calls.push("lift"), fake.lifted ?? false),
     cbUserExists: async () => (calls.push("cb-user"), fake.existing ?? false),
     isFormerAddress: async () => (calls.push("former"), fake.former ?? false),
     railsIdHeldByOtherCbUser: async () => (calls.push("cb-link"), fake.linkedElsewhere ?? false),
@@ -393,8 +429,88 @@ void test("routing table: every route and reason, index before the CB account", 
   );
 });
 
+void test("a lift opens an address for the account it has here, and for nobody new", async () => {
+  const lifted = { suppressed: true, lifted: true };
+  const cases: readonly [Fake, unknown][] = [
+    [{ ...lifted, existing: true, hits: [] }, { kind: "existing_cb_account" }],
+    [{ ...lifted, existing: true, former: true, hits: [] }, { kind: "existing_cb_account" }],
+    // Every other rule still holds for that account.
+    [
+      { ...lifted, existing: true, hits: [hit(1, true)] },
+      { kind: "rails", reason: "live_rails_subscription" },
+    ],
+    [
+      { ...lifted, existing: true, hits: [hit(1), hit(2)] },
+      { kind: "rails", reason: "ambiguous_index" },
+    ],
+    [
+      { ...lifted, existing: true, hits: [hit(1)], linkedElsewhere: true },
+      { kind: "rails", reason: "rails_id_already_linked" },
+    ],
+    // Without an account it stays suppressed, whatever else would be said about it.
+    ...[{ hits: [] }, { hits: [hit(1)] }, { indexError: true }, { former: true, hits: [] }].map(
+      (rest): [Fake, unknown] => [
+        Object.assign({}, lifted, rest),
+        { kind: "rails", reason: "suppressed" },
+      ],
+    ),
+    // Not lifted, or erased again.
+    [
+      { suppressed: true, existing: true, hits: [] },
+      { kind: "rails", reason: "suppressed" },
+    ],
+  ];
+  const results = await on(() => Promise.all(cases.map(([fake]) => route(fake))));
+  assert.deepEqual(
+    results.map(({ result }) => result),
+    cases.map(([, expected]) => expected),
+  );
+  // Nobody else's lift is looked up, and without an account nothing more is read.
+  assert.ok(!(await route({ existing: true, hits: [] })).calls.includes("lift"));
+  assert.deepEqual((await route({ ...lifted, hits: [] })).calls, [
+    "suppression",
+    "lift",
+    "cb-user",
+  ]);
+});
+
+void test("a lift that can't be read fails like a block list that can't be read", async () => {
+  const { readers } = fakeReaders({ suppressed: true, existing: true, hits: [] });
+  const down = async (): Promise<boolean> => {
+    throw new Error(LEAK);
+  };
+  const failures = [
+    { ...readers, isSuppressed: down },
+    { ...readers, isLifted: down },
+  ];
+  await on(() =>
+    Promise.all(
+      failures.map((failing) =>
+        assert.rejects(
+          resolveSignupRoute({ emailNormalized: "buyer@example.test", now: NOW }, failing),
+          (error) => assertValueFree(error, SignupRouteReadFailed, "suppression_read_failed"),
+        ),
+      ),
+    ),
+  );
+});
+
+void test("a lifted address whose account goes away during the reads starts no new one", async () => {
+  const { readers } = fakeReaders({ suppressed: true, lifted: true, hits: [hit(1)] });
+  let looks = 0;
+  const vanishing = { ...readers, cbUserExists: async () => (looks += 1) === 1 };
+  const result = await on(() =>
+    resolveSignupRoute({ emailNormalized: "buyer@example.test", now: NOW }, vanishing),
+  );
+  assert.equal(looks, 2);
+  assert.deepEqual(result, { kind: "rails", reason: "suppressed" });
+});
+
 void test("read order and eligibility floor: the index lookup is bounded by the newest completed run's seq", async () => {
-  assert.deepEqual((await route({ suppressed: true, existing: true })).calls, ["suppression"]);
+  assert.deepEqual((await route({ suppressed: true, existing: true })).calls, [
+    "suppression",
+    "lift",
+  ]);
   const { calls, floors } = await route({ existing: true, hits: [hit(1)] });
   assert.deepEqual(calls, [
     "suppression",
@@ -489,6 +605,503 @@ void test("a failed index alert still routes to Rails", async (t) => {
     reason: "index_unavailable",
   });
   assert.equal(log.mock.callCount(), 1);
+});
+
+const DAY = 24 * 60 * 60 * 1000;
+const sealUnknown = (cause: string) => [
+  `[egghead-subscriptions] alert=signup-index-seal-unknown {"cause":"${cause}"}`,
+];
+const askedAboutPlan = (calls: readonly string[]) =>
+  calls.some((call) => call.startsWith("old-plan"));
+const daysAgo = (days: number): CompletedRun => ({ ...RUN, completedAt: NOW - days * DAY });
+
+void test("a sealed index has no age limit, and an unsealed one still ends after 72 hours", async (t) => {
+  const log = t.mock.method(console, "error", () => {});
+  await mapInOrder([0, 4, 400], async (days) => {
+    const run = daysAgo(days);
+    const sealed = await route({ run, seal: { run }, hits: [hit(7)] });
+    assert.deepEqual(sealed.result, { kind: "cb_link", railsUserId: hit(7).railsUserId });
+    assert.deepEqual((await route({ run, seal: { run }, hits: [] })).result, { kind: "cb_new" });
+    assert.equal(log.mock.callCount(), 0);
+  });
+  assert.deepEqual((await route({ run: daysAgo(4) })).result, {
+    kind: "rails",
+    reason: "index_unavailable",
+  });
+  assert.equal(log.mock.callCount(), 1);
+});
+
+void test("sealed, the floor is the named load, however new the newest one is", async () => {
+  const named: CompletedRun = { ...daysAgo(9), seq: 12 };
+  const { calls, floors } = await route({ seal: { run: named } });
+  assert.deepEqual(floors, [12]);
+  assert.ok(!calls.includes("freshness"));
+  // Nothing named: the newest load's floor, as ever.
+  assert.deepEqual((await route({})).floors, [RUN.seq]);
+});
+
+void test("a setting that names nothing usable seals nothing, and says so", async (t) => {
+  const log = t.mock.method(console, "error", () => {});
+  const foreign: CompletedRun = { ...daysAgo(4), keyFingerprint: "0".repeat(64) };
+  const cases = [
+    [null, "no_completed_run"],
+    [foreign, "key_mismatch"],
+  ] as const;
+  await mapInOrder(cases, async ([run, cause]) => {
+    log.mock.resetCalls();
+    // The daily load is fresh: every sale goes on.
+    const fresh = await route({ seal: { run }, hits: [] });
+    assert.deepEqual(fresh.result, { kind: "cb_new" });
+    assert.deepEqual(fresh.floors, [RUN.seq]);
+    // Its mark is as good as today's, so nothing is asked.
+    const marked = await route({ seal: { run, oldPlan: false }, hits: [hit(1, true)] });
+    assert.deepEqual(marked.result, { kind: "rails", reason: "live_rails_subscription" });
+    assert.deepEqual(
+      log.mock.calls.map((call) => call.arguments),
+      [sealUnknown(cause), sealUnknown(cause)],
+    );
+    // It is old: closed, as without the setting.
+    const stale = await route({ run: daysAgo(4), seal: { run }, hits: [] });
+    assert.deepEqual(stale.result, { kind: "rails", reason: "index_unavailable" });
+  });
+});
+
+void test("a sealed index under a key this process doesn't have, or one it can't read, opens nothing", async (t) => {
+  const log = t.mock.method(console, "error", () => {});
+  const run = daysAgo(400);
+  const { readers } = fakeReaders({ run, seal: { run } });
+  assert.ok(readers.seal);
+  const broken: SignupRouteReaders[] = [
+    fakeReaders({ run, seal: { run }, keyFingerprint: "0".repeat(64) }).readers,
+    { ...readers, legacyIndex: { ...readers.legacyIndex, keyFingerprint: failRead } },
+    { ...readers, seal: { ...readers.seal, run: failRead } },
+    { ...readers, legacyIndex: { ...readers.legacyIndex, lookup: failRead } },
+  ];
+  assert.deepEqual(
+    await on(() =>
+      mapInOrder(broken, (each) =>
+        resolveSignupRoute({ emailNormalized: "buyer@example.test", now: NOW }, each),
+      ),
+    ),
+    broken.map(() => ({ kind: "rails", reason: "index_unavailable" })),
+  );
+  const causes = log.mock.calls.map((call) => String(call.arguments[0]).split("] ")[1]);
+  assert.deepEqual(causes, [
+    'alert=signup-index-seal-unknown {"cause":"key_mismatch"}',
+    'alert=signup-index-unavailable {"cause":"stale"}',
+    'alert=signup-index-unavailable {"cause":"key_refused"}',
+    'alert=signup-index-unavailable {"cause":"run_read_failed"}',
+    'alert=signup-index-unavailable {"cause":"lookup_failed"}',
+  ]);
+});
+
+void test("sealed, the mark asks whether the old plan still runs, and is no answer by itself", async () => {
+  const run = daysAgo(400);
+  const marked = (oldPlan: boolean | "unread", rest: Fake = {}) =>
+    route({ run, seal: { run, oldPlan }, hits: [hit(1, true)], ...rest });
+  assert.deepEqual((await marked(true)).result, {
+    kind: "rails",
+    reason: "live_rails_subscription",
+  });
+  // Over: every later rule still holds.
+  const over = await marked(false);
+  assert.deepEqual(over.result, { kind: "cb_link", railsUserId: hit(1).railsUserId });
+  assert.ok(over.calls.includes("old-plan buyer@example.test 1"));
+  assert.deepEqual((await marked(false, { existing: true })).result, {
+    kind: "existing_cb_account",
+  });
+  assert.deepEqual((await marked(false, { linkedElsewhere: true })).result, {
+    kind: "rails",
+    reason: "rails_id_already_linked",
+  });
+  // Nobody else is asked about: not without a mark, and not for two people at once.
+  assert.equal(askedAboutPlan((await marked(true, { hits: [hit(1)] })).calls), false);
+  const two = await marked(true, { hits: [hit(1, true), hit(2)] });
+  assert.deepEqual(two.result, { kind: "rails", reason: "ambiguous_index" });
+  assert.equal(askedAboutPlan(two.calls), false);
+});
+
+void test("sealed, a row whose member left a released address is no hit, and its mark asks nothing", async (t) => {
+  const log = t.mock.method(console, "error", () => {});
+  const run = daysAgo(400);
+  const at = (hits: Fake["hits"], released: readonly string[] | "unread") =>
+    route({ run, seal: { run, oldPlan: true, released }, ...(hits && { hits }) });
+  const theirs = await at([hit(1, true)], ["1"]);
+  assert.deepEqual(theirs.result, { kind: "cb_new" });
+  assert.equal(askedAboutPlan(theirs.calls), false);
+  // Somebody else's row at the same address still counts, with its mark.
+  assert.deepEqual((await at([hit(1, true), hit(2)], ["1"])).result, {
+    kind: "cb_link",
+    railsUserId: hit(2).railsUserId,
+  });
+  assert.deepEqual((await at([hit(2, true)], ["1"])).result, {
+    kind: "rails",
+    reason: "live_rails_subscription",
+  });
+  // An address the index doesn't have costs no second read.
+  assert.ok(!(await at([], ["1"])).calls.includes("released"));
+  assert.equal(log.mock.callCount(), 0);
+  // Unread, the row could be anybody's: closed.
+  assert.deepEqual((await at([hit(1)], "unread")).result, {
+    kind: "rails",
+    reason: "index_unavailable",
+  });
+  assert.deepEqual(
+    log.mock.calls.map((call) => call.arguments),
+    [['[egghead-subscriptions] alert=signup-index-unavailable {"cause":"lookup_failed"}']],
+  );
+  // Nothing sealed: the next load still moves the row, so nobody is asked.
+  const foreign = await route({ seal: { run: null, released: ["1"] }, hits: [hit(1)] });
+  assert.deepEqual(foreign.result, { kind: "cb_link", railsUserId: hit(1).railsUserId });
+  assert.ok(!foreign.calls.includes("released"));
+});
+
+void test("sealed, an old plan that can't be read is no answer: an email says try again, a payment is retried", async () => {
+  const run = daysAgo(400);
+  const fake: Fake = { run, seal: { run, oldPlan: "unread" }, hits: [hit(1, true)] };
+  // What the sign-up form and the emailed link ask.
+  assert.deepEqual((await route(fake)).result, { kind: "rails", reason: "old_plan_unread" });
+  // What a paid order asks. A route would park it; this makes Stripe send it again.
+  await assert.rejects(
+    resolvePaidSignupRoute(
+      { emailNormalized: "buyer@example.test", now: NOW },
+      fakeReaders(fake).readers,
+    ),
+    EndedPlanUnreadError,
+  );
+});
+
+void test("only the setting seals, read on every request; only a load's own id is looked up", async () => {
+  const asked: unknown[] = [];
+  const client: SqlQueryClient = {
+    query: async (sql, values) => {
+      assert.ok(allowedMembershipStatement(sql), sql);
+      asked.push(values);
+      return [[{ seq: "12", completedAt: "1", keyFingerprint: KEY_FINGERPRINT }], []];
+    },
+  };
+  const sealedBy = (value: string | undefined) =>
+    withEnv({ [LEGACY_INDEX_SEAL_ENV]: value }, async () => {
+      const { seal } = mysqlSignupRouteReaders(client);
+      return seal ? await seal.run() : "unsealed";
+    });
+  assert.equal(await sealedBy(undefined), "unsealed");
+  assert.deepEqual(
+    await mapInOrder(["", "1", "true", " lii-20261228T120000Z-0123abcd", "lii-2026"], sealedBy),
+    [null, null, null, null, null],
+  );
+  assert.deepEqual(asked, []);
+  const named = await sealedBy("lii-20261228T120000Z-0123abcd");
+  assert.deepEqual(named, { seq: 12, completedAt: 1, keyFingerprint: KEY_FINGERPRINT });
+  assert.deepEqual(asked, [["lii-20261228T120000Z-0123abcd"]]);
+});
+
+const LOAD = {
+  rowCount: 1000,
+  completed: true,
+  keyMatches: true,
+  exportCapturedAt: Date.UTC(2026, 11, 28, 12),
+};
+const WHOLE: SealFacts = {
+  run: LOAD,
+  rows: 1000,
+  marked: 40,
+  erasures: 3,
+  foreignErasures: 0,
+  deletedPeople: 0,
+  deletedRows: 0,
+  leftOut: 0,
+  leftOutSinceLastLoad: 0,
+  newerRuns: 0,
+  newerCompletedRuns: 0,
+};
+/** The first check, with only the marks confirmed. */
+const FIRST: SealTerms = {
+  baseline: null,
+  missing: 0,
+  marked: 40,
+  leftOut: 0,
+  leftOutSinceLastLoad: 0,
+  trial: false,
+};
+const DAILY: SealTerms = {
+  ...FIRST,
+  marked: null,
+  baseline: { rows: 1000, marked: 40, erasures: 3 },
+};
+
+void test("check-seal: what may seal, with every missing row and person confirmed by number", () => {
+  const sealing = (facts: Partial<SealFacts>, terms: Partial<SealTerms> = {}) =>
+    judgeSeal({ ...WHOLE, ...facts }, { ...FIRST, ...terms }).problems;
+  assert.deepEqual(sealing({}), []);
+  assert.deepEqual(sealing({ run: null }), ["run_unknown"]);
+  assert.deepEqual(sealing({ run: { ...LOAD, completed: false } }), ["run_not_completed"]);
+  assert.deepEqual(sealing({ run: { ...LOAD, keyMatches: false } }), ["key_mismatch"]);
+  assert.deepEqual(sealing({ foreignErasures: 1 }), ["erasure_key_mismatch"]);
+  assert.deepEqual(sealing({ deletedRows: 1 }), ["deleted_people_back"]);
+  // Deletions are no excuse here: the load says how many rows it withheld.
+  assert.deepEqual(sealing({ rows: 999, erasures: 500 }), ["rows_missing"]);
+  assert.deepEqual(sealing({ rows: 975 }, { missing: 25 }), []);
+  assert.deepEqual(sealing({ rows: 974 }, { missing: 25 }), ["rows_missing"]);
+  assert.deepEqual(sealing({ rows: 976 }, { missing: 25 }), ["rows_missing"]);
+  assert.deepEqual(sealing({ rows: 0 }, { missing: 1000 }), ["rows_missing"]);
+  // Whole by its own count, and it knows a thousand of a million people.
+  assert.deepEqual(sealing({ leftOut: 999_000 }), ["people_left_out"]);
+  assert.deepEqual(sealing({ leftOut: 12 }, { leftOut: 12 }), []);
+  assert.deepEqual(sealing({ leftOut: 12 }, { leftOut: 13 }), ["people_left_out"]);
+  // 4,000 have left over the years. The total alone hides 150 more that a cut-off export lost.
+  const cutOff = { leftOut: 4150, leftOutSinceLastLoad: 150 };
+  assert.deepEqual(sealing(cutOff, { leftOut: 4150 }), ["people_left_out_since_last_load"]);
+  assert.deepEqual(sealing(cutOff, { ...cutOff, leftOutSinceLastLoad: 149 }), [
+    "people_left_out_since_last_load",
+  ]);
+  assert.deepEqual(sealing(cutOff, cutOff), []);
+  // And after a second such export only the total still shows it.
+  assert.deepEqual(sealing({ leftOut: 4150 }, { leftOut: 4000 }), ["people_left_out"]);
+  // An export that lost its marks is whole in every other way. Nobody said how many there
+  // should be, none included, or the number is another one.
+  assert.deepEqual(sealing({}, { marked: null }), ["marks_unconfirmed"]);
+  assert.deepEqual(sealing({ marked: 0 }, { marked: null }), ["marks_unconfirmed"]);
+  for (const marked of [0, 39, 41])
+    assert.deepEqual(sealing({ marked }), ["marks_unconfirmed"], String(marked));
+  assert.deepEqual(sealing({ marked: 0 }, { trial: true }), ["marks_unconfirmed"]);
+  // Finished or not, a later load means that this one isn't the last.
+  assert.deepEqual(sealing({ newerRuns: 1 }), ["newer_run"]);
+  assert.deepEqual(sealing({ newerRuns: 1, newerCompletedRuns: 1 }), ["newer_run"]);
+});
+
+void test("check-seal: what a sealed index may lose is one row and one mark for each deletion since", () => {
+  const judged = (facts: Partial<SealFacts>, terms: Partial<SealTerms> = {}) =>
+    judgeSeal({ ...WHOLE, ...facts }, { ...DAILY, ...terms });
+  const daily = (...input: Parameters<typeof judged>) => judged(...input).problems;
+  assert.deepEqual(daily({}), []);
+  assert.deepEqual(daily({ rows: 999 }), ["rows_missing"]);
+  assert.deepEqual(daily({ rows: 999, erasures: 4 }), []);
+  assert.deepEqual(daily({ rows: 998, erasures: 4 }), ["rows_missing"]);
+  assert.deepEqual(daily({ rows: 0, erasures: 9999 }), ["rows_missing"]);
+  assert.deepEqual(daily({ erasures: 2 }), ["erasures_missing"]);
+  // A restored copy: the counts can fit, and deleted people are in it again.
+  assert.deepEqual(daily({ erasures: 4, deletedRows: 1 }), ["deleted_people_back"]);
+  // The row is still there, and says that they never paid on the old site.
+  assert.deepEqual(daily({ marked: 39 }), ["marks_missing"]);
+  assert.deepEqual(daily({ rows: 999, marked: 39, erasures: 4 }), []);
+  assert.deepEqual(daily({ rows: 999, marked: 38, erasures: 4 }), ["marks_missing"]);
+  // A deletion can take one of the people left out, and nothing adds one.
+  assert.deepEqual(daily({ leftOut: 11 }, { leftOut: 12 }), []);
+  assert.deepEqual(daily({ leftOut: 13 }, { leftOut: 12 }), ["people_left_out"]);
+  assert.deepEqual(daily({ newerRuns: 1 }), ["newer_run"]);
+  assert.deepEqual(daily({ newerRuns: 1, newerCompletedRuns: 1, marked: 39 }), [
+    "marks_missing",
+    "newer_run",
+  ]);
+  assert.deepEqual(daily({ run: null }), ["run_unknown"]);
+
+  // Whom the load before still had was settled on the day of the seal.
+  assert.deepEqual(daily({ leftOut: 12, leftOutSinceLastLoad: 5 }, { leftOut: 12 }), []);
+
+  // While the daily load still runs, newer loads are expected. Marks they take away are a
+  // plan that ended or an export that lost them: a person looks.
+  const trial = (facts: Partial<SealFacts>) => {
+    const { problems, warnings } = judged(facts, { trial: true });
+    return [problems, warnings];
+  };
+  assert.deepEqual(trial({}), [[], []]);
+  assert.deepEqual(trial({ newerRuns: 1, newerCompletedRuns: 1 }), [[], ["newer_run"]]);
+  assert.deepEqual(trial({ newerRuns: 1, newerCompletedRuns: 1, marked: 39 }), [
+    ["marks_changed"],
+    ["newer_run"],
+  ]);
+  assert.deepEqual(
+    trial({ newerRuns: 1, newerCompletedRuns: 1, rows: 999, marked: 39, erasures: 4 }),
+    [[], ["newer_run"]],
+  );
+  // With no newer load to explain it, or one that never finished, a lost mark is a loss.
+  assert.deepEqual(trial({ marked: 39 }), [["marks_missing"], []]);
+  assert.deepEqual(trial({ deletedRows: 1 }), [["deleted_people_back"], []]);
+  assert.deepEqual(trial({ newerRuns: 1, marked: 39 }), [["marks_missing"], ["newer_run"]]);
+  assert.deepEqual(trial({ newerRuns: 1, newerCompletedRuns: 1, rows: 999 }), [
+    ["rows_missing"],
+    ["newer_run"],
+  ]);
+});
+
+void test("check-seal: the setting and the daily check come only with a clean bill, and carry every count", () => {
+  const runId = "lii-20261228T120000Z-0123abcd";
+  const good = sealReport(runId, { ...WHOLE, leftOut: 7 }, { ...FIRST, leftOut: 7 });
+  assert.deepEqual([good.ok, good.warnings], [true, []]);
+  assert.equal(good.leftOutSinceLastLoad, 0);
+  assert.equal(good.exportTakenAt, "2026-12-28T12:00:00.000Z");
+  assert.ok("setting" in good && good.setting === `EGGHEAD_LEGACY_IDENTITY_SEALED_RUN=${runId}`);
+  const daily = `--check-seal ${runId} --expect-rows 1000 --expect-marked 40 --expect-erasures 3 --expect-left-out 7`;
+  assert.equal(good.daily, daily);
+  const trial = sealReport(
+    runId,
+    { ...WHOLE, leftOut: 7, newerRuns: 1 },
+    { ...FIRST, leftOut: 7, trial: true },
+  );
+  assert.deepEqual([trial.ok, trial.warnings], [true, ["newer_run"]]);
+  assert.ok("daily" in trial && trial.daily === `${daily} --trial`);
+  const bad = sealReport(runId, { ...WHOLE, run: null }, FIRST);
+  assert.deepEqual([bad.ok, bad.problems, bad.exportTakenAt], [false, ["run_unknown"], null]);
+  assert.ok(!("setting" in bad) && !("daily" in bad));
+});
+
+void test("check-seal reads in transactions that can't write, and always ends them", async () => {
+  const runId = "lii-20261228T120000Z-0123abcd";
+  const key = await legacyIdentityKey(env);
+  const mark = await legacyRailsIdMarker("7", key);
+  const read = async (failsAt: number | null) => {
+    const asked: string[] = [];
+    const client: SqlQueryClient = {
+      query: async (sql) => {
+        if (asked.push(sql) - 1 === failsAt) throw driverError();
+        if (sql.startsWith("SELECT railsIdHmac")) return [[{ railsIdHmac: mark }], []];
+        if (sql.includes("AS person")) return [[{ railsUserId: "7", total: "2" }], []];
+        return [sql.includes("AS total") ? [{ total: "0", part: "0" }] : [], []];
+      },
+    };
+    const facts = readSealFacts(client, runId, key);
+    if (failsAt === null) {
+      const { run, deletedPeople: people, deletedRows } = await facts;
+      assert.deepEqual([run, people, deletedRows], [null, 1, 2]);
+    } else
+      await assert.rejects(facts, (error) =>
+        assertValueFree(error, LegacyIdentityStoreFailed, "index_run_read_failed"),
+      );
+    // Between START and ROLLBACK stands nothing but a SELECT.
+    const text = asked
+      .map((sql) => sql.replace(/^SELECT [^;]*$/, "SELECT"))
+      .join(" ")
+      .replaceAll("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY", "START");
+    assert.match(text, /^(START( SELECT)* ROLLBACK ?)+$/);
+    return asked.length;
+  };
+  const all = await read(null);
+  assert.ok(all > 10);
+  // Every SELECT once: a START that fails has nothing to end.
+  await Promise.all(
+    [...Array(all).keys()].filter((at) => at % 3 === 1).map((failsAt) => read(failsAt)),
+  );
+});
+
+void test("everybody with a deletion mark is found, on every page of a large table", async () => {
+  const key = await legacyIdentityKey(env);
+  const people = 20_000;
+  const marked = new Set(["1", "20000", "20001"]);
+  const marks = await Promise.all([...marked].map((id) => legacyRailsIdMarker(id, key)));
+  const asked: unknown[] = [];
+  const client = (stored: readonly string[]): SqlQueryClient => ({
+    query: async (sql, values) => {
+      if (sql.startsWith("SELECT railsIdHmac"))
+        return [stored.map((railsIdHmac) => ({ railsIdHmac })), []];
+      if (!sql.includes("AS person")) return [[], []];
+      asked.push(values?.[0]);
+      const after = Number(values?.[0]);
+      const page = Array.from({ length: after === 0 ? people : 1 }, (_, index) => ({
+        railsUserId: String(after + index + 1),
+        total: "1",
+      }));
+      return [page, []];
+    },
+  });
+  const found = await deletedPeople(client(marks), key);
+  assert.deepEqual([found.railsUserIds.map(String), found.rows], [[...marked], 3]);
+  assert.deepEqual(asked, ["0", "20000"]);
+  // Without a mark there is nobody to look for.
+  assert.deepEqual(await deletedPeople(client([]), key), { railsUserIds: [], rows: 0 });
+  assert.equal(asked.length, 2);
+});
+
+void test("somebody deleted while the check looks is no finding", async () => {
+  const key = await legacyIdentityKey(env);
+  const mark = await legacyRailsIdMarker("7", key);
+  // The deletion lands after the first look, whichever that is: rows out, mark in.
+  let looks = 0;
+  const client: SqlQueryClient = {
+    query: async (sql) => {
+      if (!sql.startsWith("SELECT")) return [[], []];
+      const deleted = looks++ > 0;
+      if (sql.startsWith("SELECT railsIdHmac"))
+        return [[{ railsIdHmac: "0".repeat(64) }, ...(deleted ? [{ railsIdHmac: mark }] : [])], []];
+      return [deleted ? [] : [{ railsUserId: "7", total: "1" }], []];
+    },
+  };
+  assert.deepEqual(await deletedPeople(client, key), { railsUserIds: [], rows: 0 });
+  assert.equal(looks, 2);
+});
+
+void test("loader CLI: a bad seal check is refused before it connects, and a sealed index keeps its key", () => {
+  const runId = "lii-20261228T120000Z-0123abcd";
+  const url = "mysql://root:root@127.0.0.1:1/legacy_identity_test";
+  const base = { ...env, DATABASE_URL: url };
+  const check = ["--check-seal", runId];
+  const day = ["--expect-rows", "5", "--expect-marked", "1", "--expect-erasures", "1"];
+  const rotation = ["--rotate-markers", "--max-rails-user-id", "10"];
+  const cases: readonly [readonly string[], Record<string, string>, string][] = [
+    [["--check-seal", "lii-2026"], {}, "run_id_invalid"],
+    [[...check, "--apply"], {}, "mode_conflict"],
+    [[...check, "--rotate-markers"], {}, "mode_conflict"],
+    [[...check, "--sealed-run", "none"], {}, "mode_conflict"],
+    [["--sealed-run", "none"], {}, "mode_conflict"],
+    // The counts of that day come together.
+    [[...check, "--expect-rows", "5"], {}, "seal_baseline_invalid"],
+    [[...check, ...day], {}, "seal_baseline_invalid"],
+    [[...check, ...day.slice(0, 4), "--expect-left-out", "0"], {}, "seal_baseline_invalid"],
+    [[...check, ...day.slice(2), "--expect-left-out", "0"], {}, "seal_baseline_invalid"],
+    [[...check, ...day, "--expect-left-out", "x"], {}, "seal_baseline_invalid"],
+    [
+      [...check, ...day, "--expect-left-out", "0", "--expect-left-out-since-last-load", "0"],
+      {},
+      "seal_baseline_invalid",
+    ],
+    [["--expect-left-out-since-last-load", "1"], {}, "seal_baseline_invalid"],
+    // Only the first check confirms what the load left out.
+    [
+      [...check, ...day, "--expect-left-out", "0", "--expect-missing", "0"],
+      {},
+      "seal_baseline_invalid",
+    ],
+    [[...check, "--expect-missing", "all"], {}, "seal_baseline_invalid"],
+    [day, {}, "seal_baseline_invalid"],
+    [["--expect-left-out", "1"], {}, "seal_baseline_invalid"],
+    [["--expect-missing", "1"], {}, "seal_baseline_invalid"],
+    [["--trial"], {}, "seal_baseline_invalid"],
+    [check, {}, "target_unconfirmed"],
+    [[...check, "--expect-missing", "1", "--trial"], {}, "target_unconfirmed"],
+    [
+      [...check, "--expect-marked", "1", "--expect-left-out-since-last-load", "0"],
+      {},
+      "target_unconfirmed",
+    ],
+    [[...check, ...day, "--expect-left-out", "0"], {}, "target_unconfirmed"],
+    [[...check, "--confirm-target", "elsewhere"], {}, "wrong_target"],
+    // The setting is on web. Whoever rotates looks there and says that there is none.
+    [rotation, {}, "sealed_run_unstated"],
+    [[...rotation, "--sealed-run", runId], {}, "index_sealed"],
+    [[...rotation, "--sealed-run", ""], {}, "index_sealed"],
+    [[...rotation, "--sealed-run", "none"], { [LEGACY_INDEX_SEAL_ENV]: runId }, "index_sealed"],
+    // The one mode that deletes needs the number, the approval and the target.
+    [["--delete-deleted-rows", "0"], {}, "deleted_rows_count_invalid"],
+    [["--delete-deleted-rows", "all"], {}, "deleted_rows_count_invalid"],
+    [["--delete-deleted-rows", "2", "--apply"], {}, "mode_conflict"],
+    [[...check, "--delete-deleted-rows", "2"], {}, "mode_conflict"],
+    [
+      ["--delete-deleted-rows", "2"],
+      { EGGHEAD_LEGACY_IDENTITY_LOAD_APPROVED: "" },
+      "approval_missing",
+    ],
+    [
+      ["--delete-deleted-rows", "2"],
+      { EGGHEAD_LEGACY_IDENTITY_LOAD_APPROVED: "true" },
+      "target_unconfirmed",
+    ],
+  ];
+  for (const [args, extra, code] of cases) {
+    const run = runLoader(args, { ...base, ...extra });
+    assert.equal(run.status, 1, code);
+    assert.equal(run.stderr.trim(), `legacy_identity_load_refused: ${code}`, args.join(" "));
+    assert.equal(run.stdout, "");
+  }
 });
 
 function assertValueFree(error: unknown, expected: new (...args: never[]) => Error, code: string) {
@@ -596,6 +1209,7 @@ async function storeCases(client: SqlQueryClient) {
       "index_upsert_failed",
     ],
     [writer.countRun(started), "index_count_failed"],
+    [writer.deleteRowsOf([parseRailsUserId(1)], 1, KEY_FINGERPRINT), "index_deleted_rows_failed"],
     [writer.completeRun(started, KEY_FINGERPRINT, NOW), "index_run_complete_failed"],
     [writer.abandonRun(runId, NOW), "index_run_abandon_failed"],
   ];
@@ -676,6 +1290,7 @@ void test("every exported MySQL routing reader rethrows a driver error as a valu
   await withEnv(keyed, async () => {
     const cases: readonly [Promise<unknown>, string][] = [
       [readers.isSuppressed(LEAK), "suppression_read_failed"],
+      [readers.isLifted(LEAK), "suppression_read_failed"],
       [readers.cbUserExists(LEAK), "cb_user_read_failed"],
       [readers.isFormerAddress(LEAK), "former_address_read_failed"],
       [readers.railsIdHeldByOtherCbUser(parseRailsUserId(1), LEAK), "cb_user_read_failed"],

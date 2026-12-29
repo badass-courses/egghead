@@ -100,6 +100,8 @@ const payment = z.discriminatedUnion('action', [
 	}),
 	z.strictObject({
 		action: z.literal('signup-checkout'),
+		// Only the way back depends on it, so a bad one never costs the sale.
+		returnTo: z.string().refine((path) => contentReturnPath(path) !== null).optional().catch(undefined),
 		expiresAt: signupExpiresAt.optional(),
 		discount: discountRequest.optional(),
 		apex: z.literal(true).optional(),
@@ -147,6 +149,12 @@ const payment = z.discriminatedUnion('action', [
 		subscriptionId: z.string().regex(/^sub_[a-zA-Z0-9]+$/),
 		signupIntentId: z.uuidv4(),
 		flow: z.literal('cancel').optional(),
+	}),
+	z.strictObject({
+		action: z.literal('dispute-cancel'),
+		disputeId: z.string().regex(/^(dp|du)_[a-zA-Z0-9]+$/),
+		customerId,
+		subscriptionId: z.string().regex(/^sub_[a-zA-Z0-9]+$/),
 	}),
 ])
 const setup = z.strictObject({ action: z.literal('create-membership-portal') })
@@ -223,7 +231,9 @@ export async function handleMembershipRequest(
 			operation.action === 'adopted-portal' ||
 			operation.action === 'rails-portal' ||
 			operation.action === 'guest-portal'
-		if (!cleanup && !portal && env['EGGHEAD_MEMBERSHIP_SALES'] !== '1') return refuse(503)
+		// Nor does it leave a plan running whose payment the bank took back.
+		const ending = operation.action === 'dispute-cancel'
+		if (!cleanup && !portal && !ending && env['EGGHEAD_MEMBERSHIP_SALES'] !== '1') return refuse(503)
 		if (
 			(teamSale || operation.action === 'checkout' || operation.action === 'signup-checkout' || portal) &&
 			(operation.apex === true) !== (destination.origin === MEMBERSHIP_APEX)

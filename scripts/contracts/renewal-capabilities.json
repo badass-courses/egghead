@@ -19,7 +19,8 @@
     "module": "apps/web/src/subscriptions/renewal/runtime.ts",
     "exports": ["renewalReadDependencies"],
     "callers": {
-      "scripts/subscription-renewal-dry-run.ts": "The renewal-only read command obtains eligibility and suppression reads, with no sender, journal, raw database or writer/provider configuration."
+      "scripts/subscription-renewal-dry-run.ts": "The renewal-only read command obtains eligibility and suppression reads, with no sender, journal, raw database or writer/provider configuration.",
+      "scripts/subscription-receipt-dry-run.ts": "The receipt read command looks up the owner of every running plan with the same reads, with no sender, journal, raw database or writer/provider configuration."
     },
     "usage": "direct-call"
   },
@@ -36,6 +37,14 @@
     "exports": ["receiptDependencies"],
     "callers": {
       "apps/web/src/inngest/subscription-receipt.ts": "The CB-owned paid-invoice receipt job owns ownership, invoice checks, the journal and the provider dependency lifecycle."
+    },
+    "usage": "direct-call"
+  },
+  {
+    "module": "apps/web/src/subscriptions/receipt/runtime.ts",
+    "exports": ["receiptCheckDependencies"],
+    "callers": {
+      "apps/web/src/inngest/subscription-receipt-check.ts": "The daily check compares paid invoices with the receipt journal. It reads only, with no sender, claim or raw connection."
     },
     "usage": "direct-call"
   }

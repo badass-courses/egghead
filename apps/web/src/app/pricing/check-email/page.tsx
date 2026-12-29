@@ -16,6 +16,10 @@ export default function CheckEmailPage() {
           We&rsquo;ve emailed you a link to continue. It may take a minute to arrive.
         </p>
         <p className="text-sm text-muted-foreground">
+          We limit how often we send these emails. If you&rsquo;ve asked more than once, wait 15
+          minutes and try again.
+        </p>
+        <p className="text-sm text-muted-foreground">
           {CHECK_EMAIL_HELP}{" "}
           <a className="underline" href={`mailto:${SIGNUP_SUPPORT_EMAIL}`}>
             {SIGNUP_SUPPORT_EMAIL}

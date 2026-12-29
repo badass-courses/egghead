@@ -376,9 +376,12 @@ void describe("customer recovery links", () => {
 });
 
 void describe("native signup pages are not legacy signup topics", () => {
-  void test("legacy /signup/<topic> still goes to /login, the native pages stay", () => {
-    assert.equal(firstMatch(redirects, "/signup/react")?.destination, "/login");
-    assert.equal(firstMatch(redirects, "/signup/checkouts")?.destination, "/login");
+  void test("the old sign-up pages go to the plans, the native pages stay", () => {
+    for (const path of ["/signup", "/signup/react", "/signup/checkouts", "/users/sign_up"])
+      assert.equal(firstMatch(redirects, path)?.destination, "/pricing", path);
+    // Every other old account page is for someone who has an account.
+    for (const path of ["/users/sign_in", "/users/password/new", "/users/sign_up/more"])
+      assert.equal(firstMatch(redirects, path)?.destination, "/login", path);
     assert.equal(firstMatch(redirects, "/signup/checkout"), undefined);
     assert.equal(firstMatch(redirects, "/signup/thanks"), undefined);
   });

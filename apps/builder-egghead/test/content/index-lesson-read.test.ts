@@ -9,16 +9,34 @@ const mocks = vi.hoisted(() => ({
   fetch: vi.fn(),
   upsert: vi.fn(),
   remove: vi.fn(),
+  search: vi.fn(),
+  credits: vi.fn(),
+  profile: vi.fn(),
+}));
+// The conditions run on the rows, so a wrong one shows.
+type Predicate = (row: Record<string, unknown>) => boolean;
+vi.mock("drizzle-orm", async (original) => ({
+  ...(await original<typeof import("drizzle-orm")>()),
+  eq: (column: { name: string }, value: unknown) => (row: Record<string, unknown>) =>
+    row[column.name] === value,
+  isNull: (column: { name: string }) => (row: Record<string, unknown>) => row[column.name] == null,
+  and:
+    (...parts: Predicate[]) =>
+    (row: Record<string, unknown>) =>
+      parts.every((part) => part(row)),
 }));
 vi.mock("server-only", () => ({}));
 vi.mock("@/server/auth", () => ({ getServerAuthSession: vi.fn() }));
 vi.mock("@/inngest/inngest.server", () => ({ inngest: { send: vi.fn() } }));
-vi.mock("@/db", () => ({ db: {}, courseBuilderAdapter: {} }));
+vi.mock("@/db", () => ({
+  db: { query: { contentContributions: { findMany: mocks.credits } } },
+  courseBuilderAdapter: {},
+}));
 vi.mock("@/db/eggheadPostgres", () => ({ eggheadPgQuery: mocks.query }));
 vi.mock("@/lib/posts/read", () => ({ getPost: vi.fn(), getCoursesForPost: async () => [] }));
 vi.mock("@/lib/egghead", async () => ({
   ...(await import("@/lib/egghead/resource")),
-  getEggheadUserProfile: async () => ({ id: 9, full_name: "Test Author" }),
+  getEggheadUserProfile: mocks.profile,
 }));
 vi.mock("@/lib/typesense/client", () => ({
   getTypesenseCollectionName: () => "lessons",
@@ -27,6 +45,7 @@ vi.mock("@/lib/typesense/client", () => ({
       retrieve: async () => ({}),
       documents: (id?: string) => ({
         upsert: mocks.upsert,
+        search: mocks.search,
         delete: (query?: { filter_by: string }) => mocks.remove(id ?? query?.filter_by),
       }),
     }),
@@ -35,6 +54,10 @@ vi.mock("@/lib/typesense/client", () => ({
 
 const { removePostFromTypeSense, upsertPostToTypeSense } = await import("@/lib/typesense/post");
 
+/** Its own id is a number too, so by that alone only kinds the old site didn't number like it. */
+const OWN =
+  "(id:=[`1`] && type:=[article, campaign, case-study, podcast, post, success-story]) || " +
+  "(id:=[`post_1`] && type:=[article, campaign, case-study, podcast, post, success-story, lesson, playlist, talk, tip])";
 const LESSON = 10;
 const PLAYLIST = 20;
 /** Without this, the driver reads the column as the server's local time. */
@@ -45,15 +68,24 @@ let tables: Record<string, Row[]> = {};
 
 /** What is in search: the kind of every entry, by its id. */
 const index = new Map<string, string>();
-/** Takes out what a filter names, like Typesense does. */
-const removeFrom = (filter: string) => {
+/** Who the entries name, by the same id. */
+type Teacher = { instructor_name?: string; instructor?: unknown };
+const teachers = new Map<string, Teacher>();
+/** Who is recorded as what, for any post. */
+let credits: Record<string, unknown>[] = [];
+/** The entries a filter names, like Typesense does. */
+const named = (filter: string) => {
   const parts = filter.split(" || ").map((part) => {
-    const [, ids, kinds] = /^\(id:=\[(`[^\]]+`)\] && type:=\[([a-z, ]+)\]\)$/.exec(part) ?? [];
+    const [, ids, kinds] = /^\(id:=\[(`[^\]]+`)\] && type:=\[([a-z, -]+)\]\)$/.exec(part) ?? [];
     if (!ids || !kinds) throw new Error(`can't read ${part}`);
     return { ids: ids.replaceAll("`", "").split(", "), kinds: kinds.split(", ") };
   });
-  for (const [id, kind] of index)
-    if (parts.some((part) => part.ids.includes(id) && part.kinds.includes(kind))) index.delete(id);
+  return [...index].flatMap(([id, kind]) =>
+    parts.some((part) => part.ids.includes(id) && part.kinds.includes(kind)) ? [id] : [],
+  );
+};
+const removeFrom = (filter: string) => {
+  for (const id of named(filter)) index.delete(id);
 };
 
 const post = (fields: Record<string, unknown> = {}) =>
@@ -91,9 +123,24 @@ beforeEach(() => {
   vi.stubGlobal("fetch", mocks.fetch);
   tables = { lessons: [], playlists: [] };
   index.clear();
-  mocks.upsert.mockImplementation(async ({ id, type }: { id: string; type: string }) => {
-    index.set(id, type);
+  teachers.clear();
+  credits = [];
+  mocks.credits.mockImplementation(async ({ where }: { where: Predicate }) => credits.filter(where));
+  mocks.profile.mockImplementation(async (userId: string) => {
+    const name = { owner: "Post Owner", teacher: "Real Teacher" }[userId];
+    if (!name) throw new Error("no-account");
+    return { id: 9, full_name: name, instructor: { full_name: name } };
   });
+  mocks.search.mockImplementation(async ({ q, filter_by }: { q: string; filter_by: string }) => {
+    expect(q).toBe("*");
+    return { hits: named(filter_by).map((id) => ({ document: { id, ...teachers.get(id) } })) };
+  });
+  mocks.upsert.mockImplementation(
+    async ({ id, type, instructor_name, instructor }: { id: string; type: string } & Teacher) => {
+      index.set(id, type);
+      teachers.set(id, { instructor_name, instructor });
+    },
+  );
   mocks.remove.mockImplementation(async (filter: string) => removeFrom(filter));
   mocks.query.mockImplementation(async (sql: string, [id]: [number]) => {
     const table = /FROM (\w+) WHERE id = \$1$/.exec(sql)?.[1] ?? "";
@@ -149,6 +196,182 @@ describe("indexing a published post", () => {
   });
 });
 
+describe("the teacher in search", () => {
+  const KNOWN = { instructor_name: "Known Teacher", instructor: { id: 5, slug: "known", url: "x" } };
+  const credit = (userId: string, extra: Record<string, unknown> = {}) => ({
+    id: `credit-${userId}`,
+    userId,
+    contentId: "post_1",
+    active: true,
+    deletedAt: null,
+    contributionType: { slug: "author" },
+    user: { name: `${userId} in our records` },
+    ...extra,
+  });
+  const inSearch = (id: string, type: string, teacher: Teacher = KNOWN) => {
+    index.set(id, type);
+    teachers.set(id, teacher);
+  };
+  const save = async (saved = post()) => {
+    await upsertPostToTypeSense(saved, "save");
+    const { id, instructor_name, instructor } = mocks.upsert.mock.lastCall?.[0] ?? {};
+    return { id, instructor_name, instructor };
+  };
+  let log: ReturnType<typeof vi.spyOn>;
+  beforeEach(() => {
+    tables["lessons"] = [{ id: LESSON, published_at, state: "published" }];
+    tables["playlists"] = [{ id: PLAYLIST, published_at, state: "published" }];
+    log = vi.spyOn(console, "error").mockImplementation(() => {});
+  });
+  afterEach(() => {
+    log.mockRestore();
+  });
+
+  it.each(["author", "instructor"])("is whoever is recorded as its %s", async (slug) => {
+    inSearch("10", "lesson");
+    credits = [credit("teacher", { contributionType: { slug } })];
+    // The whole object: nothing of the one before stays in it.
+    expect(await save()).toEqual({
+      id: "10",
+      instructor_name: "Real Teacher",
+      instructor: { id: 9, name: "Real Teacher" },
+    });
+    expect(mocks.profile.mock.calls).toEqual([["teacher"]]);
+  });
+
+  it("among several is the owner, else whoever search names, else the first by id", async () => {
+    const two = [credit("nobody", { id: "b" }), credit("teacher", { id: "a" })];
+    credits = [...two, credit("owner", { id: "z" })];
+    inSearch("10", "lesson", { instructor_name: "teacher in our records" });
+    expect(await save()).toMatchObject({ instructor_name: "Post Owner" });
+    credits = two;
+    inSearch("10", "lesson");
+    expect(await save()).toMatchObject({ instructor_name: "Real Teacher" });
+    // Rails doesn't know them, so their entry stays as it is.
+    const second = { ...KNOWN, instructor_name: "Nobody in  our RECORDS" };
+    inSearch("10", "lesson", second);
+    expect(await save()).toEqual({ id: "10", ...second });
+    expect(mocks.profile.mock.lastCall).toEqual(["nobody"]);
+  });
+
+  it.each([
+    ["switched off", { active: false }],
+    ["deleted", { deletedAt: published_at }],
+    ["an editor's", { contributionType: { slug: "editor" } }],
+    ["for another post", { contentId: "post_2" }],
+  ])("isn't taken from a record that is %s", async (_, extra) => {
+    credits = [credit("teacher", extra)];
+    expect(await save()).toMatchObject({ instructor_name: "Post Owner" });
+    inSearch("10", "lesson");
+    expect(await save()).toEqual({ id: "10", ...KNOWN });
+  });
+
+  it.each([
+    ["10", "lesson", post],
+    ["lesson_10", "lesson", post],
+    ["talk_10", "talk", post],
+    ["20", "playlist", course],
+    ["playlist_20", "playlist", course],
+  ])("stays as it is in %s when nobody is recorded", async (id, type, make) => {
+    inSearch(id, type);
+    const saved = await save(make());
+    expect(saved).toEqual({ id: id.replace(/^\w+_/, ""), ...KNOWN });
+    // The next save finds it under the new name.
+    expect(await save(make())).toEqual(saved);
+    expect(mocks.profile).not.toHaveBeenCalled();
+  });
+
+  it("isn't taken from another kind with the same number", async () => {
+    inSearch("10", "playlist");
+    inSearch("podcast_10", "podcast");
+    expect(await save()).toMatchObject({ instructor_name: "Post Owner" });
+  });
+
+  it("comes from the post's own entry, and from an older one when that has none", async () => {
+    inSearch("lesson_10", "lesson");
+    inSearch("10", "lesson", { instructor_name: "Newer" });
+    expect(await save()).toMatchObject({ instructor_name: "Newer" });
+    inSearch("lesson_10", "lesson");
+    inSearch("10", "lesson", {});
+    expect(await save()).toEqual({ id: "10", ...KNOWN });
+  });
+
+  it("stays empty when the entry names nobody", async () => {
+    inSearch("10", "lesson", {});
+    expect(await save()).toEqual({ id: "10", instructor_name: undefined, instructor: undefined });
+  });
+
+  it("is the owner for a post that is new in search", async () => {
+    expect(await save()).toMatchObject({
+      instructor_name: "Post Owner",
+      instructor: { id: 9, name: "Post Owner" },
+    });
+    mocks.profile.mockRejectedValueOnce(new Error("egghead profile fetch failed: 503"));
+    index.clear();
+    mocks.upsert.mockClear();
+    await expect(save()).rejects.toThrow("503");
+    expect(mocks.upsert).not.toHaveBeenCalled();
+  });
+
+  describe.each([
+    ["can't be read", () => mocks.profile.mockRejectedValue(new Error("token-expired"))],
+    ["has no teacher's name", () => mocks.profile.mockResolvedValue({ id: 9, full_name: "Else" })],
+  ])("when the recorded person's profile %s", (_, broken) => {
+    const NAME = "Matías Hernández";
+    const named = { instructor_name: NAME, instructor: { name: NAME } };
+    beforeEach(() => {
+      broken();
+      // As the import stored some of them.
+      credits = [credit("teacher", { user: { name: "MatÃ\u00adas HernÃ¡ndez" } })];
+    });
+
+    it("stays as it is if that's who search names", async () => {
+      const same = { ...KNOWN, instructor_name: "matias hernandez" };
+      inSearch("10", "lesson", same);
+      expect(await save()).toEqual({ id: "10", ...same });
+      expect(mocks.profile.mock.calls).toEqual([["teacher"]]);
+    });
+
+    it.each([
+      ["somebody else", KNOWN],
+      ["nobody", {}],
+      ["nothing yet", null],
+    ])("is their name in our records if search has %s", async (_what, entry) => {
+      if (entry) inSearch("10", "lesson", entry);
+      expect(await save()).toEqual({ id: "10", ...named });
+    });
+
+    it("stays, and the log says so, if we don't know their name either", async () => {
+      credits = [credit("teacher", { user: { name: null } })];
+      inSearch("10", "lesson");
+      expect(await save()).toEqual({ id: "10", ...KNOWN });
+      expect(log).toHaveBeenLastCalledWith(
+        'Post post_1: the recorded teacher teacher has no name, search keeps "Known Teacher"',
+      );
+      inSearch("10", "lesson", {});
+      await save();
+      expect(log).toHaveBeenLastCalledWith(
+        "Post post_1: the recorded teacher teacher has no name, search keeps naming nobody",
+      );
+      index.clear();
+      mocks.upsert.mockClear();
+      await expect(save()).rejects.toThrow("without a name");
+      expect(mocks.upsert).not.toHaveBeenCalled();
+    });
+  });
+
+  it("writes nothing when search or the records can't be read", async () => {
+    inSearch("10", "lesson");
+    mocks.search.mockRejectedValueOnce(new Error("index offline"));
+    await expect(save()).rejects.toThrow("index offline");
+    mocks.credits.mockRejectedValueOnce(new Error("database offline"));
+    await expect(save()).rejects.toThrow("database offline");
+    expect(mocks.upsert).not.toHaveBeenCalled();
+    expect(mocks.remove).not.toHaveBeenCalled();
+    expect(teachers.get("10")).toEqual(KNOWN);
+  });
+});
+
 it.each([
   ["lesson", "free", true],
   ["lesson", "pro", false],
@@ -177,7 +400,7 @@ it.each([
   await upsertPostToTypeSense(post({ state }), action);
   expect(mocks.remove.mock.calls).toEqual([
     [
-      "(id:=[`10`, `lesson_10`, `talk_10`] && type:=[lesson, talk]) || (id:=[`1`] && type:=[article, podcast])",
+      `(id:=[\`10\`, \`lesson_10\`, \`talk_10\`, \`tip_10\`] && type:=[lesson, talk, tip]) || (id:=[\`10\`] && type:=[podcast]) || ${OWN}`,
     ],
   ]);
   expect(mocks.upsert).not.toHaveBeenCalled();
@@ -229,9 +452,9 @@ describe("taking a post out of search", () => {
 
   // These have the very id, but are of another kind.
   it.each([
-    ["lesson", { "10": "podcast", "20": "lesson", "1": "lesson" }],
+    ["lesson", { "10": "playlist", "20": "lesson", "1": "lesson" }],
     ["course", { "10": "playlist", "20": "course", "1": "playlist" }],
-    ["article", { "10": "podcast", "20": "talk", "1": "talk" }],
+    ["article", { "10": "playlist", "20": "talk", "1": "talk" }],
     ["podcast", { "10": "article", "20": "podcast", "1": "lesson" }],
   ])("a %s that goes leaves another kind with its number", async (postType, theirs) => {
     put(Object.entries(theirs));
@@ -247,6 +470,10 @@ describe("taking a post out of search", () => {
         await removePostFromTypeSense(post({ postType, ...BOTH }));
         expect(entries()).toEqual(Object.fromEntries(others));
       }
+      // The old site's own podcasts are never under the bare number.
+      put([["10", "podcast"]]);
+      await removePostFromTypeSense(post({ postType, ...BOTH }));
+      expect(entries()).toEqual(Object.fromEntries(others));
       put([...everything, ["10", "talk"], ["20", "playlist"], ["1", "article"]]);
       await upsertPostToTypeSense(post({ postType, state: "draft", ...BOTH }), "save");
       expect(entries()).toEqual(Object.fromEntries(others));
@@ -290,7 +517,7 @@ describe("taking a post out of search", () => {
     ["podcast", NONE],
   ])("asks only for its own id when a %s has no number: %j", async (postType, numbers) => {
     await removePostFromTypeSense(post({ postType, ...numbers }));
-    expect(mocks.remove.mock.calls).toEqual([["(id:=[`1`] && type:=[article, podcast])"]]);
+    expect(mocks.remove.mock.calls).toEqual([[OWN]]);
   });
 
   it("lives with an index that is down", async () => {

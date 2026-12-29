@@ -75,6 +75,16 @@ export function isMembershipCustomer(metadata: Record<string, string>, userId: s
   );
 }
 
+const planQuery = (plan: ProInterval | undefined) => (plan ? `plan=${plan}&` : "");
+
+/** What a pricing address has for a chosen discount. A sale has nothing: pricing finds
+ * it by itself. */
+export function discountQuery(selection?: string) {
+  if (selection === "ppp") return "&ppp=1";
+  if (selection?.startsWith("coupon:")) return "&coupon=" + encodeURIComponent(selection.slice(7));
+  return "";
+}
+
 /** Session metadata key: a lapsed Rails payer's checkout, whose fulfilment
  * must re-run signup routing. Server-set; a customer cannot supply it. */
 export const LAPSED_RETURNER_MARK = "egghead_lapsed_returner";
@@ -98,6 +108,8 @@ export function hostedMembershipCheckout({
   discount,
   lapsedReturner,
   expiresAt,
+  plan,
+  chosen,
 }: {
   userId: string;
   organizationId: string;
@@ -116,6 +128,10 @@ export function hostedMembershipCheckout({
   lapsedReturner?: boolean | undefined;
   /** Unix seconds; omitted, Stripe keeps a session open for 24 hours. */
   expiresAt?: number | undefined;
+  /** Stays chosen on pricing when the buyer goes back from Stripe's page. */
+  plan?: ProInterval;
+  /** So does their coupon or regional price: the discount's selection. */
+  chosen?: string | undefined;
 }) {
   const suffix = returnQuery(returnTo);
   const metadata = {
@@ -145,7 +161,7 @@ export function hostedMembershipCheckout({
     metadata: lapsedReturner ? { ...metadata, [LAPSED_RETURNER_MARK]: "1" } : metadata,
     subscription_data: { metadata },
     success_url: `${origin}/thanks/subscription?session_id={CHECKOUT_SESSION_ID}${suffix}`,
-    cancel_url: `${origin}/pricing?${live ? "checkout=individual&" : ""}cancelled=1${suffix}`,
+    cancel_url: `${origin}/pricing?${live ? "checkout=individual&" : ""}${planQuery(plan)}cancelled=1${discountQuery(chosen)}${suffix}`,
   };
 }
 
@@ -240,6 +256,9 @@ export function hostedSignupCheckout({
   stripePriceId,
   customerId,
   origin,
+  returnTo,
+  plan,
+  chosen,
 }: {
   signupIntentId: string;
   productId: string;
@@ -251,7 +270,13 @@ export function hostedSignupCheckout({
   expiresAt?: number | undefined;
   attempt?: number;
   discount?: { coupon: string; snapshot: string };
+  /** The lesson or course they came from, in both addresses. Our own records don't have it. */
+  returnTo?: string | undefined;
+  /** Both as in hostedMembershipCheckout. */
+  plan?: ProInterval;
+  chosen?: string | undefined;
 }) {
+  const suffix = returnQuery(returnTo);
   const metadata = {
     site: "egghead.io",
     country,
@@ -278,8 +303,8 @@ export function hostedSignupCheckout({
     client_reference_id: signupIntentId,
     metadata,
     subscription_data: { metadata },
-    success_url: `${origin}/signup/thanks?session_id={CHECKOUT_SESSION_ID}`,
-    cancel_url: `${origin}/pricing?checkout=individual&cancelled=1`,
+    success_url: `${origin}/signup/thanks?session_id={CHECKOUT_SESSION_ID}${suffix}`,
+    cancel_url: `${origin}/pricing?checkout=individual&${planQuery(plan)}cancelled=1${discountQuery(chosen)}${suffix}`,
   };
 }
 

@@ -30,12 +30,14 @@ import {
 import { StripePaymentAdapter } from "@coursebuilder/commerce/stripe-provider";
 import { EGGHEAD_STRIPE_CATALOGUE } from "@egghead/core/egghead-catalogue";
 import { parseRailsUserId } from "../../src/signup/legacy-identity-index";
+import { EndedPlanUnreadError } from "../../src/subscriptions/pilot";
 
 const now = Date.UTC(2026, 11, 21);
 type Hit = { railsUserId: string; hasLiveRailsSubscription: boolean };
 function readers(
   options: {
     suppressed?: boolean;
+    lifted?: boolean;
     /** The CB account stored under the address, if any. */
     account?: string;
     hits?: readonly Hit[];
@@ -48,6 +50,7 @@ function readers(
       if (options.failSuppression) throw new Error("outage");
       return options.suppressed ?? false;
     },
+    isLifted: async () => options.lifted ?? false,
     cbUserExists: async () => options.account !== undefined,
     isFormerAddress: async () => false,
     cbUserIdForEmail: async () => options.account ?? null,
@@ -111,7 +114,7 @@ it("the legacy index breaks a tie with Stripe: a live Rails subscription refuses
   );
 });
 it.each([
-  ["a suppression row, lifted or not", { suppressed: true, ...own }],
+  ["a suppression row nobody lifted", { suppressed: true, ...own }],
   ["a stale index", { completedAt: now - 72 * 60 * 60 * 1000 - 1, ...own }],
   ["an index from the future", { completedAt: now + 5 * 60 * 1000 + 1, ...own }],
   [
@@ -127,6 +130,14 @@ it.each([
 ])("refuses on %s", async (_name, options) => {
   expect(await lapsedReturnerCleared(email, guest, readers(options), now)).toBe(false);
   expect(await lapsedReturnerCleared(email, signedIn, readers(options), now)).toBe(false);
+});
+it("a lifted address clears the person whose account it is, and nobody else", async () => {
+  const known = (account?: string) =>
+    readers({ suppressed: true, lifted: true, hits: lapsedHit, ...(account && { account }) });
+  expect(await lapsedReturnerCleared(email, signedIn, known(signedIn.userId), now)).toBe(true);
+  expect(await lapsedReturnerCleared(email, signedIn, known("user-someone-else"), now)).toBe(false);
+  expect(await lapsedReturnerCleared(email, signedIn, known(), now)).toBe(false);
+  expect(await lapsedReturnerCleared(email, guest, known(), now)).toBe(false);
 });
 it("a signed-in buyer must resolve to their own CB account", async () => {
   // No account under the address at all.
@@ -262,6 +273,45 @@ it("fulfilment asks routing again: Rails alive since the start refuses the paid 
   // Per buyer: still lapsed clears, alive again refuses.
   expect(outcomes).toEqual([false, true, false, true]);
 });
+it("sealed, an old plan that can't be read leaves the billing check unanswered, start and fulfilment", async () => {
+  const sealed = (hasRunningOldPlan: () => Promise<boolean>, account: object) =>
+    Object.assign(
+      readers({
+        hits: [{ railsUserId: "105", hasLiveRailsSubscription: true }],
+        completedAt: 0,
+        ...account,
+      }),
+      {
+        seal: {
+          run: async () => ({ seq: 1, completedAt: 0, keyFingerprint: "fixture" }),
+          hasRunningOldPlan,
+          releasedRailsIds: async () => new Set(),
+        },
+      },
+    );
+  const ask = (buyer: typeof guest | typeof signedIn, account: object, old: boolean | null) =>
+    checkoutBilling(stripeWith([railsPlan]), email, buyer, {
+      now,
+      readers: () =>
+        sealed(async () => {
+          if (old === null) throw new EndedPlanUnreadError("plans", null);
+          return old;
+        }, account),
+    });
+  await Promise.all(
+    (
+      [
+        [guest, {}],
+        [signedIn, own],
+      ] as const
+    ).map(async ([buyer, account]) => {
+      expect(await ask(buyer, account, false)).toBe("lapsed");
+      expect(await ask(buyer, account, true)).toEqual({ refused: "stripe-history" });
+      // Not a refusal: the start asks to try again, and a paid order is sent again.
+      await expect(ask(buyer, account, null)).rejects.toThrow(EndedPlanUnreadError);
+    }),
+  );
+});
 it("an ended plan that still owes refuses with its own reason, without asking routing", async () => {
   const stripe = stripeWith([railsPlan]);
   Object.assign(stripe.invoices, {
@@ -307,6 +357,9 @@ it("their own ended plan clears only when the buyer is named, and a dispute has 
   expect(await checkoutBilling(stripe, email, signedIn, read)).toEqual({
     refused: "stripe-history",
   });
+  expect(
+    await checkoutBilling(stripe, email, signedIn, { ...read, owner: { userId: "other" } }),
+  ).toEqual({ refused: "unmatched-plan" });
   disputed = true;
   expect(await checkoutBilling(stripe, email, signedIn, { ...read, owner })).toEqual({
     refused: "disputed",

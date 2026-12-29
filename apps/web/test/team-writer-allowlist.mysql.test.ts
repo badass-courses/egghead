@@ -101,6 +101,7 @@ function fulfillmentDeps(db: ReturnType<typeof getMembershipDatabase>, cbUserExi
       cbUserExists: async () => cbUserExists,
       isFormerAddress: async () => false,
       isSuppressed: async () => false,
+      isLifted: async () => false,
       railsIdHeldByOtherCbUser: async () => false,
       legacyIndex: {
         lookup: async () => [],

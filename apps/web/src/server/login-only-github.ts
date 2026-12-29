@@ -7,6 +7,7 @@ import { getAuthMysqlPool, type AuthSqlConnection } from "../db/auth-database";
 import { AUTH_QUERY_FINGERPRINTS } from "../db/auth-query-fingerprints";
 import { authTransaction } from "../db/auth-transaction";
 import { requireProfileOwner } from "../profile/contracts";
+import { mapInOrder } from "../subscriptions/grants/in-order";
 
 const memberRows = z.array(z.object({ id: z.string(), fields: z.unknown() }));
 const linkRows = z.array(z.object({ providerAccountId: z.string() }));
@@ -78,15 +79,11 @@ export async function disconnectMemberGithub(input: {
     if (!member || !hasDisconnectedGithub(member))
       throw new Error("The GitHub disconnect was not stored");
     const [links] = await connection.execute(AUTH_QUERY_FINGERPRINTS.githubLinksByUser, [userId]);
-    await Promise.all(
-      linkRows
-        .parse(links)
-        .map((link) =>
-          connection.execute(AUTH_QUERY_FINGERPRINTS.deleteGithubLink, [
-            userId,
-            link.providerAccountId,
-          ]),
-        ),
+    await mapInOrder(linkRows.parse(links), (link) =>
+      connection.execute(AUTH_QUERY_FINGERPRINTS.deleteGithubLink, [
+        userId,
+        link.providerAccountId,
+      ]),
     );
     await connection.execute(AUTH_QUERY_FINGERPRINTS.deleteOtherSessions, [
       userId,

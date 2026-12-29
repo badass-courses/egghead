@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import Form from "next/form";
 import Link from "next/link";
 import { Suspense } from "react";
+import { SkeletonBox } from "skullet/react";
 import { Container } from "@egghead/ui/container";
 import { SectionHeader, Stack } from "@egghead/ui/structure";
 
@@ -195,16 +196,33 @@ function SearchFallback() {
   return (
     <Stack gap="tight">
       <output className="sr-only">Loading resources.</output>
-      <div aria-hidden className="egghead-skeleton-block h-8 w-44" />
+      <div aria-hidden className="flex h-8 items-center justify-between gap-6">
+        <SkeletonBox width="11rem" height="1.5rem" />
+        <span className="hidden sm:block">
+          <SkeletonBox width="13rem" height="0.875rem" />
+        </span>
+      </div>
       <ol aria-hidden className="egghead-search-results" data-search-state="pending">
         {SKELETON_RESULTS.map((row) => (
           <li key={row.title}>
             <div className="egghead-search-skeleton">
-              <span className="egghead-skeleton-block h-3 w-16" />
-              <span className="egghead-skeleton-block h-6" style={{ width: row.title }} />
-              {row.description.map((width) => (
-                <span className="egghead-skeleton-block h-4" key={width} style={{ width }} />
-              ))}
+              <SkeletonBox height="1.5rem" width={row.title} />
+              <div className="flex h-5 items-center gap-3">
+                <SkeletonBox height="0.75rem" width="4rem" />
+                <SkeletonBox height="0.75rem" width="25%" />
+              </div>
+              <div className="mt-0.5 grid max-w-[65ch] gap-2 py-1">
+                {row.description.map((width) => (
+                  <SkeletonBox height="1rem" key={width} width={width} />
+                ))}
+              </div>
+              <div className="egghead-search-footer">
+                <div className="flex items-center gap-2">
+                  <SkeletonBox width={28} height={28} radius="50%" />
+                  <SkeletonBox width="7rem" height="0.875rem" />
+                </div>
+                <SkeletonBox width="5rem" height="1.5rem" radius="1rem" />
+              </div>
             </div>
           </li>
         ))}
@@ -256,9 +274,21 @@ function SearchContentFallback() {
   );
 }
 
-async function RoutedSearchContent(props: SearchPageProps) {
-  const { contentType, instructor, term, cursor } = await searchRouteStateFromProps(props);
+async function RoutedResults({ contentType, instructor, term, cursor }: SearchRouteState) {
   const resultPage = await searchContentPage({ term, contentType, instructor }, cursor);
+  return (
+    <SearchResults
+      contentType={contentType}
+      instructor={instructor}
+      resultPage={resultPage}
+      term={term}
+    />
+  );
+}
+
+async function RoutedSearchContent(props: SearchPageProps) {
+  const route = await searchRouteStateFromProps(props);
+  const { contentType, instructor, term } = route;
 
   return (
     <>
@@ -267,12 +297,9 @@ async function RoutedSearchContent(props: SearchPageProps) {
         instructor={instructor || undefined}
         term={term || undefined}
       />
-      <SearchResults
-        contentType={contentType}
-        instructor={instructor}
-        resultPage={resultPage}
-        term={term}
-      />
+      <Suspense key={JSON.stringify(route)} fallback={<SearchFallback />}>
+        <RoutedResults {...route} />
+      </Suspense>
     </>
   );
 }
