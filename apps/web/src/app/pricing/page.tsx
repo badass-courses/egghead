@@ -1,6 +1,7 @@
 import { SkeletonBox } from "skullet/react";
 import { contentReturnPath, returnQuery } from "@egghead/core/content-return";
 import { checkoutConfirmation } from "../../subscriptions/confirmation-path";
+import { loadPricingDiscounts } from "../../subscriptions/pricing-discounts";
 import { discountCountry, keptDiscount, pricesFor } from "../../subscriptions/discount-pricing";
 import type { Metadata } from "next";
 import Link from "next/link";
@@ -106,6 +107,8 @@ function pricingNotice(
     readonly email: boolean;
     readonly startAgain: boolean;
     readonly paymentProblem: boolean;
+    /** The card itself says that discounts couldn't be checked. */
+    readonly discountsUnread: boolean;
   },
 ) {
   // With a payment problem there is no checkout to try again. Paying twice is still a risk.
@@ -130,6 +133,7 @@ function pricingNotice(
         ? "Checkout cancelled. Review your team and billing interval before continuing."
         : "Checkout cancelled.";
   }
+  if (guestOfferChanged && below.discountsUnread) return null;
   if (guestOfferChanged)
     return below.plans
       ? "Your offer has changed or expired. Review the current price and confirm your email again to continue."
@@ -199,20 +203,24 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
     (discountsAvailable && user?.id && forOne) || guestDiscountsAvailable
       ? discountCountry(await headers())
       : null;
+  // A failed read withholds the offer. It never falls back to full price.
+  const discounts = country === null ? null : await loadPricingDiscounts();
   const teamRegion = team ? teamCountry(await headers()) : "";
   const hint = query["plan"] ?? query["interval"];
   const requested = team ? individualPlan(hint) : individual ? individualPlan(query["plan"]) : null;
   // They had this price and lost their session. It ended before they were back, or it
   // doesn't hold where they are now: the usual price has a button, this address none.
+  // After a failed read nobody knows, so the address keeps it for the next try.
   if (
     query["resume"] !== undefined &&
     (query["coupon"] ?? query["ppp"]) !== undefined &&
     requested &&
     country !== null &&
-    pricesFor(query, requested, country).discount === "unavailable"
+    discounts !== null &&
+    pricesFor(query, requested, country, discounts).discount === "unavailable"
   )
     redirect(individualPricing(requested, "resume", returnTo));
-  const kept = country === null ? undefined : keptDiscount(query, requested, country);
+  const kept = country === null ? undefined : keptDiscount(query, requested, country, discounts);
   // Back from Stripe with a discount that ended meanwhile: the usual price, and a button.
   const ended = query["cancelled"] !== undefined && requested !== null && !kept;
   const chosen = ended ? { ...query, coupon: undefined, ppp: undefined } : query;
@@ -238,7 +246,7 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
           {
             productId: product.id,
             volume,
-            ...(volume && country !== null ? pricesFor(chosen, volume, country) : {}),
+            ...(volume && country !== null ? pricesFor(chosen, volume, country, discounts) : {}),
             priceId: price.id,
             name: product.name,
             description: product.fields.description ?? null,
@@ -278,6 +286,7 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
   // A native signup form error happened before any checkout or email.
   const signupFormError =
     nativeSignup && (query["error"] === "invalid-email" || query["error"] === "unconfirmed");
+  const discountsUnread = country !== null && discounts === null;
   const guestOfferChanged = guestDiscountsAvailable && query["error"] === "offer-changed";
   const interrupted =
     query["cancelled"] !== undefined ||
@@ -321,6 +330,7 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
     email: showsPlans && nativeSignup && !query["resume"],
     startAgain: startAgain && checkBilling && !settled,
     paymentProblem: panel === "payment-problem",
+    discountsUnread,
   });
 
   return (
@@ -436,6 +446,7 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
             options={options}
             defaultPriceId={selection?.priceId ?? products.at(0)?.price?.id}
             regionalPicked={query["ppp"] === "1"}
+            discountsUnread={discountsUnread}
             signedIn={Boolean(user)}
           />
         </div>

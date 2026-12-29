@@ -1,3 +1,7 @@
+const discountRows = vi.hoisted((): { current: readonly unknown[] } => ({ current: [] }));
+vi.mock("../src/subscriptions/discount-catalog", () => ({
+  loadDiscounts: async () => discountRows.current,
+}));
 // Run with pnpm subscription:team-proof:mysql-test on an empty loopback *_test
 // schema. Builder accepts only live-shaped orders. Fake that environment and
 // intercept both HTTP transports, keeping the real SQL writer on local MySQL.
@@ -4479,7 +4483,7 @@ async function spentLink(plan: "annual" | "monthly", selection?: string) {
   vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", randomBytes(32).toString("hex"));
   vi.stubEnv("EGGHEAD_PRO_PRODUCT", price.product);
   vi.stubEnv(`EGGHEAD_PRO_${plan.toUpperCase()}_PRICE`, price.id);
-  const terms = selection ? resolveDiscount(selection, plan, "US") : null;
+  const terms = selection ? resolveDiscount(selection, plan, "US", discountRows.current) : null;
   const email = `guest-repeat-${id}@example.invalid`;
   const identityHmac = await signupIdentityHmac(email);
   const db = getMembershipDatabase();
@@ -4903,13 +4907,13 @@ const coupon = {
   expiresAt: null,
 };
 function offer(rows: readonly unknown[]) {
-  vi.stubEnv("EGGHEAD_PRO_DISCOUNTS", JSON.stringify(rows));
+  discountRows.current = rows;
   vi.stubEnv("EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED", "1");
   vi.stubEnv(NATIVE_SIGNUP_FLAG_ENV, "1");
 }
 /** The start's link, made while the team attempt holds the row. */
 async function quotedLink(checkout: Checkout, selection: string, country: string) {
-  const terms = resolveDiscount(selection, "monthly", country);
+  const terms = resolveDiscount(selection, "monthly", country, discountRows.current);
   assert.ok(terms);
   const quote = pinSignupQuote(terms);
   const link = await issueSignupCheckoutLink(checkout.db, {
@@ -4926,7 +4930,7 @@ async function quotedLink(checkout: Checkout, selection: string, country: string
 }
 /** The click as the route runs it, with the page's fields for `terms`. Only
  * the route and the mail delivery are fakes. */
-function lostClick(
+async function lostClick(
   link: { readonly token: string; readonly terms: { readonly total: number } },
   shown: { readonly selection: string; readonly key: string },
   country: string,
@@ -4958,7 +4962,8 @@ function lostClick(
   return continueSignupCheckout(
     {
       linkToken: link.token,
-      offer: startSignupQuote(form, "monthly", new Headers({ "x-vercel-ip-country": country })),
+      offer: () =>
+        startSignupQuote(form, "monthly", new Headers({ "x-vercel-ip-country": country })),
       selection: {
         priceId: PRO_PRODUCT + "-monthly",
         quotedCents: String(link.terms.total),
@@ -5155,7 +5160,7 @@ describe("a signed-out buyer's discounted link sent while their team checkout wa
       assert.ok(url);
       // The page reads the discount from the link's query, never from the token.
       const query = Object.fromEntries(new URL(url).searchParams);
-      const shown = displayDiscount(query, "monthly", country);
+      const shown = displayDiscount(query, "monthly", country, discountRows.current);
       assert.ok(shown && shown !== "unavailable");
       expect({ selection: shown.selection, key: shown.key }).toEqual(shownFor(link));
     });

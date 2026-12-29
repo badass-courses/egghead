@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { verifyDiscount } from '@egghead/discounts/catalog'
+import { verifyPaymentDiscount } from '@egghead/discounts/catalog'
 import { verifyStripeCoupon, matchesDiscountSession } from '@egghead/discounts/stripe'
 import {
 	hostedMembershipCheckout,
@@ -286,7 +286,7 @@ export async function runPayment(
 	if (price !== input.stripePriceId) refuse()
 	await verifyPrice(stripe, price, interval, env)
 	const terms = input.discount
-		? verifyDiscount(input.discount, interval, input.country, env)
+		? verifyPaymentDiscount(input.discount, interval, input.country, env)
 		: null
 	if (terms) {
 		const coupon = await stripe.coupons.retrieve(terms.coupon, { expand: ['applies_to'] })

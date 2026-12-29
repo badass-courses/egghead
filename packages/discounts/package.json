@@ -4,6 +4,7 @@
   "type": "module",
   "exports": {
     "./catalog": "./src/catalog.ts",
+    "./database": "./src/database.ts",
     "./catalog-check": "./catalog-check.ts",
     "./stripe": "./src/stripe.ts",
     "./policy": "./src/policy.ts"

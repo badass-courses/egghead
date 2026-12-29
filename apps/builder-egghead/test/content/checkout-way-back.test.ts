@@ -108,7 +108,6 @@ const discountRow = {
 const discountLive = {
 	...apexLive,
 	EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED: '1',
-	EGGHEAD_PRO_DISCOUNTS: JSON.stringify([discountRow]),
 }
 const coupon = {
 	id: 'synthetic',
@@ -132,7 +131,7 @@ function everything(base: ReturnType<typeof signedIn> | ReturnType<typeof signed
 		f.createCustomer.mockResolvedValue({ ...guest, balance: 0 })
 		f.readCustomer.mockResolvedValue({ ...guest, balance: 0 })
 	}
-	const terms = resolveDiscount('sale', 'annual', 'US', discountLive)
+	const terms = resolveDiscount('sale', 'annual', 'US', [discountRow], discountLive)
 	if (!terms) throw new Error('Missing discount')
 	const expiresAt = Math.floor(Date.now() / 1000) + CHECKOUT_SESSION_SECONDS
 	const session = {
@@ -148,7 +147,7 @@ function everything(base: ReturnType<typeof signedIn> | ReturnType<typeof signed
 		amount_total: 12000,
 		total_details: { amount_discount: 3000, amount_tax: 0 },
 	}
-	const discount = { selection: 'sale', key: discountKey(terms) }
+	const discount = { selection: 'sale', key: discountKey(terms), snapshot: JSON.stringify(terms) }
 	return {
 		open: f.open,
 		pages: f.pages,
@@ -171,8 +170,7 @@ function discounted(
 	const f = everything(base, request, '')
 	const amount = { percentOff: 45 }
 	const row = { ...discountRow, selection, amount, duration: { kind: 'forever' } }
-	const env = { ...discountLive, EGGHEAD_PRO_DISCOUNTS: JSON.stringify([row]) }
-	const terms = resolveDiscount(selection, 'annual', country, env)
+	const terms = resolveDiscount(selection, 'annual', country, [row], discountLive)
 	if (!terms) throw new Error('Missing discount')
 	const more = { country, egghead_discount: JSON.stringify(terms) }
 	const session = {
@@ -189,11 +187,11 @@ function discounted(
 		data: [...stripe.orders.values()].map((order) => ({ ...session, ...(order as object) })),
 		has_more: false,
 	}))
-	const ours = { country, discount: { selection, key: discountKey(terms) } }
+	const ours = { country, discount: { selection, key: discountKey(terms), snapshot: JSON.stringify(terms) } }
 	return {
 		...f,
 		stripe,
-		send: (request: object = {}) => f.send({ ...ours, ...request }, env),
+		send: (request: object = {}) => f.send({ ...ours, ...request }),
 		orders: () => f.open.mock.calls.map(([order]) => order),
 	}
 }

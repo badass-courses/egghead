@@ -1,11 +1,11 @@
+import {
+  currentKeptDiscount,
+  loadPricingDiscounts,
+} from "../../../subscriptions/pricing-discounts";
 import { contentReturnPath } from "@egghead/core/content-return";
 import { PendingDetails } from "../../loading-states";
 import { getMembershipDatabase } from "../../../subscriptions/database";
-import {
-  discountCountry,
-  displayDiscount,
-  keptDiscount,
-} from "../../../subscriptions/discount-pricing";
+import { discountCountry, displayDiscount } from "../../../subscriptions/discount-pricing";
 import { resolveDiscount } from "@egghead/discounts/catalog";
 import {
   hasSignupQuote,
@@ -111,10 +111,12 @@ async function SignupCheckoutBody({ searchParams }: Props) {
   }
   const plan = individualPlan(query["plan"]);
   const returnTo = contentReturnPath(query["returnTo"]);
+  if (!subscriptionCheckoutReady()) redirect(individualPricing(plan, "start", returnTo));
   const country = discountCountry(await headers());
   const pricing =
-    individualPricing(plan, "start", returnTo) + discountQuery(keptDiscount(query, plan, country));
-  if (!subscriptionCheckoutReady() || !isNativeSignupEnabled(process.env)) redirect(pricing);
+    individualPricing(plan, "start", returnTo) +
+    discountQuery(await currentKeptDiscount(query, plan, country));
+  if (!isNativeSignupEnabled(process.env)) redirect(pricing);
   if ((await getCurrentUser())?.id) redirect(pricing);
   const token = typeof query["t"] === "string" ? query["t"] : null;
   if (!token || query["expired"] !== undefined)
@@ -140,17 +142,18 @@ async function SignupCheckoutBody({ searchParams }: Props) {
   // stored its offer. Show the current one for its selection, as pricing does;
   // the click checks it again before anything closes and emails a new link.
   // Read only: mail scanners open these links.
-  const lost =
+  const catalog =
     discounted && !quote && signupDiscountEnabled() && plan
       ? (await quotedLinkLostOffer(getMembershipDatabase(), token, new Date()))
-        ? displayDiscount(query, plan, country)
+        ? await loadPricingDiscounts()
         : null
       : null;
+  const lost = catalog && plan ? displayDiscount(query, plan, country, catalog) : null;
   const current = lost && lost !== "unavailable" ? lost : null;
   const terms = quote
-    ? currentSignupDiscount(quote, plan, country)
+    ? await currentSignupDiscount(quote, plan, country)
     : current && plan
-      ? resolveDiscount(current.selection, plan, country)
+      ? resolveDiscount(current.selection, plan, country, catalog)
       : null;
   if (discounted && !terms) redirect(changed);
   const offers = (await getActiveMembershipProducts()).flatMap((product) =>

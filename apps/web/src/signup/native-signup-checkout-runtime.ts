@@ -151,7 +151,13 @@ function openLiveSession(
 ): Promise<SignupResult> {
   return builderSignupCheckout({
     ...(body.discount && claimed.quote
-      ? { discount: { selection: claimed.quote.selection, key: claimed.quote.key } }
+      ? {
+          discount: {
+            selection: claimed.quote.selection,
+            key: claimed.quote.key,
+            snapshot: body.discount.snapshot,
+          },
+        }
       : {}),
     expiresAt: body.expiresAt,
     action: "signup-checkout",
@@ -412,7 +418,7 @@ async function signupOrder(
   const country = quote ? (selection.discountCountry ?? "US") : selection.country;
   if (
     quote &&
-    (!currentSignupDiscount(quote, selection.plan, country) ||
+    (!(await currentSignupDiscount(quote, selection.plan, country)) ||
       selection.priceId !== PRO_PRODUCT + "-" + quote.interval ||
       selection.quotedCents !== String(quote.total))
   )

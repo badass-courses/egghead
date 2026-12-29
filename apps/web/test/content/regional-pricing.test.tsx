@@ -32,7 +32,10 @@ const sale = (amountOffCents: number, duration: object = forever) => ({
   expiresAt: null,
   amount: { amountOffCents },
 });
-const catalog = (...rows: object[]) => vi.stubEnv("EGGHEAD_PRO_DISCOUNTS", JSON.stringify(rows));
+let offers: object[] = [];
+const catalog = (...rows: object[]) => {
+  offers = rows;
+};
 
 beforeEach(() => {
   vi.stubGlobal("React", React);
@@ -46,13 +49,13 @@ afterEach(() => {
 });
 
 it("offers a country's lower price beside the usual one, picked or not", () => {
-  const offered = pricesFor({}, "annual", "IN");
+  const offered = pricesFor({}, "annual", "IN", offers);
   expect(offered).toMatchObject({
     discount: null,
     regional: { selection: "ppp", country: "India", percentOff, duration: { kind: "forever" } },
   });
   // A link that already picked it shows the same two prices.
-  expect(pricesFor({ ppp: "1" }, "annual", "IN")).toEqual(offered);
+  expect(pricesFor({ ppp: "1" }, "annual", "IN", offers)).toEqual(offered);
 });
 
 it.each([
@@ -61,36 +64,39 @@ it.each([
   ["an unknown country", {}, "annual", "ZZ"],
   ["a coupon", { coupon: "SAVE" }, "annual", "IN"],
 ] as const)("offers nothing for %s", (_, query, interval, country) => {
-  expect(pricesFor(query, interval, country).regional).toBeNull();
+  expect(pricesFor(query, interval, country, offers).regional).toBeNull();
 });
 
 it("still says a regional link doesn't work where there is no regional price", () => {
-  expect(pricesFor({ ppp: "1" }, "annual", "US")).toEqual({
+  expect(pricesFor({ ppp: "1" }, "annual", "US", offers)).toEqual({
     discount: "unavailable",
     regional: null,
   });
 });
 
 it("keeps the usual price of a plan without one after picking it for another", () => {
-  expect(pricesFor({ ppp: "1" }, "monthly", "IN")).toEqual({ discount: null, regional: null });
+  expect(pricesFor({ ppp: "1" }, "monthly", "IN", offers)).toEqual({
+    discount: null,
+    regional: null,
+  });
   // During a sale that is the sale price.
   catalog(ppp, { ...sale(100), interval: "monthly" });
-  expect(pricesFor({ ppp: "1" }, "monthly", "IN")).toMatchObject({
+  expect(pricesFor({ ppp: "1" }, "monthly", "IN", offers)).toMatchObject({
     discount: { selection: "sale" },
     regional: null,
   });
   // A broken link stays one.
-  expect(pricesFor({ ppp: "2" }, "monthly", "IN").discount).toBe("unavailable");
+  expect(pricesFor({ ppp: "2" }, "monthly", "IN", offers).discount).toBe("unavailable");
 });
 
 it("is offered during a lasting sale only when it costs less", () => {
   catalog(ppp, sale(100));
-  expect(pricesFor({}, "annual", "IN")).toMatchObject({
+  expect(pricesFor({}, "annual", "IN", offers)).toMatchObject({
     discount: { selection: "sale" },
     regional: { selection: "ppp" },
   });
   catalog(ppp, sale(14_900));
-  expect(pricesFor({}, "annual", "IN")).toMatchObject({
+  expect(pricesFor({}, "annual", "IN", offers)).toMatchObject({
     discount: { selection: "sale" },
     regional: null,
   });
@@ -101,12 +107,12 @@ it.each([
   ["three months", { kind: "repeating", months: 3 }],
 ])("is offered beside a cheaper sale for %s, and stays picked", (_, duration) => {
   catalog(ppp, sale(14_900, duration));
-  const offered = pricesFor({}, "annual", "IN");
+  const offered = pricesFor({}, "annual", "IN", offers);
   expect(offered).toMatchObject({
     discount: { selection: "sale", total: 100, duration },
     regional: { selection: "ppp", duration: forever },
   });
-  expect(pricesFor({ ppp: "1" }, "annual", "IN")).toEqual(offered);
+  expect(pricesFor({ ppp: "1" }, "annual", "IN", offers)).toEqual(offered);
   // The sale as usual, with the box under it.
   const page = render({ option: offered });
   expect(page).toContain('name="discountSelection" value="sale"');
@@ -120,7 +126,7 @@ it("keeps a picked regional price without a box when a sale is cheaper only at f
   // The country has a price but no name to show, so there is no box to go back to.
   catalog(ppp, sale(14_900, once));
   vi.spyOn(Intl.DisplayNames.prototype, "of").mockReturnValue(undefined);
-  expect(pricesFor({ ppp: "1" }, "annual", "IN")).toMatchObject({
+  expect(pricesFor({ ppp: "1" }, "annual", "IN", offers)).toMatchObject({
     discount: { selection: "ppp" },
     regional: null,
   });
@@ -128,13 +134,13 @@ it("keeps a picked regional price without a box when a sale is cheaper only at f
 
 it("shows a lasting sale that costs less to someone who picked the regional price", () => {
   catalog(ppp, sale(14_900));
-  expect(pricesFor({ ppp: "1" }, "annual", "IN")).toMatchObject({
+  expect(pricesFor({ ppp: "1" }, "annual", "IN", offers)).toMatchObject({
     discount: { selection: "sale", total: 100 },
     regional: null,
   });
   // At the same price they keep what they picked.
   catalog(ppp, sale(150 * percentOff));
-  expect(pricesFor({ ppp: "1" }, "annual", "IN")).toMatchObject({
+  expect(pricesFor({ ppp: "1" }, "annual", "IN", offers)).toMatchObject({
     discount: { selection: "ppp" },
     regional: null,
   });
@@ -155,7 +161,7 @@ function render(
     billingInterval: "year",
     intervalCount: 1,
     label: "Yearly",
-    ...pricesFor({}, "annual", "IN"),
+    ...pricesFor({}, "annual", "IN", offers),
     ...props.option,
   };
   return renderToStaticMarkup(
@@ -187,7 +193,7 @@ it("charges the usual price until the buyer picks the regional one", () => {
 
 it("sends the regional price with its key once picked", () => {
   const html = render({ picked: true });
-  const { regional } = pricesFor({}, "annual", "IN");
+  const { regional } = pricesFor({}, "annual", "IN", offers);
   expect(html).toContain(total);
   expect(html).toContain('name="discountSelection" value="ppp"');
   expect(html).toContain(`name="discountKey" value="${regional?.key}"`);
@@ -207,7 +213,7 @@ it("says nothing where there is no regional price", () => {
 });
 
 it("lets them buy a plan without one after picking it for another", () => {
-  const html = render({ picked: true, option: pricesFor({ ppp: "1" }, "monthly", "IN") });
+  const html = render({ picked: true, option: pricesFor({ ppp: "1" }, "monthly", "IN", offers) });
   expect(html).not.toContain("unavailable");
   expect(html).not.toContain("discountSelection");
   expect(html).toContain('name="quotedCents" value="15000"');
