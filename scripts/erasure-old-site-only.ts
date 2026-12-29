@@ -337,8 +337,9 @@ async function readElsewhere(
     if (theirAccounts) excused.set(contact, theirAccounts);
   });
   const own = contacts.filter((contact) => !excused.has(contact));
-  // The address itself in anybody else's rows. What only names one of those accounts is
-  // about that one.
+  // Only a row that has the address itself says that somebody else used it. One that just
+  // names one of those accounts, as a session or an invitation does, is about that one.
+  // Otherwise everybody they ever invited would hold this person.
   const strays = found.hits.filter(
     (hit) =>
       hit.kind === "email" &&
