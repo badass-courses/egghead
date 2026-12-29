@@ -895,16 +895,19 @@ void test("a click on a discounted link that lost its offer counts and emails a 
   const sent: { to: string; subject: string; text: string }[] = [];
   let answer = 200;
   let held = false;
+  /** Postmark refuses this many more after a lift. */
+  let late = 0;
   globalThis.fetch = async (input, init) => {
     if (
       held &&
       input === "https://api.postmarkapp.com/message-streams/outbound/suppressions/delete"
     ) {
       held = false;
+      late = 1;
       return Response.json({ Suppressions: [{ Status: "Deleted" }] });
     }
     assert.equal(input, "https://api.postmarkapp.com/email");
-    if (held) return Response.json({ ErrorCode: 406 }, { status: 422 });
+    if (held || late-- > 0) return Response.json({ ErrorCode: 406 }, { status: 422 });
     const mail = z
       .object({ To: z.string(), Subject: z.string(), TextBody: z.string() })
       .parse(JSON.parse(z.string().parse(init?.body)));
@@ -1042,7 +1045,8 @@ void test("a click on a discounted link that lost its offer counts and emails a 
     const unclear = await clickLost("lost-unclear@example.invalid");
     assert.deepEqual([unclear.outcome, unclear.counted, unclear.alarms], [retry, 1, alarm]);
 
-    // Postmark holds the address back: the hold is lifted once, and the email goes.
+    // Postmark holds the address back: the hold is lifted once, and the email goes at the
+    // second try. The page waits a second for it.
     answer = 200;
     held = true;
     const lifted = await clickLost("lost-held@example.invalid");
@@ -1050,6 +1054,7 @@ void test("a click on a discounted link that lost its offer counts and emails a 
     assert.deepEqual([lifted.outcome, lifted.counted], [{ kind: "check_email" }, 1]);
     assert.deepEqual([held, sent.length], [false, 1]);
     held = true;
+    // Right after that lift, so this one waits too, and gives up after a few seconds.
     const again = await clickLost("lost-held@example.invalid");
     assert.deepEqual([again.outcome, again.counted, again.alarms], [retry, 1, alarm]);
     held = false;
