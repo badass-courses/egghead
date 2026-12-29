@@ -19,6 +19,7 @@ import GuestThanks from "../../src/app/signup/thanks/page";
 import CheckoutSupport from "../../src/app/checkout/support/page";
 
 const f = vi.hoisted(() => ({
+  discounts: vi.fn(),
   writes: vi.fn(),
   user: vi.fn(),
   products: vi.fn(),
@@ -216,8 +217,10 @@ function attempt(guest = false) {
     pin: pinPaymentOrder({ kind: "team", quote: quote() }, randomUUID()),
   };
 }
+vi.mock("../../src/subscriptions/discount-catalog", () => ({ loadDiscounts: f.discounts }));
 beforeEach(() => {
   vi.resetAllMocks();
+  f.discounts.mockResolvedValue([]);
   vi.stubGlobal("React", React);
   vi.stubEnv("EGGHEAD_FREE_MODE", undefined);
   vi.stubEnv("NEXT_PUBLIC_APP_URL", origin);
@@ -422,19 +425,16 @@ describe("plain pricing", () => {
   beforeEach(() => {
     vi.stubEnv("NEXT_PUBLIC_APP_URL", "https://egghead.io");
     vi.stubEnv("EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED", "1");
-    vi.stubEnv(
-      "EGGHEAD_PRO_DISCOUNTS",
-      JSON.stringify([
-        {
-          selection: "ppp",
-          interval: "annual",
-          coupon: "regional",
-          amount: { percentOff: 75 },
-          duration: { kind: "forever" },
-          expiresAt: null,
-        },
-      ]),
-    );
+    f.discounts.mockResolvedValue([
+      {
+        selection: "ppp",
+        interval: "annual",
+        coupon: "regional",
+        amount: { percentOff: 75 },
+        duration: { kind: "forever" },
+        expiresAt: null,
+      },
+    ]);
     f.headers.mockResolvedValue(new Headers({ "x-vercel-ip-country": "IN" }));
     f.user.mockResolvedValue(null);
   });

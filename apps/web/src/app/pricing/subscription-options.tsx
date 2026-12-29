@@ -44,6 +44,8 @@ type SubscriptionOptionsProps = {
   defaultPriceId: string | undefined;
   /** They came back with the regional price already picked. */
   regionalPicked?: boolean;
+  /** The coupon read failed, so nobody knows today's price. */
+  discountsUnread?: boolean;
 };
 
 function IncludedIcon() {
@@ -76,6 +78,7 @@ export function SubscriptionOptions({
   signedIn,
   defaultPriceId,
   regionalPicked = false,
+  discountsUnread = false,
 }: SubscriptionOptionsProps) {
   const [selectedPriceId, setSelectedPriceId] = useState(
     () => defaultPriceId ?? options.at(0)?.priceId ?? "",
@@ -267,7 +270,11 @@ export function SubscriptionOptions({
             New memberships are closed. Plans are shown for reference.
           </p>
         ) : unavailable ? (
-          <p role="alert">This discount is unavailable for this plan.</p>
+          <p role="alert">
+            {discountsUnread
+              ? "We couldn’t check for discounts just now, so this is the regular price. Reload the page to try again."
+              : "This discount is unavailable for this plan."}
+          </p>
         ) : signedIn ? (
           <form action={startSubscriptionCheckout} className="grid gap-3">
             {returnTo ? <input name="returnTo" type="hidden" value={returnTo} /> : null}

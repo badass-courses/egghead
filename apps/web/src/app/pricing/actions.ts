@@ -3,7 +3,8 @@
 import { teamAction } from "./team-action";
 import { teamEntryReady } from "../../subscriptions/team-review";
 import { startSignupQuote } from "../../signup/signup-discount";
-import { discountCountry, postedDiscount } from "../../subscriptions/discount-pricing";
+import { discountCountry } from "../../subscriptions/discount-pricing";
+import { postedDiscount } from "../../subscriptions/pricing-discounts";
 import { headers } from "next/headers";
 import { isEggheadFreeMode } from "../../free-mode";
 import { redirect } from "next/navigation";
@@ -57,7 +58,7 @@ export async function startSubscriptionCheckout(formData: FormData) {
       : null;
   const kept =
     offer === "individual"
-      ? postedDiscount(formData, "discountSelection", plan, discountCountry(requestHeaders))
+      ? await postedDiscount(formData, "discountSelection", plan, discountCountry(requestHeaders))
       : undefined;
   const pricing =
     offer === "individual" || returnTo
@@ -124,17 +125,23 @@ export async function startNativeSignup(formData: FormData) {
     await teamAction(formData, "email");
   const plan = individualPlan(formData.get("plan"));
   const returnTo = postedReturn(formData);
+  // A pause refuses a submitted form before any data access.
+  if (!subscriptionCheckoutReady()) redirect(individualPricing(plan, "start", returnTo));
   const requestHeaders = await headers();
-  const kept = postedDiscount(formData, "discountSelection", plan, discountCountry(requestHeaders));
+  const kept = await postedDiscount(
+    formData,
+    "discountSelection",
+    plan,
+    discountCountry(requestHeaders),
+  );
   const pricing = individualPricing(plan, "start", returnTo) + discountQuery(kept);
-  if (!subscriptionCheckoutReady()) redirect(pricing);
   if (!nativeSignupStartAvailable(process.env))
     redirect(individualSignIn(plan, "start", returnTo, kept));
   const user = await getCurrentUser();
   if (user?.id) redirect(pricing);
   const accepted = acceptSignupStart(formData);
   if (!accepted.ok) redirect(`${pricing}&error=${accepted.error}`);
-  const quote = startSignupQuote(formData, plan, requestHeaders);
+  const quote = await startSignupQuote(formData, plan, requestHeaders);
   if (quote === "changed") redirect(pricing + "&error=offer-changed");
   await deferSignupStart(
     {

@@ -38,6 +38,10 @@ const fixture = vi.hoisted(() => ({
   lostOffer: false,
 }));
 
+const discountRows = vi.hoisted(() => ({ current: [] as unknown[] }));
+vi.mock("../../src/subscriptions/discount-catalog", () => ({
+  loadDiscounts: async () => discountRows.current,
+}));
 vi.mock("next/server", async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
   after: (task: () => Promise<void>) => {
@@ -239,7 +243,7 @@ it("the button takes the link's discount along too, while it holds", async () =>
   fixture.link = false;
   const spent = "Error: redirect:/signup/checkout?expired=1&plan=annual";
   expect(await pressed()).toBe(spent + "&coupon=SAVE");
-  vi.stubEnv("EGGHEAD_PRO_DISCOUNTS", "[]");
+  discountRows.current = [];
   expect(await pressed()).toBe(spent);
 });
 
@@ -285,9 +289,9 @@ const SAVE = {
 };
 /** That offer on sale now, as the form posts it. */
 function discounted(data: FormData) {
-  vi.stubEnv("EGGHEAD_PRO_DISCOUNTS", JSON.stringify([SAVE]));
+  discountRows.current = [SAVE];
   vi.stubEnv("EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED", "1");
-  const offer = displayDiscount({ coupon: "SAVE" }, "annual", "US");
+  const offer = displayDiscount({ coupon: "SAVE" }, "annual", "US", discountRows.current);
   if (!offer || offer === "unavailable") throw new Error("Missing offer");
   data.set("discountSelection", offer.selection);
   data.set("discountKey", offer.key);
@@ -736,9 +740,9 @@ it("the sales switch and the flag stop a start before any identity work", async 
 });
 
 it("stores the validated quote and emails only the public discount selection", async () => {
-  vi.stubEnv("EGGHEAD_PRO_DISCOUNTS", JSON.stringify([SAVE]));
+  discountRows.current = [SAVE];
   vi.stubEnv("EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED", "1");
-  const offer = displayDiscount({ coupon: "SAVE" }, "annual", "US");
+  const offer = displayDiscount({ coupon: "SAVE" }, "annual", "US", discountRows.current);
   if (!offer || offer === "unavailable") throw new Error("Missing offer");
   const data = form();
   data.set("discountSelection", offer.selection);
@@ -759,7 +763,7 @@ it("stores the validated quote and emails only the public discount selection", a
   data.set("quotedCents", "1");
   expect(await submit(data)).toContain("offer-changed");
   data.set("quotedCents", "12000");
-  vi.stubEnv("EGGHEAD_PRO_DISCOUNTS", JSON.stringify([{ ...SAVE, duration: { kind: "forever" } }]));
+  discountRows.current = [{ ...SAVE, duration: { kind: "forever" } }];
   expect(await submit(data)).toContain("offer-changed");
   vi.stubEnv("EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED", undefined);
   expect(await submit(data)).toContain("offer-changed");

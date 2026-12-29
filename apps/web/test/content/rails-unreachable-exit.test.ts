@@ -6,7 +6,7 @@ import {
   hostedTeamCheckout,
   membershipCustomerMetadata,
 } from "@egghead/core/membership-offer";
-import { verifyDiscount } from "@egghead/discounts/catalog";
+import { verifyPaymentDiscount } from "@egghead/discounts/catalog";
 import { startNativeSignup, startSubscriptionCheckout } from "../../src/app/pricing/actions";
 import * as tables from "../../src/db/schema";
 import { nativeSignupIntents } from "../../src/db/native-signup-intents";
@@ -133,6 +133,10 @@ const ports = vi.hoisted(() => ({
   mail: vi.fn<(message: OutboundEmail) => Promise<void>>(),
   individual: vi.fn(),
   team: vi.fn(),
+}));
+const discountRows = vi.hoisted(() => ({ current: [] as unknown[] }));
+vi.mock("../../src/subscriptions/discount-catalog", () => ({
+  loadDiscounts: async () => discountRows.current,
 }));
 vi.mock("../../src/app/team/actions", () => ({ acceptTeamInvite: vi.fn() }));
 vi.mock("../../src/coursebuilder/auth-config", () => ({
@@ -705,6 +709,7 @@ const session = {
 const organizationId = personalOrgId(buyer.id);
 
 function sales() {
+  discountRows.current = [offer];
   for (const [key, value] of Object.entries({
     VERCEL_ENV: "production",
     VERCEL_PROJECT_NAME: "egghead-web",
@@ -719,7 +724,6 @@ function sales() {
     EGGHEAD_TEAM_WRITES_ENABLED: undefined,
     EGGHEAD_SUBSCRIPTION_PRODUCT_ID: product.id,
     EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED: "1",
-    EGGHEAD_PRO_DISCOUNTS: JSON.stringify([offer]),
     EGGHEAD_PRO_PRODUCT: price.product,
     EGGHEAD_PRO_ANNUAL_PRICE: price.id,
     EGGHEAD_PRO_MONTHLY_PRICE: "price_monthly",
@@ -910,7 +914,9 @@ function simulateBuilder() {
   const orders = new Map<string, Hosted>();
   ports.individual.mockImplementation(async (input: Parameters<typeof builderCheckout>[0]) => {
     const { discount, ...request } = input;
-    const terms = discount ? verifyDiscount(discount, "annual", input.country) : null;
+    const terms = discount
+      ? verifyPaymentDiscount(discount, "annual", input.country, process.env)
+      : null;
     const hosted = hostedMembershipCheckout({
       ...request,
       token: input.attempt,
@@ -1132,7 +1138,7 @@ describe("Apex checkout with synthetic Builder and Stripe responses", () => {
     },
   );
   it("refuses an expired coupon without a full-price fallback", async () => {
-    vi.stubEnv("EGGHEAD_PRO_DISCOUNTS", JSON.stringify([{ ...offer, expiresAt: now / 1000 - 1 }]));
+    discountRows.current = [{ ...offer, expiresAt: now / 1000 - 1 }];
     const html = await pricing({ checkout: "individual", coupon: "SAVE" });
     expect(html).toContain("discount is unavailable");
     expect(html).not.toContain('name="quotedCents"');

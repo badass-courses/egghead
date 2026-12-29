@@ -16,7 +16,8 @@ import { signInEmailAction } from "../../server/self-service-sign-in";
 import { safeCallbackPath } from "../../server/auth-callback-path";
 import { NavAccountFollows } from "../nav-account-follows";
 import { LoginErrorAlert } from "./login-error";
-import { discountCountry, plansFromSignIn } from "../../subscriptions/discount-pricing";
+import { discountCountry } from "../../subscriptions/discount-pricing";
+import { plansFromSignIn } from "../../subscriptions/pricing-discounts";
 import { membershipLogin } from "../../subscriptions/individual-pricing";
 
 // Server Actions inherit their page duration, including after() work.
@@ -233,7 +234,7 @@ async function AccountState({
               We only send a link to an address that has an account. New to egghead?{" "}
               <Link
                 className="underline"
-                href={plansFromSignIn(callbackUrl, discountCountry(requestHeaders))}
+                href={await plansFromSignIn(callbackUrl, discountCountry(requestHeaders))}
               >
                 See membership plans
               </Link>

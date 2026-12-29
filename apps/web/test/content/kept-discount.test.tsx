@@ -11,6 +11,12 @@ const mocks = vi.hoisted(() => ({
   headers: vi.fn(),
   ready: vi.fn(),
   quote: vi.fn(),
+  offers: vi.fn(),
+  click: vi.fn(),
+}));
+vi.mock("../../src/subscriptions/discount-catalog", () => ({
+  loadDiscounts: async () =>
+    process.env["EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED"] === "1" ? mocks.offers() : [],
 }));
 vi.mock("next/headers", () => ({ headers: mocks.headers }));
 vi.mock("next/navigation", () => ({
@@ -31,6 +37,7 @@ vi.mock("../../src/server/self-service-sign-in", () => ({ signInEmailAction: vi.
 vi.mock("../../src/coursebuilder/auth-capability", () => ({ isAuthEnabled: () => true }));
 vi.mock("../../src/subscriptions/configuration", () => ({
   subscriptionCheckoutReady: mocks.ready,
+  membershipCheckoutOrigin: () => "https://egghead.io",
 }));
 vi.mock("../../src/subscriptions/request-checkout", () => ({
   subscriptionCheckoutAtRequest: mocks.ready,
@@ -56,6 +63,10 @@ vi.mock("../../src/signup/native-signup-intent-store", async (original) => ({
   reviewSignupQuote: mocks.quote,
   quotedLinkLostOffer: async () => false,
 }));
+vi.mock("../../src/signup/native-signup-checkout", () => ({ continueSignupCheckout: mocks.click }));
+vi.mock("../../src/signup/native-signup-checkout-runtime", () => ({
+  runtimeSignupCheckoutDeps: () => ({}),
+}));
 vi.mock("../../src/subscriptions/catalog", () => ({
   getActiveMembershipProducts: async () => [product],
   membershipPrices: (offered: { prices: unknown[] }) => offered.prices,
@@ -65,7 +76,7 @@ import { startNativeSignup, startSubscriptionCheckout } from "../../src/app/pric
 import PricingPage from "../../src/app/pricing/page";
 import { continueNativeSignupCheckout } from "../../src/app/signup/checkout/actions";
 import SignupCheckoutPage from "../../src/app/signup/checkout/page";
-import { displayDiscount } from "../../src/subscriptions/discount-pricing";
+import { displayDiscount, keptDiscount } from "../../src/subscriptions/discount-pricing";
 import { membershipLogin } from "../../src/subscriptions/individual-pricing";
 import { safeCallbackPath } from "../../src/server/auth-callback-path";
 
@@ -108,20 +119,19 @@ const choices: readonly Choice[] = [
   { selection: "ppp", query: { ppp: "1" }, country: "SK", suffix: "&ppp=1" },
 ];
 
-const onSale = (...selections: string[]) =>
-  vi.stubEnv(
-    "EGGHEAD_PRO_DISCOUNTS",
-    JSON.stringify(
-      selections.map((selection) => ({
-        selection,
-        interval: "monthly",
-        coupon: "private-id",
-        amount: { percentOff: selection === "coupon:SMALLER" ? 10 : 45 },
-        duration: { kind: "forever" },
-        expiresAt: null,
-      })),
-    ),
-  );
+const rows = (...selections: string[]) =>
+  selections.map((selection) => ({
+    selection,
+    interval: "monthly",
+    coupon: "private-id",
+    amount: { percentOff: selection === "coupon:SMALLER" ? 10 : 45 },
+    duration: { kind: "forever" },
+    expiresAt: null,
+  }));
+/** What an address keeps when the coupon tables can't be read. */
+const keptUnread = (query: Record<string, string | string[]>) =>
+  keptDiscount(query, "monthly", "US", null);
+const onSale = (...selections: string[]) => mocks.offers.mockResolvedValue(rows(...selections));
 function choose({ selection, country }: Pick<Choice, "selection" | "country">) {
   onSale(selection);
   mocks.headers.mockResolvedValue(
@@ -178,8 +188,8 @@ function signedIn(choice: Choice) {
   return data;
 }
 /** What "Send the link" sends for it. */
-function guest({ query, country }: Choice) {
-  const offer = displayDiscount(query, "monthly", country);
+function guest({ selection, query, country }: Choice) {
+  const offer = displayDiscount(query, "monthly", country, rows(selection));
   if (!offer || offer === "unavailable") throw new Error("Missing offer");
   const data = new FormData();
   data.set("email", "buyer@example.invalid");
@@ -205,6 +215,7 @@ beforeEach(() => {
   mocks.user.mockResolvedValue(null);
   mocks.ready.mockReturnValue(true);
   mocks.start.mockResolvedValue({ status: "refused", reason: "checkout-pending" });
+  onSale();
   vi.stubEnv("EGGHEAD_FREE_MODE", undefined);
   vi.stubEnv("EGGHEAD_RUNTIME", "production");
   vi.stubEnv("NEXT_PUBLIC_APP_URL", "https://egghead.io");
@@ -266,7 +277,7 @@ it.each([
   expect(await leaves(PLAN + KEPT + choice.suffix)).toBe("");
   expect(fields(await pricing(PLAN + KEPT + choice.suffix)).has("quotedCents")).toBe(false);
   // No price can be read at all: nowhere to send them, so not round in circles.
-  vi.stubEnv("EGGHEAD_PRO_DISCOUNTS", "not a list");
+  mocks.offers.mockRejectedValue(new Error("database unavailable"));
   expect(await leaves(back)).toBe("");
 });
 
@@ -298,7 +309,7 @@ it("drops the regional price in a country without one", async () => {
 it("keeps the coupon of the emailed link, whatever its address says", async () => {
   choose({ selection: "coupon:CODE", country: "US" });
   onSale("coupon:CODE", "coupon:SMALLER");
-  const offer = displayDiscount({ coupon: "CODE" }, "monthly", "US");
+  const offer = displayDiscount({ coupon: "CODE" }, "monthly", "US", rows("coupon:CODE"));
   if (!offer || offer === "unavailable") throw new Error("Missing offer");
   mocks.quote.mockResolvedValue({ ...offer, interval: "monthly" });
   const html = await emailed("/signup/checkout?t=with-offer&plan=monthly&coupon=SMALLER");
@@ -356,7 +367,7 @@ it.each(choices)("a signed-out buyer keeps $selection wherever they land", async
 
 it.each(choices)("the emailed link's own offer goes along: $selection", async (choice) => {
   choose(choice);
-  const offer = displayDiscount(choice.query, "monthly", choice.country);
+  const offer = displayDiscount(choice.query, "monthly", choice.country, rows(choice.selection));
   if (!offer || offer === "unavailable") throw new Error("Missing offer");
   const { selection, key, total } = offer;
   mocks.quote.mockResolvedValue({ selection, key, total, interval: "monthly" });
@@ -460,4 +471,93 @@ it("keeps one discount that a person chose, and nothing made up", async () => {
   expect(await destination(startSubscriptionCheckout(data))).toBe(
     PLAN + KEPT + "&error=checkout-pending",
   );
+});
+
+it.each(choices)("a failed coupon read never breaks the way with $selection", async (choice) => {
+  choose(choice);
+  const log = vi.spyOn(console, "error").mockImplementation(() => {});
+  const member = signedIn(choice);
+  const visitor = guest(choice);
+  const posted = new FormData();
+  posted.set("plan", "monthly");
+  posted.set("keptDiscount", choice.selection);
+  mocks.offers.mockRejectedValue(new Error("private database detail"));
+  const plans = (callbackUrl: string) =>
+    markup(<LoginPage searchParams={Promise.resolve({ callbackUrl })} />);
+
+  // Every page and form still answers, with the choice nobody could check.
+  expect(link(await plans(PLAN + choice.suffix), "See membership plans")).toBe(
+    PLAN + choice.suffix,
+  );
+  expect(await destination(startNativeSignup(visitor))).toBe(
+    PLAN + KEPT + choice.suffix + "&error=offer-changed",
+  );
+  expect(await destination(continueNativeSignupCheckout(posted))).toBe(
+    PLAN + choice.suffix + "&error=invalid-product",
+  );
+  const spent = await emailed("/signup/checkout?expired=1&plan=monthly" + choice.suffix);
+  expect(link(spent, "Back to pricing")).toBe(PLAN + choice.suffix);
+  const cancelled = await pricing(PLAN + "&cancelled=1" + choice.suffix);
+  expect(link(cancelled, "Back to pricing")).toBe(PLAN + choice.suffix);
+  mocks.user.mockResolvedValue({ id: "buyer", email: "buyer@example.invalid" });
+  expect(await destination(startSubscriptionCheckout(member))).toBe(
+    PLAN + KEPT + choice.suffix + "&error=checkout-pending",
+  );
+  // Pricing sells nothing at a price it couldn't check, and a reload finds the offer again.
+  const returns = [PLAN + "&resume=1" + choice.suffix, PLAN + "&cancelled=1" + choice.suffix];
+  const prices = () =>
+    Promise.all(returns.map(async (to) => fields(await pricing(to)).get("quotedCents")));
+  expect(await Promise.all(returns.map(leaves))).toEqual(["", ""]);
+  expect(await prices()).toEqual([null, null]);
+  // The regular price is all it can show, and it says so.
+  const unread = await pricing(PLAN + "&resume=1" + choice.suffix);
+  expect(unread).toContain("We couldn’t check for discounts just now, so this is the regular");
+  expect(unread).not.toContain("This discount is unavailable");
+  // Back from the email form: nobody knows whether the offer changed.
+  mocks.user.mockResolvedValue(null);
+  const refused = await pricing(PLAN + choice.suffix + "&error=offer-changed");
+  expect(refused).toContain("We couldn’t check for discounts just now");
+  expect(refused).not.toContain("Your offer has changed or expired");
+  mocks.user.mockResolvedValue({ id: "buyer", email: "buyer@example.invalid" });
+  // Only what could be a coupon goes into the next address.
+  expect(keptUnread({ coupon: "x".repeat(64) })).toBe("coupon:" + "x".repeat(64));
+  for (const query of [{ coupon: "x".repeat(65) }, { coupon: "a&b" }, { coupon: ["CODE"] }])
+    expect(keptUnread(query)).toBeUndefined();
+  expect(keptUnread({ coupon: "CODE", ppp: "1" })).toBeUndefined();
+  choose(choice);
+  expect(await prices()).toEqual(["1375", "1375"]);
+  expect(JSON.stringify(log.mock.calls)).not.toContain("private database detail");
+  log.mockRestore();
+});
+
+it("reads the coupon tables only for someone who asks for a discount", async () => {
+  mocks.headers.mockResolvedValue(new Headers({ host: "egghead.io" }));
+  await Promise.all(
+    [LESSON, PLAN + KEPT, "/pricing?coupon=CODE"].map((callbackUrl) =>
+      markup(<LoginPage searchParams={Promise.resolve({ callbackUrl })} />),
+    ),
+  );
+  await emailed("/signup/checkout?expired=1&plan=monthly");
+  // An ordinary emailed checkout pays the usual price.
+  const usual = new FormData();
+  usual.set("plan", "monthly");
+  usual.set("priceId", "egghead-pro-monthly");
+  usual.set("quotedCents", "2500");
+  usual.set("t", "without-offer");
+  mocks.click.mockImplementation(async () => ({ kind: "redirect", url: "https://stripe.test/" }));
+  expect(await destination(continueNativeSignupCheckout(usual))).toBe("https://stripe.test/");
+  expect(mocks.offers).not.toHaveBeenCalled();
+});
+
+it.each(choices)("a sales pause answers before reading $selection", async (choice) => {
+  choose(choice);
+  const visitor = guest(choice);
+  const posted = new FormData();
+  posted.set("plan", "monthly");
+  posted.set("keptDiscount", choice.selection);
+  mocks.ready.mockReturnValue(false);
+  expect(await destination(startNativeSignup(visitor))).toBe(PLAN + KEPT);
+  expect(await destination(continueNativeSignupCheckout(posted))).toBe(PLAN);
+  expect(await leaves("/signup/checkout?t=with-offer&plan=monthly" + choice.suffix)).toBe(PLAN);
+  expect(mocks.offers).not.toHaveBeenCalled();
 });

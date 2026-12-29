@@ -1,4 +1,4 @@
-import { verifyDiscount } from '@egghead/discounts/catalog'
+import { verifyPaymentDiscount } from '@egghead/discounts/catalog'
 import { matchesDiscountSession, verifyStripeCoupon } from '@egghead/discounts/stripe'
 import { contentReturnPath } from '@egghead/core/content-return'
 import { canCloseSession } from '@egghead/core/session-billing'
@@ -97,7 +97,7 @@ export async function runSignupCheckout(
 	if (price !== input.stripePriceId) refuse()
 	await verifyPrice(stripe, price, interval, env)
 	const terms = input.discount
-		? verifyDiscount(input.discount, interval, input.country, env)
+		? verifyPaymentDiscount(input.discount, interval, input.country, env)
 		: null
 	if (terms) {
 		const coupon = await stripe.coupons.retrieve(terms.coupon, { expand: ['applies_to'] })

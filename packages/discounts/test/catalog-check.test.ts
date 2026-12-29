@@ -38,14 +38,13 @@ const regional = {
   percent_off: 45,
   currency: null,
 };
-const web = { product: "pro", discounts: [fixed, parity] };
+const offers = { product: "pro", discounts: [fixed, parity] };
 const fixture = {
-  web,
-  builder: { ...web, discounts: [parity, fixed] },
+  ...offers,
   coupons: [coupon, regional],
 };
 
-it("compares complete catalogs independent of order and prices the next billing date", async () => {
+it("checks every offer and prices the next billing date", async () => {
   expect(await checkCatalog(fixture)).toEqual({
     ok: true,
     results: [
@@ -53,6 +52,10 @@ it("compares complete catalogs independent of order and prices the next billing 
       { ok: true, row: 2, interval: "monthly", firstCents: 1375, renewalCents: 1375 },
     ],
   });
+});
+it("fails for an active coupon the loader left out, even beside good offers", async () => {
+  const report = await checkCatalog({ ...fixture, ignored: 1 });
+  expect(report).toMatchObject({ ok: false, ignored: 1, results: [{ ok: true }, { ok: true }] });
 });
 it.each([
   { valid: false },
@@ -89,36 +92,19 @@ it.each([
   { discounts: [{ ...parity, duration: { kind: "once" } }] },
   { discounts: [{ ...fixed, expiresAt: 1 }] },
 ])("rejects empty, ambiguous or unavailable mappings ($#)", async ({ discounts }) => {
-  const deployment = { ...web, discounts };
-  expect((await checkCatalog({ ...fixture, web: deployment, builder: deployment })).ok).toBe(false);
+  expect((await checkCatalog({ ...fixture, discounts })).ok).toBe(false);
 });
-it("refuses drift or mixed sources before reading Stripe and redacts provider failures", async () => {
+it("refuses mixed sources before reading Stripe and redacts provider failures", async () => {
   const read = vi.fn(async () => {
     throw new Error("private-reference");
   });
-  await Promise.all(
-    [
-      { ...web, product: "other" },
-      { ...web, discounts: [fixed] },
-      { ...web, discounts: [parity, { ...fixed, coupon: "other" }] },
-    ].map(async (builder) => {
-      expect(await checkCatalog({ web, builder }, read)).toEqual({
-        ok: false,
-        reason: "catalog-mismatch",
-      });
-    }),
-  );
   expect((await checkCatalog(fixture, read)).ok).toBe(false);
   expect(read).not.toHaveBeenCalled();
-  const failed = await checkCatalog({ web, builder: web }, read);
+  const failed = await checkCatalog(offers, read);
   expect(failed.ok).toBe(false);
   expect(JSON.stringify(failed)).not.toContain("private-reference");
   expect(
-    (
-      await checkCatalog({ web, builder: web }, async (id) =>
-        fixture.coupons.find((c) => c.id === id),
-      )
-    ).ok,
+    (await checkCatalog(offers, async (id) => fixture.coupons.find((c) => c.id === id))).ok,
   ).toBe(true);
 });
 
@@ -128,10 +114,7 @@ it("only reads expanded coupons with an explicit test key and never follows redi
     expect(() => testCouponReader(key, request)).toThrow();
   expect(request).not.toHaveBeenCalled();
   const deployment = { product: "pro", discounts: [fixed, { ...fixed, interval: "monthly" }] };
-  const result = await checkCatalog(
-    { web: deployment, builder: deployment },
-    testCouponReader("rk_test_synthetic", request),
-  );
+  const result = await checkCatalog(deployment, testCouponReader("rk_test_synthetic", request));
   expect(result.ok).toBe(true);
   expect(request).toHaveBeenCalledOnce();
   expect(request).toHaveBeenCalledWith(
@@ -141,5 +124,25 @@ it("only reads expanded coupons with an explicit test key and never follows redi
       redirect: "error",
       headers: expect.objectContaining({ Authorization: "Bearer rk_test_synthetic" }),
     }),
+  );
+});
+
+it("checks only current database offers and refuses an entirely expired catalog", async () => {
+  const read = vi.fn(async () => regional);
+  const expired = { ...fixed, expiresAt: 10 };
+  const current = await checkCatalog({ product: "pro", discounts: [expired, parity] }, read, 10000);
+  expect(current).toMatchObject({ ok: true, results: [{ row: 2, ok: true }] });
+  const failed = await checkCatalog(
+    { product: "pro", discounts: [expired, parity] },
+    async () => null,
+    10000,
+  );
+  expect(failed).toMatchObject({
+    ok: false,
+    results: [{ row: 2, ok: false, reason: "unavailable-coupon" }],
+  });
+  expect(read).toHaveBeenCalledExactlyOnceWith(parity.coupon);
+  expect((await checkCatalog({ product: "pro", discounts: [expired] }, read, 10000)).ok).toBe(
+    false,
   );
 });

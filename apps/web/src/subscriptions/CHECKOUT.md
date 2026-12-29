@@ -2179,28 +2179,34 @@ after sales close. A Stripe credit can cover part or all of that invoice.
 A positive starting or ending balance raises `alert=signup-debit-balance`.
 Check the invoice and the paid-access hold before retrying delivery.
 
-Both web and builder must have the same server-only `EGGHEAD_PRO_DISCOUNTS`
-JSON array and `EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED=1` to start discounted
-orders. Each row maps one plan and one selection to an existing Stripe coupon.
-For example, this synthetic row takes $9.99 off the first monthly payment.
+Set `EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED=1` on both web and builder to start
+discounted orders. Web reads the coupon tables and includes the accepted offer
+in its signed payment request. Builder checks the plan, country, expiry, price,
+offer key and Stripe coupon without opening a database connection. Deploy both
+apps before enabling discounts. A version mismatch refuses a new discounted
+checkout and leaves paid orders on their existing fulfillment path.
+
+An offer is two active (`status = 1`) rows:
+
+- `egghead_MerchantCoupon` holds the Stripe coupon ID in `identifier`, and
+  either `percentageDiscount` (0.20 is 20%) or `amountDiscount` in cents.
+- `egghead_Coupon` points at it with `merchantCouponId` and has
+  `restrictedToProductId = 'egghead-pro'`. `code` is the public code,
+  `default = 1` makes it the automatic sale, and a merchant coupon with
+  `type = 'ppp'` makes it regional. `expires` closes new sessions.
+
+`egghead_Coupon.fields` holds what the columns can't. For example, $9.99 off
+only the first monthly payment uses `amountDiscount = 999` and these fields:
 
 ```json
-[
-  {
-    "selection": "coupon:SAVE",
-    "interval": "monthly",
-    "coupon": "synthetic",
-    "amount": { "amountOffCents": 999 },
-    "duration": { "kind": "once" },
-    "expiresAt": null
-  }
-]
+{ "plans": ["monthly"], "duration": { "kind": "once" } }
 ```
 
-- Set `interval` to `monthly`, `quarterly` or `annual`. Use positive USD cents
-  or an integer `percentOff` from 1 to 99. Leave at least $0.50 to charge on
+- `plans` lists `monthly`, `quarterly` or `annual`, and defaults to all three.
+  Percentages are whole numbers from 1 to 99. Leave at least $0.50 to charge on
   the first invoice so Stripe can collect the USD card payment.
-- `/pricing?checkout=individual&coupon=SAVE` selects `coupon:SAVE`.
+- `/pricing?checkout=individual&coupon=SAVE` selects the code
+  `SAVE`, matching case.
   `&ppp=1` selects `ppp` at the CourseBuilder rate for the Vercel country.
   Map each supported percentage to its own forever coupon. The pricing page
   offers that price in those countries, for one seat. A `forever` sale at the
@@ -2212,14 +2218,20 @@ For example, this synthetic row takes $9.99 off the first monthly payment.
   Explicit choices replace the sale. Unknown or conflicting choices stop checkout.
   After an error, on the way through sign-in and behind an emailed link, the address
   keeps the choice (`keptDiscount`). It does so only while the choice holds for that
-  plan. Once it doesn't, the buyer sees the usual price. The address behind Stripe's
-  back arrow has the choice too. Builder takes it from the order's discount, and
-  pricing checks it when the buyer comes back.
-- Duration is `once`, `forever` or `{"kind":"repeating","months":3}`.
-  Expiry is a UTC epoch second or null. It closes new sessions at that second.
+  plan. Once it doesn't, the buyer sees the usual price. If the coupon tables can't be
+  read, the choice stays and pricing sells nothing until it can check it.
+  The address behind Stripe's back arrow has the choice too. Builder takes it from the
+  order's discount, and pricing checks it when the buyer comes back.
+- Duration is `once`, `forever` or `{"kind":"repeating","months":3}`,
+  defaults to `once`, and must match the Stripe coupon. Regional needs `forever`.
+- Two active offers for the same code or sale on one plan stop checkout.
+- A coupon with an `eligibilityCondition` or a `maxUses` limit is ignored and
+  logged as `Pro coupon ignored`. Checkout can't enforce either. Limit
+  redemptions on the Stripe coupon instead.
   Keep the coupon valid for accepted orders. Use only coupons approved for
   direct redemption on Pro. Promotion-code restrictions are not evaluated.
-- Before enabling, verify the builder can read the mapped coupons and the web
+- Before enabling, verify the web database user can `SELECT` from the two coupon
+  tables, the builder can read the mapped Stripe coupons and the web
   membership reader can retrieve the original invoice with expanded discounts.
   Rehearse each offer with test-mode Stripe, verify a paid lesson, and update
   the external checkout monitor and main site routing for discounts.

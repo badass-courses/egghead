@@ -95,9 +95,8 @@ function setup(live: boolean, returnTo?: string) {
   if (!services) throw new Error("Missing services");
   const env = {
     EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED: "1",
-    EGGHEAD_PRO_DISCOUNTS: JSON.stringify([row]),
   };
-  const terms = resolveDiscount(row.selection, "monthly", "US", env, NOW * 1000);
+  const terms = resolveDiscount(row.selection, "monthly", "US", [row], env, NOW * 1000);
   if (!terms) throw new Error("Missing discount");
   const key = discountKey(terms);
   const quote = {
@@ -187,7 +186,15 @@ it.each(["full price", "discounted"] as const)(
       email,
       ...order,
       expiresAt: EXPIRY,
-      ...(discounted ? { discount: { selection: quote.selection, key: quote.key } } : {}),
+      ...(discounted
+        ? {
+            discount: {
+              selection: quote.selection,
+              key: quote.key,
+              snapshot: JSON.stringify(terms),
+            },
+          }
+        : {}),
     });
     // The offer keeps its own end date, a week later than this session's.
     expect(terms.expiresAt).toBe(row.expiresAt);

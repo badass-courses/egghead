@@ -6,6 +6,7 @@ import {
   type DiscountTerms,
 } from "@egghead/discounts/catalog";
 import { z } from "zod";
+import { loadDiscounts } from "../subscriptions/discount-catalog";
 import { discountCountry } from "../subscriptions/discount-pricing";
 import type { ProInterval } from "../subscriptions/public-offer";
 import { isNativeSignupEnabled } from "./signup-route";
@@ -33,20 +34,22 @@ export function signupDiscountEnabled() {
   );
 }
 
-export function startSignupQuote(form: FormData, plan: ProInterval | null, headers: Headers) {
+export async function startSignupQuote(form: FormData, plan: ProInterval | null, headers: Headers) {
   const fields = ["discountSelection", "discountKey", "quotedCents"];
   const submitted = fields.some((field) => form.has(field));
   if (!signupDiscountEnabled()) return submitted ? "changed" : null;
   if (!plan || form.getAll("plan").length !== 1) return "changed";
   const country = discountCountry(headers);
   try {
+    const catalog = await loadDiscounts();
     // An old full-price tab must review a sale that started since rendering.
-    if (!submitted) return resolveDiscount("sale", plan, country) ? "changed" : null;
+    if (!submitted) return resolveDiscount("sale", plan, country, catalog) ? "changed" : null;
     if (fields.some((field) => form.getAll(field).length !== 1)) return "changed";
     const terms = verifyDiscount(
       { selection: form.get("discountSelection"), key: form.get("discountKey") },
       plan,
       country,
+      catalog,
     );
     return form.get("quotedCents") === String(terms.total) ? pinSignupQuote(terms) : "changed";
   } catch {
@@ -54,14 +57,19 @@ export function startSignupQuote(form: FormData, plan: ProInterval | null, heade
   }
 }
 
-export function currentSignupDiscount(
+export async function currentSignupDiscount(
   quote: SignupQuote,
   plan: ProInterval | null,
   country: string,
 ) {
   if (!signupDiscountEnabled() || plan !== quote.interval) return null;
   try {
-    const terms = verifyDiscount({ selection: quote.selection, key: quote.key }, plan, country);
+    const terms = verifyDiscount(
+      { selection: quote.selection, key: quote.key },
+      plan,
+      country,
+      await loadDiscounts(),
+    );
     return terms.total === quote.total ? terms : null;
   } catch {
     return null;

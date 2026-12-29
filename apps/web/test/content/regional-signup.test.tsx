@@ -1,3 +1,7 @@
+const discountRows = vi.hoisted((): { current: readonly unknown[] } => ({ current: [] }));
+vi.mock("../../src/subscriptions/discount-catalog", () => ({
+  loadDiscounts: async () => discountRows.current,
+}));
 import type { ReactElement, ReactNode } from "react";
 import { isValidElement } from "react";
 import { getPPPDiscountPercent } from "@coursebuilder/commerce/parity-coupon";
@@ -68,7 +72,7 @@ const india = new Headers({ "x-vercel-ip-country": "IN" });
 beforeEach(() => {
   vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", "1");
   vi.stubEnv("EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED", "1");
-  vi.stubEnv("EGGHEAD_PRO_DISCOUNTS", JSON.stringify([regionalRow]));
+  discountRows.current = [regionalRow];
 });
 afterEach(() => {
   hooks.slots = null;
@@ -142,7 +146,7 @@ function visit(picked: boolean) {
       options: [
         {
           ...annual,
-          ...pricesFor(picked ? { ppp: "1" } : {}, "annual", "IN"),
+          ...pricesFor(picked ? { ppp: "1" } : {}, "annual", "IN", discountRows.current),
         },
       ],
     });
@@ -186,10 +190,10 @@ const regional = expect.objectContaining({ selection: "ppp", interval: "annual",
 const signIn = (more = "") =>
   "/login?callbackUrl=" + encodeURIComponent("/pricing?checkout=individual&plan=annual" + more);
 
-it("sends the regional price they picked, and the server accepts it", () => {
+it("sends the regional price they picked, and the server accepts it", async () => {
   const buyer = visit(true);
   buyer.confirmEmail();
-  expect(buyer.send()).toEqual(regional);
+  expect(await buyer.send()).toEqual(regional);
 });
 
 it("names each press of the button, so pressing it again counts", () => {
@@ -247,17 +251,17 @@ it("sends the lesson they came from with the email, and nothing without one", ()
   expect(sent()).toEqual([]);
 });
 
-it("follows the box, also once the email is being confirmed", () => {
+it("follows the box, also once the email is being confirmed", async () => {
   const buyer = visit(false);
   buyer.confirmEmail();
-  expect(buyer.send()).toBeNull();
+  expect(await buyer.send()).toBeNull();
   buyer.tick(true);
-  expect(buyer.send()).toEqual(regional);
+  expect(await buyer.send()).toEqual(regional);
   buyer.tick(false);
-  expect(buyer.send()).toBeNull();
+  expect(await buyer.send()).toBeNull();
 });
 
-it("switches the email form between a one-time sale and the regional price", () => {
+it("switches the email form between a one-time sale and the regional price", async () => {
   const sale = {
     ...regionalRow,
     selection: "sale",
@@ -265,15 +269,15 @@ it("switches the email form between a one-time sale and the regional price", () 
     duration: { kind: "once" },
     amount: { percentOff: percentOff + 1 },
   };
-  vi.stubEnv("EGGHEAD_PRO_DISCOUNTS", JSON.stringify([regionalRow, sale]));
+  discountRows.current = [regionalRow, sale];
   const onSale = expect.objectContaining({ selection: "sale", total: total - 150 });
   const buyer = visit(false);
   buyer.confirmEmail();
-  expect(buyer.send()).toEqual(onSale);
+  expect(await buyer.send()).toEqual(onSale);
   buyer.tick(true);
-  expect(buyer.send()).toEqual(regional);
+  expect(await buyer.send()).toEqual(regional);
   buyer.tick(false);
-  expect(buyer.send()).toEqual(onSale);
+  expect(await buyer.send()).toEqual(onSale);
 });
 
 it("keeps the pick in the form's sign-in link", () => {
@@ -298,8 +302,8 @@ it.each([
     coupon: "synthetic_sale",
     duration: { kind },
   };
-  vi.stubEnv("EGGHEAD_PRO_DISCOUNTS", JSON.stringify([regionalRow, sale]));
-  const prices = pricesFor(query, "annual", "IN");
+  discountRows.current = [regionalRow, sale];
+  const prices = pricesFor(query, "annual", "IN", discountRows.current);
   const page = mount(SubscriptionOptions);
   const look = () =>
     page({

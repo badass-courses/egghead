@@ -60,7 +60,7 @@ export type MembershipRequest =
       priceId: string;
       country: string;
       stripePriceId: string;
-      discount?: { selection: string; key: string } | undefined;
+      discount?: { selection: string; key: string; snapshot: string } | undefined;
       /** Stamp the session for routing at fulfilment (LAPSED_RETURNER_MARK). */
       lapsedReturner?: true | undefined;
       /** Pinned per attempt, so a replayed create sends the same parameters. */
@@ -130,7 +130,7 @@ export type MembershipRequest =
       /** The builder drops one that isn't a lesson or course, and sells all the same. */
       returnTo?: string | undefined;
       expiresAt?: number | undefined;
-      discount?: { selection: string; key: string } | undefined;
+      discount?: { selection: string; key: string; snapshot: string } | undefined;
       signupIntentId: string;
       attempt: number;
       email: string;

@@ -1,7 +1,7 @@
 import { contentReturnPath } from '@egghead/core/content-return'
 import { z } from 'zod'
 import { MEMBERSHIP_APEX, MEMBERSHIP_ORIGIN, membershipDestination } from '@egghead/core/membership-offer'
-import { discountRequest } from '@egghead/discounts/catalog'
+import { paymentDiscount } from '@egghead/discounts/catalog'
 import { isErasureSentinelUser } from '@egghead/core/erasure-sentinel'
 import {
 	MEMBER_PATH,
@@ -85,7 +85,7 @@ const payment = z.discriminatedUnion('action', [
 		apex: z.literal(true).optional(),
 		lapsedReturner: z.literal(true).optional(),
 		expiresAt: signupExpiresAt.optional(),
-		discount: discountRequest.optional(),
+		discount: paymentDiscount.optional(),
 		signupIntentId: z.uuidv4().optional(),
 		...order,
 		priceId: z.enum(['egghead-pro-annual', 'egghead-pro-monthly', 'egghead-pro-quarterly']),
@@ -103,7 +103,7 @@ const payment = z.discriminatedUnion('action', [
 		// Only the way back depends on it, so a bad one never costs the sale.
 		returnTo: z.string().refine((path) => contentReturnPath(path) !== null).optional().catch(undefined),
 		expiresAt: signupExpiresAt.optional(),
-		discount: discountRequest.optional(),
+		discount: paymentDiscount.optional(),
 		apex: z.literal(true).optional(),
 		signupIntentId: z.uuidv4(),
 		attempt: z.number().int().min(1).max(10_000),
