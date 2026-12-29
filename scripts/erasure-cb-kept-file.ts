@@ -8,7 +8,7 @@
 //
 // Each one reads the deletion marks in the database, and writes nothing there.
 import { createHash } from "node:crypto";
-import { readFile, stat, writeFile } from "node:fs/promises";
+import { readFile, rm, stat, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
@@ -228,15 +228,18 @@ export async function runKeptFile(
       accounts: await readAccountsOf(db, exported.deleted, key),
       unknown: await readUnknownTo(db, known),
     }));
-    /** For a person to look at while Rails can still be asked. A new try replaces it. */
+    /**
+     * For a person to look at while Rails can still be asked. A new try replaces the list
+     * of an earlier one, and takes it away if there is nobody to name.
+     */
     const list = async (name: string, rows: readonly { id: string; railsUserId: string }[]) => {
-      if (!rows.length) return;
+      const at = `${given(values.out)}.${name}.json`;
+      if (!rows.length) {
+        await rm(at, { force: true });
+        return;
+      }
       const named = rows.map(({ id, railsUserId }) => ({ userId: id, railsUserId }));
-      await writeNew(
-        `${given(values.out)}.${name}.json`,
-        `${JSON.stringify({ version: 1, accounts: named })}\n`,
-        "w",
-      );
+      await writeNew(at, `${JSON.stringify({ version: 1, accounts: named })}\n`, "w");
     };
     const cameBack = accounts.filter((account) => account.cameBack);
     await list("came-back", cameBack);

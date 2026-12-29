@@ -451,7 +451,11 @@ void test("somebody who came here with the address Rails left behind is listed a
     assert.deepEqual(await privateList(at), { list: scrambled, mode: 0o600 });
     // Rails doesn't have that account among its deleted ones, so it isn't one of these.
     const unknown = next("unknown-to-rails");
+    // And no list of an earlier try is left to say otherwise.
+    const earlier = next("scrambled-here");
+    await writeFile(earlier, "of an earlier try", { mode: 0o600 });
     assert.equal((await build([])).scrambledHere, 0);
+    await assert.rejects(readFile(earlier), { code: "ENOENT" });
     assert.deepEqual((await privateList(unknown)).list, scrambled);
     // The scrambled address of another account, or one that only looks like it, says
     // nothing about this one.
