@@ -15,7 +15,6 @@ function stored(row: typeof contentResource.$inferSelect): StoredPost {
   const fields: Record<string, unknown> = row.fields ?? {};
   return {
     id: row.id,
-    currentVersionId: row.currentVersionId,
     type: row.type,
     createdById: row.createdById,
     deletedAt: row.deletedAt,

@@ -45,7 +45,7 @@ export function generateContentHash(post: { fields: VersionFields }): string {
 	return crypto.createHash('sha256').update(content).digest('hex')
 }
 
-/** A first edit records this same id for a post with no version yet. */
-export function postVersion(post: { currentVersionId?: string | null; fields: VersionFields }) {
-	return post.currentVersionId ?? `version~${generateContentHash(post)}`
+/** Draft edits can change the text between entries in the version history. */
+export function postVersion(post: { fields: VersionFields }) {
+	return `version~${generateContentHash(post)}`
 }

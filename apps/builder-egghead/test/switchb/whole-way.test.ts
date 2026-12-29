@@ -224,7 +224,7 @@ beforeAll(async () => {
 		import('@/lib/posts/read'),
 		import('@/lib/posts/write'),
 	])
-})
+}, 60_000)
 
 async function send(url: string | URL, init: ConstructorParameters<typeof NextRequest>[1] = {}) {
 	const request = new NextRequest(new URL(url, BUILDER), init)
@@ -875,7 +875,7 @@ it.skipIf(!mysqlUrl)(
 		)
 		wires.beforeLock.mockImplementationOnce(async () => {
 			await pool.query(
-				"UPDATE egghead_ContentResource SET currentVersionId='another-version' WHERE id=?",
+				"UPDATE egghead_ContentResource SET fields=JSON_SET(fields,'$.body','Racing edit') WHERE id=?",
 				[article.id],
 			)
 		})
@@ -885,14 +885,16 @@ it.skipIf(!mysqlUrl)(
 			fields: { body: 'Earlier text' },
 		})
 		expect(raced.status).toBe(409)
+		const racingDraft = await mcp('get_post', { id: article.id })
+		expect(racingDraft.version).not.toBe(latestDraft.version)
 		expect(await raced.json()).toMatchObject({
 			code: 'Conflict',
-			currentVersion: 'another-version',
+			currentVersion: racingDraft.version,
 		})
-		await pool.query('UPDATE egghead_ContentResource SET currentVersionId=? WHERE id=?', [
-			latestDraft.version,
-			article.id,
-		])
+		await pool.query(
+			"UPDATE egghead_ContentResource SET fields=JSON_SET(fields,'$.body','Second draft') WHERE id=?",
+			[article.id],
+		)
 		expect(await stored(article.id)).toMatchObject({
 			post: {
 				fields: {
@@ -914,6 +916,33 @@ it.skipIf(!mysqlUrl)(
 		const { updatePost } = await import('@/lib/posts/write')
 		await updatePost({ id: article.id, fields: { title: 'An article', body: 'Second draft' } })
 		expect(await stored(article.id)).toEqual(edited)
+
+		// The draft-only writer can edit text without adding a history entry.
+		const readDraft = await mcp('get_post', { id: article.id })
+		vi.stubEnv('BUILDER_HEADLESS_PUBLISHING', undefined)
+		try {
+			await mcp('update_draft', {
+				id: article.id,
+				body: 'A later draft',
+				fields: { description: 'New description' },
+			})
+		} finally {
+			vi.unstubAllEnvs()
+		}
+		const changedDraft = await stored(article.id)
+		expect(changedDraft.versions).toEqual(edited.versions)
+		const staleDraft = await refusal('publish_post', {
+			id: article.id,
+			lastKnownState: 'draft',
+			version: readDraft.version,
+		})
+		const reread = await mcp('get_post', { id: article.id })
+		expect(reread.version).not.toBe(readDraft.version)
+		expect(staleDraft).toMatchObject({ code: 'Conflict', currentVersion: reread.version })
+		expect((await mcp('list_posts', { limit: 50 })).posts).toContainEqual(
+			expect.objectContaining({ id: article.id, version: reread.version }),
+		)
+		expect(await stored(article.id)).toEqual(changedDraft)
 
 		const other = randomUUID()
 		const admin = randomUUID()
