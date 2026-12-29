@@ -202,6 +202,16 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
   const teamRegion = team ? teamCountry(await headers()) : "";
   const hint = query["plan"] ?? query["interval"];
   const requested = team ? individualPlan(hint) : individual ? individualPlan(query["plan"]) : null;
+  // They had this price and lost their session. It ended before they were back, or it
+  // doesn't hold where they are now: the usual price has a button, this address none.
+  if (
+    query["resume"] !== undefined &&
+    (query["coupon"] ?? query["ppp"]) !== undefined &&
+    requested &&
+    country !== null &&
+    pricesFor(query, requested, country).discount === "unavailable"
+  )
+    redirect(individualPricing(requested, "resume", returnTo));
   const kept = country === null ? undefined : keptDiscount(query, requested, country);
   // Back from Stripe with a discount that ended meanwhile: the usual price, and a button.
   const ended = query["cancelled"] !== undefined && requested !== null && !kept;

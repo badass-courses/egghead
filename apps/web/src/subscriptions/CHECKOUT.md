@@ -750,9 +750,12 @@ with a mark can buy: see `plans-unreadable` under "Why a buyer was refused".
 
 **`alert=old-plan-missing`** is no failed read: our import names a plan or a customer that
 Stripe says it doesn't have. Trying again would never help, so it counts as a yes. The buyer
-is refused, and an order that is already paid goes to Support. Look at once whether somebody
-has paid, then find out why the import names it. If it comes for many people, Stripe's key is
-for the wrong account.
+is refused, and an order that is already paid goes to Support. A signed-in checkout asks the
+same about the buyer's own account, with the seal or without it, and sends them to Support
+(`old-plan-missing`).
+
+Look at once whether somebody has paid, then find out why the import names it. If it comes
+for many people, Stripe's key is for the wrong account.
 
 ### What fulfilment does
 
@@ -1620,6 +1623,7 @@ one sent back because their individual checkout is still pending
 | `ambiguous_index`, `rails_id_already_linked`, `former_address`, `account_not_found`, `address_unsupported` | The account has no Rails id, and its address points to more than one person, someone else, or no account.                                                                                                         |
 | `index_unavailable`                                                                                        | The account has no Rails id and the index can't be trusted now. See `alert=signup-index-unavailable`.                                                                                                             |
 | `old-site-unread`                                                                                          | The old-site check failed. They are asked to try again. See also `old-plan-unreadable`.                                                                                                                           |
+| `old-plan-missing`                                                                                         | The import names a plan or a customer for this account that Stripe doesn't have. Trying again won't help, so they are sent to Support. See `alert=old-plan-missing`.                                              |
 | `stripe-history`                                                                                           | Stripe shows a plan under the address that isn't over. Or routing didn't clear a past old-site plan. Or the address has too many customers to read, so there may be no such plan.                                 |
 | `unmatched-plan`                                                                                           | Every plan under the address is over, but one on their own customer here doesn't name them: it was someone else's, or it has no name on it. If it was theirs, we refused them by mistake. Support looks.          |
 | `owes`                                                                                                     | Every plan under the address is over, but a Stripe customer still has an open, draft or uncollectible invoice or a balance. A deleted customer counts too, so there may be nothing to settle. Support looks.      |
