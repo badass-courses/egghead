@@ -32,6 +32,7 @@ export default defineConfig({
 		minWorkers: 1,
 		// Each file by its name: scripts/merge-ready-paths.ts reads this list.
 		include: [
+			'test/switchb/machine-routes.test.ts',
 			'test/switchb/outage-rehearsal.test.ts',
 			'test/auth/staff-sign-in.test.ts',
 			'test/auth/staff-sign-in.mysql.test.ts',

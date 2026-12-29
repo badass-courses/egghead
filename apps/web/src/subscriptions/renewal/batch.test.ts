@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { emitRenewalReport, runRenewalBatch, type RenewalBatchInput } from "./batch";
 import { attemptRenewal, renewalCandidates, type RenewalDeps } from "./handler";
-import { chicagoDayOffset, renewalRunDays } from "./policy";
+import { chicagoDayOffset, renewalDays, renewalRunDays } from "./policy";
 import type { JournalState, RenewalJournal } from "./journal";
 
 afterEach(() => vi.restoreAllMocks());
@@ -71,6 +71,7 @@ function fixture() {
   };
   const input: RenewalBatchInput = {
     firstDay: "2026-01-01",
+    untilDay: undefined,
     baselineTotal: 0,
     enabled: () => deps.enabled(),
     discover: (window) => renewalCandidates(deps, window),
@@ -194,6 +195,111 @@ describe("isolated collection, not replayed emission", () => {
     expect(discover).not.toHaveBeenCalled();
     expect(backlog).not.toHaveBeenCalled();
   });
+  it.each([
+    [-1, [-1, -2, -3]],
+    [0, [-1, -2]],
+    [1, [-1]],
+  ])("run %i days from the day Rails sends again looks at the days %j", async (offset, ours) => {
+    const { input } = fixture();
+    const discover = vi.fn(async (_day: string) => []);
+    const backlog = vi.fn(async () => []);
+    const run = await runRenewalBatch({
+      ...input,
+      untilDay: day,
+      day: chicagoDayOffset(day, offset),
+      discover,
+      backlog,
+    });
+    expect(run).toMatchObject({ status: "complete", alerts: [] });
+    expect(discover.mock.calls).toEqual(ours.map((back) => [chicagoDayOffset(day, back)]));
+    expect(backlog).toHaveBeenCalledOnce();
+  });
+  it("then nothing is left to look at, and it says so", async () => {
+    const { input } = fixture();
+    const never = vi.fn(async () => []);
+    const today = chicagoDayOffset(day, 2);
+    expect(
+      await runRenewalBatch({
+        ...input,
+        untilDay: day,
+        day: today,
+        discover: never,
+        backlog: never,
+      }),
+    ).toMatchObject({
+      status: "handed-back",
+      activationBlocked: true,
+      alerts: [{ code: "renewal-handed-back", level: "warning", day: today }],
+    });
+    expect(never).not.toHaveBeenCalled();
+  });
+  it.each([1, 2])(
+    "makes up for our last day %i days later, though Rails sends again by then",
+    async (late) => {
+      const { input, broken, send } = fixture();
+      const ours = { ...input, untilDay: chicagoDayOffset(day, 1) };
+      expect(await runRenewalBatch({ ...ours, day })).toMatchObject({
+        counts: { failed: 1, sent: 1 },
+      });
+      broken.clear();
+      expect(await runRenewalBatch({ ...ours, day: chicagoDayOffset(day, late) })).toMatchObject({
+        status: "complete",
+        counts: { sent: 1, duplicate: 1 },
+      });
+      expect(send).toHaveBeenCalledTimes(2);
+    },
+  );
+  it("a second first day after a way back never reaches into Rails' days", async () => {
+    const { input } = fixture();
+    const discover = vi.fn(async () => []);
+    // Rails had the days up to yesterday. The old day to stop is gone, the new first day is set.
+    await runRenewalBatch({ ...input, firstDay: day, untilDay: undefined, day, discover });
+    expect(discover.mock.calls).toEqual([[day]]);
+    // The new first day alone, while the old day to stop is still there: Rails sends.
+    discover.mockClear();
+    expect(
+      await runRenewalBatch({ ...input, firstDay: day, untilDay: "2026-02-20", day, discover }),
+    ).toMatchObject({ alerts: [{ code: "renewal-cutover-day-invalid", level: "error" }] });
+    expect(discover).not.toHaveBeenCalled();
+  });
+  // Rails' spec has the same table (spec/services/egghead_mail_handover_spec.rb), so every
+  // day has one sender on both sides. Change both or neither.
+  it.each([
+    [undefined, undefined, "rails"],
+    ["", "", "rails"],
+    ["2026-02-22", undefined, "rails"],
+    ["2026-02-21", undefined, "web"],
+    ["2026-02-21", "", "web"],
+    ["2026-02-20", undefined, "web"],
+    ["2026-02-01", "2026-02-22", "web"],
+    ["2026-02-01", "2026-02-21", "rails"],
+    ["2026-02-01", "2026-02-20", "rails"],
+    [undefined, "2026-02-22", "unreadable"],
+    ["", "2026-02-22", "unreadable"],
+    ["  ", undefined, "unreadable"],
+    ["  ", "  ", "unreadable"],
+    ["2026-02-01", "  ", "unreadable"],
+    [" 2026-02-01", undefined, "unreadable"],
+    ["2026-02-01 ", undefined, "unreadable"],
+    ["2026-02-01", " 2026-02-22", "unreadable"],
+    ["2026-02-01\n", undefined, "unreadable"],
+    ["2026-02-21", "2026-02-21", "unreadable"],
+    ["2026-02-21", "2026-02-20", "unreadable"],
+    ["2026-02-01", "2027-02-30", "unreadable"],
+    ["2026-02-30", undefined, "unreadable"],
+    ["2026-2-1", undefined, "unreadable"],
+    ["2026-02-01T00:00:00Z", undefined, "unreadable"],
+    ["2026-W05-7", undefined, "unreadable"],
+    ["soon", undefined, "unreadable"],
+  ])("from %j until %j: %s sends the notices of 2026-02-21", async (firstDay, untilDay, sender) => {
+    const { input } = fixture();
+    const discover = vi.fn(async (_day: string) => []);
+    const today = "2026-02-21";
+    await runRenewalBatch({ ...input, firstDay, untilDay, day: today, discover });
+    expect(discover.mock.calls.flat().includes(today)).toBe(sender === "web");
+    const invalid = renewalDays({ firstDay, untilDay }).state === "invalid";
+    expect(invalid).toBe(sender === "unreadable");
+  });
   it("default off performs no reads and queues no alert", async () => {
     const { input } = fixture();
     const never = vi.fn(async () => {
@@ -203,6 +309,7 @@ describe("isolated collection, not replayed emission", () => {
       await runRenewalBatch({
         ...input,
         day,
+        firstDay: undefined,
         enabled: () => false,
         discover: never,
         attempt: never,
