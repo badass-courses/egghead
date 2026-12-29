@@ -47,7 +47,15 @@ vi.mock("react", async (importOriginal) => ({
   useRef: hooks.useRef,
   useState: hooks.useState,
 }));
-const page = vi.hoisted(() => ({ pathname: "/", router: { push: vi.fn(), refresh: vi.fn() } }));
+const page = vi.hoisted(() => {
+  /** The form on this page, if it has one, and whether it was just sent. */
+  const form: { is: "sign-out" | "name" | null; pending: boolean } = { is: null, pending: false };
+  return { pathname: "/", form, router: { push: vi.fn(), refresh: vi.fn() } };
+});
+vi.mock("react-dom", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("react-dom")>()),
+  useFormStatus: () => ({ pending: page.form.pending }),
+}));
 vi.mock("next/navigation", () => ({
   usePathname: () => page.pathname,
   useRouter: () => page.router,
@@ -59,6 +67,7 @@ vi.mock("next/link", () => ({
   ),
 }));
 
+import { NavAccountFollows } from "../../src/app/nav-account-follows";
 import { SiteNavWithAccount } from "../../src/app/site-nav-with-account";
 
 const MINUTE = 60_000;
@@ -95,7 +104,14 @@ const endless = async (_url: string, init?: RequestInit) =>
 function header() {
   hooks.turn.slot = 0;
   hooks.turn.effect = 0;
-  const html = renderToStaticMarkup(<SiteNavWithAccount />);
+  const html = renderToStaticMarkup(
+    <>
+      <SiteNavWithAccount />
+      {page.form.is ? <NavAccountFollows signsOut={page.form.is === "sign-out"} /> : null}
+    </>,
+  );
+  // What is gone from the page stops after the header's own effects, and before any starts.
+  for (const gone of hooks.kept.effects.splice(hooks.turn.effect)) gone.stop?.();
   for (const effect of hooks.turn.due.splice(0)) effect.stop = effect.run();
   return {
     account: /<a href="\/profile">(.*?)<\/a>/
@@ -129,6 +145,8 @@ beforeEach(() => {
   hooks.kept.effects.length = 0;
   hooks.turn.due.length = 0;
   page.pathname = "/";
+  page.form.is = null;
+  page.form.pending = false;
   page.router.refresh.mockReset();
   request.mockReset().mockRejectedValue(new Error("Not expected"));
   vi.stubGlobal("React", React);
@@ -292,4 +310,104 @@ it("a failed check claims nothing, whatever its body and headers say", async () 
   );
   expect(await settled(() => failed)).toEqual(FAILED_FIRST);
   expect(methods()).toEqual(["GET"]);
+});
+
+const answered = () => new Promise((resolve) => setTimeout(resolve, 5));
+/** A member on a page with this form. */
+async function memberAt(form: "sign-out" | "name") {
+  page.pathname = "/profile";
+  page.form.is = form;
+  expect(await settled(member)).toEqual(MEMBER);
+  expect(request).toHaveBeenCalledOnce();
+}
+function send() {
+  page.form.pending = true;
+  header();
+  return header();
+}
+/** The action is over and has led home, in the same document. */
+function home() {
+  page.form.is = null;
+  page.form.pending = false;
+  page.pathname = "/";
+  header();
+  return header();
+}
+
+it("signing out takes the name away at once, and asks once more", async () => {
+  await memberAt("sign-out");
+  // Not before the server has answered: until then they are signed in.
+  expect(send()).toEqual(MEMBER);
+  request.mockResolvedValueOnce(nobody());
+  expect(home()).toEqual(FAILED_FIRST);
+  await answered();
+  expect(header()).toEqual(SIGNED_OUT);
+  expect(request).toHaveBeenCalledTimes(2);
+  // The minute counts again from there.
+  page.pathname = "/courses";
+  expect(header()).toEqual(SIGNED_OUT);
+  window.dispatchEvent(new Event("focus"));
+  expect(request).toHaveBeenCalledTimes(2);
+});
+
+it.each([...failures, ["no answer yet", () => new Promise<Response>(() => {})] as const])(
+  "signing out never leaves the name there when the check after it fails: %s",
+  async (_how, failed) => {
+    await memberAt("sign-out");
+    send();
+    request.mockImplementationOnce(failed);
+    expect(home()).toEqual(FAILED_FIRST);
+    await answered();
+    expect(header()).toEqual(FAILED_FIRST);
+    expect(request).toHaveBeenCalledTimes(2);
+  },
+);
+
+it("a check from before signing out can't bring the name back", async () => {
+  await memberAt("sign-out");
+  later();
+  let answer: ((response: Response) => void) | undefined;
+  request.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+  window.dispatchEvent(new Event("focus"));
+  expect(request).toHaveBeenCalledTimes(2);
+  send();
+  request.mockReturnValueOnce(new Promise(() => {}));
+  // The old answer arrives just as the form's page goes, before the header is drawn again.
+  page.form.is = null;
+  header();
+  answer?.(member());
+  await answered();
+  expect(header()).toEqual(FAILED_FIRST);
+  expect(request).toHaveBeenCalledTimes(3);
+});
+
+it("somebody who is still signed in after all gets their name back", async () => {
+  await memberAt("sign-out");
+  send();
+  request.mockResolvedValueOnce(member());
+  page.form.pending = false;
+  header();
+  expect(header()).toEqual(FAILED_FIRST);
+  await answered();
+  expect(header()).toEqual(MEMBER);
+});
+
+it("a new name is there at once, and the old one stays until then", async () => {
+  await memberAt("name");
+  send();
+  request.mockResolvedValueOnce(
+    Response.json({ displayName: "Renamed", hasProSubscription: true }),
+  );
+  page.form.pending = false;
+  header();
+  expect(header()).toEqual(MEMBER);
+  await answered();
+  expect(header().account).toMatch(/^Renamed\s+Pro$/);
+  expect(request).toHaveBeenCalledTimes(2);
+});
+
+it("a form nobody sent changes nothing when its page goes", async () => {
+  await memberAt("sign-out");
+  expect(home()).toEqual(MEMBER);
+  expect(request).toHaveBeenCalledOnce();
 });

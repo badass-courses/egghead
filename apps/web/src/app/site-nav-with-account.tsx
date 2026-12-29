@@ -4,6 +4,8 @@ import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 
 import {
+  NAV_ACCOUNT_CHANGED,
+  NAV_SIGNED_OUT,
   parseNavAccountState,
   shouldRefreshNavAccount,
   type NavAccountState,
@@ -70,24 +72,55 @@ async function readNavAccount(signal: AbortSignal, refresh: () => void): Promise
 // and never sits on "Account" forever.
 //
 // It loads once per document, then refreshes on navigation or window focus
-// at most once every NAV_ACCOUNT_REFRESH_MS (one minute). Sign-in and
-// sign-out are full page loads, so they always start fresh.
+// at most once every NAV_ACCOUNT_REFRESH_MS (one minute). Signing in is always
+// a full page load, so it starts fresh. Signing out, a new display name and a
+// team seat stay in this document: their forms hold `NavAccountFollows`, which
+// has the account checked at once. After signing out the name goes before that
+// check, so one that fails can't leave it there.
 export function SiteNavWithAccount({ freeMode = false }: { freeMode?: boolean }) {
   const pathname = usePathname();
   const router = useRouter();
   const [state, setState] = useState<NavAccountState | "failed" | null>(null);
   const lastStartedAt = useRef<number | null>(null);
+  const inFlight = useRef<AbortController | null>(null);
+  /** How often the account changed in this document. Each time is checked at once. */
+  const [changes, setChanges] = useState(0);
+  const changesChecked = useRef(0);
+
+  // On its own, not with the checks below: signing out leads to another page, and the
+  // form's page can go after those have stopped listening.
+  useEffect(() => {
+    const changed = () => {
+      // An open check may have been answered before the change.
+      inFlight.current?.abort();
+      inFlight.current = null;
+      setChanges((last) => last + 1);
+    };
+    const signedOut = () => {
+      setState("failed");
+      changed();
+    };
+    window.addEventListener(NAV_ACCOUNT_CHANGED, changed);
+    window.addEventListener(NAV_SIGNED_OUT, signedOut);
+    return () => {
+      window.removeEventListener(NAV_ACCOUNT_CHANGED, changed);
+      window.removeEventListener(NAV_SIGNED_OUT, signedOut);
+    };
+  }, []);
 
   useEffect(() => {
     if (freeMode) return undefined;
-    let inFlight: AbortController | null = null;
+    if (changesChecked.current !== changes) {
+      changesChecked.current = changes;
+      lastStartedAt.current = null;
+    }
 
     const load = () => {
       const now = Date.now();
-      if (inFlight || !shouldRefreshNavAccount(lastStartedAt.current, now)) return;
+      if (inFlight.current || !shouldRefreshNavAccount(lastStartedAt.current, now)) return;
       lastStartedAt.current = now;
       const current = new AbortController();
-      inFlight = current;
+      inFlight.current = current;
       readNavAccount(current.signal, () => router.refresh())
         .then((account) => {
           if (!current.signal.aborted) setState(account);
@@ -97,7 +130,7 @@ export function SiteNavWithAccount({ freeMode = false }: { freeMode?: boolean })
           if (!current.signal.aborted) setState((last) => last ?? "failed");
         })
         .finally(() => {
-          if (inFlight === current) inFlight = null;
+          if (inFlight.current === current) inFlight.current = null;
         });
     };
 
@@ -105,14 +138,14 @@ export function SiteNavWithAccount({ freeMode = false }: { freeMode?: boolean })
     window.addEventListener("focus", load);
     return () => {
       window.removeEventListener("focus", load);
-      if (inFlight) {
+      if (inFlight.current) {
         // An unfinished load does not count, so the next effect retries.
-        inFlight.abort();
-        inFlight = null;
+        inFlight.current.abort();
+        inFlight.current = null;
         lastStartedAt.current = null;
       }
     };
-  }, [pathname, freeMode, router]);
+  }, [pathname, freeMode, router, changes]);
 
   if (freeMode || !state)
     return <SiteNavView accountState="unknown" freeMode={freeMode} pathname={pathname} />;

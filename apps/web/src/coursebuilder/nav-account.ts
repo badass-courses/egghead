@@ -39,6 +39,11 @@ export function parseNavAccountState(value: unknown): NavAccountState | null {
   return { displayName, hasProSubscription };
 }
 
+/** Sent by `NavAccountFollows` once a form that ends the session is through. */
+export const NAV_SIGNED_OUT = "egghead:signed-out";
+/** The same for a form that changes what the nav says about somebody still signed in. */
+export const NAV_ACCOUNT_CHANGED = "egghead:account-changed";
+
 // The nav refreshes on navigation or window focus at most once a minute.
 export const NAV_ACCOUNT_REFRESH_MS = 60_000;
 
