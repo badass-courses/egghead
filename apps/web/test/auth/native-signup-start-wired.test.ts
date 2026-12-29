@@ -129,6 +129,7 @@ vi.mock("../../src/signup/native-signup-runtime", async (importOriginal) => {
       await save();
       fixture.events.push("given back");
     },
+    liftHold: async () => async () => {},
     firstRequest: async (press) => {
       fixture.events.push("press");
       const first = !fixture.presses.has(press);

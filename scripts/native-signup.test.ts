@@ -99,6 +99,7 @@ function fakeDeps(route: SignupRoute, overrides: Partial<SignupStartPlanDeps> = 
       await save();
       calls.push("given back");
     },
+    liftHold: async () => async () => {},
     firstRequest: async (press, email) => {
       calls.push(`press:${press}:${email === EMAIL}`);
       return true;

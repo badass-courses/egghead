@@ -8,6 +8,7 @@ import type { ResponseCookie } from "next/dist/compiled/@edge-runtime/cookies";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { z } from "zod";
 import { LOGIN_ONLY_RESPONSE_FLOOR_MS } from "../../src/coursebuilder/login-only-response-floor";
+import { mapInOrder } from "../../src/subscriptions/grants/in-order";
 import type { ConsumedSignupLink } from "../../src/server/login-only-token";
 
 // Only platform context, SQL transport and outgoing HTTP are replaced. Auth.js,
@@ -134,7 +135,7 @@ vi.mock("mysql2/promise", () => ({
         if (reader && !/^select /i.test(sql)) throw new Error("Reader cannot write");
         let rows: Array<Record<string, unknown>> = [];
         const [identifier, slot, at] = values;
-        if (typeof identifier === "string" && identifier.includes("-link-send:")) {
+        if (typeof identifier === "string" && /-li(?:nk|ft)-send:/.test(identifier)) {
           if (fixture.failMarks) throw new Error(`${MEMBER} ${LINK_MATERIAL}`);
           const key = `${identifier} ${String(slot)}`;
           if (sql.startsWith("select "))
@@ -1419,6 +1420,15 @@ for (const entry of ["public", "own form"] as const) {
     return answer;
   };
 
+  /** The day's lift is taken, and how many of the few links. */
+  const marks = () => {
+    const kinds = [...fixture.marks.values()].map(({ identifier }) => identifier.split(":")[0]);
+    return {
+      lift: kinds.includes("hold-lift-send"),
+      links: kinds.filter((kind) => kind === "signin-link-send").length,
+    };
+  };
+
   it(`${entry}: a member whose address Postmark holds gets a link that works, and it counts once`, async () => {
     const usual = await ask(UNKNOWN);
     logs.length = 0;
@@ -1426,7 +1436,7 @@ for (const entry of ["public", "own form"] as const) {
     expect(await ask()).toEqual(usual);
     expect(hold.asked).toEqual(["send", "lift", "send"]);
     expect(sent).toHaveLength(1);
-    expect(fixture.marks.size).toBe(1);
+    expect(marks()).toEqual({ lift: true, links: 1 });
     expect(logs).toEqual([
       ["[email] A requested email went after Postmark lifted its hold cause=held-lifted"],
     ]);
@@ -1435,20 +1445,55 @@ for (const entry of ["public", "own form"] as const) {
     expect(await (await request("session")).json()).toMatchObject({ user: { id: "existing" } });
   });
 
-  it(`${entry}: a hold that stays looks the same on the page, says why in the log and uses up nothing`, async () => {
+  it(`${entry}: an address that is really gone gets one lift a day, however often somebody asks`, async () => {
+    const usual = await ask(UNKNOWN);
+    const again = async () => {
+      logs.length = 0;
+      // The last email bounced.
+      hold = { asked: [], held: true, lift: "Deleted" };
+      expect(await ask()).toEqual(usual);
+      return hold.asked;
+    };
+    expect(await again()).toEqual(["send", "lift", "send"]);
+    await mapInOrder(["second", "third", "fourth"], async () => {
+      expect(await again()).toEqual(["send"]);
+      expect(logs).toEqual([HELD_LINE]);
+      // Only the one that went counts.
+      expect(marks()).toEqual({ lift: true, links: 1 });
+    });
+    expect(sent).toHaveLength(1);
+    const lift = [...fixture.marks.values()].find(({ identifier }) =>
+      identifier.startsWith("hold-lift-send:"),
+    );
+    if (!lift) throw new Error("No mark");
+    const hours = (lift.expires.getTime() - Date.now()) / 3_600_000;
+    expect(hours).toBeGreaterThan(23.9);
+    expect(hours).toBeLessThan(24.1);
+    lift.expires = new Date(0);
+    expect(await again()).toEqual(["send", "lift", "send"]);
+    assertPrivateLogs();
+  });
+
+  it(`${entry}: a hold that stays looks the same on the page, says why in the log and uses up no link`, async () => {
     const usual = await ask(UNKNOWN);
     logs.length = 0;
-    hold = { asked: [], held: true, lift: "Failed" };
+    // Postmark never answers the lift: another press may try again.
+    hold = { asked: [], held: true, lift: "none" };
     expect(await ask()).toEqual(usual);
     expect(logs).toEqual([HELD_LINE]);
+    expect(marks()).toEqual({ lift: false, links: 0 });
     assertPrivateLogs();
     logs.length = 0;
-    hold.lift = "none";
+    // It says no, as after a complaint: nobody asks again today.
+    hold.lift = "Failed";
     expect(await ask()).toEqual(usual);
     expect(logs).toEqual([HELD_LINE]);
-    expect(hold.asked).toEqual(["send", "lift", "send", "lift"]);
+    logs.length = 0;
+    expect(await ask()).toEqual(usual);
+    expect(logs).toEqual([HELD_LINE]);
+    expect(hold.asked).toEqual(["send", "lift", "send", "lift", "send"]);
     expect(sent).toHaveLength(0);
-    expect(fixture.marks.size).toBe(0);
+    expect(marks()).toEqual({ lift: true, links: 0 });
     assertPrivateLogs();
   });
 
@@ -3811,6 +3856,7 @@ async function requestInvite(token: string, email: string, facts: InviteFacts = 
       issueSignInLink: (input) => issueSignInLink(auth(), input),
       issueInviteLink: (input) => issueTeamInviteLink(auth(), input),
       reserveSend: (address, now) => reserveTeamInviteSend(auth(), address, now),
+      liftHold: async () => async () => {},
       now: () => new Date(),
     }),
     async (plan, to) => {
@@ -3972,6 +4018,7 @@ it.each([
         issueSignInLink: async () => LINK_SECRET,
         issueInviteLink: async () => LINK_SECRET,
         reserveSend: async () => true,
+        liftHold: async () => async () => {},
         now: () => new Date(),
       }),
     );
@@ -3985,7 +4032,7 @@ it.each([
       asked.length === 3
         ? ["[email] A requested email went after Postmark lifted its hold cause=held-lifted"]
         : [
-            "[email] An email somebody asked for failed cause=held",
+            `[email] An email somebody asked for failed cause=${route.kind === "rails" ? "refused" : "held"}`,
             "[team] Invitee sign-in email failed alert=team-invite-email-failed",
           ],
     );
