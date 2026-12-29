@@ -2,6 +2,7 @@
 // the seat claim that creates the account under the team's row lock, and the
 // mint. Run with pnpm subscription:team-proof:mysql-test, which pushes the
 // schema first, on an empty loopback *_test database.
+import { markerRow } from "../src/marketing/marker";
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -259,6 +260,7 @@ describe("invitee seat claim", () => {
           "utf8",
         ),
       );
+      await pool().query("INSERT INTO egghead_MarketingOptOut SET ?", [markerRow(key)]);
       const t = await team(2);
       const full = await team(1);
       const seed =

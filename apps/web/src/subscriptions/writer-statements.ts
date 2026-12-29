@@ -1,3 +1,4 @@
+import { markerSql } from "../marketing/marker";
 import {
   isSendWindowIdentifier,
   SEND_WINDOW_PURPOSES,
@@ -211,7 +212,8 @@ const copyMarketing = `INSERT INTO egghead_MarketingOptOut (id,eventKey,kind,ide
       GROUP BY a.id,a.eventKey,a.source,a.refusedAt HAVING COUNT(u.id)=COUNT(c.owner)`;
 
 export function allowedMembershipStatement(sql: string) {
-  if (sql === copyMarketing) return process.env["EGGHEAD_MARKETING_OPT_OUT"] === "true";
+  if (sql === copyMarketing || sql === markerSql)
+    return process.env["EGGHEAD_MARKETING_OPT_OUT"] === "true";
   if (sql.length > 16_384) return false;
   return membershipStatements.has(statementTemplate(sql));
 }
@@ -268,6 +270,7 @@ const tokenIdentifierBinds = new Map<string, (count: number) => readonly number[
  * anything but an email limit's marker.
  */
 export function allowedMembershipBinds(sql: string, values: readonly unknown[]) {
+  if (sql === markerSql) return values.length === 0;
   if (sql === copyMarketing) {
     const [id, former, sameId, address] = values;
     return (

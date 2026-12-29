@@ -5,6 +5,7 @@
 // It pushes the Drizzle schema like the subscription suite, writes only through
 // the membership writer (every statement is checked against its allowlist), and
 // uses run-unique ids and addresses. It deletes nothing.
+import { markerRow } from "../apps/web/src/marketing/marker";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -3538,7 +3539,7 @@ for (const signedIn of [true, false])
         });
       });
 
-void test("signup copies each open address refusal to its new account once", async () => {
+void test("signup copies each open address refusal to its new account once", async (t) => {
   const buyer = await guest("optout");
   process.env["EGGHEAD_MARKETING_OPT_OUT"] = "true";
   process.env["EGGHEAD_MARKETING_HMAC_KEY"] = "synthetic-marketing";
@@ -3549,6 +3550,34 @@ void test("signup copies each open address refusal to its new account once", asy
     ),
   );
   try {
+    const warn = t.mock.method(console, "error", () => {});
+    await mapInOrder(["missing", "malformed", "different"], async (mode) => {
+      if (mode !== "missing")
+        await pool.query("INSERT INTO egghead_MarketingOptOut SET ?", [
+          { ...markerRow("wrong"), ...(mode === "malformed" ? { identifier: "?" } : {}) },
+        ]);
+      const paid = await guest("key-" + mode);
+      await pool.execute(
+        "INSERT INTO egghead_MarketingOptOut (id,eventKey,kind,identifier,source,refusedAt) VALUES (?,?,'address',?,'test',NOW())",
+        [mode, mode, await suppressionHmac(paid.email, "synthetic-marketing")],
+      );
+      warn.mock.resetCalls();
+      await deliver(paid);
+      const [user] = await usersFor(paid.email);
+      const userId = z.string().parse(user?.["id"]);
+      assert.equal((await subscriptionsFor(userId)).length, 1);
+      assert.equal((await liveSeats(userId)).length, 1);
+      assert.equal(await hasLibraryAccess(userId), true);
+      assert.deepEqual(await rows("SELECT id FROM egghead_MarketingOptOut WHERE kind='user'"), []);
+      assert.deepEqual(
+        warn.mock.calls.map((c) => c.arguments),
+        [["marketing_copy_failed count=1 alert=marketing-copy"]],
+      );
+      await pool.query("DELETE FROM egghead_MarketingOptOut WHERE kind='key'");
+    });
+    await pool.query("INSERT INTO egghead_MarketingOptOut SET ?", [
+      markerRow("synthetic-marketing"),
+    ]);
     const address = await suppressionHmac(buyer.email, "synthetic-marketing");
     await pool.execute(
       "INSERT INTO egghead_MarketingOptOut (id,eventKey,kind,identifier,source,refusedAt,endedAt) VALUES ('one','first','address',?,'test',UTC_TIMESTAMP(3),NULL),('two','second','address',?,'test',UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))",

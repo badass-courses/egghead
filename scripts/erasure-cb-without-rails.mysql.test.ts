@@ -8,6 +8,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { z } from "zod";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
+import { markerRow } from "../apps/web/src/marketing/marker";
 import {
   legacyIdentityHmac,
   legacyIdentityKey,
@@ -232,6 +233,7 @@ async function world(f: Fixture) {
         "utf8",
       ),
     );
+    await db.query("INSERT INTO egghead_MarketingOptOut SET ?", [markerRow(MARKETING_KEY)]);
     await writeFile(f.schemaPath, await schemaSql(db, await inventory(db)));
     await sequence([...entries], async ([id, event, kind, of]) => {
       await db.execute(
@@ -1141,6 +1143,7 @@ void test("a no to marketing goes with whoever it is of, and the new owner's at 
     assert.deepEqual(
       await queryRows(w.db, "SELECT id, endedAt FROM egghead_MarketingOptOut ORDER BY id"),
       [
+        { id: markerRow(MARKETING_KEY).id, endedAt: null },
         { id: "new-address", endedAt: null },
         { id: "new-user", endedAt: null },
       ],
@@ -1157,7 +1160,8 @@ void test("a no to marketing of the other old account at the address goes with t
     const requests = [await w.request(HERE, { oldMember: true })];
     await w.given({ requests }, eachAt());
     await erased(w, requests);
-    assert.deepEqual(await queryRows(w.db, "SELECT id FROM egghead_MarketingOptOut"), [
+    assert.deepEqual(await queryRows(w.db, "SELECT id FROM egghead_MarketingOptOut ORDER BY id"), [
+      { id: markerRow(MARKETING_KEY).id },
       { id: "somebody" },
     ]);
   }));

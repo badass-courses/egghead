@@ -1,14 +1,9 @@
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { users } from "../db/schema";
+import { checkMarker, MissingMarketingKey } from "./marker";
 import { eq, sql } from "drizzle-orm";
 import type { MySql2Database } from "drizzle-orm/mysql2";
-import {
-  blockKey,
-  marketingEnabled,
-  marketingKey,
-  marketingError,
-  MissingMarketingKey,
-} from "./opt-out";
+import { blockKey, marketingEnabled, marketingKey, marketingError } from "./opt-out";
 
 /** With the member locked, copy an unclaimed refusal once. If someone else
  * claimed it, every such owner must have left before this refusal and released
@@ -19,6 +14,7 @@ export async function copyAddressRefusals(
   email: string,
 ) {
   if (!marketingEnabled()) return;
+  await checkMarker(tx, marketingKey());
   const hash = await suppressionHmac(email, marketingKey());
   const oldHmac = await suppressionHmac(email, blockKey());
   await tx.execute(

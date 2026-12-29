@@ -753,7 +753,7 @@ export async function buildPlan(input: {
       selected.set(hit.table, current);
     }
     const marketing = "egghead_MarketingOptOut";
-    const stops = snapshot[marketing] ?? [];
+    const stops = (snapshot[marketing] ?? []).filter((row) => row["kind"] !== "key");
     const keepHashes = new Set<Row>();
     if (marketingKey) {
       const verified = addressByBlock.get(hmac);
@@ -764,8 +764,18 @@ export async function buildPlan(input: {
           (r["kind"] === "user" && r["identifier"] === id) ||
           (verified && r["kind"] === "address" && r["identifier"] === verified),
       );
+      // A signup copy cannot claim a direct member's other addresses.
+      const direct = new Set(
+        stops
+          .filter((r) => r["kind"] === "user" && r["originalId"] === null)
+          .map((r) => r["eventKey"]),
+      );
       const ownEvents = new Set(
-        matched.filter((r) => r["kind"] === "user").map((r) => r["eventKey"]),
+        matched
+          .filter(
+            (r) => r["kind"] === "user" && (r["originalId"] === null || !direct.has(r["eventKey"])),
+          )
+          .map((r) => r["eventKey"]),
       );
       const events = new Set(matched.map((r) => r["eventKey"]));
       const otherMembers = new Set(
