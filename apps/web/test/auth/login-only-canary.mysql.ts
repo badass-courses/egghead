@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import mysql from "mysql2/promise";
 import { afterAll, beforeAll, beforeEach, expect, it, vi } from "vitest";
@@ -672,6 +673,78 @@ it("a sign-in email the mail service refuses isn't counted; one that may have go
   await signIn(EMAIL);
   expect(fetches).toBe(1);
 });
+/** The marker of one press of the sign-up form's button, as send-window.ts names it. */
+const pressMark = (state: "held" | "sent", name: string) =>
+  createHash("sha256").update(`${state}:${name}`).digest("hex");
+it("the marker for an email about to go gives up after two seconds, and its place in the pool is free", async () => {
+  const { emailLimit } = await import("../../src/coursebuilder/send-window");
+  const { getAuthMysqlPool } = await import("../../src/db/auth-database");
+  const { withLoginOnlyDeferredWork, deferLoginOnlyToken, deferLoginOnlyDelivery } =
+    await import("../../src/coursebuilder/login-only-deferred-work");
+  // As the sign-up's start runs, after the answer.
+  const asDeferred = async (work: () => Promise<void>) => {
+    await withLoginOnlyDeferredWork(async () => {
+      deferLoginOnlyToken(async () => {
+        await work();
+        return false;
+      });
+      deferLoginOnlyDelivery(() => {});
+    });
+    await flushAfter();
+  };
+  const start = new Date();
+  const holder = await mysql.createConnection({
+    uri: process.env["LOGIN_CANARY_MYSQL_URL"] ?? "",
+    timezone: "Z",
+  });
+  const waits: number[] = [];
+  // One more than the pool has places, so a place that stays taken would show.
+  const stuck = ["stuck-press-1", "stuck-press-2", "stuck-press-3"];
+  const later = ["later-press-1", "later-press-2", "later-press-3"];
+  try {
+    await asDeferred(async () => {
+      const auth = () => getAuthMysqlPool("deferred-token");
+      const limits = await mapInOrder(stuck, async (name) => {
+        const limit = emailLimit(auth());
+        expect(await limit.first(name, EMAIL, start)).toBe(true);
+        return limit;
+      });
+      const [held] = await admin.query<Array<mysql.RowDataPacket & { identifier: string }>>(
+        "SELECT DISTINCT identifier FROM egghead_VerificationToken",
+      );
+      expect(held).toHaveLength(1);
+      // Another transaction holds the rows they are about to save, so saving them waits.
+      await holder.beginTransaction();
+      await mapInOrder(stuck, (name) =>
+        holder.execute(
+          "INSERT INTO egghead_VerificationToken (identifier, token, expires) VALUES (?, ?, ?)",
+          [held[0]?.identifier ?? "", pressMark("sent", name), start],
+        ),
+      );
+      await Promise.all(
+        limits.map(async (limit) => {
+          const before = performance.now();
+          await limit.sent(start);
+          waits.push(performance.now() - before);
+        }),
+      );
+      // Still held. `first` says yes without a database too, so only the rows below prove it.
+      await Promise.all(later.map((name) => emailLimit(auth()).first(name, EMAIL, start)));
+      await holder.rollback();
+    });
+    expect(waits).toHaveLength(stuck.length);
+    expect(Math.min(...waits)).toBeGreaterThan(1900);
+    expect(Math.max(...waits)).toBeLessThan(5000);
+    const marks = later.map((name) => pressMark("held", name));
+    const [saved] = await admin.query<mysql.RowDataPacket[]>(
+      "SELECT token FROM egghead_VerificationToken WHERE token IN (?)",
+      [marks],
+    );
+    expect(saved).toHaveLength(later.length);
+  } finally {
+    await holder.end();
+  }
+}, 20_000);
 it("a sign-in link that can't be saved isn't counted", async () => {
   // The binding row needs its own insert; a trigger refuses only that one.
   await admin.query(

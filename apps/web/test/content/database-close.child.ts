@@ -38,7 +38,7 @@ const openSockets = () =>
   process.getActiveResourcesInfo().filter((kind) => kind === "TCPSocketWrap").length;
 
 const cases: Record<string, () => Promise<unknown>> = {
-  "login goes quiet": async () => ending(open(1000)),
+  "login goes quiet": async () => ending(open(3000)),
   "refused, and not closed": async () => ending(open()),
   "logins go quiet in a pool of one": async () => {
     const one = pool(3000);

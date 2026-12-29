@@ -1368,6 +1368,19 @@ void test("someone else's ended plan on their customer stops a new one", async (
   assert.equal(done.state, "closed");
   assert.deepEqual(done.buyAgain, { address: "ours", individual: false, team: false });
 });
+void test("a plan that starts right after the close stops another one", async () => {
+  const { held } = await liveBuyer();
+  const { apply } = await close(held);
+  const plan = { ...held.plan, id: `sub_runs${held.n}`, status: "active", ended_at: null };
+  held.state.before = async () => {
+    // Before the close, a running plan refuses the close itself.
+    if (!held.state.plans.includes(plan) && (await auditOf(held)).length > 0)
+      held.state.plans.push(plan);
+  };
+  const done = await apply();
+  assert.equal(done.state, "closed");
+  assert.deepEqual(done.buyAgain, { address: "ours", individual: false, team: false });
+});
 // A user can have a customer on more than one merchant account. Checkout uses the
 // one on the account it sells on. The other one here was switched off.
 for (const [listed, id] of [
