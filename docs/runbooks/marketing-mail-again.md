@@ -33,9 +33,9 @@ These are never a yes:
 
 ## Someone who asked never to be contacted
 
-**Refuse, whoever asks and whatever the request says.** On the block list, their row has the `source` `support_do_not_contact`. An address that was already on the list can still show its older `source`, so Support's own notes count as well.
+**Refuse, whoever asks and whatever the request says.** Check the block list, where the `source` is `support_do_not_contact`, and Support's own notes. Either one is enough to refuse.
 
-The operator checks both before Support answers. If either says so, don't record a yes and don't promise anything. Send the case to the owner of this list, who decides what the person hears.
+Do this before Support answers. If either says so, don't record a yes and don't promise anything. Send the case to the owner of this list, who decides what the person hears.
 
 ## What is done by hand, and by whom
 
