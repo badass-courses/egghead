@@ -115,6 +115,7 @@ export async function compareFile(
   await db.execute(sql`COMMIT`);
   const groups = ["unexplained", "open", "blocked", "laterYes", "topicOnly"];
   const people = new Map<string, number>();
+  let heldLines = 0;
   await sequence(lines, async ({ entry, line }) => {
     const member = members.get(entry.railsUserId ?? "");
     const { targets, reasons } = await comparisonTargets(
@@ -143,12 +144,16 @@ export async function compareFile(
       .find(Boolean);
     const group =
       entry.source + ":" + (person ? identity(person) : (entry.email ?? entry.railsUserId ?? line));
-    if (reason === "unexplained") differences.push({ line, reason: hold ?? reason });
+    if (reason === "unexplained") {
+      if (hold) heldLines++;
+      differences.push({ line, reason: hold ?? reason });
+    }
     people.set(group, Math.min(people.get(group) ?? groups.length, groups.indexOf(reason)));
   });
   const counts = groups.map(() => 0);
   for (const i of people.values()) counts[i] = (counts[i] ?? 0) + 1;
   report["people"] = Object.fromEntries(groups.map((name, index) => [name, counts[index]]));
+  report["heldLines"] = heldLines;
   report["unexplained"] = differences.length;
   await writeBridgePrivate(
     await paidPrivatePath(path),

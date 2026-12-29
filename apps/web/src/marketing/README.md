@@ -83,7 +83,9 @@ the list owner supplies the verified legacy ID or profile evidence.
 
 ## What the comparison must explain
 
-Every person in each source must fall into exactly one group.
+Every person in each source must fall into exactly one group. A held line
+keeps that person in `people.unexplained` even when another line matches.
+`heldLines` counts the individual lines that need an address history review.
 
 - An open refusal matches the member, contact, profile or address.
 - The address is on the deletion block list. Even a lifted block prevents marketing.

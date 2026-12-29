@@ -179,6 +179,20 @@ void test("invalid input stops at its line and private plans bind the file, key,
   assert.equal((await compare()).exit, 2);
   assert.equal((await link("first-user", "--apply")).exit, 2);
 });
+void test("import and comparison use the same mailboxes as a site refusal", async () => {
+  const emails = ["R&D@example.invalid ", "Élève@example.invalid"];
+  await input(emails.map((email, i) => ({ ...basic, email, eventId: String(i) })));
+  assert.equal((await apply(await plan())).exit, 0);
+  const stored = (await rows()).filter((row) => row.kind === "address");
+  assert.deepEqual(
+    stored.map((row) => row.identifier).toSorted(),
+    (await Promise.all(emails.map((email) => suppressionHmac(email, key)))).toSorted(),
+  );
+  assert.equal((await compare()).exit, 0);
+  await input([{ ...basic, email: "one@example.invalid,two@example.invalid" }]);
+  assert.equal((await load()).result["line"], 1);
+});
+
 void test("only the legacy id identifies an account, and a block omits just that address", async () => {
   await input([
     { ...member, email: "blocked@example.invalid", railsUserId: undefined },
@@ -521,6 +535,28 @@ void test("a competing edit to the event skips only that line and an ended impor
   const before = await rows();
   assert.equal((await apply(await plan())).exit, 0);
   assert.deepEqual(await rows(), before);
+});
+
+void test("a matched line cannot hide a held line for the same person in the same source", async () => {
+  await pool.execute(
+    "INSERT INTO egghead_MemberEmailChange (id,userId,oldHmac,newHmac,state,createdAt) VALUES (UUID(),'first-user',?,?,'done','2022-01-01')",
+    [await suppressionHmac(basic.email, block), await suppressionHmac(member.email, block)],
+  );
+  const later = { ...basic, eventId: "later", refusedAt: "2023-01-01T00:00:00.000Z" };
+  await input([later]);
+  assert.equal((await apply(await plan())).exit, 0);
+  assert.equal((await compare()).exit, 0);
+  await input([basic, later, { ...basic, eventId: "earlier" }]);
+  const result = await compare();
+  assert.equal(result.exit, 1);
+  assert.deepEqual(result.result["people"], {
+    unexplained: 1,
+    open: 0,
+    blocked: 0,
+    laterYes: 0,
+    topicOnly: 0,
+  });
+  assert.equal(result.result["heldLines"], 2);
 });
 
 for (const state of ["done", "released", "later", "unknown", "tie", "after-plan"]) {

@@ -1,6 +1,7 @@
 import { sql } from "drizzle-orm";
 import type { MySql2Database } from "drizzle-orm/mysql2";
 import { z } from "zod";
+import { normalizeBetaAuthEmail } from "../apps/web/src/coursebuilder/beta-auth-email-identity";
 import { customerIoSources } from "../apps/web/src/coursebuilder/customer-io";
 import { marketingOptOut } from "../apps/web/src/db/marketing-opt-out";
 import { checkMarker, markerRow, markerMatches, markerSql } from "../apps/web/src/marketing/marker";
@@ -39,7 +40,7 @@ const schema = z
         z.string().regex(/^[1-9][0-9]{0,254}$/),
       ])
       .optional(),
-    email: z.string().trim().max(254).email().optional(),
+    email: z.string().transform(normalizeBetaAuthEmail).pipe(z.string().max(254)).optional(),
     contactId: id.optional(),
     cioId: id.optional(),
     topicOnly: z.boolean().optional(),
@@ -124,7 +125,7 @@ export async function loadFile(
   let bootstrap = await empty(db);
   // Advance the version when an operator would be approving different rules.
   const scope = eventDigest(
-    "import-v1",
+    "import-v2",
     sha(bytes),
     databaseTarget(url),
     markerRow(marketingKey()).identifier,
