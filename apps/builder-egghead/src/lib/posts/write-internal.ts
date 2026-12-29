@@ -240,40 +240,27 @@ export async function writePostUpdateToDatabase(input: {
 			...(chosenAccess && accessMarks(chosenAccess)),
 		},
 		local
-			? (row) =>
-					publicationFields(row, currentPost, sent.visibility, action, lastKnownState)
+			? {
+					updatedById,
+					publicationFields: (row) =>
+						publicationFields(row, currentPost, sent.visibility, action, lastKnownState),
+				}
 			: undefined,
 	)
 
-	// Keep the original text on a first edit, but only once the save has
-	// succeeded. A refused publish must leave the version history alone.
-	if (local && !currentPost.currentVersionId)
-		await createNewPostVersion(currentPost)
+	if (local) return finishCourseBuilderUpdate(currentPost, postSlug, action)
 
-	if (local)
-		invalidatePosts([currentPost.id], [currentPost.fields.slug, postSlug])
 	refreshWeb([currentPost.id], [currentPost.fields.slug])
 	const updatedPost = await getPost(currentPost.id)
-
-	if (local && !updatedPost)
-		throw new PostStateConflict(
-			'deleted',
-			'Your changes were saved. The post was then deleted.',
-		)
-	if (!updatedPost || (local && updatedPost.id !== currentPost.id)) {
+	if (!updatedPost) {
 		throw new Error(`Post with id ${currentPost.id} not found.`)
 	}
 
 	const newContentHash = generateContentHash(updatedPost)
-
-	// getPost may already have initialized the version on this read.
-	const previous = local ? updatedPost : currentPost
-
 	try {
-		if (newContentHash !== versionHash(previous)) {
+		if (newContentHash !== versionHash(currentPost)) {
 			await createNewPostVersion(updatedPost, updatedById)
-			if (local) updatedPost.currentVersionId = `version~${newContentHash}`
-			else if (eggheadLessonId && eggheadUserId) {
+			if (eggheadLessonId && eggheadUserId) {
 				await createEggheadLessonVersion({
 					eggheadLessonId,
 					eggheadUserId,
@@ -287,18 +274,55 @@ export async function writePostUpdateToDatabase(input: {
 		}
 	} catch (error) {
 		// The edit is saved by now, so carry on and update search.
-		if (local) throw error
 		console.error(`Post ${updatedPost.id} saved without a new version`, error)
 	}
 
 	try {
 		await upsertPostToTypeSense(updatedPost, action)
 	} catch (error) {
-		if (local) throw error
 		console.error('Error in upsertPostToTypeSense', error)
 	}
 
 	return updatedPost
+}
+
+export class PostUpdateIncomplete extends Error {
+	constructor(cause: unknown) {
+		super('Your changes were saved, but finishing the update failed.', { cause })
+	}
+}
+
+async function finishCourseBuilderUpdate(current: Post, slug: string, action: PostAction) {
+	const { id } = current
+	try {
+		invalidatePosts([id], [current.fields.slug, slug])
+		refreshWeb([id], [current.fields.slug])
+		const post = await getPost(id, { initializeVersion: false })
+		if (!post) {
+			// An unreadable post also returns null. Confirm the deletion by ID.
+			const row = await db.query.contentResource.findFirst({
+				where: eq(contentResource.id, id),
+				columns: { deletedAt: true },
+			})
+			if (row?.deletedAt)
+				throw new PostStateConflict(
+					'deleted',
+					'Your changes were saved. The post was then deleted.',
+				)
+		}
+		if (!post || post.id !== id) throw new Error('Post unavailable')
+		await upsertPostToTypeSense(post, action)
+		return post
+	} catch (error) {
+		// The edit is committed. Refresh by ID even if we could not load the post.
+		try {
+			await refreshPostInTypeSense(id)
+		} catch {
+			// The indexer logs its own failure. Keep the original result for the caller.
+		}
+		if (error instanceof PostStateConflict) throw error
+		throw new PostUpdateIncomplete(error)
+	}
 }
 
 /**

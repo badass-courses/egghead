@@ -231,6 +231,15 @@ for (const [kind, account] of [
     "billing-elsewhere",
     "old-site-plan",
   );
+  it(`sends an ${kind} account to Support when Stripe doesn't have the old plan it names`, async () => {
+    f.account.mockResolvedValue([account]);
+    f.oldSite.mockRejectedValue(
+      Object.assign(new Error("No such subscription: 'sub_gone'"), { code: "resource_missing" }),
+    );
+    // Not "try again": that would never end.
+    await expectRefused("contact-support", "old-plan-missing");
+    expect(errors.mock.calls).toEqual([["[egghead-subscriptions] alert=old-plan-missing {}"]]);
+  });
   holds(
     "the old plan can't be read",
     () => f.oldSite.mockRejectedValue(new Error("lost buyer@example.invalid")),
