@@ -139,7 +139,7 @@ To include the lesson in a course, read `get_course` with its `id`. Keep the who
 }
 ```
 
-Keep every existing section and use each lesson once at most. Omitted lessons leave this course only. The reply lists `removedLessonIds`. If no reply comes, read the course again and call `update_post` with only the `id` for each lesson you removed. Reordering within one parent needs permission on the course. Adding, removing or changing parents also needs permission on each affected lesson and parent. A lesson you cannot read shows only ID and kind. Course tools omit text versions. Use `get_post` for the course text before publishing it.
+Keep every existing section and use each lesson once at most. Omitted lessons leave this course only. The reply lists `removedLessonIds`. If no reply comes, read the course again. If the new order was saved, call `update_post` with only the `id` for each lesson you removed or added, and for the course. Reordering within one parent needs permission on the course. Adding, removing or changing parents also needs permission on each affected lesson and parent. A lesson you cannot read shows only ID and kind. Course tools omit text versions. Use `get_post` for the course text before publishing it.
 
 If the order would change who can watch a lesson, the entire change is refused. Review `changes` and set each affected lesson's access explicitly with `update_post` first. Then retry the same order. Imported lessons require separate editing. Publishing, withdrawing, archiving, deleting or changing a course's visibility can also change lesson access. Those actions succeed with `warnings`. A draft warning describes future access. If a warning gives only the lesson ID, tell its owner.
 
