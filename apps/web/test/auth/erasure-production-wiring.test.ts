@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import type { ResponseCookie } from "next/dist/compiled/@edge-runtime/cookies";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { mapInOrder } from "../../src/subscriptions/grants/in-order";
@@ -581,10 +581,10 @@ it.skipIf(!mysqlUrl)(
       }
       return Reflect.apply(query, pool, input);
     });
+    onTestFinished(() => spy.mockRestore());
     expect(await failed("invite-lifted@example.test")).toEqual(down);
     expect(looks).toBe(1);
     expect(fetchEmail).not.toHaveBeenCalled();
-    spy.mockRestore();
     expect(await tokenCount()).toBe(0);
   },
 );
