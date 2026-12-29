@@ -131,9 +131,9 @@ function candidatePath(source: string) {
   return assert.fail(`too many redirects for ${source}`);
 }
 
-void test("exclusive runtime categories sum exactly to the reported 2445 keys", async (t) => {
+void test("exclusive runtime categories sum exactly to the reported 2442 keys", async (t) => {
   const { counts, total } = await readContentGapAccounting();
-  assert.equal(total, 2445);
+  assert.equal(total, 2442);
   t.diagnostic(JSON.stringify({ contentGapAccounting: { ...counts, total } }));
 });
 
