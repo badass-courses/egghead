@@ -147,28 +147,33 @@ void test("deleted in Rails before: only the scrambled address of their own acco
 
 void test("deleted in Rails before: a member who is still in Rails and was moved to such an address holds", () =>
   inWorld(async (w) => {
-    const another = "user_999_0a1b2c3d@example.com";
-    const requests = [await w.request(another, deletedBefore)];
-    const dry = async (at: Facts) => {
+    const dry = async (address: string, at: Facts) => {
+      const requests = [await w.request(address, deletedBefore)];
       await w.given({ requests }, [
-        [another, at],
+        [address, at],
         [FORMER, railsAccount("101")],
       ]);
       const { expectedDeleteCount, targets } = await w.dry({}, ["--native-preflight"]);
       assert.equal(expectedDeleteCount, 0);
       return targets.map(({ blockers }) => blockers);
     };
-    await w.person("old", another, "101");
-    await w.moved("old", FORMER, another, "done");
     // Rails has nobody at the address, so their own facts are the ones where they were.
-    assert.deepEqual(await dry(nobody), [["NATIVE_REQUEST_INELIGIBLE"]]);
+    // An address with their own number in it doesn't say either that Rails deleted them.
+    const another = "user_999_0a1b2c3d@example.com";
+    await sequence([SCRAMBLED, another], async (address) => {
+      await w.db.query("DELETE FROM egghead_User");
+      await w.db.query("DELETE FROM egghead_MemberEmailChange");
+      await w.person("old", address, "101");
+      await w.moved("old", FORMER, address, "done");
+      assert.deepEqual(await dry(address, nobody), [["NATIVE_REQUEST_INELIGIBLE"]], address);
+    });
     // Rails has the account it deleted there, and the index has it there as well.
     await w.listed(another, "999");
-    assert.ok(holds((await dry(scrambledAccount("999")))[0] ?? null));
+    assert.ok(holds((await dry(another, scrambledAccount("999")))[0] ?? null));
     // Or it is deleted here already.
     await w.db.query("DELETE FROM egghead_LegacyIdentityIndex WHERE railsUserId = 999");
     await w.mark("999");
-    assert.ok(holds((await dry(scrambledAccount("999")))[0] ?? null));
+    assert.ok(holds((await dry(another, scrambledAccount("999")))[0] ?? null));
   }));
 
 void test("deleted in Rails before, and somebody uses the account here: they hold, and nobody else does", () =>

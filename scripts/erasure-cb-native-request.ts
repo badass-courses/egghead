@@ -547,14 +547,15 @@ export function applyNativeRequests(input: {
       deleted: input.deleted ?? new Set(),
       listed: input.listed ?? new Map(),
     });
-    // The facts can be somebody else's than the ones at this address: a member an operator
-    // moved here has their own under the address they left. So the address has to be the
-    // one of the account whose facts these are.
+    // The facts can be others than the ones at this address: a member an operator moved here
+    // has their own under the address they left. So Rails has to have that same account at
+    // this address, and the address has to be the one it left behind for it.
+    const railsUserId = rail?.resolvedRailsUserId;
     const theirs =
       request.provenBy !== DELETED_IN_RAILS ||
-      addresses.every((address) =>
-        isRailsScrubbedEmailOf(address, rail?.resolvedRailsUserId ?? ""),
-      );
+      (typeof railsUserId === "string" &&
+        input.rails.get(request.hmac)?.resolvedRailsUserId === railsUserId &&
+        addresses.every((address) => isRailsScrubbedEmailOf(address, railsUserId)));
     if (!rail || !theirs) {
       findings.set(request.hmac, [NATIVE_REQUEST_INELIGIBLE]);
       continue;
