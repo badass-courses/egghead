@@ -49,7 +49,8 @@ it("shows the instructor with their picture", async () => {
   const html = await page([{ name: "Ada Teacher", image: picture("ada") }]);
   expect(names(html).map(([, name]) => name)).toEqual(["Ada Teacher"]);
   // One column as wide as the page: a long word in the title breaks instead of widening it.
-  expect(html).toMatch(/<div class="grid grid-cols-1 gap-3"[^>]*><header/);
+  expect(html).toMatch(/<div class="grid grid-cols-1 gap-3"[^>]*><header class="grid grid-cols-1 /);
+  expect(html).toMatch(/<h1 class="min-w-0 [^"]*\bbreak-words\b/);
   expect(underTitle(html)).toContain(encodeURIComponent(picture("ada")));
 });
 
