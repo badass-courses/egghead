@@ -14,7 +14,8 @@ Sources in egghead-rails:
   Chicago day's first and last second, 15 calendar days ahead.
 - `config/schedule.yml:10-12`: 00:10 America/Chicago, every day.
 - `app/mailers/renewal_mailer.rb`: account.owner, not Stripe billing email.
-  Subject and from address are copied verbatim.
+  Subject and from address are copied verbatim. The sentences about Discord, Twitter
+  and the course survey are out of the text, here and in Rails.
 - Both complete as-sent bodies in `templates.ts` come from Rails ActionMailer
   6.0.6.1 rendering the mailer, the complete `responsive_email` layout and its
   pinned Premailer delivery interceptor (1.12.0 / Premailer 1.19.0), with the actual
@@ -279,6 +280,7 @@ SELECT ROW_COUNT() AS reset_rows;
 - `pnpm check`, `pnpm build` (or the relevant web build with its read-only DB prerequisite).
 - `fixtures/render-rails.rb`: regenerate from an explicit Rails checkout with the
   fixture Gemfile/lock, then format generated TS/JSON with pnpm exec oxfmt.
+  Needs Ruby 3.2 or newer.
   It runs real ActionMailer and the Premailer delivery hook without Rails app boot,
   database access or delivery. An empty helper stands in only because the renewal's
   no-unsubscribe layout invokes no application helpers. Fixture source SHA256s and
