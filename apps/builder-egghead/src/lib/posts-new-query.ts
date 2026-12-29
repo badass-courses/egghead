@@ -1,5 +1,7 @@
 import 'server-only'
 
+import type { ContentAudit } from '@egghead/core/content'
+
 import { courseBuilderAdapter, db } from '@/db'
 import {
 	contentContributions,
@@ -34,6 +36,7 @@ import {
 	PostCreationError,
 } from './errors/post-errors'
 import { getPost } from './posts/read'
+import { recordPostWrite } from './posts/post-audit'
 import { accessMarks } from './posts/site-access'
 import { createNewPostVersion } from './posts-version-query'
 
@@ -120,7 +123,17 @@ export async function requireAuthor(tx: Transaction, userId: string) {
 	return type.id
 }
 
-type NewPostInput = NewPost & { createdById: string }
+type NewPostInput = NewPost & {
+	createdById: string
+	fields?: Partial<
+		Pick<
+			Post['fields'],
+			'body' | 'description' | 'summary' | 'image' | 'ogImage' | 'github' | 'gitpod'
+		>
+	>
+	contentMcpAudit?: ContentAudit
+	postId?: string
+}
 type Video = Awaited<
 	ReturnType<typeof courseBuilderAdapter.getVideoResource>
 > | null
@@ -151,12 +164,16 @@ async function createCourseBuilderDraft({
 	title,
 	postType,
 	videoResourceId,
+	fields: initialFields,
+	contentMcpAudit,
+	postId,
 }: NewPostInput) {
 	return db.transaction(async (tx) => {
 		const contributionTypeId = await requireAuthor(tx, createdById)
 		const suffix = guid()
-		const id = `post_${suffix}`
+		const id = postId ?? `post_${suffix}`
 		const fields = {
+			...initialFields,
 			title,
 			postType,
 			slug: `${slugify(title)}~${suffix}`,
@@ -165,9 +182,12 @@ async function createCourseBuilderDraft({
 			// As in the mode with Rails. Open by mistake is worse than locked.
 			...accessMarks('pro'),
 		}
-		await tx
-			.insert(contentResource)
-			.values({ id, type: 'post', createdById, fields })
+		await tx.insert(contentResource).values({
+			id,
+			type: 'post',
+			createdById,
+			fields: { ...fields, ...recordPostWrite(null, contentMcpAudit) },
+		})
 		await tx.insert(contentContributions).values({
 			id: `cc-${suffix}`,
 			userId: createdById,

@@ -82,7 +82,7 @@ vi.mock("@/db", () => {
   };
   const edgesQuery = {
     findFirst: async (opts: { where?: unknown }) => store.edges.find((e) => matches(e, opts.where)),
-    findMany: async (opts: { where?: unknown }) => store.edges.filter((e) => matches(e, opts.where)),
+    findMany: async (opts: { where?: unknown }) => store.edges.filter((e) => matches(e, opts.where)).map((edge) => ({ ...edge, resource: store.rows.get(String(edge.resourceId)) })),
   };
   return {
     db: {

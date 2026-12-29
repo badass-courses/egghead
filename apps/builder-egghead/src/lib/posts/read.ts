@@ -33,6 +33,7 @@ import {
 import { last } from '@coursebuilder/nodash'
 
 import { logger } from '../utils/logger'
+import { withoutPostAudit } from './post-audit'
 import { siteAccess } from './site-access'
 import type { MinimalPost } from './types'
 
@@ -48,16 +49,18 @@ function withLiveChildren<
 	T extends {
 		resources: {
 			deletedAt: Date | null
-			resource: { deletedAt: Date | null } | null
+			resource: { deletedAt: Date | null; fields?: Record<string, unknown> | null } | null
 		}[]
 	},
 >(post: T) {
 	return {
 		...post,
-		resources: post.resources.filter(
-			({ deletedAt, resource }) =>
-				!deletedAt && resource && !resource.deletedAt,
-		),
+		resources: post.resources
+			.filter(({ deletedAt, resource }) => !deletedAt && resource && !resource.deletedAt)
+			.map((edge) => ({
+				...edge,
+				resource: edge.resource && withoutPostAudit(edge.resource),
+			})),
 	}
 }
 
@@ -121,7 +124,7 @@ export async function searchLessons(searchTerm: string) {
 		],
 	})
 
-	return ContentResourceSchema.array().parse(lessons)
+	return ContentResourceSchema.array().parse(lessons.map(withoutPostAudit))
 }
 
 /**
@@ -169,11 +172,7 @@ export async function getPost(
 		withKind(withLiveChildren(postData)),
 	)
 	if (!parsedPost.success) {
-		console.error(
-			'Error parsing post',
-			parsedPost.error,
-			JSON.stringify(postData),
-		)
+		console.error('Error parsing post', parsedPost.error.issues.map(({ path }) => path))
 		return null
 	}
 
@@ -659,7 +658,7 @@ export async function getLatestLessonsForUser(
 		limit,
 	})
 
-	const lessonsParsed = z.array(ContentResourceSchema).safeParse(lessons)
+	const lessonsParsed = z.array(ContentResourceSchema).safeParse(lessons.map(withoutPostAudit))
 	if (!lessonsParsed.success) {
 		console.error('Error parsing latest lessons', lessonsParsed.error)
 		return []

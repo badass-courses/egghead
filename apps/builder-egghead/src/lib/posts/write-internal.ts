@@ -51,6 +51,8 @@ import {
 	upsertPostToTypeSense,
 } from '../typesense/post'
 import type { ClientPostUpdate } from './client-update'
+import type { ContentAudit } from '@egghead/core/content'
+import { recordPostWrite } from './post-audit'
 import { getPost } from './read'
 import { pagesBeforeDelete, refreshWeb } from './refresh-web'
 import { savePostFields } from './save-fields'
@@ -172,9 +174,16 @@ export async function writePostUpdateToDatabase(input: {
 	lastKnownState?: PostState
 	action: PostAction
 	updatedById: string
+	device?: {
+		audit: ContentAudit
+		draftOnly?: boolean
+		titleSupplied: boolean
+		videoResourceId?: string
+	}
 }) {
 	requirePublishingOpen()
 	const local = usesCourseBuilderPosts()
+	if (input.device && !local) throw new Error('CourseBuilder posts required')
 	const {
 		currentPost = await getPost(input.postUpdate.id, { initializeVersion: !local }),
 		chosenAccess,
@@ -201,7 +210,7 @@ export async function writePostUpdateToDatabase(input: {
 		},
 	}
 
-	if (!postUpdate.fields.title) {
+	if (!postUpdate.fields.title && (!input.device || input.device.titleSupplied)) {
 		throw new Error('Title is required')
 	}
 
@@ -232,18 +241,32 @@ export async function writePostUpdateToDatabase(input: {
 	}
 
 	if (local) requireStagedIndex()
+	const patch = sentFields(sent)
+	// A partial edit leaves a concurrent title and its address together.
+	const keepTitle = input.device && !input.device.titleSupplied
+	if (keepTitle) delete patch.title
 	await savePostFields(
 		currentPost.id,
 		{
-			...sentFields(sent),
-			slug: postSlug,
+			...patch,
+			...(!keepTitle && { slug: postSlug }),
 			...(chosenAccess && accessMarks(chosenAccess)),
 		},
 		local
 			? {
 					updatedById,
+					audit: input.device?.audit,
+					videoResourceId: input.device?.videoResourceId,
+					checkVideo: !!input.device && action === 'publish',
 					publicationFields: (row) =>
-						publicationFields(row, currentPost, sent.visibility, action, lastKnownState),
+						publicationFields(
+							row,
+							currentPost,
+							sent.visibility,
+							action,
+							lastKnownState,
+							input.device?.draftOnly,
+						),
 				}
 			: undefined,
 	)
@@ -429,7 +452,7 @@ async function syncLegacyPost(
 
 type StoredResource = typeof contentResource.$inferSelect
 
-async function linkedCourses(id: string) {
+export async function linkedCourses(id: string) {
 	const edges = await db.query.contentResourceResource.findMany({
 		where: and(
 			eq(contentResourceResource.resourceId, id),
@@ -482,6 +505,7 @@ function publicationFields(
 	sentVisibility: ClientPostUpdate['fields']['visibility'],
 	action: PostAction,
 	lastKnownState = current.fields.state,
+	draftOnly = false,
 ) {
 	if (
 		row.id !== current.id ||
@@ -495,6 +519,7 @@ function publicationFields(
 	const storedState = PostStateSchema.parse(stored.state ?? 'draft')
 	// Only publishing depends on what the caller saw. A save keeps the text
 	// and the publication state we read under the lock.
+	if (draftOnly && storedState !== 'draft') throw new PostStateConflict(storedState)
 	if (action === 'publish' && storedState !== lastKnownState)
 		throw new PostStateConflict(storedState)
 	const visibility = sentVisibility ?? stored.visibility ?? 'public'
@@ -531,7 +556,10 @@ function publicationFields(
 /**
  * Retire the post in CourseBuilder or use the legacy Rails delete path.
  */
-export async function deletePostFromDatabase(id: string) {
+export async function deletePostFromDatabase(
+	id: string,
+	device?: { audit: ContentAudit; ownerId: string },
+) {
 	requirePublishingOpen()
 	const post = PostSchema.nullish().parse(await getPost(id))
 
@@ -542,7 +570,7 @@ export async function deletePostFromDatabase(id: string) {
 	if (usesCourseBuilderPosts()) {
 		if (post.id !== id || post.type !== 'post')
 			throw new Error('Post unavailable')
-		await deleteCourseBuilderResource(id, 'post', post.fields.slug)
+		await deleteCourseBuilderResource(id, 'post', post.fields.slug, device)
 		return true
 	}
 
@@ -580,6 +608,7 @@ export async function deleteCourseBuilderResource(
 	id: string,
 	type: 'post' | 'section',
 	slug?: string,
+	device?: { audit: ContentAudit; ownerId: string },
 ) {
 	requireStagedIndex()
 	const row = await db.transaction(async (tx) => {
@@ -594,12 +623,17 @@ export async function deleteCourseBuilderResource(
 				),
 			)
 			.for('update')
-		if (!resource) throw new Error('Resource unavailable')
+		if (!resource || (device && resource.createdById !== device.ownerId))
+			throw new Error('Resource unavailable')
 		await tx
 			.update(contentResource)
 			.set({
 				deletedAt: new Date(),
-				fields: { ...resource.fields, state: 'deleted' },
+				fields: {
+					...resource.fields,
+					state: 'deleted',
+					...recordPostWrite(resource.fields, device?.audit),
+				},
 			})
 			.where(eq(contentResource.id, id))
 		return resource

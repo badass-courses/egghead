@@ -9,18 +9,25 @@ import { and, desc, eq } from 'drizzle-orm'
 import { generateContentHash } from './posts'
 
 /**
- * True only for a primary-key collision on this exact version id. MySQL cuts
+ * True only for a primary-key collision on this exact id. MySQL cuts
  * the value it reports to 64 characters.
  */
-export function isDuplicateVersion(error: unknown, versionId: string) {
+export function isDuplicatePostKey(
+	error: unknown,
+	id: string,
+	table: 'ContentResource' | 'ContentResourceVersion',
+) {
 	if (!(error instanceof Error)) return false
 	const [, entry, key] =
 		/Duplicate entry '([^']*)' for key '([^']*)'/.exec(error.message) ?? []
 	return (
-		entry === versionId.slice(0, 64) &&
-		(key === 'PRIMARY' || !!key?.endsWith('ContentResourceVersion.PRIMARY'))
+		entry === id.slice(0, 64) &&
+		(key === 'PRIMARY' || !!key?.endsWith(`${table}.PRIMARY`))
 	)
 }
+
+export const isDuplicateVersion = (error: unknown, id: string) =>
+	isDuplicatePostKey(error, id, 'ContentResourceVersion')
 
 /** A content hash was already used by a different post. */
 export class PostVersionCollisionError extends Error {
@@ -44,32 +51,37 @@ export async function createNewPostVersion(
 	const versionId = `version~${contentHash}`
 	const matchesPointer = post.currentVersionId === versionId
 
-	// Even when the pointer matches, check the stored version and its owner.
-	const existing = await connection.query.contentResourceVersion.findFirst({
-		where: eq(contentResourceVersionTable.id, versionId),
-		columns: { resourceId: true },
-	})
-	if (existing) {
-		if (existing.resourceId !== post.id) throw new PostVersionCollisionError()
-		if (matchesPointer) return post
-		await connection
-			.update(contentResource)
-			.set({ currentVersionId: versionId })
-			.where(eq(contentResource.id, post.id))
-		post.currentVersionId = versionId
-		return post
-	}
-
 	const insert = async (trx: Transaction) => {
+		// The pointer can still match the text after the version row is gone. Keep
+		// this lookup in the transaction so a collision can never retarget another
+		// post.
+		const existingVersion = await trx.query.contentResourceVersion.findFirst({
+			where: eq(contentResourceVersionTable.id, versionId),
+			columns: { resourceId: true },
+		})
+		if (existingVersion) {
+			if (existingVersion.resourceId !== post.id)
+				throw new PostVersionCollisionError()
+			if (matchesPointer) return
+			await trx
+				.update(contentResource)
+				.set({ currentVersionId: versionId })
+				.where(eq(contentResource.id, post.id))
+			post.currentVersionId = versionId
+			return
+		}
+
 		// When restoring a missing parent, start a fresh chain.
-		const referenced = post.currentVersionId && !matchesPointer &&
-			await trx.query.contentResourceVersion.findFirst({
+		const referenced =
+			post.currentVersionId &&
+			!matchesPointer &&
+			(await trx.query.contentResourceVersion.findFirst({
 				where: and(
 					eq(contentResourceVersionTable.resourceId, post.id),
 					eq(contentResourceVersionTable.parentVersionId, versionId),
 				),
 				columns: { id: true },
-			})
+			}))
 		await trx.insert(contentResourceVersionTable).values({
 			id: versionId,
 			resourceId: post.id,

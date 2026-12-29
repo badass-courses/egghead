@@ -102,10 +102,9 @@ describe.skipIf(!mysqlUrl)("first version of a post, on MySQL", () => {
     vi.stubEnv("NEXT_PUBLIC_APP_NAME", prefix);
     vi.stubEnv("SKIP_ENV_VALIDATION", "true");
     pool = mysql.createPool({ uri: mysqlUrl, connectionLimit: 4, dateStrings: true });
-    const ddl = readFileSync(
-      new URL("../fixtures/live-schema.sql", import.meta.url),
-      "utf8",
-    ).split(";");
+    const ddl = readFileSync(new URL("../fixtures/live-schema.sql", import.meta.url), "utf8").split(
+      ";",
+    );
     for (const name of [
       "ContentResource",
       "ContentResourceVersion",
@@ -216,9 +215,29 @@ describe.skipIf(!mysqlUrl)("first version of a post, on MySQL", () => {
     }
     await pool.query(`DELETE FROM ${versions} WHERE id = ?`, [first.currentVersionId]);
     await createNewPostVersion({ ...edit, fields: first.fields });
-    expect(await rows(`SELECT id, parentVersionId FROM ${versions} ORDER BY versionNumber`)).toEqual([
-      ...expected,
-      { id: first.currentVersionId, parentVersionId: null },
-    ]);
+    expect(
+      await rows(`SELECT id, parentVersionId FROM ${versions} ORDER BY versionNumber`),
+    ).toEqual([...expected, { id: first.currentVersionId, parentVersionId: null }]);
+  });
+
+  it("rejects a same-text post without changing the existing pointer", async () => {
+    const first = await getPost("post_1");
+    if (!first) throw new Error("No post");
+    const same = { ...first, currentVersionId: null, fields: { ...first.fields, slug: "" } };
+    await createNewPostVersion(same);
+    await pool.query(
+      `INSERT INTO ${prefix}_ContentResource (id, type, createdById, fields)
+      VALUES ('post_2', 'post', 'owner', ?)`,
+      [JSON.stringify(same.fields)],
+    );
+    const before = await rows(
+      `SELECT id, currentVersionId FROM ${prefix}_ContentResource ORDER BY id`,
+    );
+    await expect(createNewPostVersion({ ...same, id: "post_2" })).rejects.toThrow(
+      /Post version belongs to another post/,
+    );
+    expect(
+      await rows(`SELECT id, currentVersionId FROM ${prefix}_ContentResource ORDER BY id`),
+    ).toEqual(before);
   });
 });

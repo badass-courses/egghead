@@ -4,7 +4,10 @@ import { db } from '@/db'
 import { contentResource } from '@/db/schema'
 import { PostSchema } from '@/lib/posts'
 import { createNewPostVersion } from '@/lib/posts-version-query'
+import { recordPostWrite } from './post-audit'
+import { replacePostVideo, requireLessonVideo } from './post-video'
 import { eq } from 'drizzle-orm'
+import type { ContentAudit } from '@egghead/core/content'
 
 type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0]
 
@@ -27,6 +30,9 @@ export async function savePostFields(
 	fields: Record<string, unknown>,
 	local?: {
 		updatedById: string
+		audit?: ContentAudit
+		videoResourceId?: string
+		checkVideo?: boolean
 		publicationFields: (
 			row: typeof contentResource.$inferSelect,
 		) => Record<string, unknown>
@@ -41,7 +47,23 @@ export async function savePostFields(
 		if (!row) throw new Error(`Post with id ${id} not found.`)
 		// Decide what can be published while we still hold the row lock.
 		const publication = local?.publicationFields(row)
-		const merged = { ...row.fields, ...fields, ...publication }
+		if (local?.videoResourceId) await replacePostVideo(tx, id, local.videoResourceId)
+		if (local?.checkVideo && (row.fields?.postType ?? 'lesson') === 'lesson')
+			await requireLessonVideo(tx, id)
+		const merged: Record<string, unknown> = {
+			...row.fields,
+			...fields,
+			...publication,
+			...recordPostWrite(row.fields, local?.audit),
+		}
+		// The site reads sources on the lesson before the linked video.
+		// An explicit replacement makes the new link the playback source.
+		if (local?.videoResourceId && (row.fields?.postType ?? 'lesson') === 'lesson') {
+			delete merged.muxPlaybackId
+			delete merged.currentVideoHlsUrl
+			delete merged.currentVideoDashUrl
+			delete merged.videoUrl
+		}
 		let parentVersionId = row.currentVersionId
 		if (local) {
 			const original = PostSchema.parse(row)
