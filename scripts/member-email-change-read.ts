@@ -34,7 +34,12 @@ import {
 
 export type StripeClient = StripePaymentAdapter["stripe"];
 
-async function select<Row>(db: Connection, row: z.ZodType<Row>, sql: string, values: string[]) {
+export async function select<Row>(
+  db: Connection,
+  row: z.ZodType<Row>,
+  sql: string,
+  values: string[],
+) {
   const [rows] = await db.query(sql, values);
   return z.array(row).parse(rows);
 }

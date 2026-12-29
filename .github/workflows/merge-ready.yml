@@ -150,6 +150,7 @@ jobs:
               "packages/workshops/**" \
               "apps/web/src/db/**" \
               "apps/web/src/content/course.ts" \
+              "apps/web/src/content/course-access.ts" \
               "apps/web/src/content/lesson.ts" \
               "apps/web/src/content/lesson-access.ts" \
               "apps/web/src/content/publication.ts" \

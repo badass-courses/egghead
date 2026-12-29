@@ -371,6 +371,9 @@ function cameBack(undone: RecordedMove, moves: readonly RecordedMove[]) {
  * (egghead_MemberEmailChange). The pass finds people by the address they have
  * now, and addresses are reassigned, so it must not guess:
  * - nobody has the address now: the request could be from its former owner;
+ * - the address was opened to someone new (`released`), and the request names no
+ *   account: the one who left can still ask from it, or about it. Support says
+ *   which of the two it is, so the new owner's request needs their account id;
  * - another member left it after the request was made: the request is that
  *   member's, and the pass would erase the new owner;
  * - anyone was moved onto it after the request was made: whoever has it now
@@ -386,9 +389,11 @@ function cameBack(undone: RecordedMove, moves: readonly RecordedMove[]) {
  *
  * That account must exist and be the only one with the address, and it must
  * have had the address first asked about when the request was made. Its first
- * move since then says so: that move must be off that address. No other member
- * may have moved off or onto that address since the request either, because
- * then it was theirs for part of that time. Naming the account answers for its
+ * move since then says so: that move must be off that address. Without one, the
+ * account must be asking about the address it has now, and that address must have
+ * been opened again; the pass holds an account made after the request. No other
+ * member may have moved off or onto that address since the request either,
+ * because then it was theirs for part of that time. Naming the account answers for its
  * own changes only: another member's move to or from the address it has now,
  * after the request, still refuses. Without an id, two accounts on one address are
  * never erased together: resolveHolds holds both (SHARED_TOMBSTONE_HMAC).
@@ -438,6 +443,7 @@ export async function refuseWrongAccount(
       return true;
     const nobody = holders(hmac).length === 0;
     return moves.some((move) => {
+      if (userId === undefined && move.state === "released" && move.oldHmac === hmac) return true;
       // An undone change says nothing by itself: its `moved_back` row has the time.
       if (move.userId === userId || UNDONE.has(move.state)) return false;
       const since = movedSince(move, requestedAt);
@@ -445,7 +451,7 @@ export async function refuseWrongAccount(
     });
   });
   if (unclear) refuse("NATIVE_REQUEST_FORMER_ADDRESS");
-  for (const { requestedAt, userId, askedHmac } of requests) {
+  for (const { hmac, requestedAt, userId, askedHmac } of requests) {
     if (userId === undefined) continue;
     // Whoever else had the address asked about since then may be who asked.
     // Undone changes count here too: that member did have it for a while.
@@ -461,6 +467,9 @@ export async function refuseWrongAccount(
       refuse("NATIVE_REQUEST_ACCOUNT_UNPROVEN");
     // Undone changes count here: the member really was away until the undo.
     const own = moves.filter((move) => move.userId === userId && movedSince(move, requestedAt));
+    // Asked from the address they still have, which was opened to them.
+    const opened = moves.some((move) => move.state === "released" && move.oldHmac === askedHmac);
+    if (opened && askedHmac === hmac && !own.length) continue;
     const first = Math.min(...own.map((move) => move.movedAt));
     // Nothing since, a tie or an unreadable date proves nothing.
     const had = own.filter((move) => move.movedAt === first).map((move) => move.oldHmac);
