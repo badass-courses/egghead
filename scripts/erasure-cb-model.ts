@@ -22,6 +22,7 @@ import {
   NATIVE_REQUEST_AUTHORITY,
   NATIVE_REQUEST_INELIGIBLE,
   NATIVE_REQUEST_SOURCE,
+  isOverWithoutRails,
   railsIdOfFacts,
 } from "./erasure-cb-native-request";
 import { SHARED_ADDRESS_UNCLEAR, type Neighbour } from "./erasure-cb-shared-address";
@@ -155,7 +156,12 @@ export type RailsFacts = {
   sameSignInIp?: boolean | undefined;
   activityAfterDeletion?: number | undefined;
   customerIds: string[];
-  subscriptions: { createdAt: string; live: boolean }[];
+  subscriptions: {
+    createdAt: string;
+    live: boolean;
+    stripeId?: string | null | undefined;
+    paidUntil?: string | null | undefined;
+  }[];
   purchases: {
     createdAt: string;
     unrefunded: boolean;
@@ -823,9 +829,9 @@ export async function buildPlan(input: {
     let returned = !native && sessions.length > 0;
     // Nobody asked for this one: Rails had deleted them before they came here. So nobody
     // can have signed in, and somebody who did is using the account.
+    const goneBeforeImport = native && isRailsScrubbedEmail(email);
     if (
-      native &&
-      isRailsScrubbedEmail(email) &&
+      goneBeforeImport &&
       ["Session", "Account", "PersonalAccessToken", "DeviceAccessToken"].some((table) =>
         rows(snapshot, table).some(owns),
       )
@@ -1009,7 +1015,20 @@ export async function buildPlan(input: {
         ["active", "trialing", "past_due", "unpaid", "incomplete", "paused"].includes(status)
       );
     });
-    const livePlan = candidate.liveSubscriptions > 0 || rail?.subscriptions.some((s) => s.live);
+    const livePlan =
+      candidate.liveSubscriptions > 0 ||
+      rail?.subscriptions.some(
+        (plan) =>
+          plan.live &&
+          !(
+            goneBeforeImport &&
+            isOverWithoutRails(plan, {
+              asOf,
+              noneRunsAtStripe: stripeState?.complete === true && stripeState.live === 0,
+              askedAtStripe: rail.subscriptionIds ?? [],
+            })
+          ),
+      );
     // Money on its way holds like a payment, also for somebody who never paid before.
     // Only a clear yes does: for most people nobody looks further than their charges.
     const paidRecently =

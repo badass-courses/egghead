@@ -38,9 +38,6 @@ begin
   optout_bindings = Hash.new { |h, k| h[k] = [] }
   unresolved_bindings = Hash.new(0)
   hashed_opt_outs = Hash.new { |h, k| h[k] = [] }
-  # A gift, or a plan made by hand, has a made-up id with underscores (StandInStripeId).
-  # Stripe never had it, and one of them would make the whole evidence unreadable.
-  at_stripe = ->(id) { id.to_s.match?(/\Asub_[A-Za-z0-9]+\z/) }
   live_users = Hash.new { |h, k| h[k] = [] }
   unhashed_bindings = Hash.new { |h, k| h[k] = [] }
   # Whose address it was, if the log still named both. Custody receipts don't say, so
@@ -51,6 +48,14 @@ begin
   scrambled = ->(email) { /\Auser_\d+_[0-9a-f]{8}@example\.com\z/.match?(email.to_s) }
   own_scrambled = ->(user) { /\Auser_#{user.id}_[0-9a-f]{8}@example\.com\z/.match?(user.email.to_s) }
   iso = ->(value) { value&.utc&.iso8601(3) }
+  # Rails often never heard that a plan ended. Stripe can say it, and for a plan that Stripe
+  # never had, the time it was paid until: the same two as in sql/rails-kept-file.sql. A
+  # gift, or a plan made by hand, has a made-up id, and the model answers nil for it.
+  answer = ->(id, paid_until) { { stripeId: id.to_s.start_with?('sub_') ? id : nil, paidUntil: iso.call(paid_until) } }
+  old_plan_paid_until = lambda do |sub|
+    last_day = sub[:currentPeriodEnd]
+    [last_day && Time.utc(last_day.year, last_day.month, last_day.day) + 86_400, sub[:expires_on]].compact.max
+  end
   # Rails no longer logs the address of a deletion. The deletion itself opts the
   # account out before it replaces the address, so a hashed opt-out made between
   # the logged start and end shows whose address it erased. Only the login's own
@@ -193,10 +198,10 @@ begin
         ErasureCbSupport.fact_family('subscriptions')
         Subscription.where(user_id: user.id).find_each do |sub|
           customers << sub.stripe_id if sub.stripe_id.to_s.start_with?('cus_')
-          subscription_ids << sub.stripe_subscription_id if at_stripe.call(sub.stripe_subscription_id)
+          subscription_ids << sub.stripe_subscription_id if sub.stripe_subscription_id.to_s.start_with?('sub_')
           live_subscription_count += 1 if sub.cancelled_on.nil? && sub.state.to_s != 'canceled'
           complete = false if sub.created_at.nil?
-          subscriptions << { createdAt: iso.call(sub.created_at), live: sub.cancelled_on.nil? && sub.state.to_s != 'canceled' } if sub.created_at
+          subscriptions << { createdAt: iso.call(sub.created_at), live: sub.cancelled_on.nil? && sub.state.to_s != 'canceled', **answer.call(sub.stripe_subscription_id, old_plan_paid_until.call(sub)) } if sub.created_at
         end
         ErasureCbSupport.fact_family('accounts')
         Account.with_role(:account_owner, user).each do |account|
@@ -204,10 +209,10 @@ begin
           customers << account.stripe_customer_id
           ErasureCbSupport.fact_family('account_subscriptions')
           AccountSubscription.where(account_id: account.id).find_each do |subscription|
-            subscription_ids << subscription.stripe_subscription_id if at_stripe.call(subscription.stripe_subscription_id)
+            subscription_ids << subscription.stripe_subscription_id if subscription.stripe_subscription_id.to_s.start_with?('sub_')
             live_subscription_count += 1 unless %w[canceled cancelled incomplete_expired].include?(subscription.status.to_s)
             complete = false if subscription.created_at.nil?
-            subscriptions << { createdAt: iso.call(subscription.created_at), live: !%w[canceled cancelled incomplete_expired].include?(subscription.status.to_s) } if subscription.created_at
+            subscriptions << { createdAt: iso.call(subscription.created_at), live: !%w[canceled cancelled incomplete_expired].include?(subscription.status.to_s), **answer.call(subscription.stripe_subscription_id, subscription[:current_period_end] && Time.at(subscription[:current_period_end])) } if subscription.created_at
           end
         end
         ErasureCbSupport.fact_family('purchases')

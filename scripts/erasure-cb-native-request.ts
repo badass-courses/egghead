@@ -37,6 +37,7 @@ import {
   getDatabaseUrl,
   mysqlConnectionOptionsFromUrl,
 } from "../apps/web/src/db/local-docker";
+import { date } from "./erasure-cb-date";
 import { errorCode, refuse, sourceFingerprint } from "./erasure-cb-evidence";
 import type { Column, RailsFacts } from "./erasure-cb-model";
 
@@ -466,20 +467,48 @@ function railsFactsOf(
 }
 
 /**
- * Whether the address can carry what the request says. The scrambled address of their own
- * Rails account proves that Rails deleted them, and no other address does. The other way
- * round nobody can write to us from a scrambled one, or answer a mail there.
+ * Refuses the file if an address can't carry what its request says. Only the scrambled
+ * address of their own Rails account proves that Rails deleted them. The other way round,
+ * nobody can write to us from a scrambled one, or answer a mail there.
  */
-function provenHere(
+function refuseUnproven(
   { provenBy }: Pick<NativeRequest, "provenBy">,
-  { resolvedRailsUserId }: RailsFacts,
+  facts: RailsFacts | undefined,
   addresses: readonly string[],
+): void {
+  const railsUserId = facts?.resolvedRailsUserId;
+  const wrong =
+    provenBy === DELETED_IN_RAILS
+      ? !addresses.length ||
+        // Whose it is stays open if Rails doesn't say. Then they hold.
+        addresses.some((address) =>
+          railsUserId
+            ? !isRailsScrubbedEmailOf(address, railsUserId)
+            : !isRailsScrubbedEmail(address),
+        )
+      : addresses.some(isRailsScrubbedEmail);
+  if (wrong) refuse("NATIVE_REQUEST_PROOF_WRONG_FOR_ADDRESS");
+}
+
+/**
+ * For somebody Rails had deleted before they came here, whether a plan is over that Rails
+ * still calls running. Rails often never heard of the end, and nobody can tell it any more.
+ * So the kept file's rule counts: a plan with an id at Stripe is Stripe's to answer, and any
+ * other runs until the time it was paid for, or without one for good.
+ */
+export function isOverWithoutRails(
+  plan: RailsFacts["subscriptions"][number],
+  input: {
+    readonly asOf: number;
+    /** Stripe answered for every id it was asked about, and no plan runs. */
+    readonly noneRunsAtStripe: boolean;
+    readonly askedAtStripe: readonly string[];
+  },
 ): boolean {
-  if (provenBy !== DELETED_IN_RAILS) return !addresses.some(isRailsScrubbedEmail);
-  return (
-    addresses.length > 0 &&
-    addresses.every((address) => isRailsScrubbedEmailOf(address, resolvedRailsUserId ?? ""))
-  );
+  if (plan.stripeId === undefined) return false;
+  if (plan.stripeId !== null)
+    return input.noneRunsAtStripe && input.askedAtStripe.includes(plan.stripeId);
+  return (date(plan.paidUntil) ?? Infinity) <= input.asOf;
 }
 
 /**
@@ -510,13 +539,14 @@ export function applyNativeRequests(input: {
     if (!input.candidates.has(request.hmac)) refuse("NATIVE_REQUEST_SUBJECT_NOT_DISCOVERED");
     const at = requestedAtMs(request);
     if (!Number.isFinite(at) || at > input.asOf) refuse("NATIVE_REQUEST_DATE_INVALID");
+    refuseUnproven(request, input.rails.get(request.hmac), input.addressesAt(request.hmac));
     const rail = railsFactsOf(request, {
       rails: input.rails,
       moved: input.moved ?? [],
       deleted: input.deleted ?? new Set(),
       listed: input.listed ?? new Map(),
     });
-    if (!rail || !provenHere(request, rail, input.addressesAt(request.hmac))) {
+    if (!rail) {
       findings.set(request.hmac, [NATIVE_REQUEST_INELIGIBLE]);
       continue;
     }

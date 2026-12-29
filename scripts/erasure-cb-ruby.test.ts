@@ -16,6 +16,7 @@ import { sha } from "./erasure-cb-model";
 import { sequence } from "./erasure-cb-sequence";
 
 const run = promisify(execFile);
+const PAID_UNTIL = "2023-05-07T06:30:00Z";
 const recipient = generateKeyPairSync("rsa", {
   modulusLength: 3072,
   publicKeyEncoding: { type: "spki", format: "pem" },
@@ -130,6 +131,10 @@ void test("actual Ruby exporter runs read-only model fixture and Node opens its 
         Object.entries({
           ...fact.evidence,
           purchases: fact.evidence.purchases.map(({ chargeId: _new, ...purchase }) => purchase),
+          subscriptions: fact.evidence.subscriptions.map(({ createdAt, live }) => ({
+            createdAt,
+            live,
+          })),
         }).filter(
           ([name]) =>
             ![
@@ -199,7 +204,7 @@ void test("actual Ruby exporter runs read-only model fixture and Node opens its 
   );
 });
 
-void test("a gift or a hand-made plan has a made-up id in Rails: it goes along without it, and spoils nobody's evidence", async () => {
+void test("every plan says whether Stripe has it, and until when it was paid", async () => {
   const vectors = vectorsSchema.parse(
     JSON.parse(await readFile(file("normalization-vectors.json"), "utf8")),
   );
@@ -213,16 +218,28 @@ void test("a gift or a hand-made plan has a made-up id in Rails: it goes along w
       stripe_subscription_id: id,
       created_at: createdAt,
       status: "active",
+      current_period_end: id === "sub_not_in_stripe" ? null : Date.parse(PAID_UNTIL) / 1000,
     })),
   );
-  models["Subscription"]?.push({
-    user_id: 1,
-    stripe_id: "cus_gift_not_in_stripe_0a1b",
-    stripe_subscription_id: "sub_gift_not_in_stripe_0a1c",
-    created_at: createdAt,
-    cancelled_on: null,
-    state: "active",
-  });
+  // The later of the two, and the day itself still counts.
+  const until = [
+    { currentPeriodEnd: "2023-05-06", expires_on: "2023-05-06T08:00:00Z" },
+    { currentPeriodEnd: "2023-05-05", expires_on: PAID_UNTIL },
+    { currentPeriodEnd: null, expires_on: PAID_UNTIL },
+    {},
+  ];
+  models["Subscription"]?.push(
+    ...until.map((dates) =>
+      Object.assign(dates, {
+        user_id: 1,
+        stripe_id: null,
+        stripe_subscription_id: null,
+        created_at: createdAt,
+        cancelled_on: null,
+        state: "active",
+      }),
+    ),
+  );
   const dir = await mkdtemp(path.join(process.env["TMPDIR"] ?? tmpdir(), "cb-erasure-gift-"));
   const modelPath = path.join(dir, "models.json");
   const output = path.join(dir, "rails.sealed");
@@ -248,8 +265,24 @@ void test("a gift or a hand-made plan has a made-up id in Rails: it goes along w
     facts.find((fact) => fact.evidence.customerIds.includes(customer))?.evidence;
   assert.deepEqual(at("cus_account")?.subscriptionIds, ["sub_account"]);
   assert.deepEqual(at("cus_direct")?.subscriptionIds, ["sub_legacy"]);
-  // Stripe can't answer for them. Rails still says that they run.
+  // Stripe can't answer for the made-up ones. Rails still says that they run.
   assert.equal(at("cus_account")?.subscriptions.filter((plan) => plan.live).length, 3);
   assert.equal(at("cus_account")?.preAxiomLiveSubscriptions, 3);
-  assert.equal(at("cus_direct")?.subscriptions.filter((plan) => plan.live).length, 2);
+  assert.equal(at("cus_direct")?.subscriptions.filter((plan) => plan.live).length, 5);
+  // How long they were paid for, as nobody else can say it. A real one names its id.
+  const plans = (customer: string) =>
+    at(customer)?.subscriptions.map(({ stripeId, paidUntil }) => [stripeId, paidUntil]);
+  assert.deepEqual(plans("cus_account"), [
+    ["sub_account", null],
+    [null, "2023-05-07T06:30:00.000Z"],
+    [null, null],
+    [null, "2023-05-07T06:30:00.000Z"],
+  ]);
+  assert.deepEqual(plans("cus_direct"), [
+    ["sub_legacy", null],
+    [null, "2023-05-07T00:00:00.000Z"],
+    [null, "2023-05-07T06:30:00.000Z"],
+    [null, "2023-05-07T06:30:00.000Z"],
+    [null, null],
+  ]);
 });

@@ -416,11 +416,11 @@ When Rails deletes somebody, it puts `user_<id>_<8 hex>@example.com` in place of
 
 **File them as an old member, with `"provenBy":"deleted-in-rails","oldMember":true`.** `hmac` is the hash of the scrambled address, exactly as for any other address. `requestedAt` is the time you write the file, as nobody asked. `supportReference` is the desk's own reference for the list. Everything after that is as for any direct request, with its preflight, block and approvals. A file holds at most 100 people.
 
-- They only go if the address is the scrambled one of **their own** Rails account, and the Rails evidence says that exactly this account has it. If not, they hold with `NATIVE_REQUEST_INELIGIBLE`. That also happens if Rails deleted them a second time since, because the address there is another one then. Page Piston with the case.
+- **The address has to be the scrambled one of their own Rails account.** With any other address the run refuses the whole file with `NATIVE_REQUEST_PROOF_WRONG_FOR_ADDRESS`. So it does the other way round, for a scrambled address with another `provenBy`: nobody can write to us from one.
+- **The Rails evidence has to say that exactly this account has the address.** If not, they hold with `NATIVE_REQUEST_INELIGIBLE`. That also happens if Rails deleted them a second time since, because the address there is another one then. Page Piston with the case.
 - **The evidence has to come from Rails itself.** The [kept file](erasure-kept-file.md) has only the ids of people Rails deleted. So this has to be done before Rails goes off.
-- A plan that still runs holds them as `paid`.
+- **A plan that still runs holds them as `paid`.** Rails often never heard that one ended, so its word alone doesn't hold these people. The rule is the kept file's: Stripe answers for a plan that has an id there, and one it can't find holds. A plan that Stripe never had, such as a gift, runs until the time it was paid for, and without that time it holds. For everybody else a plan that runs in Rails holds as before.
 - **If somebody signed in to such an account, it holds as `returned`.** Nobody should be able to. Page Piston.
-- No other `provenBy` goes with a scrambled address: nobody can write to us from one.
 - Rails has deleted them already, so they aren't on the private list of who is still in Rails.
 
 ### A shared address
