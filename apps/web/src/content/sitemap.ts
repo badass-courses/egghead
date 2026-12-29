@@ -366,7 +366,8 @@ export function robotsPolicy(): MetadataRoute.Robots {
   return {
     rules: {
       userAgent: "*",
-      allow: "/",
+      // Only the home picture and the pictures below it are public API paths for crawlers.
+      allow: ["/", "/api/share$", "/api/share/"],
       disallow: ["/api/", "/check-your-email", "/login", "/logout"],
     },
     sitemap: absoluteSitemapUrl("/sitemap.xml"),
