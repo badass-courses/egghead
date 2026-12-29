@@ -406,7 +406,7 @@ describe.skipIf(!testUrl)("archive plans and public listing parity", () => {
     });
   });
 
-  describe("who taught a course", () => {
+  describe("who taught a course or a lesson", () => {
     const own = { name: "Own Teacher", image: picture("own-field") };
 
     beforeAll(async () => {
@@ -442,7 +442,35 @@ describe.skipIf(!testUrl)("archive plans and public listing parity", () => {
           ]),
         ],
       );
+      const lessons = [
+        ["lesson-taught", "lesson"],
+        ["lesson-by-two", "post"],
+        ["lesson-by-nobody", "lesson"],
+        ["lesson-withdrawn", "post"],
+      ] as const;
+      await db.query(
+        "INSERT INTO egghead_ContentResource (id, type, createdById, fields, createdAt) VALUES ?",
+        [
+          lessons.map(([id, type]) => [
+            id,
+            type,
+            "maker",
+            JSON.stringify({ slug: id, title: id, state: "published", postType: "lesson" }),
+            "2026-03-02 00:00:00",
+          ]),
+        ],
+      );
+      await db.query(
+        "INSERT INTO egghead_ContentResourceResource (resourceOfId, resourceId, position) VALUES ?",
+        [[["by-nobody", "lesson-taught", 0]]],
+      );
       const recorded = [
+        ["lesson-taught", "teacher", 1, null],
+        ["lesson-by-two", "second", 1, null],
+        ["lesson-by-two", "zz-teacher", 1, null],
+        ["lesson-by-two", "teacher", 1, null],
+        ["lesson-withdrawn", "teacher", 0, null],
+        ["lesson-withdrawn", "second", 1, new Date()],
         ["taught", "teacher", 1, null],
         ["by-two", "second", 1, null],
         ["by-two", "zz-teacher", 1, null],
@@ -466,7 +494,7 @@ describe.skipIf(!testUrl)("archive plans and public listing parity", () => {
             active,
             deletedAt,
             // Courses have the one kind and posts the other: both say who taught it.
-            contentId === "taught" ? "instructor" : "author",
+            contentId.endsWith("taught") ? "instructor" : "author",
           ]),
         ],
       );
@@ -487,6 +515,33 @@ describe.skipIf(!testUrl)("archive plans and public listing parity", () => {
       const course = await getCourseBySlug(slug);
       expect(course?.instructors).toEqual(people);
       expect(JSON.stringify(course)).not.toMatch(/Row Creator|maker/);
+    });
+
+    it.each([
+      ["the one who taught it, not the one who created it", "lesson-taught", [ada]],
+      ["everybody, in the course page's order", "lesson-by-two", [ada, zoe]],
+      ["nobody when nobody is recorded", "lesson-by-nobody", []],
+      ["nobody whose record was withdrawn", "lesson-withdrawn", []],
+    ])("a lesson shows %s", async (_, id, people) => {
+      for (const lesson of [await getLessonById(id), await getLessonBySlug(id)]) {
+        expect(lesson).toMatchObject({ id, instructors: people });
+        expect(JSON.stringify(lesson)).not.toMatch(/Row Creator|maker/);
+      }
+    });
+
+    it("reads a lesson's teachers with one statement more", async () => {
+      const statements = async (id: string) => {
+        queries.length = 0;
+        await getLessonById(id);
+        return [
+          queries.length,
+          queries.filter(({ sql }) => sql.includes("egghead_ContentContribution")).length,
+        ];
+      };
+      // The lesson, its course, its video, and now its teachers.
+      expect(await statements("lesson-by-two")).toEqual([4, 1]);
+      // In a course there can be one about its price as well.
+      expect(await statements("lesson-taught")).toEqual([5, 1]);
     });
 
     it.each([
