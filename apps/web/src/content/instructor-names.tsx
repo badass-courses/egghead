@@ -15,10 +15,8 @@ function InstructorName({ image, name, title }: RecordedInstructor & { title: st
   const safeImage = sharedPicture(image);
 
   return (
-    <div
-      aria-label={`${title}: ${name}`}
-      className="inline-flex min-w-0 max-w-full items-center gap-2 text-sm font-extrabold text-foreground"
-    >
+    <div className="inline-flex min-w-0 max-w-full items-center gap-2 text-sm font-extrabold text-foreground">
+      <span className="sr-only">{`${title}: `}</span>
       <span
         aria-hidden="true"
         className="relative grid size-8 shrink-0 place-items-center overflow-hidden rounded-full border border-border-strong bg-surface text-xs font-black tracking-tight"
