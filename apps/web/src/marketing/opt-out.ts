@@ -1,6 +1,7 @@
 import { createHmac, randomUUID } from "node:crypto";
 import { normalizeSuppressionEmail, suppressionHmac } from "@egghead/core/erasure-suppression";
-import { and, asc, desc, eq, gt, inArray, isNull, lte, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
+import { z } from "zod";
 import type { MySql2Database } from "drizzle-orm/mysql2";
 import { runtimeSuppressionCheck } from "../access/erasure-suppression";
 import { marketingOptOut as stops } from "../db/marketing-opt-out";
@@ -46,7 +47,7 @@ function targets(input: Identity, address?: string) {
   };
   add("address", address);
   add("user", input.userId);
-  for (const id of input.contactGuids ?? []) add("contact", id);
+  for (const id of input.contactGuids ?? []) add("contact", id.toLowerCase());
   for (const id of input.cioIds ?? []) add("cio", id);
   if (!entries.length) throw new Error("Marketing identity required");
   return entries;
@@ -146,43 +147,81 @@ function usableIdentifiers(input: Refusal): Refusal {
   return usable;
 }
 
-/** Recheck the supplied account under lock. The message address takes priority. */
+const mismatch = () =>
+  console.error("marketing_identity_mismatch count=1 alert=marketing-identity");
+
 async function resolveRefusal(tx: Transaction, input: Refusal) {
   const email = normalizeSuppressionEmail(input.email ?? "");
-  if (input.email !== undefined && !email) throw new Error("Marketing address required");
   const member = input.userId ? await lockMember(tx, input.userId) : undefined;
-  if (!email) return targets({ ...input, userId: member ? (input.userId ?? "") : "" });
+  if (!z.email().max(254).safeParse(email).success) {
+    if (input.email !== undefined) mismatch();
+    return targets({ ...input, userId: member ? (input.userId ?? "") : "" });
+  }
   const address = (await erased(tx, email))
     ? undefined
     : await suppressionHmac(email, marketingKey());
   if (member === email) return targets(input, address);
 
-  // Without a member ID the first move strictly after the refusal identifies
-  // the holder at the time. A supplied ID must match our own history.
   const changes = memberEmailChanges;
-  const [prior] = await tx
-    .select({
-      userId: changes.userId,
-      state: changes.state,
-      afterMove: lte(changes.createdAt, input.refusedAt).mapWith(Number),
-    })
-    .from(changes)
-    .where(
-      and(
-        eq(changes.oldHmac, await suppressionHmac(email, blockKey())),
-        inArray(changes.state, [...MOVED_OFF_STATES]),
-        input.userId ? eq(changes.userId, input.userId) : gt(changes.createdAt, input.refusedAt),
-      ),
-    )
-    .orderBy(input.userId ? desc(changes.createdAt) : asc(changes.createdAt), changes.id)
-    .limit(1)
-    .for("update");
+  const old = await suppressionHmac(email, blockKey());
+  const departure = (later: boolean) =>
+    tx
+      .select({ userId: changes.userId, state: changes.state })
+      .from(changes)
+      .where(
+        and(
+          eq(changes.oldHmac, old),
+          inArray(changes.state, [...MOVED_OFF_STATES]),
+          input.userId ? eq(changes.userId, input.userId) : undefined,
+          later ? gt(changes.createdAt, input.refusedAt) : undefined,
+        ),
+      )
+      .orderBy(later ? asc(changes.createdAt) : desc(changes.createdAt), changes.id)
+      .limit(1)
+      .for("update");
+
+  // The first departure after an address-only refusal identifies its holder.
+  // A named member must match the address or their own recorded departure.
+  let [prior] = await departure(!input.userId);
+  if (!prior && !input.userId) {
+    const [holder] = await tx
+      .select({ id: users.id, email: users.email, createdAt: users.createdAt })
+      .from(users)
+      .where(eq(users.email, email))
+      .limit(1)
+      .for("update");
+    if (!holder) {
+      const [latest] = await departure(false);
+      if (latest?.state !== "released") prior = latest;
+    } else if (
+      !address &&
+      normalizeSuppressionEmail(holder.email) === email &&
+      holder.createdAt &&
+      holder.createdAt <= input.refusedAt
+    ) {
+      // A returning account may be older than its arrival at this mailbox.
+      const [arrival] = await tx
+        .select({ id: changes.id })
+        .from(changes)
+        .where(
+          and(
+            eq(changes.userId, holder.id),
+            eq(changes.newHmac, old),
+            gt(changes.createdAt, input.refusedAt),
+          ),
+        )
+        .limit(1)
+        .for("update");
+      if (!arrival) return targets({ ...input, userId: holder.id });
+    }
+  }
   if (!prior || (input.userId && prior.userId !== input.userId)) {
+    if (input.userId) mismatch();
     if (!address) return [];
     return targets(input.userId ? { cioIds: input.cioIds ?? [] } : input, address);
   }
   const current = member ?? (await lockMember(tx, prior.userId));
-  const mailbox = prior.state !== "released" || prior.afterMove ? address : undefined;
+  const mailbox = prior.state !== "released" ? address : undefined;
   if (!current) return mailbox ? targets({ cioIds: input.cioIds ?? [] }, mailbox) : [];
   const entries = targets({ ...input, userId: prior.userId }, mailbox);
   if (current !== email && !(await erased(tx, current)))

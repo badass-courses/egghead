@@ -1267,7 +1267,15 @@ export async function runCli(
       ? Math.min(Date.parse(sourceProof.expiresAt), Date.parse(sourceProof.verifiedAt) + 3600000) -
         Date.now()
       : writerWindowMs;
+    const profileCounts = marketingKey
+      ? {
+          unprovenMarketingProfileRows: new Set(
+            plan.candidates.flatMap((c) => c.unprovenProfileRows ?? []),
+          ).size,
+        }
+      : {};
     const fullReceipt = {
+      ...profileCounts,
       remainingApplyMs,
       maxDeleteUsers,
       writerWindowMs,
@@ -1401,6 +1409,7 @@ export async function runCli(
         sha256: sha(bytes),
         groups: fullReceipt.groups,
         blockerCounts: fullReceipt.blockerCounts,
+        ...profileCounts,
         paidChargesAfterErasure: fullReceipt.paidChargesAfterErasure,
         payloadScanMs: scannedMs,
         expectedDeleteCount: fullReceipt.groups.delete,

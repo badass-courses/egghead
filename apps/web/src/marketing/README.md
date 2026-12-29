@@ -5,27 +5,33 @@ Sign-in links, receipts and renewal notices use their own mail rules.
 
 ## Before enabling
 
-1. The database operator applies the reviewed SQL in
-   [the manual migration](migrations/0001-marketing-opt-out.sql). Check site
-   reads and membership writer reads and inserts. Verify which errors the
-   database returns for a missing table or missing permissions. Signup can
-   continue on MySQL 1146, 1142 and 1143. Other database errors roll back
-   the transaction so the whole purchase can retry. Address changes and
-   erasure also need update permission. Only erasure deletes rows.
-2. Configure the same `EGGHEAD_MARKETING_HMAC_KEY` for the site and operator
-   commands. Keep it separate from `EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY`.
-   Once the table exists, erasure stops until it can check the list.
-3. With approval, the release operator sets `EGGHEAD_MARKETING_OPT_OUT=true`
-   for all of them. Leave this on permanently so address changes and
-   releases keep recording refusals. Marketing stays blocked.
-4. Before verification, the import must provide a marker that the site and
-   operators check to prove they use the right key. The mailing list owner
-   corrects mismatched member IDs and compares every person and the totals
-   against the approved sources. Repeat this check on the day of activation.
-   Both lists must be readable and nonempty. Only after a complete comparison
-   with zero unexplained differences does the release operator set
-   `EGGHEAD_MARKETING_LIST_VERIFIED=true`. The marker, import and comparison
-   are separate work. Until then leave verification unset.
+Keep both switches off everywhere until the import supplies the key marker,
+the comparison and the command to record verified profile ownership.
+The site and the erasure command must check the marker before activation.
+The key check must reject leading or trailing whitespace, including a final
+newline. Never trim a key. The import must use lowercase contact GUIDs and
+preserve the exact case of Customer.io profile IDs.
+
+1. Pause erasure. The database operator applies [the manual SQL](migrations/0001-marketing-opt-out.sql)
+   after approval. A table without an active list stops every erasure.
+2. Check site reads and membership writer reads and inserts. Address changes
+   and erasure also need update permission. Only erasure deletes rows.
+   Verify how the provider reports a missing column, table or permission.
+   On MySQL 1054, 1146, 1142 and 1143 signup can continue only after reading
+   back the new account in the same transaction. Other errors roll back
+   the purchase for retry.
+3. Set the erasure command's `EGGHEAD_MARKETING_HMAC_KEY` and
+   `EGGHEAD_MARKETING_OPT_OUT=true`. Use a dedicated key, separate from
+   `EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY`. Run one erasure dry run. Check
+   its counts and the marker before resuming erasure.
+4. The release operator sets the same key and `EGGHEAD_MARKETING_OPT_OUT=true`
+   for the site and address changes. Leave this on permanently to record
+   refusals during moves and releases. Marketing stays blocked.
+5. The mailing list owner corrects mismatched member IDs and compares every
+   person and the totals against the approved sources. Repeat on activation
+   day. Both lists must be readable and nonempty. Only after a complete
+   comparison with zero unexplained differences does the release operator
+   set `EGGHEAD_MARKETING_LIST_VERIFIED=true`.
 
 ## What the comparison must explain
 
@@ -54,20 +60,19 @@ A mailbox release never records a request to subscribe.
 
 ## Before completing erasure
 
-The pass reports a count under `MARKETING_PROFILE_OWNERSHIP_UNPROVEN`
-when a shared contact or profile needs review. Before deletion, check for
-standalone IDs too. The site has no independent directory of them.
+The receipt counts held people under `MARKETING_PROFILE_OWNERSHIP_UNPROVEN`.
+For each row counted in `unprovenMarketingProfileRows`, verify ownership
+before retrying. A signup copy alone proves no ownership. Check standalone
+IDs too. The site has no independent directory of them.
 
 1. While the address is still available, look up the original and normalized
    spellings at Customer.io. Compare profile history and recorded moves.
    Verify the owner of each exact contact GUID and profile ID privately.
 2. Record each proven link through `saveMarketingOptOut` with the member ID,
    that one contact or profile ID, source `operator-link`, a fresh event ID
-   and the original refusal time. If the ID belongs to another member on
-   the shared event, name that member. Leave the request on hold if there
-   is conflicting evidence or only a different member appears on the event.
-   The operator command comes with the import. Keep holds in place until it
-   is available and require it before enabling the list.
+   and the original refusal time. Name the proven owner even when that is
+   another member. An operator link takes priority over ordinary events.
+   Conflicting operator links keep the request on hold.
 3. Run a new erasure dry run and review its counts before approval. The pass
    follows the direct link, keeps other members' copies and retains address
    hashes without a verified deletion block.

@@ -569,34 +569,36 @@ export async function targeted(input: {
     );
     await read(marketing, "identifier", [id, ...hashes]);
     const found = data[marketing] ?? [];
-    await read(
-      marketing,
-      "id",
-      found.map((row) => row["originalId"] ?? null),
-    );
-    await read(
-      marketing,
-      "eventKey",
-      found.map((row) => row["eventKey"] ?? null),
-    );
-    await read(
-      marketing,
-      "originalId",
-      found.map((row) => row["id"] ?? null),
-    );
-    const profiles = found.filter((row) => row["kind"] === "contact" || row["kind"] === "cio");
-    if (profiles.length) {
+    // Expand just the newly discovered rows. Every read uses the same
+    // primary-key checks and locks as the initial lookup.
+    const expand = async (offset: number, round: number): Promise<void> => {
+      if (offset === found.length) return;
+      if (round === 16) refuse("MARKETING_PROFILE_READ_LIMIT");
+      const next = found.slice(offset);
+      await read(
+        marketing,
+        "id",
+        next.map((row) => row["originalId"] ?? null),
+      );
+      await read(
+        marketing,
+        "originalId",
+        next.map((row) => row["id"] ?? null),
+      );
+      await read(
+        marketing,
+        "eventKey",
+        next.map((row) => row["eventKey"] ?? null),
+      );
+      const profiles = next.filter((row) => row["kind"] === "contact" || row["kind"] === "cio");
       await read(
         marketing,
         "identifier",
         profiles.map((row) => row["identifier"] ?? null),
       );
-      await read(
-        marketing,
-        "eventKey",
-        found.map((row) => row["eventKey"] ?? null),
-      );
-    }
+      return expand(offset + next.length, round + 1);
+    };
+    await expand(0, 0);
   }
   // Direct user-owned customer rows precede grants. Financial edge expansion follows later;
   // this is not global mapping-first ordering. A writer taking the same rows in another

@@ -89,6 +89,7 @@ export type Candidate = {
   authoritySource?: AuthoritySource;
   holdReason?: PreAxiomHold | "AUTHORITY_SOURCE_CONFLICT";
   blockers: string[];
+  unprovenProfileRows?: string[];
   changes: Change[];
   /** Erased-Rails-id markers to record (index-key digests); omitted when none. */
   legacyIndexMarkers?: string[];
@@ -354,15 +355,19 @@ function marketingProfileOwners(stops: Row[]) {
       .map((row) => [row["eventKey"], row["identifier"]]),
   );
   const owners = new Map<string, Set<Cell>>();
+  const verified = new Map<string, Set<Cell>>();
   for (const row of stops) {
     if (row["kind"] !== "contact" && row["kind"] !== "cio") continue;
     const member = direct.get(row["eventKey"]);
     if (!member) continue;
-    const linkedMembers = owners.get(marketingProfileKey(row)) ?? new Set<Cell>();
-    linkedMembers.add(member);
-    owners.set(marketingProfileKey(row), linkedMembers);
+    const links = row["source"] === "operator-link" ? verified : owners;
+    const key = marketingProfileKey(row);
+    const linked = links.get(key) ?? new Set<Cell>();
+    linked.add(member);
+    links.set(key, linked);
   }
-  return (row: Row) => owners.get(marketingProfileKey(row));
+  return (row: Row) =>
+    verified.get(marketingProfileKey(row)) ?? owners.get(marketingProfileKey(row));
 }
 
 export async function buildPlan(input: {
@@ -737,19 +742,10 @@ export async function buildPlan(input: {
       );
       const events = new Set(mine.map((r) => r["eventKey"]));
       const owners = marketingProfileOwners(stops);
-      const unproven = "MARKETING_PROFILE_OWNERSHIP_UNPROVEN";
-      const other = new Set(
-        stops
-          .filter((r) => r["kind"] === "user" && r["identifier"] !== id)
-          .map((r) => r["eventKey"]),
-      );
-      for (const row of stops) {
-        const linked = owners(row);
-        if (!linked?.has(id)) continue;
-        if (linked.size > 1 || (other.has(row["eventKey"]) && !events.has(row["eventKey"])))
-          candidate.blockers.push(unproven);
-        else events.add(row["eventKey"]);
-      }
+      // Follow every occurrence of a profile tied to this person. A copy
+      // made at signup alone says nothing about who owns a profile.
+      for (const row of stops) if (owners(row)?.has(id)) events.add(row["eventKey"]);
+      const unproven: string[] = [];
       selected.set(
         marketing,
         stops.filter((row) => {
@@ -764,22 +760,13 @@ export async function buildPlan(input: {
           }
           if (!events.has(row["eventKey"])) return false;
           const linked = owners(row);
-          if (linked?.size === 1) {
-            if (linked.has(id)) return true;
-            if (
-              stops.some(
-                (owner) =>
-                  owner["kind"] === "user" &&
-                  owner["eventKey"] === row["eventKey"] &&
-                  linked.has(owner["identifier"] ?? null),
-              )
-            )
-              return false;
-          } else if (!linked && !other.has(row["eventKey"])) return true;
-          candidate.blockers.push(unproven);
+          if (linked?.size === 1) return linked.has(id);
+          unproven.push(z.string().parse(row["id"]));
           return false;
         }),
       );
+      if (unproven.length) candidate.blockers.push("MARKETING_PROFILE_OWNERSHIP_UNPROVEN");
+      candidate.unprovenProfileRows = unproven.toSorted();
     } else if (stops.length) candidate.blockers.push("MARKETING_LIST_UNAVAILABLE");
     const sessions = rows(snapshot, "Session").filter(owns);
     // Session has no createdAt, so an extant session is unprovable historical
