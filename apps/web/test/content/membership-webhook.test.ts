@@ -35,6 +35,7 @@ vi.mock("../../src/subscriptions/checkout-receipts", () => ({ reportCheckoutFail
 import { POST } from "../../src/app/api/stripe/subscriptions/route";
 import { handleSubscriptionDeletion } from "../../src/subscriptions/webhook";
 import { membershipTopic } from "../../src/subscriptions/membership-events";
+import { DISPUTE_WRITES_BLOCKED } from "../../src/subscriptions/dispute-cancel";
 import { NEW_SUBSCRIPTION_CREATED_EVENT } from "@coursebuilder/core/events/commerce";
 
 const secret = "whsec_synthetic_only";
@@ -175,6 +176,27 @@ it("raises an alarm for a receipt nobody sends while the writer is off", async (
     [expect.stringMatching(/alert=receipt-not-sent .*"reason":"writes-blocked"/)],
   ]);
   expect(deps.publish).not.toHaveBeenCalled();
+});
+const dispute = (type: string) => ({
+  id: "evt_dispute",
+  created: 125,
+  livemode: true,
+  type,
+  data: { object: { id: "dp_test", charge: "ch_test" } },
+});
+it("tells a person about a dispute that comes while membership changes are off", async () => {
+  vi.stubEnv("EGGHEAD_SUBSCRIPTION_WRITER_ENABLED", undefined);
+  expect((await POST(signed(dispute("charge.dispute.created")))).status).toBe(200);
+  expect(console.error).not.toHaveBeenCalled();
+  expect((await POST(signed(dispute("charge.dispute.funds_withdrawn")))).status).toBe(200);
+  expect(vi.mocked(console.error).mock.calls).toEqual([
+    [
+      `[egghead-subscriptions] alert=dispute-cancel-writes-blocked ${JSON.stringify({
+        stripeEventId: "evt_dispute",
+        message: DISPUTE_WRITES_BLOCKED,
+      })}`,
+    ],
+  ]);
 });
 it("refuses a damaged active configuration and never runs the generic receiver with the new credential", async () => {
   deps.check.mockImplementationOnce(() => {
