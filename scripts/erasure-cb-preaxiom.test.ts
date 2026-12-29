@@ -868,6 +868,34 @@ void test("a deleted account goes by its own Rails id when a newer account has i
   assert.equal(JSON.stringify(receipt).includes('"41"'), false, "counted, never named, in public");
 });
 
+void test("the access we wrote ourselves when a course was merged isn't activity, and hides none", async () => {
+  const merged = {
+    id: "merged",
+    userId: "synthetic",
+    sourceType: "course_copy_merge",
+    metadata: '{"railsUserId":"17","railsSellablePurchaseId":"4242"}',
+    createdAt: "2026-12-29T00:00:00Z",
+  };
+  const bought = { ...merged, id: "bought", sourceType: "rails_sellable_purchase" };
+  // With the deletion's own date, and without any.
+  await sequence([withNewerAccount, fixture], async (world) => {
+    const group = async (rows: Record<string, Record<string, string>[]>) => {
+      const input = await world();
+      Object.assign(input.snapshot, rows);
+      const [candidate] = (await planFixture(input)).candidates;
+      return candidate?.holdReason ?? candidate?.group;
+    };
+    assert.equal(await group({ egghead_Entitlement: [bought, merged] }), "delete");
+    const played = { userId: "synthetic", resourceId: "r", fields: '{"source":"native"}' };
+    assert.equal(
+      await group({ egghead_Entitlement: [bought, merged], egghead_ResourceProgress: [played] }),
+      "cb_activity:ResourceProgress",
+    );
+    const paid = { ...merged, id: "paid", sourceType: "stripe_subscription" };
+    assert.equal(await group({ egghead_Entitlement: [merged, paid] }), "cb_activity:Entitlement");
+  });
+});
+
 void test("an account that only the log binds may go beside a newer one, and not without", async () => {
   const input = await withNewerAccount();
   for (const binding of input.facts.preAxiomBindings ?? []) binding.optOutSource = "log";
