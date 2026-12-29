@@ -748,11 +748,29 @@ it.each([
   [
     "a deadlock",
     { ...planetScaleSays("code = Aborted desc = Deadlock found (errno 1213)"), code: 1213 },
+    [],
   ],
-  ["a statement it refuses", planetScaleSays("code = PermissionDenied desc = DDL denied")],
-  ["a table it doesn't know", { code: 1105, message: "table wrong not found" }],
-  ["a database that is moving", planetScaleSays("code = Unavailable desc = not serving")],
-])("another error leaves the connection as it is: %s", async (_, says) => {
+  [
+    "a statement it refuses",
+    planetScaleSays("code = PermissionDenied desc = DDL denied"),
+    ['{"pool":"test","code":"PermissionDenied"}'],
+  ],
+  [
+    "a table it doesn't know",
+    { code: 1105, message: "table wrong not found" },
+    ['{"pool":"test"}'],
+  ],
+  [
+    "a word Vitess doesn't have",
+    { code: 1105, message: "wrong value: code = Synthetic" },
+    ['{"pool":"test"}'],
+  ],
+  [
+    "a database that is moving",
+    planetScaleSays("code = Unavailable desc = not serving"),
+    ['{"pool":"test","code":"Unavailable"}'],
+  ],
+])("another error leaves the connection as it is: %s", async (_, says, told) => {
   limitQueries();
   const db = await database("greet");
   db.behaviour.errors.set("wrong", says);
@@ -760,7 +778,10 @@ it.each([
   expect(await failure(pool.query("UPDATE wrong"))).toMatchObject({ errno: says.code });
   await pool.query("SELECT 1");
   expect(db.connects()).toBe(1);
-  expect(warnings).not.toHaveBeenCalled();
+  // One of PlanetScale's own errors leaves a line with a word we know, and never its text.
+  expect(warnings.mock.calls).toEqual(
+    told.map((detail) => [`[egghead-db] warning=query-error-1105 ${detail}`]),
+  );
   await pool.end();
 });
 

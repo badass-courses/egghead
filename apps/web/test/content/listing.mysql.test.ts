@@ -2,16 +2,20 @@
 // empty loopback *_test database, then set LISTING_MYSQL_TEST_URL for Vitest.
 // All readers use one transaction so even a failed assertion leaves no rows.
 import mysql, { type RowDataPacket } from "mysql2/promise";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { cacheLife } from "next/cache";
+import * as React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { getContentIndex } from "../../src/content/content-index";
-import { getCourseBySlug } from "../../src/content/course";
+import { getCourseBySlug, readCourseBySlug } from "../../src/content/course";
 import { getHomeContent } from "../../src/content/home";
 import { topSearchInstructors } from "../../src/content/instructors";
 import { getLessonById, getLessonBySlug } from "../../src/content/lesson";
 import { getLessonPlayback } from "../../src/content/lesson-playback";
 import { otherContentPath } from "../../src/content/old-lesson-address";
 import { getPublicContentBySlug } from "../../src/content/public-resource";
+import { PublicContentPage } from "../../src/content/public-resource-page";
 import { publishedResourceSql } from "../../src/content/publication";
 import { STANDALONE_PUBLIC_CONTENT_FAMILIES } from "../../src/content/routes";
 import { loadSearchIndexDocuments, searchContentPage } from "../../src/content/search";
@@ -23,14 +27,19 @@ import { articleCanonicalPathForLegacySlug } from "../../src/routing/article-ali
 const testUrl = process.env["LISTING_MYSQL_TEST_URL"];
 let db: mysql.Connection;
 const queries: { sql: string; params: string[] }[] = [];
+/** While it is set, no statement about who taught something gets an answer. */
+let namesFail: Error | null = null;
 vi.mock("server-only", () => ({}));
 vi.mock("next/cache", () => ({ cacheLife: vi.fn(), cacheTag: vi.fn() }));
+vi.mock("../../src/content/markdown-content", () => ({ MarkdownContent: () => null }));
 vi.mock("../../src/content/typesense", () => ({ isEggheadTypesenseSearchConfigured: () => false }));
 vi.mock("../../src/db/local-docker", () => ({
   createLocalMysqlConnection: async () => ({
     query: db.query.bind(db),
     execute: (sql: string, params: string[] = []) => {
       queries.push({ sql, params });
+      if (namesFail && sql.includes("egghead_ContentContribution"))
+        return Promise.reject(namesFail);
       return db.execute(sql, params);
     },
     end: async () => undefined,
@@ -463,6 +472,8 @@ describe.skipIf(!testUrl)("archive plans and public listing parity", () => {
         ["talk-given", "post", "talk"],
         ["talk-by-nobody", "talk", "talk"],
         ["talk-withdrawn", "post", "talk"],
+        ["talk-deleted", "post", "talk"],
+        ["article-by-mail", "post", "article"],
         ["article-written", "post", "article"],
         ["podcast-recorded", "post", "podcast"],
       ] as const;
@@ -491,6 +502,8 @@ describe.skipIf(!testUrl)("archive plans and public listing parity", () => {
         ["talk-given", "second", 1, null],
         ["talk-given", "teacher", 1, null],
         ["talk-withdrawn", "teacher", 0, null],
+        ["talk-deleted", "teacher", 1, new Date()],
+        ["article-by-mail", "by-mail", 1, null],
         ["article-written", "teacher", 1, null],
         ["podcast-recorded", "teacher", 1, null],
         ["lesson-taught", "teacher", 1, null],
@@ -589,6 +602,7 @@ describe.skipIf(!testUrl)("archive plans and public listing parity", () => {
       ["a talk shows who gave it", "talk-given", "talk", [ada, zoe], 1],
       ["a talk shows nobody when nobody is recorded", "talk-by-nobody", "talk", [], 1],
       ["a talk shows nobody whose record was withdrawn", "talk-withdrawn", "talk", [], 1],
+      ["a talk shows nobody whose record was deleted", "talk-deleted", "talk", [], 1],
       ["an article shows who wrote it", "article-written", "article", [ada], 1],
       // Whether their records say who made them hasn't been looked at.
       ["a podcast doesn't ask", "podcast-recorded", "podcast", [], 0],
@@ -601,6 +615,61 @@ describe.skipIf(!testUrl)("archive plans and public listing parity", () => {
       expect(queries.filter(({ sql }) => sql.includes("egghead_ContentContribution"))).toHaveLength(
         asked,
       );
+    });
+
+    it("no picture made from an email address gets into an article's page", async () => {
+      vi.stubGlobal("React", React);
+      const article = await getPublicContentBySlug("article-by-mail", ["article"]);
+      if (!article) throw new Error("Missing article");
+      const page = await PublicContentPage({ eyebrow: "Article", resource: article });
+      const html = renderToStaticMarkup(page);
+      expect(html).toContain("Gwen Gravatar");
+      expect(html).toContain(">GG</span>");
+      expect(html + JSON.stringify(article)).not.toMatch(/<img|made-from-an-address|gravatar\.com/);
+      vi.unstubAllGlobals();
+    });
+
+    describe("when the names can't be read", () => {
+      const warnings = vi.spyOn(console, "warn");
+      beforeEach(() => {
+        namesFail = Object.assign(new Error("target: synthetic.primary"), { code: "SYNTHETIC" });
+        warnings.mockReset();
+        vi.mocked(cacheLife).mockClear();
+      });
+      afterEach(() => {
+        namesFail = null;
+      });
+
+      it.each([
+        ["a course", async () => (await getCourseBySlug("taught"))?.instructors, []],
+        [
+          "a course that names somebody itself",
+          async () => (await getCourseBySlug("says-name"))?.instructors,
+          [{ name: "ada  TEACHER", image: null }],
+        ],
+        ["a lesson", async () => (await getLessonBySlug("lesson-taught"))?.instructors, []],
+        ["a talk", async () => (await getPublicContentBySlug("talk-given", ["talk"]))?.people, []],
+      ])("%s comes without them, and is read again soon", async (_, read, people) => {
+        expect(await read()).toEqual(people);
+        // The marker and the code, never the text.
+        expect(warnings.mock.calls).toEqual([
+          ['[egghead-content] warning=names-unread {"code":"SYNTHETIC"}'],
+        ]);
+        // First the usual hours. The shorter time wins.
+        expect(vi.mocked(cacheLife).mock.calls).toEqual([
+          ["hours"],
+          [{ stale: 60, revalidate: 60, expire: 300 }],
+        ]);
+        namesFail = null;
+        vi.mocked(cacheLife).mockClear();
+        expect(await read()).not.toEqual(people);
+        expect(vi.mocked(cacheLife).mock.calls).toEqual([["hours"]]);
+      });
+
+      it("a check outside the pages fails instead of finding nobody", async () => {
+        await expect(readCourseBySlug("taught")).rejects.toThrow("target: synthetic.primary");
+        expect(vi.mocked(cacheLife)).not.toHaveBeenCalled();
+      });
     });
 
     it("reads a lesson's teachers with one statement more", async () => {

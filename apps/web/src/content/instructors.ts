@@ -253,6 +253,26 @@ export async function recordedInstructors(
   return new Map([...byContentId].map(([contentId, people]) => [contentId, [...people.values()]]));
 }
 
+/**
+ * The same for the page of one piece of content, inside its "use cache". When the names can't
+ * be read, the page comes without them, and is read again after a minute instead of hours: of
+ * two times for the cache, Next takes the shorter one.
+ */
+export async function instructorsForPage(
+  connection: Awaited<ReturnType<typeof createLocalMysqlConnection>>,
+  contentId: string,
+): Promise<RecordedInstructor[]> {
+  try {
+    return (await recordedInstructors(connection, [contentId])).get(contentId) ?? [];
+  } catch (error) {
+    // Never the error's text, which names the database's inside.
+    const code = error instanceof Error && "code" in error ? error.code : null;
+    console.warn(`[egghead-content] warning=names-unread ${JSON.stringify({ code })}`);
+    cacheLife({ stale: 60, revalidate: 60, expire: 300 });
+    return [];
+  }
+}
+
 export async function instructorNamesByContentId(contentIds: readonly string[]) {
   if (contentIds.length === 0) return new Map<string, string[]>();
 
