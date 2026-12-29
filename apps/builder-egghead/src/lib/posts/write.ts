@@ -48,7 +48,7 @@ import {
 	trustedPostUpdate,
 	type ClientPostUpdate,
 } from './client-update'
-import { changeTeacher } from './credits'
+import { moveTeacherCredit } from './credits'
 import { getPost } from './read'
 import { refreshWeb } from './refresh-web'
 import {
@@ -389,7 +389,11 @@ export async function updatePostInstructor(postId: string, userId: string) {
 		const typeId = native
 			? await requireAuthor(tx, userId)
 			: await authorTypeId(tx)
-		await changeTeacher(tx, post, userId, typeId)
+		await moveTeacherCredit(tx, post, userId, typeId)
+		await tx
+			.update(contentResource)
+			.set({ createdById: userId })
+			.where(eq(contentResource.id, postId))
 	})
 	if (native) revalidateTag('posts', 'max')
 	refreshWeb([postId])

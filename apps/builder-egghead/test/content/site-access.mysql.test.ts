@@ -1033,11 +1033,11 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
 
   it("hands over the teacher's record, and leaves the others", async () => {
     const { db } = await import("@/db");
-    const { changeTeacher } = await import("@/lib/posts/credits");
+    const { moveTeacherCredit } = await import("@/lib/posts/credits");
     await pool.query(
       "INSERT INTO egghead_ContributionType (id, slug, name) VALUES ('a', 'author', 'Author'), ('i', 'instructor', 'Instructor'), ('e', 'editor', 'Editor')",
     );
-    /** Who has which record after "next" took over from the owner, "import". */
+    /** Who has which record after it was handed to "next". The owner is "import". */
     const after = async (...credits: [user: string, type: string, active?: boolean][]) => {
       const id = await lesson({});
       for (const [index, [user, type, active = true]] of credits.entries())
@@ -1046,17 +1046,12 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
           [`${id}-${index}`, user, id, type, active],
         );
       await db.transaction((tx) =>
-        changeTeacher(tx, { id, createdById: "import" }, "next", "a"),
+        moveTeacherCredit(tx, { id, createdById: "import" }, "next", "a"),
       );
       const [rows] = await pool.query<mysql.RowDataPacket[]>(
         "SELECT CONCAT(userId, ' ', contributionTypeId) AS credit FROM egghead_ContentContribution WHERE contentId = ? ORDER BY credit",
         [id],
       );
-      const [[row]] = await pool.query<mysql.RowDataPacket[]>(
-        "SELECT createdById FROM egghead_ContentResource WHERE id = ?",
-        [id],
-      );
-      expect(row?.["createdById"]).toBe("next");
       return rows.map(({ credit }) => credit);
     };
     expect(await after()).toEqual(["next a"]);

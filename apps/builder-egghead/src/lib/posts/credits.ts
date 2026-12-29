@@ -1,7 +1,7 @@
 import 'server-only'
 
 import { db } from '@/db'
-import { contentContributions, contentResource } from '@/db/schema'
+import { contentContributions } from '@/db/schema'
 import { guid } from '@coursebuilder/utils/guid'
 import { and, eq, inArray, isNull } from 'drizzle-orm'
 
@@ -37,10 +37,10 @@ export function teacherCredits<
 }
 
 /**
- * Makes someone the owner and hands them the teacher's record. Coauthors and
- * credits such as editor or producer stay.
+ * Hands the teacher's record of a post over to someone. Coauthors and credits
+ * such as editor or producer stay.
  */
-export async function changeTeacher(
+export async function moveTeacherCredit(
 	tx: Transaction,
 	post: { id: string; createdById: string },
 	userId: string,
@@ -76,8 +76,4 @@ export async function changeTeacher(
 			contributionTypeId: authorTypeId,
 		})
 	}
-	await tx
-		.update(contentResource)
-		.set({ createdById: userId })
-		.where(eq(contentResource.id, post.id))
 }
