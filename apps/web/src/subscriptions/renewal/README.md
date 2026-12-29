@@ -8,13 +8,16 @@ variables, send mail, or disable the Rails cron.
 Sources in egghead-rails:
 
 - `app/workers/account_subscription_renewal_worker.rb:12-27` selects
-  `AccountSubscription.yearly.enabled.upcoming_renewal`.
+  `AccountSubscription.yearly.enabled.upcoming_renewal`. One approved difference: Rails
+  also writes to a `past_due` plan, and we don't. A failed payment needs the mail about
+  the payment, not one that says the plan renews soon.
 - `app/models/account_subscription.rb:2,21,26,35-36`: interval year; status trialing,
   active or past_due; cancel_at_period_end false; current_period_end between the
   Chicago day's first and last second, 15 calendar days ahead.
 - `config/schedule.yml:10-12`: 00:10 America/Chicago, every day.
 - `app/mailers/renewal_mailer.rb`: account.owner, not Stripe billing email.
-  Subject and from address are copied verbatim.
+  Subject and from address are copied verbatim. The sentences about Discord, Twitter
+  and the course survey are out of the text, here and in Rails.
 - Both complete as-sent bodies in `templates.ts` come from Rails ActionMailer
   6.0.6.1 rendering the mailer, the complete `responsive_email` layout and its
   pinned Premailer delivery interceptor (1.12.0 / Premailer 1.19.0), with the actual
@@ -46,7 +49,44 @@ Every subscription is isolated: exhausted pre-claim/runtime step failures are co
 as failed and the batch proceeds. Inngest can retry pre-claim steps; later runs can
 catch up absent rows, but never reclaim any existing row.
 
-Required EGGHEAD_RENEWAL_FIRST_DAY is the first Chicago notice day owned by CB.
+## Whose day it is
+
+Rails and web read the same two settings, by the same rules (`renewalDays` in `policy.ts`).
+Both are Chicago days, written `YYYY-MM-DD`.
+
+| Setting                     | Meaning                                                                           |
+| --------------------------- | --------------------------------------------------------------------------------- |
+| `EGGHEAD_RENEWAL_FIRST_DAY` | The first notice day that's ours. Rails sends nothing from that day on.           |
+| `EGGHEAD_RENEWAL_UNTIL_DAY` | Optional. The first day that Rails sends again. We send nothing from that day on. |
+
+A value nobody can read, only the second day, or a second day that isn't after the first
+never means that nobody sends: Rails sends as before, we don't, and
+`alert=renewal-cutover-day-invalid` says so, also while sending is off.
+
+Rails is silent on our days whether we send or not. So if one of our days comes and
+`EGGHEAD_RENEWAL_SEND_ENABLED` or anything else that allows sending is off, that's
+`alert=renewal-day-not-sent`. Fix it within two days, and the run catches up by itself.
+That goes for our last days too: on the until day and the day after it, our run still
+makes up for them, and only for them. Rails never looks back, so nobody else would.
+From the second day after the until day on, `warning=renewal-handed-back` reminds you to
+switch sending off.
+
+**A new day counts only once both sides have been read back with the same value,** and
+before Rails' run at 00:10 Chicago time. A setting changes nothing until that side has
+been deployed again. This is what happens when only one side has the new value:
+
+| Only this side has it | First day        | Until day        |
+| --------------------- | ---------------- | ---------------- |
+| Rails                 | **nobody sends** | both send        |
+| web                   | both send        | **nobody sends** |
+
+Nothing here can see what the other side has. When time runs short, move the day, don't
+hurry.
+
+**Set the days in production only.** Any other deployment that has them, but may not
+send, raises `renewal-day-not-sent` every night.
+
+EGGHEAD_RENEWAL_FIRST_DAY is required for sending.
 Catch-up never crosses before that watermark: earlier days belonged to Rails and
 have no CB journal rows. Missing/malformed watermark alerts before reads and sends
 nothing. If sending is enabled before that day, a lower-level warning is queued.
@@ -194,6 +234,7 @@ canceling predicate and the same chosen Chicago day plus 15 calendar days.
 Compare both subscription suffix and owner. Collision or difference fails parity;
 an eligibility match with erased/owner-mismatch rows is not launch authorization.
 Unavailable recipient tables produce owner-unavailable rows, never guessed identities.
+A `payment-failed` row is a plan Rails writes to and we don't. It counts as a match.
 The parity result reports eligibilityMatches separately; matches still requires owners.
 The dry run does not consult the journal and is not a definitive send list.
 
@@ -212,21 +253,42 @@ The dry run does not consult the journal and is not a definitive send list.
 3. Provision RENEWAL_DATABASE_URL on the same approved CB database, Stripe restricted
    GET credential, Postmark key, suppression key and normal Inngest configuration.
 4. Prove chosen-day parity and review suppressed/unknown owners. Land PR 105 and
-   reprove generic refusal. Stop the Rails sender on the same Chicago day that CB
-   turns on, never both for that day. Set EGGHEAD_RENEWAL_FIRST_DAY to that exact
-   CB-owned notice day so catch-up excludes earlier Rails-owned days. The new journal
-   cannot deduplicate an old Rails send; do not backdate the watermark.
+   reprove generic refusal. Set EGGHEAD_RENEWAL_FIRST_DAY to the same day here and in
+   Rails, and read both back (see "Whose day it is"). The new journal cannot
+   deduplicate an old Rails send; do not backdate the day.
 5. Only egghead-web production can send. With separate approval, turn off Stripe’s
    upcoming-renewal email and enable EGGHEAD_RENEWAL_SEND_ENABLED=true in the same
    step. Verify SEND_EMAILS=true. Checkout stays open.
 6. Verify Inngest registered yearly-subscription-renewal with
    `TZ=America/Chicago 10 0 * * *`, then monitor counts and journal outcomes.
 
-Rollback: disable EGGHEAD_RENEWAL_SEND_ENABLED. Keep the table and all rows. Do not
-blindly re-enable Rails; first reconcile periods already attempted here. If Rails ever
-sends again, move EGGHEAD_RENEWAL_FIRST_DAY forward to the next CB-owned notice day
-before returning to CB, so catch-up cannot replay the intervening Rails-owned days.
-Never move it backward; preserve both journal tables.
+Rollback:
+
+1. Set EGGHEAD_RENEWAL_UNTIL_DAY to the same coming day here and in Rails, and read both
+   back. Rails sends from that day on, and no day has two senders.
+2. On that day, see in Rails' log that it did send. If Rails sent nothing at all, move the
+   until day to a later, coming day on both sides before our next run. That run makes up
+   for the missed day, for up to two days. If Rails sent even some, don't move it; find the
+   missing members by hand.
+3. Switch sending off only after that, and after our run on the day after has finished
+   without errors. It's the last one that makes up for our last days and reports what was
+   left unfinished. Switching off earlier raises `renewal-day-not-sent`, even if everything
+   was sent: a run that may not send can't know.
+4. Keep the tables and all rows.
+
+To come back to us:
+
+1. Not before our run on the day after the until day has finished without errors. New
+   settings before that end the catch-up for our last days.
+2. Set a new first day that is still to come. Set it first, or change both settings in one
+   deploy, on both sides. **Never remove the until day first.** With the old first day
+   alone, the days that Rails has sent count as ours, and catch-up mails those members a
+   second time.
+3. As long as the old until day still stands next to the new first day, that's a pair that
+   makes no sense: Rails sends, we don't, and `alert=renewal-cutover-day-invalid` says so.
+   Remove the until day on both sides and read both back before the new day comes.
+4. Switch sending on again before that day.
+5. Never move the first day backward.
 
 ## Explicit recovery of provider errors
 
@@ -279,6 +341,7 @@ SELECT ROW_COUNT() AS reset_rows;
 - `pnpm check`, `pnpm build` (or the relevant web build with its read-only DB prerequisite).
 - `fixtures/render-rails.rb`: regenerate from an explicit Rails checkout with the
   fixture Gemfile/lock, then format generated TS/JSON with pnpm exec oxfmt.
+  Needs Ruby 3.2 or newer.
   It runs real ActionMailer and the Premailer delivery hook without Rails app boot,
   database access or delivery. An empty helper stands in only because the renewal's
   no-unsubscribe layout invokes no application helpers. Fixture source SHA256s and
