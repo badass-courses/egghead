@@ -30,6 +30,7 @@ import {
   updateResourcePosition,
   updateResourcePositions,
 } from "../../src/lib/posts/playlists";
+import { fakeOldIndex } from "./fake-old-index";
 import { TELLS_EGGHEAD } from "./post-writers";
 import { courseAccessFromFields } from "../../../web/src/content/course-access";
 import {
@@ -104,8 +105,9 @@ vi.mock("@/lib/typesense/client", () => ({
   getTypesenseCollectionName: () => "lessons",
   createTypesenseClient: () => ({
     collections: (name: string) => {
-      const old = name === "lessons" && process.env.BUILDER_CB_INDEX !== "true";
-      expect(old || name === "staged_test").toBe(true);
+      expect(["lessons", "staged_test"]).toContain(name);
+      // In the new mode, both are kept.
+      if (name === "lessons" && process.env.BUILDER_CB_INDEX === "true") return old.collection;
       return {
         retrieve: async () => ({ ...EGGHEAD_TYPESENSE_COLLECTION_SCHEMA, name }),
         documents: (id?: string) => ({
@@ -164,6 +166,7 @@ const fields = (id: string) => resource(id)?.fields as Row;
 const links = () => rows(contentResourceResource);
 const versions = () => rows(contentResourceVersion);
 const documents = new Map<string, Row>();
+let old = fakeOldIndex();
 const defaults = {
   createdAt: new Date("2026-01-01"),
   updatedAt: new Date("2026-01-01"),
@@ -415,6 +418,7 @@ beforeEach(() => {
   signIn();
   for (const table of tables) store.set(table, []);
   documents.clear();
+  old = fakeOldIndex();
   failUpdate = undefined;
   failWrites = false;
   authorType = { id: "author" };

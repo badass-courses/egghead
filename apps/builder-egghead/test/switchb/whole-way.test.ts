@@ -14,6 +14,8 @@ import SuperJSON from 'superjson'
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest'
 import { z } from 'zod'
 
+import { fakeOldIndex } from '../content/fake-old-index'
+
 /**
  * Publishing without a browser window open, from the first request to the last: a
  * program asks for a code, its owner signs in from an email and confirms it, and the
@@ -39,6 +41,8 @@ if (mysqlUrl) {
 
 const BUILDER = 'https://builder.egghead.io'
 let pool: Pool
+/** What egghead.io searches today. */
+const searched = fakeOldIndex()
 
 const wires = vi.hoisted(() => {
 	// Read while modules load, so before any of them is imported. The rehearsal has set
@@ -97,6 +101,10 @@ vi.mock('@/lib/typesense/client', () => ({
 	getTypesenseCollectionName: () => 'lessons',
 	createTypesenseClient: () => ({
 		collections: (name: string) => {
+			if (name === 'lessons') {
+				if (wires.searchOffline) throw new Error('Search unavailable')
+				return searched.collection
+			}
 			expect(name).toBe('staged_test')
 			return {
 				retrieve: async () => ({ ...EGGHEAD_TYPESENSE_COLLECTION_SCHEMA, name }),
@@ -187,6 +195,7 @@ beforeEach(() => {
 	wires.mail.mockReset().mockResolvedValue({ ErrorCode: 0 })
 	wires.job.mockReset().mockResolvedValue({ ids: [] })
 	wires.found.clear()
+	searched.entries.clear()
 	wires.later.length = 0
 	told.length = 0
 	// Only egghead.io's own address for this. The rehearsal counts and refuses the rest.
@@ -744,6 +753,19 @@ it.skipIf(!mysqlUrl)(
 					type: 'lesson',
 					slug: draft.fields.slug,
 					instructorNames: [author.name],
+				}),
+			],
+		])
+		// And where egghead.io searches today, for members.
+		const own = z.string().parse(draft.id.split('_').pop())
+		expect([...searched.entries]).toEqual([
+			[
+				own,
+				expect.objectContaining({
+					type: 'lesson',
+					slug: draft.fields.slug,
+					instructor_name: author.name,
+					access_state: 'pro',
 				}),
 			],
 		])

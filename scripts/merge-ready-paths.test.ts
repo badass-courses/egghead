@@ -92,6 +92,7 @@ void test("it reads every suite the workflows run, not an empty list", () => {
     "apps/builder-egghead/test/content/builder-publication.test.ts",
     "apps/builder-egghead/test/content/invite-identity.mysql.test.ts",
     "apps/builder-egghead/test/content/invite-rails-identity.test.ts",
+    "apps/builder-egghead/test/content/old-index.mysql.test.ts",
     "apps/builder-egghead/test/content/post-version-race.mysql.test.ts",
     "apps/builder-egghead/test/content/refresh-web.mysql.test.ts",
     "apps/builder-egghead/test/content/site-access.mysql.test.ts",

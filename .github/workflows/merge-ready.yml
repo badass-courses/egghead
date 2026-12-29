@@ -161,6 +161,8 @@ jobs:
               "apps/web/src/content/lesson.ts" \
               "apps/web/src/content/lesson-access.ts" \
               "apps/web/src/content/publication.ts" \
+              "apps/web/src/content/search.ts" \
+              "apps/web/src/feeds/instructor-podcast.ts" \
               "packages/core/**" \
               "scripts/mysql-schema-load.ts" \
               "package.json" \

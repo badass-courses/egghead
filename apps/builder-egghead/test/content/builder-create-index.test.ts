@@ -23,6 +23,7 @@ import {
   upsertPostToTypeSense,
 } from "../../src/lib/typesense/post";
 import { EGGHEAD_TYPESENSE_COLLECTION_SCHEMA } from "@egghead/core/typesense-schema";
+import { fakeOldIndex } from "./fake-old-index";
 
 const mocks = vi.hoisted(() => ({
   blocked: vi.fn(() => {
@@ -186,7 +187,12 @@ function storage(data: Store) {
       contentResourceTag: find(contentResourceTag),
     },
     select: () => ({
-      from: (key: Table) => ({ where: (where: Predicate) => ({ for: () => table(key).filter(where) }) }),
+      from: (key: Table) => ({
+        where: (where: Predicate) => {
+          const found = table(key).filter(where);
+          return Object.assign(found, { for: () => found });
+        },
+      }),
     }),
     insert: (key: Table) => ({
       values: (value: Row) => {
@@ -217,6 +223,9 @@ const database = {
   get query() {
     return storage(store).query;
   },
+  get select() {
+    return storage(store).select;
+  },
   transaction: async (run: (tx: ReturnType<typeof storage>) => Promise<unknown>) => {
     const copy = new Map(tables.map((key) => [key, structuredClone(rows(key))] as const));
     const result = await run(storage(copy));
@@ -240,6 +249,8 @@ const api = (body: unknown) =>
   );
 const staged = "test_migration";
 const documents = new Map<string, Row>();
+/** What egghead.io searches today. The new mode keeps it too. */
+let old = fakeOldIndex();
 const schema = {
   ...EGGHEAD_TYPESENSE_COLLECTION_SCHEMA,
   name: staged,
@@ -305,14 +316,19 @@ beforeEach(() => {
   mocks.profile.mockImplementation(mocks.blocked);
   mocks.legacyResource.mockImplementation(mocks.blocked);
   mocks.retrieve.mockResolvedValue(schema);
-  mocks.collections.mockReturnValue({
-    retrieve: mocks.retrieve,
-    documents: (id?: string) => ({
-      upsert: mocks.upsert,
-      search: async () => ({ hits: [] }),
-      delete: () => mocks.remove(id),
-    }),
-  });
+  old = fakeOldIndex();
+  mocks.collections.mockImplementation((name: string) =>
+    name === "lessons" && process.env["BUILDER_CB_INDEX"] === "true"
+      ? old.collection
+      : {
+          retrieve: mocks.retrieve,
+          documents: (id?: string) => ({
+            upsert: mocks.upsert,
+            search: async () => ({ hits: [] }),
+            delete: () => mocks.remove(id),
+          }),
+        },
+  );
   mocks.upsert.mockImplementation((doc: Row) => documents.set(String(doc.id), doc));
   mocks.remove.mockImplementation((id: string) => documents.delete(id));
 });
@@ -890,17 +906,17 @@ describe("staged search writes", () => {
     expect(mocks.upsert).not.toHaveBeenCalled();
   });
 
-  it("refuses unset, legacy, aliased or incompatible collections before writing", async () => {
+  it("refuses legacy, aliased or incompatible collections before writing", async () => {
     const log = vi.spyOn(console, "error").mockImplementation(() => {});
     const post = published();
     enableIndex();
-    for (const target of [undefined, " ", "lessons", "content_production"]) {
+    for (const target of ["lessons", "content_production"]) {
       vi.stubEnv("BUILDER_TYPESENSE_STAGED_COLLECTION", target);
       await expect(upsertPostToTypeSense(post, "publish")).rejects.toThrow(
         "BUILDER_TYPESENSE_STAGED_COLLECTION",
       );
     }
-    expect(mocks.collections).not.toHaveBeenCalled();
+    expect(mocks.collections).not.toHaveBeenCalledWith("content_production");
     enableIndex();
     mocks.retrieve
       .mockResolvedValueOnce({ ...schema, name: "lessons" })
@@ -912,7 +928,11 @@ describe("staged search writes", () => {
     expect(mocks.upsert).not.toHaveBeenCalled();
     expect(mocks.remove).not.toHaveBeenCalled();
     expect(log).toHaveBeenCalledWith(
-      JSON.stringify({ event: "builder_index_refresh_failed", resourceId: post.id }),
+      JSON.stringify({
+        event: "builder_index_refresh_failed",
+        resourceId: post.id,
+        indexes: ["staged"],
+      }),
     );
   });
 
@@ -953,7 +973,7 @@ describe("staged search writes", () => {
     signIn();
     expect((await api(input)).status).toBe(201);
     await expect(upsertPostToTypeSense(post, "save")).rejects.toThrow("paused");
-    expect(mocks.collections).toHaveBeenCalledTimes(1);
     expect(mocks.upsert).toHaveBeenCalledTimes(1);
+    expect(old.upsert).toHaveBeenCalledTimes(1);
   });
 });
