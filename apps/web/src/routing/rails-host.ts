@@ -53,7 +53,7 @@ const OLD_MAIL = /^\/(?:mailkick\/subscriptions\/|unsubscribed$|confirm\/)/;
 const PROFILE = /^\/users\/\d+$/;
 const CONTENT_PAGE =
   /^\/(?:courses|playlists|series|lessons|instructors|articles)\/[a-z0-9][a-z0-9_~-]*$/i;
-const PODCAST_PAGE = /^\/podcasts\/[a-z0-9][a-z0-9_~-]*$/i;
+const PODCAST_PAGE = /^\/podcasts\/(?!new$)[a-z0-9][a-z0-9_~-]*$/i;
 const LESSON_EMBED = /^\/lessons\/[a-z0-9][a-z0-9_~-]*\/embed$/i;
 const BROWSE = /^\/browse\/[a-z0-9_-]+(?:\/([a-z0-9][a-z0-9_-]*(?:\.[a-z0-9_-]+)*))?$/i;
 

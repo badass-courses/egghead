@@ -425,6 +425,7 @@ void test("the old host forwards podcast pages but leaves edits and other subpag
     assert.equal(response.status, 307);
     assert.equal(response.headers.get("location"), `https://egghead.io${path}`);
   }
+  assert.equal(proxy(request("/podcasts/new")).status, 404);
   assert.equal(proxy(request(path, "POST")).status, 405);
   assert.equal(proxy(request(path, "GET", currentHost)).headers.get("location"), null);
   for (const suffix of ["/edit", "/other", "%2Fedit", ".json"]) {
@@ -447,6 +448,7 @@ const publicForwards = [
   ["/playlists/manage-styles-in-react-with-styled-components", "/q?q=styled+components", 307],
   ["/courses/build-an-elm-application-with-style-elements", "/q/elm", 307],
   ["/playlists/build-an-elm-application-with-style-elements", "/q/elm", 307],
+  ["/courses/getting-started-with-eleventy-53c2", "/q/eleventy", 307],
   ["/playlists/getting-started-with-eleventy-53c2", "/q/eleventy", 307],
   ["/courses/use-webpack-2-for-production-javascript-applications", "/q/webpack", 307],
   ["/playlists/use-webpack-2-for-production-javascript-applications", "/q/webpack", 307],
@@ -455,12 +457,12 @@ const publicForwards = [
   [
     "/courses/build-an-app-with-the-aws-cloud-development-kit",
     "/full-stack-typescript-with-aws-cloud-development-kit-v2-2daa5cf1",
-    308,
+    307,
   ],
   [
     "/playlists/build-an-app-with-the-aws-cloud-development-kit",
     "/full-stack-typescript-with-aws-cloud-development-kit-v2-2daa5cf1",
-    308,
+    307,
   ],
   [
     "/lessons/react-creating-a-d3-force-layout-in-react",
@@ -501,17 +503,32 @@ void describe("old content addresses on both hosts", () => {
     });
   }
 
-  void test("other playlists still use the course alias and the Eleventy course stays put", () => {
-    assert.equal(
-      firstMatch(redirects, "/playlists/another-course")?.destination,
-      "/courses/another-course",
-    );
-    const course = "/courses/getting-started-with-eleventy-53c2";
-    assert.equal(
-      proxy(request(course, "GET", currentHost)).headers.get("location"),
-      "https://egghead.io/",
-    );
-    assert.equal(proxy(request(course)).headers.get("location"), `https://egghead.io${course}`);
+  void test("longer playlist names still use the course alias", () => {
+    const slug = "getting-started-with-eleventy-53c2-extra";
+    for (const suffix of ["", "/"]) {
+      assert.equal(
+        firstMatch(redirects, `/playlists/${slug}${suffix}`)?.destination,
+        `/courses/${slug}`,
+      );
+    }
+  });
+
+  void test("capitalized names go straight to the same page on both hosts", () => {
+    for (const [path, to, status] of [
+      ["/playlists/Getting-Started-With-Eleventy-53c2", "/q/eleventy", 307],
+      [
+        "/lessons/REACT-CREATING-A-D3-FORCE-LAYOUT-IN-REACT/",
+        "/creating-a-d3-force-layout-in-react-eba76101",
+        308,
+      ],
+    ] as const) {
+      assert.equal(firstMatch(redirects, path), undefined);
+      for (const host of [legacyHost, currentHost]) {
+        const response = proxy(request(path, "GET", host));
+        assert.equal(response.status, status);
+        assert.equal(response.headers.get("location"), `https://egghead.io${to}`);
+      }
+    }
   });
 
   void test("the query named by a search forward wins over an incoming q", () => {

@@ -41,32 +41,28 @@ import { formerInstructorSlugPattern } from "./former-instructor-slugs";
 type ContentForward = { readonly destination: string; readonly status: 307 | 308 };
 
 const contentForwards = new Map<string, ContentForward>([
-  ["/playlists/getting-started-with-eleventy-53c2", { destination: "/q/eleventy", status: 307 }],
   [
     "/lessons/react-creating-a-d3-force-layout-in-react",
     { destination: "/creating-a-d3-force-layout-in-react-eba76101", status: 308 },
   ],
 ]);
 
-function forwardCourse(source: string, destination: string, status: 307 | 308) {
-  const forward = { destination, status };
+function forwardCourse(source: string, destination: string) {
+  const forward = { destination, status: 307 } as const;
   contentForwards.set(source, forward);
   contentForwards.set(source.replace("/courses/", "/playlists/"), forward);
 }
 
-forwardCourse(
-  "/courses/manage-styles-in-react-with-styled-components",
-  "/q?q=styled+components",
-  307,
-);
-forwardCourse("/courses/build-an-elm-application-with-style-elements", "/q/elm", 307);
+forwardCourse("/courses/manage-styles-in-react-with-styled-components", "/q?q=styled+components");
+forwardCourse("/courses/build-an-elm-application-with-style-elements", "/q/elm");
 
-for (const [source, status] of [
-  ["/courses/use-webpack-2-for-production-javascript-applications", 307],
-  ["/courses/use-typescript-to-develop-react-applications", 307],
-  ["/courses/build-an-app-with-the-aws-cloud-development-kit", 308],
+for (const source of [
+  "/courses/build-an-app-with-the-aws-cloud-development-kit",
+  "/courses/getting-started-with-eleventy-53c2",
+  "/courses/use-webpack-2-for-production-javascript-applications",
+  "/courses/use-typescript-to-develop-react-applications",
 ] as const) {
-  forwardCourse(source, contentGaps.targets[source], status);
+  forwardCourse(source, contentGaps.targets[source]);
 }
 
 const suffixedLessons = [
