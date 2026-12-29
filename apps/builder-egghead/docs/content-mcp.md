@@ -62,15 +62,19 @@ Course posts with lesson posts and one level of existing sections are supported.
 
 An explicit lesson access setting normally follows the lesson. Without a clear setting, membership in a published course can change who can watch. The writer checks what the site would show before and after the change. If access would change, it rolls back the entire order. The `LessonAccessChange` error lists each affected lesson in `changes` with its `id`, access `before` and `after`, and a `next` step. For a lesson post, set `fields.access` explicitly with `update_post`, then send the order again. Imported lesson rows cannot be marked here.
 
+If search fails for part of a saved order, the writer still tries every remaining post. `SavedIncomplete` includes the course `id` and the `failedIds` to refresh. Check `get_course`, then call `update_post` with just the ID for each failed post you manage. Ask the owner to refresh any others.
+
 ## Device API
 
 Use the same bearer token on `/api/posts`. The optional `X-Actor-Label` defaults to `device-api`. Send JSON with `POST` using the `create_post` arguments. Supply an `idempotencyKey` on every create. A new post returns 201 and `created: true`. A repeat returns 200 and `created: false`. Reusing a deleted post's key returns 409. Read with `GET ?id=...` or `GET ?slug=...`.
 
 Send `PUT` with `id` and optional `fields` and `videoResourceId`. Set `?action=publish`, `?action=unpublish` or `?action=archive` to change the state. Publish requires `lastKnownState` and `version` in the body and returns the post with `warnings`. The video, edits and state change commit together. The existing `DELETE ?id=...` operation also records the device and requires CourseBuilder in this mode.
 
-Post responses include `version`. It covers title, body, description and address only. Access, visibility, tags and video can change independently. Supply the version on publish. You can also send it on `update_post` or `PUT` to protect an edit. If another writer changed the text, the conflict includes `currentVersion`. Read the new text before deciding whether to retry.
+Post responses include `version`. It is calculated from the current title, body, description and address on every read and checked under lock. Access, visibility, tags and video can change independently. Supply the version on publish. You can also send it on `update_post` or `PUT` to protect an edit. If another writer changed the text, the conflict includes `currentVersion`. Read the new text before deciding whether to retry.
 
 An unavailable post returns `NotFound`. A state conflict returns `currentState`. Read again before deciding whether to publish. For an unsupported post, MCP returns `UnsupportedPost` and the API returns `unsupported_post` with the field names only.
+
+If a write returns `StoreUnavailable`, check what was stored before retrying. For a new post, repeat `create_post` with its original key to get its ID. If the edit is there, call `update_post` or `PUT` with just the ID to refresh search and the website.
 
 If the post was saved but the final read or search refresh failed, MCP returns `SavedIncomplete` and the API returns `post_saved_update_incomplete`. Both include `id` and, when a fresh read succeeds, `currentState`. Read the post again, then call `update_post` or `PUT` with just the ID to refresh search and the website. If someone deleted the post after your edit, stop. Only repeat `DELETE` to finish your own deletion when the post is still deleted. It checks permission again without recording a second deletion.
 

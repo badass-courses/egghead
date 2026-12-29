@@ -23,6 +23,7 @@ export class ContentFailure extends Schema.TaggedError<ContentFailure>()("Conten
   id: Schema.optional(id),
   currentState: Schema.optional(Schema.String),
   currentVersion: Schema.optional(id),
+  failedIds: Schema.optional(Schema.Array(id)),
   changes: Schema.optional(
     Schema.Array(
       Schema.Struct({

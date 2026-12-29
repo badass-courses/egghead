@@ -78,7 +78,8 @@ export async function devicePostRequest(
     );
     return respond(action.data === "publish" ? { ...post, warnings: publishWarnings } : post);
   } catch (error) {
-    const failure = await publicationError(error);
+    const operation = request.method === "GET" ? "read" : request.method === "DELETE" ? "delete" : "save";
+    const failure = await publicationError(error, operation);
     const [status, code] = (
       {
         NotFound: [404, "NotFound"],

@@ -66,6 +66,8 @@ const wires = vi.hoisted(() => {
 		/** The search collection: what a visitor could find. */
 		found: new Map<string, unknown>(),
 		searchOffline: false,
+		searchFailures: new Set<string>(),
+		contentOffline: false,
 		afterCommit: vi.fn<() => void | Promise<void>>(),
 		beforeLock: vi.fn<() => Promise<void>>(),
 		beforeRead: vi.fn<() => void>(),
@@ -96,11 +98,13 @@ vi.mock('@/lib/typesense/client', () => ({
 				retrieve: async () => ({ ...EGGHEAD_TYPESENSE_COLLECTION_SCHEMA, name }),
 				documents: (id?: string) => ({
 					upsert: async (document: { id: string }) => {
-						if (wires.searchOffline) throw new Error('Search unavailable')
+						if (wires.searchOffline || wires.searchFailures.has(document.id))
+							throw new Error('Search unavailable')
 						wires.found.set(document.id, document)
 					},
 					delete: async () => {
-						if (wires.searchOffline) throw new Error('Search unavailable')
+						if (wires.searchOffline || (id && wires.searchFailures.has(id)))
+							throw new Error('Search unavailable')
 						if (id === undefined || !wires.found.delete(id))
 							throw Object.assign(new Error('Not found'), { httpStatus: 404 })
 					},
@@ -132,6 +136,8 @@ vi.mock('@planetscale/database', () => {
 			}
 		}
 		async execute(sql: string, params: unknown[], options: { as: string }) {
+			if (wires.contentOffline && /^select .*egghead_(ContentResource|Tag)/is.test(sql))
+				throw new Error('Read interrupted')
 			if (this.held && /for update/i.test(sql)) await wires.beforeLock()
 			if (!this.held && /^select/i.test(sql)) wires.beforeRead()
 			const query = { sql, values: params, rowsAsArray: options.as === 'array' }
@@ -1212,13 +1218,30 @@ it.skipIf(!mysqlUrl)(
 			lesson.id,
 		])
 		expect((await outline(another.id)).order).toEqual(reversed)
-		expect(
-			await mcp('set_course_lessons', { id: another.id, lastKnown: reversed, order: [] }),
-		).toMatchObject({ removedLessonIds: [id, lesson.id] })
+		// Two search updates fail. The last lesson must still get its new address.
+		wires.searchFailures.add(another.id)
+		wires.searchFailures.add(id)
+		wires.found.set(id, { id })
+		const partial = await refusal('set_course_lessons', {
+			id: another.id,
+			lastKnown: reversed,
+			order: [],
+		})
+		wires.searchFailures.clear()
+		expect((await outline(another.id)).order).toEqual([])
 		expect(wires.found.get(lesson.id)).toMatchObject({
 			courseLinked: false,
 			path: '/' + lesson.fields.slug,
 		})
+		expect(partial).toMatchObject({
+			code: 'SavedIncomplete',
+			id: another.id,
+			failedIds: [another.id, id],
+			message: expect.stringContaining('update_post'),
+		})
+		expect(wires.found.has(id)).toBe(true)
+		for (const failed of partial.failedIds) await mcp('update_post', { id: failed })
+		expect(wires.found.has(id)).toBe(false)
 		expect(await stored(lesson.id)).toEqual(originalLesson)
 		await pool.query(
 			"INSERT INTO egghead_ContentResource (id,type,createdById,fields) VALUES ('imported','course',?,JSON_OBJECT('slug','imported','title','Imported')), ('unmarked','post',?,JSON_OBJECT('postType','lesson','slug','unmarked','title','Unmarked','state','published'))",
@@ -1326,6 +1349,25 @@ it.skipIf(!mysqlUrl)(
 		})
 		await Promise.all(wires.later)
 
+		wires.contentOffline = true
+		try {
+			for (const [name, args] of [
+				['list_tags', {}],
+				['get_course', { id: another.id }],
+				['get_post', { id: article.id }],
+			] as const) {
+				const failedRead = await refusal(name, args)
+				expect(failedRead.code).toBe('StoreUnavailable')
+				expect(failedRead.message).toMatch(/read/i)
+				expect(failedRead.message).not.toMatch(/sav|update_post/i)
+			}
+			const failedGet = await program('GET', '/api/posts?id=' + article.id)
+			expect(failedGet.status).toBe(503)
+			expect((await failedGet.json()).error).not.toMatch(/sav|update_post/i)
+		} finally {
+			wires.contentOffline = false
+		}
+
 		// A read after a committed insert may fail. The caller still gets the id.
 		await Promise.all(wires.later)
 		wires.afterCommit.mockImplementationOnce(() => {
@@ -1343,6 +1385,22 @@ it.skipIf(!mysqlUrl)(
 		expect(await mcp('get_post', { id: late.id })).toMatchObject({
 			fields: { title: create.title },
 		})
+
+		const taggingLater = await mcp('create_post', { ...create, idempotencyKey: 'tag later' })
+		wires.beforeLock.mockImplementationOnce(async () => {
+			await pool.query(
+				"UPDATE egghead_ContentResource SET deletedAt=NOW(), fields=JSON_SET(fields,'$.state','deleted') WHERE id=?",
+				[taggingLater.id],
+			)
+		})
+		expect(
+			await refusal('set_tags', { id: taggingLater.id, tagIds: ['one'], primaryTagId: 'one' }),
+		).toMatchObject({ code: 'Conflict', currentState: 'deleted' })
+		expect(
+			await rows('SELECT tagId FROM egghead_ContentResourceTag WHERE contentResourceId=?', [
+				taggingLater.id,
+			]),
+		).toEqual([])
 
 		// The reply to an edit must still describe the edit if someone deletes it.
 		const gone = Post.parse(
@@ -1378,17 +1436,33 @@ it.skipIf(!mysqlUrl)(
 		expect(unknown.code).toBe('SavedIncomplete')
 		expect(unknown).not.toHaveProperty('currentState')
 		wires.beforeRead.mockReset()
-		wires.afterCommit.mockImplementationOnce(() => {
+		const lostReply = () => {
 			throw new Error('Commit interrupted')
-		})
+		}
+		wires.afterCommit.mockImplementationOnce(lostReply)
 		const interrupted = await refusal('create_post', {
 			...create,
 			idempotencyKey: 'unknown commit',
 		})
 		expect(interrupted).toMatchObject({
 			code: 'StoreUnavailable',
-			message: expect.stringMatching(/read the post first/i),
+			message: expect.stringMatching(/read the post first.*if .*update_post with only the id/i),
 		})
+		wires.afterCommit.mockImplementationOnce(lostReply)
+		const unclearOrder = await refusal('set_course_lessons', {
+			id: another.id,
+			lastKnown: [],
+			order: [],
+		})
+		expect(unclearOrder.message).toMatch(/get_course.*update_post/i)
+		const retry = await mcp('create_post', { ...create, idempotencyKey: 'unknown commit' })
+		expect(retry.created).toBe(false)
+		wires.afterCommit.mockImplementationOnce(lostReply)
+		const unclearDelete = await program('DELETE', '/api/posts?id=' + retry.id)
+		expect(unclearDelete.status).toBe(503)
+		const deletion = await unclearDelete.json()
+		expect(deletion.error).toMatch(/delet/i)
+		expect(deletion.error).not.toContain('update_post')
 
 		// A transfer after authorization must be checked against the locked row.
 		const transfer = async () => {

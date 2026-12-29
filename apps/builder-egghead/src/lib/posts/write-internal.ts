@@ -113,6 +113,8 @@ export async function replaceCourseBuilderTags(
 				),
 			)
 			.for('update')
+		if (device && (!post || post.fields?.state === 'deleted'))
+			throw new PostStateConflict('deleted')
 		if (!post || post.id !== postId) throw new Error('Post unavailable')
 
 		if (device && post.createdById !== device.ownerId)

@@ -80,7 +80,17 @@ async function savedIncomplete({ id, operation }: PostUpdateIncomplete) {
   });
 }
 
-export async function publicationError(error: unknown) {
+const unavailable = {
+  read: "We couldn't read the requested content. Try again.",
+  delete:
+    "We couldn't tell whether the post was deleted. Check its state first. Only retry DELETE to finish cleanup if the post is still deleted.",
+  order:
+    "We couldn't tell whether the order was saved. Check get_course first. If the change is there, call update_post with only the id for the course and each removed lesson to refresh search and the website.",
+  save: "We couldn't tell whether it was saved. Read the post first. If the change is there, call update_post with only the id to refresh search and the website.",
+};
+type Operation = keyof typeof unavailable;
+
+export async function publicationError(error: unknown, operation: Operation) {
   if (error instanceof ContentFailure) return error;
   if (error instanceof StructurePaused)
     return new ContentFailure({ code: "StructurePaused", message: "Course editing is paused." });
@@ -113,15 +123,12 @@ export async function publicationError(error: unknown) {
       message: error.message,
     });
   if (error instanceof LessonVideoRequired) return conflict(error.message);
-  return new ContentFailure({
-    code: "StoreUnavailable",
-    message: "We couldn't tell whether it was saved. Read the post first.",
-  });
+  return new ContentFailure({ code: "StoreUnavailable", message: unavailable[operation] });
 }
-const run = <A>(work: () => Promise<A>) =>
+const run = <A>(operation: Operation, work: () => Promise<A>) =>
   Effect.tryPromise({ try: work, catch: (error) => error }).pipe(
     Effect.catchAll((error) =>
-      Effect.promise(() => publicationError(error)).pipe(Effect.flatMap(Effect.fail)),
+      Effect.promise(() => publicationError(error, operation)).pipe(Effect.flatMap(Effect.fail)),
     ),
   );
 
@@ -317,10 +324,10 @@ export async function changeDevicePost(ability: AppAbility, input: Change, audit
 
 export function publishingStore(ability: AppAbility): PublishingStore {
   return {
-    get: (id) => run(() => readDevicePost(ability, { id })),
-    create: (input, audit) => run(() => createDevicePost(ability, input, audit)),
+    get: (id) => run("read", () => readDevicePost(ability, { id })),
+    create: (input, audit) => run("save", () => createDevicePost(ability, input, audit)),
     revise: ({ id }, { fields, title, body }, audit) =>
-      run(() =>
+      run("save", () =>
         changeDevicePost(
           ability,
           {
@@ -338,17 +345,17 @@ export function publishingStore(ability: AppAbility): PublishingStore {
       ),
     publishing: {
       getCourse: (id) =>
-        run(() => {
+        run("read", () => {
           requireLocal();
           return readCourse(ability, id);
         }),
       setCourseLessons: (input, audit) =>
-        run(() => {
+        run("order", () => {
           requireLocal();
           return writeCourseOrder(ability, input, audit);
         }),
       listTags: () =>
-        run(async () => {
+        run("read", async () => {
           requireLocal();
           const rows = await db.query.tag.findMany({
             where: isNull(tagTable.deletedAt),
@@ -362,7 +369,7 @@ export function publishingStore(ability: AppAbility): PublishingStore {
           };
         }),
       setTags: (post, { tagIds, primaryTagId }, audit) =>
-        run(async () => {
+        run("save", async () => {
           requireLocal();
           if (new Set(tagIds).size !== tagIds.length) throw conflict("Give each tag once.");
           if (primaryTagId === null ? tagIds.length : !tagIds.includes(primaryTagId))
@@ -374,9 +381,9 @@ export function publishingStore(ability: AppAbility): PublishingStore {
           });
           return readSavedPost(ability, post.id);
         }),
-      create: (input, audit) => run(() => createDevicePost(ability, input, audit)),
+      create: (input, audit) => run("save", () => createDevicePost(ability, input, audit)),
       change: ({ id }, change, audit) =>
-        run(() =>
+        run("save", () =>
           changeDevicePost(
             ability,
             change.action === "attach"
@@ -386,7 +393,7 @@ export function publishingStore(ability: AppAbility): PublishingStore {
           ),
         ),
       publish: ({ id }, { lastKnownState, version }, audit) =>
-        run(async () => ({
+        run("save", async () => ({
           post: await changeDevicePost(
             ability,
             { id, action: "publish", lastKnownState, version },

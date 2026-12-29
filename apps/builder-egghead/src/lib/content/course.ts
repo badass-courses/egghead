@@ -284,16 +284,27 @@ export async function writeCourseOrder(ability: AppAbility, input: Change, audit
   const { result, refresh } = await db.transaction((tx) =>
     saveCourseOrder(tx, ability, input, audit),
   );
+  const failed = new Set<string>();
   try {
     invalidatePosts(refresh);
     refreshWeb(refresh);
-    await inOrder(refresh, refreshPostInTypeSense);
   } catch {
+    for (const id of refresh) failed.add(id);
+  }
+  await inOrder(refresh, async (id) => {
+    try {
+      await refreshPostInTypeSense(id);
+    } catch {
+      failed.add(id);
+    }
+  });
+  if (failed.size) {
     throw new ContentFailure({
       code: "SavedIncomplete",
       id: input.id,
+      failedIds: [...failed],
       message:
-        "Course saved. Read get_course again. To finish refreshing search, call update_post with only the ID for the course and for each removed lesson.",
+        "Course saved. Read get_course again. For each ID in failedIds, call update_post with only the id to refresh search and the website. Ask the post owner if needed.",
     });
   }
   return result;
