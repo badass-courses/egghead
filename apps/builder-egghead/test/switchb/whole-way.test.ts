@@ -280,6 +280,7 @@ const stored = async (id: string) => ({
 })
 
 const Post = z.object({
+	version: z.string().min(1),
 	id: z.string(),
 	fields: z.looseObject({ slug: z.string(), state: z.string() }),
 })
@@ -494,7 +495,11 @@ it.skipIf(!mysqlUrl)(
 			versions: [{ versionNumber: 1 }],
 			linked: [],
 		})
-		const publish = { id, lastKnownState: 'draft' }
+		expect(first.version).toEqual(expect.stringMatching(/^version~/))
+		expect(await refusal('publish_post', { id, lastKnownState: 'draft' })).toMatchObject({
+			code: 'InvalidInput',
+		})
+		const publish = { id, lastKnownState: 'draft', version: first.version }
 		expect(await refusal('publish_post', { id })).toMatchObject({ code: 'InvalidInput' })
 		expect(await refusal('publish_post', publish)).toMatchObject({
 			code: 'Conflict',
@@ -534,6 +539,28 @@ it.skipIf(!mysqlUrl)(
 				visibility: 'public',
 			},
 		})
+		const version = (await mcp('get_post', { id })).version
+		expect(version).not.toEqual(publish.version)
+		const beforeConflict = await stored(id)
+		expect(await refusal('publish_post', publish)).toMatchObject({
+			code: 'Conflict',
+			currentVersion: version,
+		})
+		expect(
+			await refusal('update_post', {
+				id,
+				version: publish.version,
+				fields: { body: 'Older text' },
+			}),
+		).toMatchObject({ code: 'Conflict', currentVersion: version })
+		const stale = await program('PUT', '/api/posts?action=publish', publish)
+		expect(stale.status).toBe(409)
+		expect(await stale.json()).toMatchObject({ currentVersion: version })
+		expect(
+			(await program('PUT', '/api/posts?action=publish', { id, lastKnownState: 'draft' })).status,
+		).toBe(400)
+		expect(await stored(id)).toEqual(beforeConflict)
+		publish.version = version
 		expect(await mcp('publish_post', publish)).toMatchObject({
 			post: { fields: { state: 'published' } },
 			warnings: expect.arrayContaining([
@@ -594,6 +621,7 @@ it.skipIf(!mysqlUrl)(
 		// It publishes: the lesson is in search under its own id, and egghead.io is told.
 		const published = await program('PUT', '/api/posts?action=publish', {
 			id: draft.id,
+			version: draft.version,
 			lastKnownState: 'draft',
 			fields: { title: 'A lesson from a program', body: 'Written by a program.' },
 		})
@@ -669,8 +697,13 @@ it.skipIf(!mysqlUrl)(
 		}
 		expect((await program('PUT', '/api/posts?action=publish', apiInput)).status).toBe(400)
 		expect(
-			(await program('PUT', '/api/posts?action=publish', { ...apiInput, lastKnownState: 'draft' }))
-				.status,
+			(
+				await program('PUT', '/api/posts?action=publish', {
+					...apiInput,
+					version: apiLesson.version,
+					lastKnownState: 'draft',
+				})
+			).status,
 		).toBe(409)
 		expect((await stored(apiLesson.id)).linked).toEqual([])
 		const unchanged = (await stored(apiLesson.id)).post?.fields
@@ -683,6 +716,7 @@ it.skipIf(!mysqlUrl)(
 			await (
 				await program('PUT', '/api/posts?action=publish', {
 					id: apiLesson.id,
+					version: (await mcp('get_post', { id: apiLesson.id })).version,
 					lastKnownState: 'draft',
 					videoResourceId: VIDEO,
 				})
@@ -713,7 +747,11 @@ it.skipIf(!mysqlUrl)(
 			await mcp('update_post', { id: apiLesson.id, fields: { summary: 'Edit' } }),
 		).toMatchObject({ fields: { summary: 'Edit' } })
 		expect(
-			await refusal('publish_post', { id: apiLesson.id, lastKnownState: 'published' }),
+			await refusal('publish_post', {
+				id: apiLesson.id,
+				version: (await mcp('get_post', { id: apiLesson.id })).version,
+				lastKnownState: 'published',
+			}),
 		).toMatchObject({
 			code: 'Conflict',
 			message: expect.stringMatching(/attach the video again/i),
@@ -782,7 +820,33 @@ it.skipIf(!mysqlUrl)(
 				fields: { summary: 'Short summary' },
 			}),
 		)
-		await mcp('update_draft', { id: article.id, body: 'Second draft' })
+		const latestDraft = await mcp('update_draft', { id: article.id, body: 'Second draft' })
+		expect(latestDraft.version).not.toBe(article.version)
+		expect(latestDraft.version).toBe((await mcp('get_post', { id: article.id })).version)
+		const postPage = await mcp('list_posts', { limit: 50 })
+		expect(postPage.posts).toContainEqual(
+			expect.objectContaining({ id: article.id, version: latestDraft.version }),
+		)
+		wires.beforeLock.mockImplementationOnce(async () => {
+			await pool.query(
+				"UPDATE egghead_ContentResource SET currentVersionId='another-version' WHERE id=?",
+				[article.id],
+			)
+		})
+		const raced = await program('PUT', '/api/posts', {
+			id: article.id,
+			version: latestDraft.version,
+			fields: { body: 'Earlier text' },
+		})
+		expect(raced.status).toBe(409)
+		expect(await raced.json()).toMatchObject({
+			code: 'Conflict',
+			currentVersion: 'another-version',
+		})
+		await pool.query('UPDATE egghead_ContentResource SET currentVersionId=? WHERE id=?', [
+			latestDraft.version,
+			article.id,
+		])
 		expect(await stored(article.id)).toMatchObject({
 			post: {
 				fields: {
@@ -841,7 +905,13 @@ it.skipIf(!mysqlUrl)(
 			['archive_post', {}],
 		]
 		for (const [name, args] of actions) {
-			const input = { id: article.id, ...args }
+			const input = {
+				id: article.id,
+				...args,
+				...(name === 'publish_post' && {
+					version: (await mcp('get_post', { id: article.id }, admin)).version,
+				}),
+			}
 			expect(await refusal(name, input, other)).toMatchObject({ code: 'NotFound' })
 			await mcp(name, input, admin)
 		}

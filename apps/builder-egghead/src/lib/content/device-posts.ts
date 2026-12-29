@@ -17,6 +17,7 @@ import {
 const update = z.strictObject({
   id: z.string().min(1).max(200),
   fields: z.unknown().optional(),
+  version: z.string().min(1).max(200).optional(),
   videoResourceId: z.string().min(1).max(200).optional(),
   lastKnownState: PostStateSchema.optional(),
 });
@@ -62,11 +63,11 @@ export async function devicePostRequest(
     const action = PostActionSchema.safeParse(params.get("action") ?? "save");
     const parsed = update.safeParse(body);
     if (!parsed.success || !action.success) return invalid();
-    const { id, fields = {}, videoResourceId, lastKnownState } = parsed.data;
-    if (action.data === "publish" && !lastKnownState)
-      return respond({ error: "lastKnownState is required" }, 400);
+    const { id, fields = {}, videoResourceId, lastKnownState, version } = parsed.data;
+    if (action.data === "publish" && (!lastKnownState || !version))
+      return respond({ error: "lastKnownState and version are required" }, 400);
     const decoded = Schema.decodeUnknownEither(updatePostContract.input)(
-      { id, fields },
+      { id, fields, version },
       { onExcessProperty: "error" },
     );
     if (Either.isLeft(decoded)) return invalid();
@@ -95,6 +96,7 @@ export async function devicePostRequest(
         code,
         id: failure.id,
         currentState: failure.currentState,
+        currentVersion: failure.currentVersion,
         fields: failure.fields,
       },
       status,

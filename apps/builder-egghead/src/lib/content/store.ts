@@ -1,3 +1,4 @@
+import { postVersion } from "@/lib/posts/utils";
 import { Effect, Layer, Schema } from "effect";
 import { ContentStore, type ContentAudit } from "@egghead/core/content";
 import { ContentFailure, DraftPost } from "@egghead/core/contracts/content";
@@ -5,6 +6,7 @@ import { guid } from "@coursebuilder/utils/guid";
 import slugify from "@sindresorhus/slugify";
 
 export type StoredPost = {
+  currentVersionId?: string | null;
   id: string;
   type: string;
   createdById: string;
@@ -57,7 +59,21 @@ export function contentStoreLayer(persistence: ContentPersistence, publishing?: 
       Effect.gen(function* () {
         const rows = yield* operation(() => persistence.list(input));
         const page = rows.slice(0, input.limit);
-        const posts = yield* Effect.forEach(page, decode);
+        const posts = yield* Effect.forEach(page, (row) =>
+          decode(row).pipe(
+            Effect.map((post) =>
+              publishing
+                ? {
+                    ...post,
+                    version: postVersion({
+                      currentVersionId: row.currentVersionId,
+                      fields: post.fields,
+                    }),
+                  }
+                : post,
+            ),
+          ),
+        );
         return { posts, nextCursor: rows.length > input.limit ? (page.at(-1)?.id ?? null) : null };
       }),
     create: (input, audit) =>

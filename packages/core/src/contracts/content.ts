@@ -19,6 +19,7 @@ export class ContentFailure extends Schema.TaggedError<ContentFailure>()("Conten
   message: Schema.String,
   id: Schema.optional(id),
   currentState: Schema.optional(Schema.String),
+  currentVersion: Schema.optional(id),
   fields: Schema.optional(Schema.Array(Schema.String)),
 }) {}
 
@@ -58,8 +59,9 @@ const ContentTag = Schema.Struct({ id, name: Schema.String, primary: Schema.Bool
 const ContentVideo = Schema.Struct({ id, state: Schema.String, ready: Schema.Boolean });
 const ContentCourse = Schema.Struct({ id, title: Schema.String, slug: Schema.String });
 
+const VersionedDraft = Schema.Struct({ ...DraftPost.fields, version: Schema.optional(id) });
 export const ContentPost = Schema.Struct({
-  ...DraftPost.fields,
+  ...VersionedDraft.fields,
   fields: Schema.Struct({
     ...DraftPost.fields.fields.fields,
     access: Schema.optional(Schema.String),
@@ -121,9 +123,19 @@ export const updateDraftContract = defineContract("update_draft", {
   annotations: write,
 });
 
+export const listVersionedPostsContract = {
+  ...listPostsContract,
+  output: Schema.Struct({ ...ContentPage.fields, posts: Schema.Array(VersionedDraft) }),
+};
+export const createVersionedDraftContract = { ...createDraftContract, output: VersionedDraft };
+export const updateVersionedDraftContract = { ...updateDraftContract, output: VersionedDraft };
+const versionScope =
+  " Version covers title, body, description and address only. Access, visibility, tags and video can change independently.";
 export const readPostContract = defineContract("get_post", {
   ...common,
-  description: "Read publication details, tags, video readiness, courses and the egghead.io URL.",
+  description:
+    "Read publication details, tags, video readiness, courses and the egghead.io URL." +
+    versionScope,
   input: Schema.Struct({ id }),
   output: ContentPost,
   annotations: read,
@@ -145,8 +157,8 @@ export const createPostContract = defineContract("create_post", {
 });
 export const updatePostContract = defineContract("update_post", {
   ...common,
-  description: "Update only the supplied post fields without changing its state.",
-  input: Schema.Struct({ id, fields: Schema.optional(UpdateFields) }),
+  description: "Update only supplied fields. Optionally check the version read." + versionScope,
+  input: Schema.Struct({ id, fields: Schema.optional(UpdateFields), version: Schema.optional(id) }),
   output: ContentPost,
   annotations: write,
 });
@@ -159,9 +171,10 @@ export const attachVideoContract = defineContract("attach_video", {
 });
 export const publishPostContract = defineContract("publish_post", {
   ...common,
-  description: "Publish a post after checking the state that was read.",
+  description: "Publish using the required state and version from get_post." + versionScope,
   input: Schema.Struct({
     id,
+    version: id,
     lastKnownState: Schema.Literal("draft", "published", "archived", "deleted"),
   }),
   output: Schema.Struct({ post: ContentPost, warnings: Schema.Array(Schema.String) }),

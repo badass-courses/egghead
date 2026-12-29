@@ -5,6 +5,9 @@ import {
   type ContentPost,
   type ContentPage,
   archivePostContract,
+  listVersionedPostsContract,
+  createVersionedDraftContract,
+  updateVersionedDraftContract,
   attachVideoContract,
   createDraftContract,
   createPostContract,
@@ -64,7 +67,7 @@ export class ContentStore extends Context.Tag("egghead/ContentStore")<
       ) => Effect.Effect<ContentPost, ContentFailure>;
       publish: (
         current: ContentPost,
-        state: typeof publishPostContract.input.Type.lastKnownState,
+        input: typeof publishPostContract.input.Type,
         audit: ContentAudit,
       ) => Effect.Effect<{ post: ContentPost; warnings: string[] }, ContentFailure>;
     };
@@ -78,7 +81,7 @@ const auditOf = (actor: ContentAudit): ContentAudit => ({
 });
 const missing = () => new ContentFailure({ code: "NotFound", message: "Post not found" });
 
-export const listPosts = implement(listPostsContract, (input) =>
+const listPostsHandler = (input: typeof listPostsContract.input.Type) =>
   Effect.gen(function* () {
     const actor = yield* ContentActor;
     if (!actor.canList)
@@ -90,8 +93,8 @@ export const listPosts = implement(listPostsContract, (input) =>
       ownerId: actor.canManageAll ? undefined : actor.userId,
     });
     return { ...page, posts: page.posts.filter(actor.canRead) };
-  }),
-);
+  });
+export const listPosts = implement(listPostsContract, listPostsHandler);
 const readPost = ({ id }: { id: string }) =>
   Effect.gen(function* () {
     const actor = yield* ContentActor;
@@ -101,7 +104,7 @@ const readPost = ({ id }: { id: string }) =>
   });
 export const getPost = implement(getPostContract, readPost);
 const readDetails = implement(readPostContract, readPost);
-export const createDraft = implement(createDraftContract, (input) =>
+const createDraftHandler = (input: typeof createDraftContract.input.Type) =>
   Effect.gen(function* () {
     const actor = yield* ContentActor;
     if (!actor.canCreate)
@@ -109,9 +112,9 @@ export const createDraft = implement(createDraftContract, (input) =>
         new ContentFailure({ code: "Unauthorized", message: "Cannot create Content" }),
       );
     return yield* (yield* ContentStore).create(input, auditOf(actor));
-  }),
-);
-export const updateDraft = implement(updateDraftContract, (input) =>
+  });
+export const createDraft = implement(createDraftContract, createDraftHandler);
+const updateDraftHandler = (input: typeof updateDraftContract.input.Type) =>
   Effect.gen(function* () {
     const actor = yield* ContentActor;
     const store = yield* ContentStore;
@@ -122,11 +125,15 @@ export const updateDraft = implement(updateDraftContract, (input) =>
         new ContentFailure({ code: "Conflict", message: "Only drafts can be edited" }),
       );
     return yield* store.revise(current, input, auditOf(actor));
-  }),
-);
+  });
+export const updateDraft = implement(updateDraftContract, updateDraftHandler);
 
 export type PostChange =
-  | { action: "save"; fields: typeof updatePostContract.input.Type.fields }
+  | {
+      action: "save";
+      fields: typeof updatePostContract.input.Type.fields;
+      version?: string | undefined;
+    }
   | { action: "attach"; videoResourceId: string }
   | { action: "unpublish" | "archive" };
 
@@ -163,16 +170,16 @@ export const createPost = implement(createPostContract, (input) =>
     return yield* (yield* publisher).create(input, auditOf(actor));
   }),
 );
-export const updatePost = implement(updatePostContract, ({ id, fields }) =>
-  change(id, { action: "save", fields: fields ?? {} }),
+export const updatePost = implement(updatePostContract, ({ id, fields, version }) =>
+  change(id, { action: "save", version, fields: fields ?? {} }),
 );
 export const attachVideo = implement(attachVideoContract, ({ id, videoResourceId }) =>
   change(id, { action: "attach", videoResourceId }),
 );
-export const publishPost = implement(publishPostContract, ({ id, lastKnownState }) =>
+export const publishPost = implement(publishPostContract, (input) =>
   Effect.gen(function* () {
-    const { current, audit, publishing } = yield* managed(id);
-    return yield* publishing.publish(current, lastKnownState, audit);
+    const { current, audit, publishing } = yield* managed(input.id);
+    return yield* publishing.publish(current, input, audit);
   }),
 );
 export const unpublishPost = implement(unpublishPostContract, ({ id }) =>
@@ -184,10 +191,10 @@ export const archivePost = implement(archivePostContract, ({ id }) =>
 
 export const contentCapabilities = [listPosts, getPost, createDraft, updateDraft] as const;
 export const publishingCapabilities = [
-  listPosts,
+  implement(listVersionedPostsContract, listPostsHandler),
   readDetails,
-  createDraft,
-  updateDraft,
+  implement(createVersionedDraftContract, createDraftHandler),
+  implement(updateVersionedDraftContract, updateDraftHandler),
   createPost,
   updatePost,
   attachVideo,

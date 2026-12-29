@@ -16,6 +16,7 @@ import { contentResource, contentResourceResource, contentResourceTag } from "@/
 import {
   PostSchema,
   PostStateSchema,
+  postVersion,
   type Post,
   type PostAction,
   type PostState,
@@ -26,6 +27,7 @@ import {
   deletePostFromDatabase,
   linkedCourses,
   PostOwnerConflict,
+  PostVersionConflict,
   PostStateConflict,
   PostUpdateIncomplete,
   writePostUpdateToDatabase,
@@ -71,6 +73,12 @@ async function savedIncomplete({ id, operation }: PostUpdateIncomplete) {
 
 export async function publicationError(error: unknown) {
   if (error instanceof ContentFailure) return error;
+  if (error instanceof PostVersionConflict)
+    return new ContentFailure({
+      code: "Conflict",
+      message: error.message,
+      currentVersion: error.currentVersion,
+    });
   if (error instanceof PostOwnerConflict)
     return conflict("The post owner changed. Nothing was saved. Read the post again.");
   if (error instanceof PostStateConflict)
@@ -178,6 +186,7 @@ export async function readDevicePost(
   );
   return Schema.decodeUnknownSync(ContentPost)({
     id: post.id,
+    version: postVersion(post),
     type: "post",
     createdById: post.createdById,
     fields: {
@@ -262,12 +271,13 @@ type Change = {
   videoResourceId?: string;
   draftOnly?: boolean;
   lastKnownState?: PostState;
+  version?: string;
 };
 export async function changeDevicePost(ability: AppAbility, input: Change, audit: ContentAudit) {
   requireLocal();
   const { post } = await load(ability, { id: input.id }, "manage");
-  if (input.action === "publish" && !input.lastKnownState)
-    throw conflict("Read the post and supply lastKnownState before publishing.");
+  if (input.action === "publish" && (!input.lastKnownState || !input.version))
+    throw conflict("Read the post and supply lastKnownState and version before publishing.");
   await checkVideo(ability, input.videoResourceId);
   const fields = input.fields ?? {};
   const saved = await writePostUpdateToDatabase({
@@ -280,6 +290,7 @@ export async function changeDevicePost(ability: AppAbility, input: Change, audit
     device: {
       audit,
       titleSupplied: fields.title !== undefined,
+      version: input.version,
       draftOnly: input.draftOnly,
       videoResourceId: input.videoResourceId,
     },
@@ -320,9 +331,13 @@ export function publishingStore(ability: AppAbility): PublishingStore {
             audit,
           ),
         ),
-      publish: ({ id }, lastKnownState, audit) =>
+      publish: ({ id }, { lastKnownState, version }, audit) =>
         run(async () => ({
-          post: await changeDevicePost(ability, { id, action: "publish", lastKnownState }, audit),
+          post: await changeDevicePost(
+            ability,
+            { id, action: "publish", lastKnownState, version },
+            audit,
+          ),
           warnings: publishWarnings,
         })),
     },

@@ -17,6 +17,7 @@ import {
 	PostSchema,
 	PostState,
 	PostStateSchema,
+	postVersion,
 	PostUpdate,
 	updatePostSlug,
 } from '@/lib/posts'
@@ -178,6 +179,7 @@ export async function writePostUpdateToDatabase(input: {
 		audit: ContentAudit
 		draftOnly?: boolean
 		titleSupplied: boolean
+		version?: string
 		videoResourceId?: string
 	}
 }) {
@@ -266,6 +268,7 @@ export async function writePostUpdateToDatabase(input: {
 							action,
 							lastKnownState,
 							input.device?.draftOnly,
+							input.device?.version,
 						),
 				}
 			: undefined,
@@ -502,6 +505,12 @@ export async function linkedCourses(id: string) {
 
 export class PostOwnerConflict extends Error {}
 
+export class PostVersionConflict extends Error {
+	constructor(readonly currentVersion: string) {
+		super('The post changed. Read the latest version before saving.')
+	}
+}
+
 export class PostStateConflict extends Error {
 	constructor(
 		readonly currentState: PostState,
@@ -518,12 +527,17 @@ function publicationFields(
 	action: PostAction,
 	lastKnownState = current.fields.state,
 	draftOnly = false,
+	version?: string,
 ) {
 	if (row.id !== current.id || row.type !== 'post') throw new Error('Post unavailable')
 	if (row.createdById !== current.createdById) throw new PostOwnerConflict('Post unavailable')
 	const stored = row.fields ?? {}
 	if (row.deletedAt || stored.state === 'deleted')
 		throw new PostStateConflict('deleted')
+	if (version !== undefined) {
+		const currentVersion = postVersion(PostSchema.parse(row))
+		if (currentVersion !== version) throw new PostVersionConflict(currentVersion)
+	}
 	const storedState = PostStateSchema.parse(stored.state ?? 'draft')
 	// Only publishing depends on what the caller saw. A save keeps the text
 	// and the publication state we read under the lock.
