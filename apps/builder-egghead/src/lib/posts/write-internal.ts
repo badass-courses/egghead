@@ -712,7 +712,14 @@ export async function deleteCourseBuilderResource(
 	try {
 		invalidatePosts([id], slug ? [slug] : [])
 		refreshWeb([id])
+		let courses: Awaited<ReturnType<typeof linkedCourses>> = new Map()
 		await eachInTurn([
+			// Before search, which can take long for many lessons: the courses' pages must
+			// not keep showing it when the rest is cut off.
+			async () => {
+				courses = await linkedCourses(id)
+				if (courses.size) invalidatePosts(courses.keys())
+			},
 			async () => {
 				if (type === 'post') await refreshPostInTypeSense(id)
 			},
@@ -720,23 +727,17 @@ export async function deleteCourseBuilderResource(
 				if (type === 'section' || row.fields?.postType === 'course')
 					await refreshCourseChildren(id)
 			},
-			() => refreshLinkedCourses(id),
+			() =>
+				eachInTurn(
+					[...courses.values()]
+						.filter((course) => course.type === 'post')
+						.map((course) => () => refreshPostInTypeSense(course.id)),
+				),
 		])
 	} catch (error) {
 		if (!device) throw error
 		throw new PostUpdateIncomplete(error, id, 'delete')
 	}
-}
-
-async function refreshLinkedCourses(id: string) {
-	const courses = await linkedCourses(id)
-	if (!courses.size) return
-	invalidatePosts(courses.keys())
-	await eachInTurn(
-		[...courses.values()]
-			.filter((course) => course.type === 'post')
-			.map((course) => () => refreshPostInTypeSense(course.id)),
-	)
 }
 
 /**
