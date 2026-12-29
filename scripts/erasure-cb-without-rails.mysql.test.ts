@@ -235,7 +235,7 @@ async function world(f: Fixture) {
       )
     ).map((row) => row["railsIdHmac"]);
   const seal = async () => {
-    const facts = await readSealFacts(db, RUN, fingerprint);
+    const facts = await readSealFacts(db, RUN, indexKey);
     baseline ??= { rows: facts.rows, marked: facts.marked, erasures: facts.erasures };
     const terms = {
       baseline,

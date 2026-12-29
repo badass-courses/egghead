@@ -940,14 +940,14 @@ Nobody who joined Rails or started to pay there after `exportTakenAt` is in the 
 
 **Never rotate the index key after the seal.** A new key would need a new load. `--rotate-markers` refuses `index_sealed` while the variable is in its environment. The variable is on web and maybe not where you are, so look there first. `--sealed-run none` says that web has none, and without it the command refuses `sealed_run_unstated`.
 
-**The pass works on a sealed index as before.** It needs the key and not a fresh load. Run `--check-seal` with the `daily` arguments right before every pass, and don't start the pass unless it exits 0: on a lost or damaged table it can delete somebody without leaving a mark.
+**The pass works on a sealed index as before.** It needs the key and not a fresh load. Run `--check-seal` with the `daily` arguments right before every pass, and don't start the pass unless it exits 0: on a damaged table it can't see a row that is gone.
 
 **After a restore, deleted people must stay deleted.** A copy still has everybody who was deleted after it was made. **From the moment the table is lost or damaged until step 5 has passed:**
 
-- **Don't run the pass.** Without the table it takes the person out and leaves no mark, so nothing would find them in the copy.
+- **Don't run the pass.** With the whole index table gone it refuses `LEGACY_INDEX_TABLE_MISSING` by itself. On a damaged one it runs, but a row that is gone comes back with the copy.
 - **Keep web from reading the table.** Take `EGGHEAD_LEGACY_IDENTITY_HMAC_KEY` off web and deploy. The key itself stays where it is kept: never make a new one. Web then logs `alert=signup-index-unavailable` with `key_refused`. Until the key is back nobody new can buy, and a new buyer who was already at checkout and pays is parked for Support. A table with rows missing is worse: it makes old members look new. Taking `EGGHEAD_LEGACY_IDENTITY_SEALED_RUN` out instead is not enough, because web keeps reading the table until the newest load is 72 hours old.
 
-**Did the pass run after the last good daily check?** Then list everybody it deleted since. A receipt with `legacyIdentityIndex` `absent` left no mark for anybody. On a damaged table the pass leaves a mark for everybody whose Rails id it knew, but it can't see a row that is gone. After the restore, and before web reads the table, each of them needs a mark and no row. No command adds a mark later or looks up one person. If you can't show it for each of them, stop and ask Piston.
+**Did the pass run after the last good daily check?** Then list everybody it deleted since. It leaves a mark for everybody whose Rails id it knew, and step 3 takes those out again. Anybody else whose row was gone at the time has none. After the restore, and before web reads the table, none of them may have a row. No command looks up one person, so if you can't show it, stop and ask Piston.
 
 Then:
 
@@ -962,9 +962,7 @@ Then:
 
    It deletes in one transaction, under the lock that loads and deletions use, and only if there are exactly that many. Otherwise it refuses `deleted_rows_changed` or `index_deleted_rows_changed` and deletes nothing: check again. It also refuses `index_marker_key_mismatch` when a mark was made under another key, because it can't tell whose that is.
 
-4. Run `--check-seal` with the `daily` arguments once more. It has to exit 0, and `rows` has to be right too. Take `rows` from the last good daily check, minus the rows the pass has deleted since (`tables.egghead_LegacyIdentityIndex` in its receipts). If there are more now, a deleted row is back: stop and ask Piston. Go by `rows` and not by `missing`, which stays 0 when there are too many.
-
-   The check can't say so itself. When a deleted person shared their address with another old account, that account's row went too and has no mark. So also look by hand at every deletion since the copy was made that took more rows than it left marks.
+4. Run `--check-seal` with the `daily` arguments once more. It has to exit 0, and `rows` has to be right too. Take `rows` from the last good daily check, minus the rows the pass has deleted since (`tables.egghead_LegacyIdentityIndex` in its receipts). If there are more now, a deleted row is back: stop and ask Piston. Go by `rows` and not by `missing`, which stays 0 when there are too many. The check can't say so itself: that row has no mark.
 
 5. Put the key back on web and deploy. `signup-index-unavailable` has to stop.
 
