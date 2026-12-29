@@ -51,24 +51,35 @@ asks builder again until a person does.
 - **`alert=dispute-money-returned`:** the dispute was won, so the plan runs on.
   There is nothing to cancel. Have a look at the dispute.
 - **`alert=retries-exhausted` with "A plan wasn't ended after a dispute":** act now.
-  Builder refused or didn't answer, or Stripe couldn't be read, several times. Look
-  up the event's dispute in Stripe. If the money is still gone, cancel the customer's
-  running egghead plans there: at once, no credit, no final invoice. If builder's log
-  says `newer-plan`, the plan was bought after the bank took the money: ask first.
+  Builder refused or didn't answer, or Stripe couldn't be read, several times. Follow
+  the steps by hand below. If builder's log says `newer-plan`, that plan was bought after
+  the bank took the money.
   The alert names the disputed plan. `warning=dispute-plan-not-ended` names each plan
   an attempt failed for, also one that ended on a later try, so look at its status
   now. `warning=dispute-plan-unread` and `-status-unread` say why Stripe couldn't be
   read.
 - **`alert=dispute-cancel-writes-blocked`:** the dispute came while membership changes
-  were off. It counts as handled, so nothing tries again. Do the same by hand. If it
-  has only an event id, the customer may be one that Rails still bills; then Rails
-  handles it.
+  were off. It counts as handled, so nothing tries again, and nobody has looked at whose
+  payment it was. Follow the steps by hand below. If it has only an event id, the
+  customer may be one that Rails still bills; then Rails handles it.
 - `alert=dispute-cancel-disputed-unresolved`, `-siblings-skipped` or
   `-siblings-unlisted`: we couldn't tell whose plan it is, or list the others.
   Check the customer's plans in Stripe.
 
-**After the alert, cancelling by hand is enough.** Start the job again only when many
-plans are waiting on one cause. Check these first, for each dispute:
+**By hand,** after either alert:
+
+1. First check that the disputed payment was for an egghead plan. If it wasn't, cancel
+   nothing: our Stripe account takes payments for other sites too.
+2. Look up the event's dispute in Stripe. If the money is back, cancel nothing.
+3. If the money is still gone, cancel all the customer's running egghead plans: at once,
+   no credit, no final invoice. Leave plans of other sites alone, and ask before you
+   cancel a plan bought after the bank took the money.
+
+That's enough.
+
+**Starting the job again** is for `retries-exhausted` only. Handle blocked disputes by
+hand. It's worth it only when many plans are waiting on one cause. Check these first, for
+each dispute:
 
 1. In Stripe, the money is still gone.
 2. Nobody has settled it with the member. If they keep their plan, don't start the job:

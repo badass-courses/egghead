@@ -42,7 +42,7 @@ const CUS = "cus_synthetic";
 const DISPUTE = "dp_synthetic";
 const EVENT = "evt_synthetic_dispute";
 const DISPUTE_NOT_ENDED =
-  "A plan wasn't ended after a dispute. Check the dispute in Stripe. If the money is still gone, cancel the plan.";
+  "A plan wasn't ended after a dispute. Check the dispute in Stripe. If the money is still gone, follow the dispute steps in CHECKOUT.md for all the customer's egghead plans.";
 
 class FakeStripeError extends Error {
   readonly type = "StripeInvalidRequestError";
