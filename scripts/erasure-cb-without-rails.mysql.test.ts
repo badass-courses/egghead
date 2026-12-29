@@ -552,6 +552,10 @@ void test("a former address that wasn't released is nobody's to delete by", () =
     await w.block(requests);
     await w.given({ requests }, [[FORMER, railsAccount("101")]]);
     await held(w, ["SHARED_ADDRESS_NEEDS_OWN_REQUEST"]);
+    // Without a row in the index, Rails still has the old member there.
+    await w.db.query("DELETE FROM egghead_LegacyIdentityIndex WHERE railsUserId = 101");
+    await w.given({ requests }, [[FORMER, railsAccount("101")]]);
+    await held(w, ["NATIVE_REQUEST_INELIGIBLE", "RAILS_ACCOUNT_LEFT_ADDRESS"]);
   }));
 
 void test("the old member was deleted by hand: the new owner goes, and the row with them if Rails still has that login there", () =>
