@@ -132,9 +132,9 @@ nobody sends: Rails sends as before, we don't, and
      hasn't gone through can be in there without an owner. Look again a day later: by
      then it's paid or over.
    - `otherSitePrices`: every price of the plans it counts as another site's. A person has
-     to look at each one. A price of ours that's missing from the catalogue shows here and
-     nowhere else: the webhook turns its payments away as another site's, without an
-     alarm, and nobody would send those receipts.
+     to look at each one. The webhook turns away payments for a price of ours that's missing
+     from the catalogue, as another site's and without an alarm, and nobody would send
+     those receipts. The daily check names such a plan only if our database has its owner.
 
 **A new moment counts only once both sides have been read back with the same value.** A
 setting changes nothing until that side has been deployed again, so pick a moment at least
@@ -168,28 +168,43 @@ the paid invoices of 50 hours from Stripe, up to two hours before the run, and l
 each one's row, 50 invoices in a step. What it can't read it tries once more five minutes
 later. It reads only.
 
+Every morning leaves one of these lines, so a morning without any means that nobody looked:
+
 - **`receipt=receipt-check`:** every payment that needed a receipt from us got one, or its
-  owner is erased.
+  owner is erased. `leftOut` says how many weren't ours to receipt, and why. Look at it when
+  it jumps: `rails` (Rails sends it), `no-plan`, or the job's own words for another site's
+  plan, an amount of zero, or paid by hand.
+- **`receipt=receipt-check-disabled`:** sending is off and no first moment is set, so nobody
+  expects a receipt from us. If that's a surprise, a setting got lost.
 - **`alert=receipt-missing`:** at least one didn't. The line names the invoices, each with
   the reason. `missing` is the full count, and there's a line for every 40 of them (`line`
   says which one):
   - `no-row`: we never sent one.
   - `unread`: Stripe, the owner or the row couldn't be read, or the event can't be. An
     event without a readable invoice is named by its own id.
+  - `not-recognised`: our database has an owner for the plan, but its price isn't in the
+    catalogue. So the webhook and the job take it for another site's, and nobody sent it.
   - `owner-unknown`: one of our plans, but the Stripe customer is deleted and nobody wrote
     down who billed them. If it was Rails, Rails sent the receipt.
   - anything else is the state of its row.
 - **`alert=retries-exhausted` with that function's name:** nobody has looked. Run it again.
 
 Each payment is looked at on two mornings, also when the clocks change, so a missing
-receipt is named twice, and a run that didn't happen loses nothing.
+receipt is named twice, and one run that didn't happen loses nothing. After two in a row,
+a day of payments is never looked at.
 
 It runs while sending is on, and as soon as a first moment for the plans Rails still bills
 is set. On the first two mornings after switching sending on, it also names payments from
 before that: they had no receipt from us either.
 
-Like the receipt job, it takes a plan with a price that isn't in our catalogue for another
-site's. Only `otherSitePrices` of the dry run shows one.
+What it can't see:
+
+- a plan of ours that neither the catalogue nor our database knows. `otherSitePrices` of
+  the dry run shows its price;
+- whether Rails has the same moments as we do. After each change, compare `rails` in
+  `leftOut` with what Rails logged for the same hours;
+- whether a mail arrived: `sent` means that Postmark took it. Or whether somebody got two;
+- whether an `erased` mark is right.
 
 A `no-row` or `released` invoice can still get its receipt. Fix the cause, then rerun the
 failed run in Inngest, or send the Stripe event again if there is none ("Resend a delivery"

@@ -1,5 +1,6 @@
 import { inngest } from "./client";
 import { alertScheduledOnRetriesExhausted } from "./subscription-billing";
+import { reportSubscriptionReceipt } from "../subscriptions/alerts";
 import { checkReceipts, reportReceiptCheck } from "../subscriptions/receipt/daily-check";
 import { receiptSendingEnabled } from "../subscriptions/receipt/delivery";
 import { receiptCheckDependencies } from "../subscriptions/receipt/runtime";
@@ -20,8 +21,11 @@ export const subscriptionReceiptCheck = inngest.createFunction(
   { cron: RECEIPT_CHECK_CRON },
   async ({ event, step }) => {
     // Rails is silent about its plans from the agreed moment on, whether we send or not.
-    if (!receiptSendingEnabled() && !process.env["EGGHEAD_RECEIPT_OLD_PLANS_FROM"])
+    if (!receiptSendingEnabled() && !process.env["EGGHEAD_RECEIPT_OLD_PLANS_FROM"]) {
+      // So a morning without any line always means that nobody looked.
+      await step.run("report", () => reportSubscriptionReceipt("receipt-check-disabled"));
       return { status: "disabled" as const };
+    }
     const result = await checkReceipts(
       {
         run: (name, work) => step.run(name, work),

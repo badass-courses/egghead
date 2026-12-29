@@ -15,6 +15,7 @@ const PER_STEP = 50;
 /** More than this doesn't fit in a line somebody reads. The rest gets lines of its own. */
 const PER_LINE = 40;
 
+const planSchema = invoiceSchema.pick({ subscription: true, parent: true });
 const eventSchema = z.object({
   id: z.string().min(1),
   type: z.literal(RECEIPT_SIGNAL),
@@ -56,6 +57,8 @@ export type ReceiptCheckDeps = Pick<ReceiptDeps, "invoice" | "subscription" | "c
     customerId: string;
   }): Promise<"rails" | "cb" | "unknown">;
   state(invoiceId: string): Promise<ReceiptJournalState | null>;
+  /** The plan's owner in our database, if it has one. */
+  recipient(subscriptionId: string, customerId: string): Promise<unknown>;
   env?: Record<string, string | undefined>;
 };
 export type ReceiptCheckSteps = {
@@ -70,9 +73,20 @@ export type ReceiptCheck = {
   payments: number;
   sent: number;
   missing: Found[];
+  /** How many payments weren't ours to receipt, by the reason. */
+  leftOut: Record<string, number>;
 };
 
 const FINE = new Set(["sent", "erased"]);
+/** Not ours to receipt. The last three are the receipt job's own words. Anything that is in
+ * neither list counts as missing. */
+const LEFT_OUT = new Set([
+  "rails",
+  "no-plan",
+  "receipt-not-egghead",
+  "receipt-zero-amount",
+  "receipt-paid-by-hand",
+]);
 
 /** Which paid invoices should have had our receipt and didn't get one? One step lists the
  * payments, the others look at some of them each. What couldn't be read gets a second look
@@ -113,8 +127,17 @@ export async function checkReceipts(
     invoices.filter(({ invoiceId }) => unread.has(invoiceId)),
   );
   const found = [...first.filter(({ invoiceId }) => !unread.has(invoiceId)), ...again];
-  const missing = found.filter(({ reason }) => !FINE.has(reason));
-  return { from, to, payments: invoices.length, sent: found.length - missing.length, missing };
+  const leftOut: Record<string, number> = {};
+  for (const { reason } of found)
+    if (LEFT_OUT.has(reason)) leftOut[reason] = (leftOut[reason] ?? 0) + 1;
+  return {
+    from,
+    to,
+    payments: invoices.length,
+    sent: found.filter(({ reason }) => FINE.has(reason)).length,
+    missing: found.filter(({ reason }) => !FINE.has(reason) && !LEFT_OUT.has(reason)),
+    leftOut,
+  };
 }
 
 /** Ids and times only, so they are safe to keep as a step's result. */
@@ -133,13 +156,16 @@ async function listPayments(deps: ReceiptCheckDeps, scheduledAt: number) {
 }
 
 function paymentOf({ id, created, data }: z.infer<typeof eventSchema>) {
-  const { customer, subscription, parent } = data.object;
   return {
     eventId: id,
     created,
-    customerId: customer,
-    subscriptionId: subscription ?? parent?.subscription_details?.subscription ?? null,
+    customerId: data.object.customer,
+    subscriptionId: planOf(data.object),
   };
+}
+
+function planOf({ subscription, parent }: z.infer<typeof planSchema>) {
+  return subscription ?? parent?.subscription_details?.subscription ?? null;
 }
 
 /** What to call an event nobody can read: its invoice, or itself. */
@@ -153,7 +179,7 @@ function idToName(raw: unknown) {
 /** Our own row answers first. Only without a finished one is Stripe asked whether that
  * receipt was ours at all, by the rules of the webhook and the job. */
 async function checkInvoices(deps: ReceiptCheckDeps, invoices: readonly PaidInvoice[]) {
-  const found = await mapInOrder(invoices, async ({ invoiceId, payments }) => {
+  return mapInOrder(invoices, async ({ invoiceId, payments }) => {
     let state: ReceiptJournalState | null;
     try {
       state = await deps.state(invoiceId);
@@ -161,46 +187,59 @@ async function checkInvoices(deps: ReceiptCheckDeps, invoices: readonly PaidInvo
       return { invoiceId, reason: "unread" };
     }
     if (state !== null && FINE.has(state)) return { invoiceId, reason: state };
-    const answers = new Set(
-      await mapInOrder(payments, (payment) => whoseReceipt(deps, invoiceId, payment)),
-    );
-    if (answers.has("ours")) return { invoiceId, reason: state ?? "no-row" };
-    if (answers.has("unread")) return { invoiceId, reason: state ?? "unread" };
-    if (answers.has("owner-unknown")) return { invoiceId, reason: state ?? "owner-unknown" };
-    return null;
+    const answers = await mapInOrder(payments, (payment) => whoseReceipt(deps, invoiceId, payment));
+    // One event that makes it ours is enough, and one that can't be read is read again.
+    const open = answers.filter((answer) => !LEFT_OUT.has(answer));
+    const named = ["no-row", "unread"].find((reason) => open.some((one) => one === reason));
+    const reason = named ?? open[0];
+    if (reason !== undefined) return { invoiceId, reason: state ?? reason };
+    return { invoiceId, reason: answers[0] ?? "unread" };
   });
-  return found.filter((row) => row !== null);
 }
 
+/** Why this payment has no receipt from us: `no-row` if it was ours to send, one of
+ * LEFT_OUT if it wasn't, or what a person has to find out. */
 async function whoseReceipt(
   deps: ReceiptCheckDeps,
   invoiceId: string,
   payment: PaidInvoice["payments"][number],
-): Promise<"ours" | "not-ours" | "owner-unknown" | "unread"> {
+): Promise<string> {
   if (payment === null) return "unread";
-  const { created, customerId, subscriptionId } = payment;
-  // An invoice without a plan is never ours: Rails sends for it, or another site does.
-  if (subscriptionId === null || customerId === null) return "not-ours";
+  const { created, customerId } = payment;
   try {
+    // Like the webhook: an event can come without the plan its invoice has.
+    const subscriptionId =
+      payment.subscriptionId ?? planOf(planSchema.parse(await deps.invoice(invoiceId)));
+    // We send none without a plan. Rails or another site does, except when the customer is
+    // ours: then nobody does.
+    if (subscriptionId === null || customerId === null) return "no-plan";
     const owner = await deps.owner({ id: payment.eventId, created, customerId });
     const expected = owner === "cb" || oldPlanReceiptSender(created, deps.env) === "web";
-    if (owner === "rails" && !expected) return "not-ours";
+    if (owner === "rails" && !expected) return "rails";
     const planned = await planReceipt(deps, { invoiceId, subscriptionId, customerId });
     // The job stays quiet about these for good reason: no money, by hand, another site.
-    if (planned.kind === "skip" && !planned.alert) return "not-ours";
-    return expected ? "ours" : "owner-unknown";
+    // But a plan our database knows isn't another site's: the catalogue lacks its price.
+    if (planned.kind === "skip" && !planned.alert)
+      return planned.reason === "receipt-not-egghead" &&
+        (await deps.recipient(subscriptionId, customerId)) !== null
+        ? "not-recognised"
+        : planned.reason;
+    return expected ? "no-row" : "owner-unknown";
   } catch {
     return "unread";
   }
 }
 
 /** Ids only. Every missing one is named, in as many lines as that takes. */
-export function reportReceiptCheck({ missing, from, to, ...counts }: ReceiptCheck) {
+export function reportReceiptCheck({ missing, leftOut, from, to, ...counts }: ReceiptCheck) {
   const detail = {
     from: new Date(from * 1000).toISOString(),
     to: new Date(to * 1000).toISOString(),
     ...counts,
     missing: missing.length,
+    leftOut: Object.entries(leftOut)
+      .map(([reason, count]) => `${reason}:${count}`)
+      .join(" "),
   };
   if (missing.length === 0) return reportSubscriptionReceipt("receipt-check", detail);
   const lines = Math.ceil(missing.length / PER_LINE);

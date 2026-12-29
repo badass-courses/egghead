@@ -94,6 +94,7 @@ export async function receiptCheckDependencies(
       return stamp.basis === "no_owner_marker" ? "unknown" : stamp.owner;
     },
     state: (invoiceId) => journal.state(invoiceId),
+    recipient: (subscriptionId, customerId) => renewalRecipient(db, subscriptionId, customerId),
     env,
     close: () => db.end(),
   };

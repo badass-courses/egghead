@@ -61,6 +61,8 @@ function world(
     states?: Record<string, ReceiptJournalState>;
     owners?: Record<string, "cb" | "rails" | "unknown">;
     invoices?: Record<string, Record<string, unknown>>;
+    /** Plans our database has an owner for. */
+    known?: readonly string[];
     from?: string;
   } = {},
 ) {
@@ -107,6 +109,10 @@ function world(
       if (name(id) === "norow") throw new Error("never-print@example.invalid");
       return input.states?.[name(id)] ?? null;
     },
+    recipient: async (subscriptionId, customerId) =>
+      input.known?.some((key) => subscriptionId === `sub_${key}` && customerId === `cus_${key}`)
+        ? { email: "never-print@example.invalid" }
+        : null,
     env: { EGGHEAD_RECEIPT_OLD_PLANS_FROM: input.from },
     catalogue: { prices: ["price_pro"], products: [] },
   };
@@ -137,7 +143,14 @@ it("is content with a receipt that went out, or an erased person, without asking
     states: { a: "sent", b: "erased" },
   });
   expect(await check(deps)).toEqual({
-    result: { from: RUN - 52 * HOUR, to: RUN - 2 * HOUR, payments: 2, sent: 2, missing: [] },
+    result: {
+      from: RUN - 52 * HOUR,
+      to: RUN - 2 * HOUR,
+      payments: 2,
+      sent: 2,
+      missing: [],
+      leftOut: {},
+    },
     names: ["list payments", "check receipts 1"],
   });
   expect(window).toHaveBeenCalledExactlyOnceWith(RUN - 52 * HOUR, RUN - 2 * HOUR);
@@ -168,6 +181,12 @@ it("looks at every event of an invoice, in whatever order they come", async () =
   expect(await missing(world([before, after], input).deps)).toEqual(["in_a:no-row"]);
   expect(await missing(world([after, before], input).deps)).toEqual(["in_a:no-row"]);
   expect(await missing(world([before, before], input).deps)).toEqual([]);
+  // One of them can't be read, so there's a second look before anything is named.
+  const odd = payment("a", AFTER, { parent: "odd" });
+  const gone = { owners: { a: "unknown" } } as const;
+  const { result, names } = await check(world([before, odd], gone).deps);
+  expect(result.missing).toEqual([{ invoiceId: "in_a", reason: "unread" }]);
+  expect(names).toContain("look again 1");
 });
 
 it("looks at a payment on two mornings, also when one run is missed as the clocks go back", async () => {
@@ -212,21 +231,55 @@ it("asks whose the plan was when the payment came, and by our moment for old pla
   expect(await missing(world(events, { owners, from: "soon" }).deps)).toEqual(["in_new:no-row"]);
 });
 
-it("leaves out what never gets a receipt from us", async () => {
+it("leaves out what never gets a receipt from us, and says how many and why", async () => {
   const events = [
+    payment("before", BEFORE),
+    payment("before2", BEFORE),
     payment("planless", AFTER, { subscription: null }),
+    payment("later"),
     payment("nobody", AFTER, { customer: null }),
     payment("elsewhere"),
     payment("free"),
     payment("byhand"),
   ];
   const invoices = {
+    planless: { subscription: null },
     free: { amount_paid: 0 },
     byhand: { paid_out_of_band: true },
     elsewhere: { currency: "eur" },
   };
-  const { deps } = world(events, { invoices, from: OURS_FROM });
-  expect((await check(deps)).result).toMatchObject({ payments: 5, sent: 0, missing: [] });
+  const owners = { before: "rails", before2: "rails" } as const;
+  const states = { later: "sent" } as const;
+  const { deps } = world(events, { invoices, owners, states, from: OURS_FROM });
+  expect((await check(deps)).result).toMatchObject({
+    payments: 8,
+    sent: 1,
+    missing: [],
+    leftOut: {
+      rails: 2,
+      "no-plan": 2,
+      "receipt-not-egghead": 1,
+      "receipt-zero-amount": 1,
+      "receipt-paid-by-hand": 1,
+    },
+  });
+});
+
+it("names a plan our database knows and the catalogue doesn't", async () => {
+  const input = { known: ["elsewhere"], from: OURS_FROM, owners: { elsewhere: "rails" } } as const;
+  expect(await missing(world([payment("elsewhere")], input).deps)).toEqual([
+    "in_elsewhere:not-recognised",
+  ]);
+  // Before our moment Rails sends for it, catalogue or not.
+  expect(await missing(world([payment("elsewhere", BEFORE)], input).deps)).toEqual([]);
+  // Paid by hand is paid by hand, whoever's plan it is.
+  const invoices = { elsewhere: { paid_out_of_band: true } };
+  expect(await missing(world([payment("elsewhere")], { ...input, invoices }).deps)).toEqual([]);
+});
+
+it("asks for the plan when the event comes without it", async () => {
+  const { deps } = world([payment("a", AFTER, { subscription: undefined })]);
+  expect(await missing(deps)).toEqual(["in_a:no-row"]);
 });
 
 it("counts what it can't read or send as missing, never as fine", async () => {
@@ -305,10 +358,10 @@ it("names every one of them, 40 in a line, with ids only", async () => {
   const lines = errors.mock.calls.map(([line]) => String(line));
   expect(lines).toEqual([
     expect.stringMatching(
-      /^\[egghead-subscriptions\] alert=receipt-missing .*"payments":41,"sent":0,"missing":41,"line":"1\/2",/,
+      /^\[egghead-subscriptions\] alert=receipt-missing .*"payments":41,"sent":0,"missing":41,"leftOut":"","line":"1\/2",/,
     ),
     expect.stringMatching(
-      / alert=receipt-missing .*"missing":41,"line":"2\/2","invoices":"in_n40:no-row"/,
+      / alert=receipt-missing .*"missing":41,"leftOut":"","line":"2\/2","invoices":"in_n40:no-row"/,
     ),
   ]);
   expect(lines[0]).toContain("in_n0:no-row in_n1:no-row");
@@ -318,8 +371,12 @@ it("names every one of them, 40 in a line, with ids only", async () => {
   errors.mockClear();
   reportReceiptCheck((await check(world([]).deps)).result);
   expect(errors).not.toHaveBeenCalled();
-  expect(info).toHaveBeenCalledExactlyOnceWith(
-    '[egghead-subscriptions] receipt=receipt-check {"from":"2027-01-05T12:00:00.000Z","to":"2027-01-07T14:00:00.000Z","payments":0,"sent":0,"missing":0}',
+  const quiet = { from: RUN, to: RUN, payments: 9, sent: 1, missing: [] };
+  reportReceiptCheck({ ...quiet, leftOut: { rails: 7, "no-plan": 1 } });
+  expect(String(info.mock.calls.at(-1)?.[0])).toContain('"leftOut":"rails:7 no-plan:1"');
+  expect(info).toHaveBeenNthCalledWith(
+    1,
+    '[egghead-subscriptions] receipt=receipt-check {"from":"2027-01-05T12:00:00.000Z","to":"2027-01-07T14:00:00.000Z","payments":0,"sent":0,"missing":0,"leftOut":""}',
   );
 });
 
@@ -335,6 +392,7 @@ it("reads only, and has no way to send or claim", async () => {
     "invoice",
     "owner",
     "payments",
+    "recipient",
     "state",
     "subscription",
   ]);
@@ -343,6 +401,10 @@ it("reads only, and has no way to send or claim", async () => {
     ["SET SESSION TRANSACTION READ ONLY"],
     ["SELECT state FROM SubscriptionReceiptClaim WHERE invoiceId = ?", ["in_a"]],
   ]);
+  mocks.execute.mockClear();
+  expect(await deps.recipient("sub_a", "cus_a")).toBeNull();
+  expect(mocks.execute.mock.calls.every(([sql]) => /^\s*SELECT /.test(sql))).toBe(true);
+  expect(mocks.execute.mock.calls.flatMap(([, values]) => values)).toContain("sub_a");
   await deps.close();
   expect(mocks.end).toHaveBeenCalledOnce();
 });
@@ -382,8 +444,12 @@ const job = async () => {
   };
   return { result: await run({ event: { ts: RUN * 1000 }, step }), names };
 };
-it("doesn't run while nobody expects receipts from us", async () => {
-  expect(await job()).toEqual({ result: { status: "disabled" }, names: [] });
+it("looks at nothing while nobody expects receipts from us, and says that it's off", async () => {
+  const info = vi.spyOn(console, "info").mockImplementation(() => {});
+  expect(await job()).toEqual({ result: { status: "disabled" }, names: ["report"] });
+  expect(info).toHaveBeenCalledExactlyOnceWith(
+    "[egghead-subscriptions] receipt=receipt-check-disabled {}",
+  );
   expect(mocks.connect).not.toHaveBeenCalled();
 });
 it("runs as soon as Rails is silent, also while our sending is off, and closes its connection", async () => {
