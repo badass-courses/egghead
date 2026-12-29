@@ -1751,18 +1751,20 @@ void test("sealed: an export that lost its marks is whole in every other way, an
   assert.deepEqual(check(confirming({ marked: 0 })), [[], 0, 0, true]);
 });
 
-void test("sealed: someone only a load that never finished knew is told apart from those long gone", async () => {
-  const load = await completedLoad(await plan());
+void test("sealed: whom the last completed load had, or one that never finished since, is told apart from those long gone", async () => {
+  const withOneMore = async (railsUserId: number) =>
+    planLegacyIdentityLoad(
+      parseLegacyIdentityExport(
+        `${JSON.stringify({ railsUserId, email: `more-${railsUserId}@example.invalid`, hasLiveRailsSubscription: false })}\n${exportLines()}`,
+      ),
+      await legacyIdentityKey(keys),
+      SUPPRESSION_KEY,
+    );
+  const load = await completedLoad(await withOneMore(7951));
   const settled = await facing(load.seq);
   await sleep(1100);
-  // One person more than any load before, and it stops after its first row.
-  const extra = await planLegacyIdentityLoad(
-    parseLegacyIdentityExport(
-      `${JSON.stringify({ railsUserId: 7950, email: "between@example.invalid", hasLiveRailsSubscription: false })}\n${exportLines()}`,
-    ),
-    await legacyIdentityKey(keys),
-    SUPPRESSION_KEY,
-  );
+  // Somebody no load had before, and it stops after that first row.
+  const extra = await withOneMore(7950);
   const between = extra.rows.filter((row) => String(row.railsUserId) === "7950");
   assert.equal(between.length, 1);
   const startedAt = Date.now();
@@ -1783,10 +1785,11 @@ void test("sealed: someone only a load that never finished knew is told apart fr
   abandonViaCli(legacyIdentityRunId(digest, startedAt));
   const last = await completedLoad(await plan());
   const facts = await facing(last.seq);
-  assert.deepEqual([facts.leftOut, facts.since], [settled.leftOut + 1, 1]);
+  // The unfinished load isn't "the load before": the completed one's person counts too.
+  assert.deepEqual([facts.leftOut, facts.since], [settled.leftOut + 2, 2]);
   const receipt = checkSeal(["--check-seal", last.runId, ...confirming(facts)]);
-  assert.deepEqual([receipt.problems, receipt.leftOutSinceLastLoad], [[], 1]);
-  await db.query("DELETE FROM egghead_LegacyIdentityIndex WHERE railsUserId = 7950");
+  assert.deepEqual([receipt.problems, receipt.leftOutSinceLastLoad], [[], 2]);
+  await db.query("DELETE FROM egghead_LegacyIdentityIndex WHERE railsUserId IN (7950, 7951)");
 });
 
 void test("sealed: a deletion takes the person out and is no alarm; rows lost any other way are", async () => {
