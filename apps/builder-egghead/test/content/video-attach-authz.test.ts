@@ -429,11 +429,11 @@ const sentUploadEvents = () =>
 const uploadedId = (event: unknown) =>
   isRecord(event) && isRecord(event.data) ? String(event.data.fileName) : "";
 
-const uploadThroughRoute = (parentResourceId: string, name: string) =>
+const uploadThroughRoute = (parentResourceId: string, name: string, idempotencyKey?: string, url = "https://files.test/upload.mp4") =>
   uploadNew(
     new NextRequest("https://builder.test/api/uploads/new", {
       method: "POST",
-      body: JSON.stringify({ file: { url: "https://files.test/upload.mp4", name }, metadata: { parentResourceId } }),
+      body: JSON.stringify({ file: { url, name }, metadata: { parentResourceId }, idempotencyKey }),
     }),
   );
 const uploadthing = ourFileRouter.videoUploader;
@@ -471,6 +471,34 @@ describe("fresh uploads belong to the uploader, and uploads check their parent (
     expect(mocks.writeNewPost).toHaveBeenCalledWith(expect.objectContaining({ videoResourceId: id }));
     await updateTranscript(id, transcript);
     expect(mocks.updateFields).toHaveBeenCalledWith(expect.objectContaining({ id }));
+  });
+
+  it("uses a repeatable ID only for a keyed publishing upload by the same person to the same post", async () => {
+    signIn("alice", "contributor");
+    const upload = async (parent = "post_a", key = "same", url?: string) =>
+      (await uploadThroughRoute(parent, "intro.mp4", key, url)).json();
+    try {
+      vi.stubEnv("BUILDER_HEADLESS_PUBLISHING", "false");
+      expect(await upload()).toEqual({ success: true });
+      for (const setting of [
+        "BUILDER_HEADLESS_PUBLISHING", "BUILDER_CB_POSTS", "BUILDER_CB_INDEX",
+        "EGGHEAD_BUILDER_NATIVE_STAFF_LOGIN",
+      ]) vi.stubEnv(setting, "true");
+      expect(await (await uploadThroughRoute("post_a", "intro.mp4")).json()).toEqual({ success: true });
+      expect((await uploadThroughRoute("post_a", "intro.mp4", "")).status).toBe(400);
+      const first = await upload();
+      expect(first.videoResourceId).toEqual(expect.any(String));
+      expect(await upload()).toEqual(first);
+      expect((await uploadThroughRoute("post_b", "intro.mp4", "same")).status).toBe(403);
+      const otherKey = await upload("post_a", "another");
+      const otherFile = await upload("post_a", "same", "https://files.test/next.mp4");
+      signIn("admin-user", "admin");
+      const otherUser = await upload();
+      const otherParent = await upload("post_b");
+      expect(new Set([first, otherKey, otherFile, otherUser, otherParent].map((reply) => reply.videoResourceId)).size).toBe(5);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("uploadthing: a contributor's upload is stamped with their id and attaches", async () => {

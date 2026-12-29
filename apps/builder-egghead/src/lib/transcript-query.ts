@@ -70,14 +70,17 @@ async function checkedVideo(tx: Transaction, ability: AppAbility, id: string, re
 	const [video] = await tx.select().from(contentResource)
 		.where(and(eq(contentResource.id, id), eq(contentResource.type, 'videoResource'), isNull(contentResource.deletedAt)))
 		.for('update')
+	const restrictDetails = headlessPublishingEnabled() && ability.cannot('manage', 'all')
 	if (!video || video.id !== id || video.fields?.state === 'deleted')
-		throw unavailable('Video not found.')
+		throw restrictDetails ? unauthorized() : unavailable('Video not found.')
 	const links = await tx.select({ post: contentResource }).from(contentResourceResource)
 		.innerJoin(contentResource, eq(contentResource.id, contentResourceResource.resourceOfId))
 		.where(and(eq(contentResourceResource.resourceId, id), eq(contentResource.type, 'post'),
 			isNull(contentResourceResource.deletedAt), isNull(contentResource.deletedAt)))
 		.for('update')
 	const posts = links.map(({ post }) => post).filter((post) => post.fields?.state !== 'deleted')
+	const editable = canEditVideoThroughPosts(ability, posts)
+	if (restrictDetails && !editable) throw unauthorized()
 	if (restart) {
 		if (posts.length !== 1)
 			throw new ContentFailure({
@@ -87,7 +90,7 @@ async function checkedVideo(tx: Transaction, ability: AppAbility, id: string, re
 		if (ability.cannot('manage', subject('Content', { ...posts[0]!, resources: null })))
 			throw unauthorized()
 	}
-	if (!canEditVideoThroughPosts(ability, posts)) throw unauthorized()
+	if (!editable) throw unauthorized()
 	return { video, posts }
 }
 
@@ -124,7 +127,10 @@ export async function restartTranscript(
 			},
 			user: { id: userId },
 		})
-	} catch {
+	} catch (error) {
+		const cause = error instanceof Error && /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(error.name)
+			? error.name : 'UnknownError'
+		console.error(JSON.stringify({ event: 'transcript_restart_unconfirmed', cause }))
 		throw new ContentFailure({
 			code: 'StoreUnavailable',
 			message: 'The queue did not confirm the transcription. Wait a few minutes and call get_transcript. ' +
@@ -197,9 +203,9 @@ function checkTimes(results: DeepgramResults, stored: DeepgramResults, duration:
 			start === previous[i]?.start && end === previous[i]?.end)
 	})) return
 
-	const limit = typeof duration === 'number' && duration > 0
-		? duration
-		: original.reduce((last, spans) => Math.max(last, spans.at(-1)?.end ?? 0), 0)
+	let limit = typeof duration === 'number' && Number.isFinite(duration) ? duration : 0
+	for (const spans of original)
+		for (const { end } of spans) limit = Math.max(limit, end)
 	for (const spans of proposed) {
 		let previous = { start: 0, end: 0 }
 		for (const item of spans) {
@@ -226,7 +232,7 @@ function checkText(results: DeepgramResults) {
 
 const invalidTranscript = () => new ContentFailure({
 	code: 'InvalidTranscript',
-	message: 'Start with get_transcript with timestamps. Supply nonempty text and ordered times within the video.',
+	message: 'Start with get_transcript with timestamps. Supply nonempty punctuated_word and sentence text, with ordered times within the video.',
 })
 
 export async function updateTranscriptForCaller(rawId: unknown, rawResponse: unknown) {
@@ -264,15 +270,15 @@ export async function saveTranscript(
 				const { video, posts, raw, current, deepgramResults: stored } = await currentTranscript(tx, ability, requestedId)
 				if (edit && current.version !== edit.version)
 					throw new ContentFailure({ code: 'Conflict', message: 'Transcript changed. Read get_transcript again.' })
-				const fields = renderTranscript(deepgramResults)
-				if (!fields.transcript.trim() || !fields.srt.trim() || !fields.wordLevelSrt.trim()) throw invalidTranscript()
 				checkText(deepgramResults)
 				checkTimes(deepgramResults, stored, video.fields?.duration)
 				if (!captionsMatchPage(deepgramResults) && captionsMatchPage(stored))
 					throw new ContentFailure({
 						code: 'InvalidTranscript',
-						message: 'The captions and page text disagree. Correct both words and paragraphs before saving.',
+						message: 'The captions and page text disagree. Correct punctuated_word in words and sentence text in paragraphs before saving.',
 					})
+				const fields = renderTranscript(deepgramResults)
+				if (!fields.transcript.trim() || !fields.srt.trim() || !fields.wordLevelSrt.trim()) throw invalidTranscript()
 				await storeFields(tx, raw, { deepgramResults })
 				await storeFields(tx, video, fields)
 				await auditPosts(tx, posts, edit?.audit)

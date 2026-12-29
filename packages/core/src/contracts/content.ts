@@ -210,7 +210,7 @@ export const getTranscriptContract = defineContract("get_transcript", {
 export const setTranscriptContract = defineContract("set_transcript", {
   ...common,
   description:
-    "Save the corrected deepgramResults and regenerate captions. Send the version from get_transcript.",
+    "Save deepgramResults with the version from get_transcript. Correct punctuated_word in words for captions and sentence text in paragraphs for the page. Changing word alone has no visible effect.",
   input: Schema.Struct({ ...videoInput, version: id, deepgramResults: timedWords }),
   output: transcript,
   annotations: write,

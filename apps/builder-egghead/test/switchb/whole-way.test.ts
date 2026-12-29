@@ -75,6 +75,10 @@ const wires = vi.hoisted(() => {
 })
 
 vi.mock('server-only', () => ({}))
+vi.mock('@coursebuilder/core/providers/deepgram', async (original) => {
+	const renderer = await original<typeof import('@coursebuilder/core/providers/deepgram')>()
+	return { ...renderer, srtFromTranscriptResult: vi.fn(renderer.srtFromTranscriptResult) }
+})
 vi.mock('next/headers', () => ({ headers: async () => wires.headers }))
 vi.mock('next/cache', () => ({
 	unstable_cache: (read: unknown) => read,
@@ -188,6 +192,10 @@ beforeEach(() => {
 	// Only egghead.io's own address for this. The rehearsal counts and refuses the rest.
 	const refuse = globalThis.fetch
 	vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+		if (url === 'https://api.mux.com/video/v1/assets' && init?.method === 'POST')
+			return Response.json({ data: {
+				id: randomUUID(), status: 'preparing', playback_ids: [{ id: randomUUID(), policy: 'public' }],
+			} })
 		if (url !== 'https://egghead.io/api/content-refresh') return refuse(url, init)
 		told.push(JSON.parse(z.string().parse(init?.body)))
 		return new Response(null, { status: 204 })
@@ -208,6 +216,7 @@ const routes: [path: RegExp, load: () => Promise<Route>][] = [
 	[/^\/oauth\/token$/, () => import('@/app/oauth/token/route')],
 	[/^\/oauth\/revoke$/, () => import('@/app/oauth/revoke/route')],
 	[/^\/api\/posts$/, () => import('@/app/api/posts/route')],
+	[/^\/api\/uploads\/new$/, () => import('@/app/api/uploads/new/route')],
 	[/^\/api\/content-mcp$/, () => import('@/app/api/content-mcp/route')],
 ]
 
@@ -459,6 +468,11 @@ it.skipIf(!mysqlUrl)(
 
 		// It creates a lesson with the video: a draft in its owner's name, not in search.
 		expect((await program('POST', '/api/posts', { title: 'Missing key' })).status).toBe(400)
+		const invalidCreate = await program('POST', '/api/posts', { title: 'x' })
+		expect(invalidCreate.status).toBe(400)
+		const invalidFields = await invalidCreate.json()
+		expect(invalidFields.error).toContain('title')
+		expect(invalidFields.error).toContain('idempotencyKey')
 		const created = await program('POST', '/api/posts', {
 			idempotencyKey: 'first lesson',
 			title: 'A lesson from a program',
@@ -1408,9 +1422,13 @@ it.skipIf(!mysqlUrl)(
 		const privateChange = "Lesson private-lesson: you can't read it. Tell its owner that this course changed."
 		const newlyFree = ['Lesson leaving: pro to free', 'Lesson older-lesson: pro to free', privateChange]
 		const restricted = ['Lesson leaving: free to pro', 'Lesson older-lesson: free to pro', privateChange]
+		await pool.query("UPDATE egghead_ContentResource SET fields=JSON_SET(fields,'$.state','draft') WHERE id IN ('older-lesson','private-lesson')")
 		const hiddenCourse = await mcp('update_post', { ...close, fields: { visibility: 'private' } })
 		expect(hiddenCourse.fields).toMatchObject({ state: 'published', visibility: 'private' })
-		expect(hiddenCourse.warnings).toEqual(expect.arrayContaining(newlyFree))
+		expect(hiddenCourse.warnings).toEqual(expect.arrayContaining([
+			'Lesson leaving: pro to free', 'Lesson older-lesson (draft): pro to free', privateChange,
+		]))
+		await pool.query("UPDATE egghead_ContentResource SET fields=JSON_SET(fields,'$.state','published') WHERE id IN ('older-lesson','private-lesson')")
 		expect(hiddenCourse.warnings).toHaveLength(3)
 		expect((await mcp('get_post', { id: 'leaving' })).fields).toMatchObject({ access: 'free' })
 		const visibleCourse = await program('PUT', '/api/posts', { ...close, fields: { visibility: 'public' } })
@@ -1858,11 +1876,13 @@ it.skipIf(!mysqlUrl)(
 		tooLong.utterances[0]!.end = 30
 		const noCaption = timed('Missing')
 		noCaption.channels[0]!.alternatives[0]!.words[0]!.punctuated_word = ' '
+		const { srtFromTranscriptResult: captions } = await import('@coursebuilder/core/providers/deepgram')
 		for (const deepgramResults of [{}, timed(''), { channels: [], utterances: [] }, backwards, tooLong, noCaption]) {
 			expect(await refusal('set_transcript', { ...fix, deepgramResults })).toMatchObject({
 				code: 'InvalidTranscript',
 			})
 		}
+		expect(captions).not.toHaveBeenCalled()
 		expect(await media()).toEqual(initialMedia)
 		expect(wires.job.mock.calls).toHaveLength(jobCount)
 		// Both caption formats and the editable words change together or not at all.
@@ -1923,7 +1943,7 @@ it.skipIf(!mysqlUrl)(
 		const previousJobs = wires.job.mock.calls.length
 		for (const partial of [line('Changed', 'Original'), line('Original', 'Changed')]) {
 			expect(await refusal('set_transcript', correction(originalLine.version, partial))).toMatchObject({
-				code: 'InvalidTranscript', message: expect.stringMatching(/words.*paragraphs/i),
+				code: 'InvalidTranscript', message: expect.stringMatching(/punctuated_word.*sentence.*text/i),
 			})
 			expect(await media()).toEqual(beforeCorrection)
 			expect(wires.job.mock.calls).toHaveLength(previousJobs)
@@ -1952,18 +1972,47 @@ it.skipIf(!mysqlUrl)(
 		expect(keptTimes.transcript).toContain('Fixed')
 		expect(await refusal('set_transcript', correction(keptTimes.version, line('Other', 'Other', 1, 3))))
 			.toMatchObject({ code: 'InvalidTranscript' })
+		// An earlier word may finish later than the last one and the rounded video duration.
+		const unsorted = timed('Repair')
+		unsorted.channels = [{ alternatives: [{
+			transcript: 'Repair times',
+			words: [
+				{ word: 'Repair', punctuated_word: 'Repair', start: 1, end: 2.5, confidence: 1 },
+				{ word: 'times', punctuated_word: 'times', start: 0, end: 1, confidence: 1 },
+			],
+		}] }]
+		await pool.query(
+			"UPDATE egghead_ContentResource SET fields=JSON_SET(fields,'$.deepgramResults',CAST(? AS JSON)) WHERE id=?",
+			[JSON.stringify(unsorted), rawId],
+		)
+		await pool.query("UPDATE egghead_ContentResource SET fields=JSON_SET(fields,'$.duration',2) WHERE id=?", [videoResourceId])
+		const beforeRepair = await mcp('get_transcript', video)
+		const repaired = await mcp('set_transcript', correction(beforeRepair.version, line('Repaired', 'Repaired', 2.5)))
+		expect(repaired.transcript).toContain('Repaired')
+		expect(await refusal('set_transcript', correction(repaired.version, line('Long', 'Long', 2.6))))
+			.toMatchObject({ code: 'InvalidTranscript' })
+		const denied = await refusal('redo_transcript', video, other)
+		expect(denied.code).toBe('Unauthorized')
+		const checkDenied = async (videoResourceId: string) => {
+			for (const name of ['get_transcript', 'set_transcript', 'redo_transcript'])
+				expect(await refusal(name, name === 'set_transcript' ? { ...fix, videoResourceId } : { videoResourceId }, other))
+					.toEqual(denied)
+		}
+		await checkDenied('absent-video')
 		const restarts = wires.job.mock.calls.length
 		await pool.query(
 			"INSERT INTO egghead_ContentResourceResource (resourceOfId,resourceId) VALUES (?,?)",
 			[series.id, videoResourceId],
 		)
 		const { reprocessTranscript } = await import('@/app/(content)/posts/[slug]/edit/actions')
+		await checkDenied(videoResourceId)
 		wires.headers = owner.headers()
 		await expect(reprocessTranscript(video)).rejects.toThrow(/one post/i)
 		expect(await refusal('redo_transcript', video, admin)).toMatchObject({
 			code: 'VideoParentConflict', message: expect.stringMatching(/one post/i),
 		})
 		await pool.query("DELETE FROM egghead_ContentResourceResource WHERE resourceId=?", [videoResourceId])
+		await checkDenied(videoResourceId)
 		expect(await refusal('redo_transcript', video, admin)).toMatchObject({
 			code: 'VideoParentConflict', message: expect.stringMatching(/no post/i),
 		})
@@ -1985,6 +2034,47 @@ it.skipIf(!mysqlUrl)(
 		expect(unconfirmed.message).toMatch(/no transcript/i)
 		expect(JSON.stringify(unconfirmed)).not.toContain('local send failure')
 		expect((await stored(guest.id)).post?.fields.contentMcpAudit.at(-1)).toMatchObject({ userId: author.id })
+		await checkUploadRetries()
+		async function checkUploadRetries() {
+			const uploadDraft = await mcp('create_post', {
+				title: 'A video upload', postType: 'lesson', idempotencyKey: 'upload draft',
+			})
+			const upload = () => program('POST', '/api/uploads/new', {
+				file: { name: 'intro.mp4', url: 'https://files.test/intro.mp4' },
+				metadata: { parentResourceId: uploadDraft.id },
+				idempotencyKey: 'one upload',
+			})
+			const start = wires.job.mock.calls.length
+			const responses = await Promise.all([upload(), upload()])
+			const [first, second] = await Promise.all(responses.map((response) => response.json()))
+			expect(first).toMatchObject({ success: true, videoResourceId: expect.any(String) })
+			expect(second).toEqual(first)
+			const events = wires.job.mock.calls.slice(start)
+			expect(events).toHaveLength(2)
+			const { videoUploaded } = await import('@coursebuilder/video-processing/functions/video-uploaded')
+			const { courseBuilderAdapter } = await import('@/db')
+			// Deliver both events, even if the queue would normally collapse them into one.
+			for (const [event] of events) {
+				expect(event).toMatchObject({
+					id: first.videoResourceId, data: { fileName: first.videoResourceId, parentResourceId: uploadDraft.id },
+				})
+				await Reflect.apply(videoUploaded.handler, undefined, [{
+					event, db: courseBuilderAdapter,
+					step: { run: (_name: string, work: () => unknown) => work(), sendEvent: async () => ({}) },
+					partyProvider: { broadcastMessage: async () => ({}) },
+				}])
+			}
+			expect(await rows("SELECT id FROM egghead_ContentResource WHERE fields->>'$.originalMediaUrl'=?", ['https://files.test/intro.mp4']))
+				.toEqual([{ id: first.videoResourceId }])
+			expect(await rows('SELECT resourceId FROM egghead_ContentResourceResource WHERE resourceOfId=?', [uploadDraft.id]))
+				.toEqual([{ resourceId: first.videoResourceId }])
+			const muxCalls = () => vi.mocked(fetch).mock.calls.filter(([url]) => url === 'https://api.mux.com/video/v1/assets').length
+			const assets = muxCalls()
+			expect(assets).toBeGreaterThan(0)
+			expect(await (await upload()).json()).toEqual(first)
+			expect(wires.job.mock.calls).toHaveLength(start + 2)
+			expect(muxCalls()).toBe(assets)
+		}
 		await mcp('unpublish_post', { id: series.id })
 		await mcp('unpublish_post', { id: guest.id })
 		await Promise.all(wires.later)
@@ -2017,4 +2107,5 @@ it.skipIf(!mysqlUrl)(
 			wires.job.mock.calls.map(([event]) => z.object({ name: z.string() }).parse(event).name),
 		).not.toContain('post/created')
 	},
+	60_000,
 )

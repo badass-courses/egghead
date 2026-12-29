@@ -60,8 +60,16 @@ it('reprocesses a transcript through the shared event without the retired video 
 			data: expect.objectContaining({ videoResourceId: 'video' }),
 		}),
 	)
-	fixture.send.mockRejectedValueOnce(new Error('local send failure'))
-	await expect(reprocessTranscript({ videoResourceId: 'video' })).rejects.toThrow(/did not confirm/i)
+	const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+	try {
+		fixture.send.mockRejectedValueOnce(new TypeError('local send failure'))
+		await expect(reprocessTranscript({ videoResourceId: 'video' })).rejects.toThrow(/did not confirm/i)
+		expect(log.mock.calls).toEqual([[JSON.stringify({
+			event: 'transcript_restart_unconfirmed', cause: 'TypeError',
+		})]])
+	} finally {
+		log.mockRestore()
+	}
 })
 
 const blocked = [

@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { subject } from "@casl/ability";
 import { and, asc, eq, isNull, sql } from "drizzle-orm";
 import { Effect, Schema } from "effect";
+import { isPublishedResource } from "@egghead/core/publication";
 import type { ContentAudit } from "@egghead/core/content";
 import {
   ContentFailure,
@@ -290,11 +291,18 @@ async function withWarnings<T extends object>(
   function report(changes: LessonAccessChange[]) {
     for (const { row, before, after } of changes) {
       const readable = ability.can("read", subject("Content", { ...row, resources: null }));
-      warnings.push(
-        readable
-          ? `Lesson ${row.id}: ${before} to ${after}`
-          : `Lesson ${row.id}: you can't read it. Tell its owner that this course changed.`,
-      );
+      if (!readable) {
+        warnings.push(`Lesson ${row.id}: you can't read it. Tell its owner that this course changed.`);
+        continue;
+      }
+      const fields = row.fields ?? {};
+      const state = typeof fields.state === "string" ? fields.state : "published";
+      const label = isPublishedResource(fields)
+        ? ""
+        : state === "published"
+          ? " (published, hidden)"
+          : ` (${state})`;
+      warnings.push(`Lesson ${row.id}${label}: ${before} to ${after}`);
     }
   }
   try {

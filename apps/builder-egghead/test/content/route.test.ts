@@ -148,6 +148,7 @@ async function toolsWithSettings(missing?: string) {
       listed.result.tools.find((tool: { name: string }) => tool.name === name).description;
     expect(description("create_draft")).toMatch(/created=false.*nothing was written.*stored text/i);
     expect(description("get_transcript")).toMatch(/no words.*redo_transcript/i);
+    expect(description("set_transcript")).toMatch(/punctuated_word.*sentence.*text/i);
     expect(description("redo_transcript")).toMatch(/replaces.*corrections.*while.*wait/i);
     for (const name of ["get_post", "update_post", "publish_post"])
       expect(description(name)).toMatch(/lesson list.*order/i);
@@ -157,6 +158,26 @@ async function toolsWithSettings(missing?: string) {
 
 it("lists publishing tools when all settings are enabled", async () => {
   expect(await toolsWithSettings()).toEqual(["list_posts", "get_post", ...writes]);
+});
+
+it.each(["create_draft", "create_post"])("reports all missing or invalid inputs for %s", async (name) => {
+  await toolsWithSettings();
+  const response = await POST(
+    new NextRequest(request("test-agent"), {
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name, arguments: { title: "x", postType: "invalid-value" } },
+      }),
+    }),
+  );
+  const result = (await response.json()).result;
+  expect(result.isError).toBe(true);
+  const error = JSON.parse(result.content[0].text);
+  expect(error.code).toBe("InvalidInput");
+  for (const field of ["title", "postType", "idempotencyKey"]) expect(error.message).toContain(field);
+  expect(error.message).not.toContain("invalid-value");
 });
 
 it.each(settings)("keeps the original tools without %s", async (missing) => {

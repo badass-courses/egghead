@@ -1,6 +1,7 @@
 import { headlessPublishingEnabled } from "./headless";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import { decodeCreation } from "./create-input";
 import { Effect, Layer, Schema } from "effect";
 import { Approval, CapabilityFailure } from "@egghead/core/capability";
 import {
@@ -10,7 +11,11 @@ import {
   ContentStore,
   type ContentCapability,
 } from "@egghead/core/content";
-import type { ContentFailure } from "@egghead/core/contracts/content";
+import {
+  type ContentFailure,
+  createPostContract,
+  createVersionedDraftContract,
+} from "@egghead/core/contracts/content";
 
 export function buildContentMcpServer(
   services: Layer.Layer<ContentActor | ContentStore, ContentFailure>,
@@ -61,13 +66,19 @@ export function buildContentMcpServer(
       ),
     );
     if ("left" in result) {
-      const failure =
+      let failure = result.left;
+      if (
         headless &&
-        result.left.code === "InvalidInput" &&
-        (params.name === "create_post" || params.name === "create_draft") &&
-        !params.arguments?.idempotencyKey
-          ? { code: "InvalidInput", message: "Send an idempotencyKey and keep it for retries." }
-          : result.left;
+        failure.code === "InvalidInput" &&
+        (params.name === "create_post" || params.name === "create_draft")
+      ) {
+        const parsed =
+          params.name === "create_post"
+            ? decodeCreation(createPostContract.input, params.arguments ?? {})
+            : decodeCreation(createVersionedDraftContract.input, params.arguments ?? {});
+        if ("left" in parsed)
+          failure = new CapabilityFailure({ code: "InvalidInput", message: parsed.left });
+      }
       return { isError: true, content: [{ type: "text", text: JSON.stringify(failure) }] };
     }
     return {
