@@ -107,6 +107,31 @@ async function signOutOfEgghead() {
   await signOut({ redirectTo: "/" });
 }
 
+/**
+ * Where to go for someone who is signed in and came for no page in particular.
+ * Without access they may still pay for a plan: a team's owner without a seat, or a
+ * member whose card failed. This page can't tell, and their profile can, so it
+ * never offers them another plan here.
+ */
+function NextStep({ hasAccess }: { hasAccess: boolean }) {
+  const account = "View your account and billing";
+  return (
+    <div className="grid gap-4 text-center">
+      <Link
+        className="press inline-flex items-center justify-center rounded-xl border border-yolk-shadow/40 bg-yolk-grad px-7 pt-[15px] pb-[13px] font-extrabold text-yolk-foreground shadow-btn hover:shadow-btn-hover"
+        href={hasAccess ? "/courses" : "/profile"}
+      >
+        {hasAccess ? "Browse courses" : account}
+      </Link>
+      {hasAccess ? (
+        <Link className="underline" href="/profile">
+          {account}
+        </Link>
+      ) : null}
+    </div>
+  );
+}
+
 async function AccountState({
   callbackUrl,
   emailAuthConfigured,
@@ -141,7 +166,9 @@ async function AccountState({
           <a className="text-center font-bold underline" href={callbackUrl}>
             {membership ? "Continue to membership" : "Continue"}
           </a>
-        ) : null}
+        ) : (
+          <NextStep hasAccess={currentUser.user.access.granted} />
+        )}
         <form action={signOutOfEgghead}>
           <Button className="w-full" type="submit" variant="ghost">
             Sign out

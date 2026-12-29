@@ -133,6 +133,13 @@ async function login(callbackUrl: string | string[]) {
   await stream.allReady;
   return new Response(stream).text();
 }
+/** Where each link on the sign-in page leads, and what it says. */
+async function loginLinks(callbackUrl: string | string[]) {
+  const links = (await login(callbackUrl)).matchAll(/<a [^>]*href="([^"]*)"[^>]*>([^<]*)</g);
+  return Array.from(links, (link) => link.slice(1));
+}
+/** The one link for someone signed in without access whose callback leads nowhere. */
+const accountLink = ["/profile", "View your account and billing"];
 function form(plan: string, amount: number) {
   const values = new FormData();
   values.set("checkout", "individual");
@@ -582,6 +589,18 @@ it("an expired login on a pending checkout keeps the plan without offering anoth
   expect(resumed).not.toContain("checkout=classic");
 });
 
+it("signed in, the sign-in page leads on: to the courses with access, to the account without", async () => {
+  mocks.user.mockResolvedValue({ id: "member", access: { granted: true } });
+  expect(await loginLinks("/")).toEqual([["/courses", "Browse courses"], accountLink]);
+  // They came for a page, so that is the way on.
+  expect(await loginLinks("/lessons/intro~123")).toEqual([["/lessons/intro~123", "Continue"]]);
+  // A team's owner without a seat looks like this too. Never a second plan for them.
+  mocks.user.mockResolvedValue({ id: "owner", access: { granted: false } });
+  expect(await loginLinks("/")).toEqual([accountLink]);
+  expect(await loginLinks("//example.invalid")).toEqual([accountLink]);
+  expect(await loginLinks("/profile")).toEqual([["/profile", "Continue"]]);
+});
+
 function apex() {
   vi.stubEnv("EGGHEAD_RUNTIME", "production");
   vi.stubEnv("NEXT_PUBLIC_APP_URL", "https://egghead.io");
@@ -1010,7 +1029,7 @@ it.each(unsafeCallbacks)("rejects unsafe callbacks at both sign-in entries %#", 
   );
   expect(link).toContain('name="next" value="/"');
   mocks.user.mockResolvedValue({ id: "buyer", access: { granted: false } });
-  expect(await login(value)).not.toContain("<a ");
+  expect(await loginLinks(value)).toEqual([accountLink]);
 });
 
 it.each(invalidReturns)(
@@ -1035,7 +1054,7 @@ it.each(invalidReturns)(
       email: "buyer@example.invalid",
       access: { granted: false },
     });
-    expect(await login(nested)).not.toContain("<a ");
+    expect(await loginLinks(nested)).toEqual([accountLink]);
     expect(await page({ checkout: "individual", ...query })).not.toContain('name="returnTo"');
     const fields = form("annual", 150);
     fields.set("returnTo", value);
