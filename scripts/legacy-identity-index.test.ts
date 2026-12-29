@@ -54,7 +54,13 @@ import {
 } from "../apps/web/src/signup/signup-route";
 import { EndedPlanUnreadError } from "../apps/web/src/subscriptions/pilot";
 import { connectionTarget, databaseTarget } from "./legacy-identity-index";
-import { judgeSeal, sealReport, type SealFacts } from "./legacy-identity-seal";
+import {
+  judgeSeal,
+  readSealFacts,
+  sealReport,
+  type SealFacts,
+  type SealTerms,
+} from "./legacy-identity-seal";
 import {
   EXPECTED_COUNTS,
   LEGACY_KEY,
@@ -789,85 +795,180 @@ void test("only the setting seals, read on every request; only a load's own id i
   assert.deepEqual(asked, [["lii-20261228T120000Z-0123abcd"]]);
 });
 
+const LOAD = {
+  rowCount: 1000,
+  completed: true,
+  keyMatches: true,
+  exportCapturedAt: Date.UTC(2026, 11, 28, 12),
+};
 const WHOLE: SealFacts = {
-  run: { rowCount: 1000, completed: true, keyMatches: true },
+  run: LOAD,
   rows: 1000,
   marked: 40,
   erasures: 3,
   foreignErasures: 0,
-  blocked: 2,
+  leftOut: 0,
   newerRuns: 0,
+  newerCompletedRuns: 0,
 };
-const SEALED_DAY = { rows: 1000, erasures: 3 };
+/** The first check, with nothing confirmed. */
+const FIRST: SealTerms = { baseline: null, missing: 0, leftOut: 0, trial: false };
+const DAILY: SealTerms = { ...FIRST, baseline: { rows: 1000, marked: 40, erasures: 3 } };
 
-void test("check-seal: what may seal, and what a sealed index may lose", () => {
-  const sealing = (facts: Partial<SealFacts>) => judgeSeal({ ...WHOLE, ...facts }, null).problems;
-  const daily = (facts: Partial<SealFacts>) =>
-    judgeSeal({ ...WHOLE, ...facts }, SEALED_DAY).problems;
+void test("check-seal: what may seal, with every missing row and person confirmed by number", () => {
+  const sealing = (facts: Partial<SealFacts>, terms: Partial<SealTerms> = {}) =>
+    judgeSeal({ ...WHOLE, ...facts }, { ...FIRST, ...terms }).problems;
   assert.deepEqual(sealing({}), []);
   assert.deepEqual(sealing({ run: null }), ["run_unknown"]);
-  assert.deepEqual(sealing({ run: { rowCount: 1000, completed: false, keyMatches: true } }), [
-    "run_not_completed",
-  ]);
-  assert.deepEqual(sealing({ run: { rowCount: 1000, completed: true, keyMatches: false } }), [
-    "key_mismatch",
-  ]);
+  assert.deepEqual(sealing({ run: { ...LOAD, completed: false } }), ["run_not_completed"]);
+  assert.deepEqual(sealing({ run: { ...LOAD, keyMatches: false } }), ["key_mismatch"]);
   assert.deepEqual(sealing({ foreignErasures: 1 }), ["erasure_key_mismatch"]);
-  // Left out on purpose: three deleted people and two blocked addresses explain 25 rows.
-  assert.deepEqual(sealing({ rows: 975 }), []);
-  assert.deepEqual(sealing({ rows: 974 }), ["rows_missing"]);
-  assert.deepEqual(sealing({ rows: 0, blocked: 10_000 }), ["rows_missing"]);
-
-  assert.deepEqual(daily({}), []);
-  // One row gone and nobody deleted since that day.
-  assert.deepEqual(daily({ rows: 999 }), ["rows_missing"]);
-  assert.deepEqual(daily({ rows: 0 }), ["rows_missing"]);
-  // One deletion explains the person's row and others at their address, not a loss.
-  assert.deepEqual(daily({ rows: 999, erasures: 4 }), []);
-  assert.deepEqual(daily({ rows: 995, erasures: 4 }), []);
-  assert.deepEqual(daily({ rows: 994, erasures: 4 }), ["rows_missing"]);
-  assert.deepEqual(daily({ erasures: 2 }), ["erasures_missing"]);
+  // Deletions are no excuse here: the load says how many rows it withheld.
+  assert.deepEqual(sealing({ rows: 999, erasures: 500 }), ["rows_missing"]);
+  assert.deepEqual(sealing({ rows: 975 }, { missing: 25 }), []);
+  assert.deepEqual(sealing({ rows: 974 }, { missing: 25 }), ["rows_missing"]);
+  assert.deepEqual(sealing({ rows: 976 }, { missing: 25 }), ["rows_missing"]);
+  assert.deepEqual(sealing({ rows: 0 }, { missing: 1000 }), ["rows_missing"]);
+  // Whole by its own count, and it knows a thousand of a million people.
+  assert.deepEqual(sealing({ leftOut: 999_000 }), ["people_left_out"]);
+  assert.deepEqual(sealing({ leftOut: 12 }, { leftOut: 12 }), []);
+  assert.deepEqual(sealing({ leftOut: 12 }, { leftOut: 13 }), ["people_left_out"]);
+  // Finished or not, a later load means that this one isn't the last.
+  assert.deepEqual(sealing({ newerRuns: 1 }), ["newer_run"]);
+  assert.deepEqual(sealing({ newerRuns: 1, newerCompletedRuns: 1 }), ["newer_run"]);
 });
 
-void test("check-seal: the setting and the daily check come only with a clean bill, and a newer load is said", () => {
+void test("check-seal: what a sealed index may lose is one row and one mark for each deletion since", () => {
+  const judged = (facts: Partial<SealFacts>, terms: Partial<SealTerms> = {}) =>
+    judgeSeal({ ...WHOLE, ...facts }, { ...DAILY, ...terms });
+  const daily = (...input: Parameters<typeof judged>) => judged(...input).problems;
+  assert.deepEqual(daily({}), []);
+  assert.deepEqual(daily({ rows: 999 }), ["rows_missing"]);
+  assert.deepEqual(daily({ rows: 999, erasures: 4 }), []);
+  assert.deepEqual(daily({ rows: 998, erasures: 4 }), ["rows_missing"]);
+  assert.deepEqual(daily({ rows: 0, erasures: 9999 }), ["rows_missing"]);
+  assert.deepEqual(daily({ erasures: 2 }), ["erasures_missing"]);
+  // The row is still there, and says that they never paid on the old site.
+  assert.deepEqual(daily({ marked: 39 }), ["marks_missing"]);
+  assert.deepEqual(daily({ rows: 999, marked: 39, erasures: 4 }), []);
+  assert.deepEqual(daily({ rows: 999, marked: 38, erasures: 4 }), ["marks_missing"]);
+  // A deletion can take one of the people left out, and nothing adds one.
+  assert.deepEqual(daily({ leftOut: 11 }, { leftOut: 12 }), []);
+  assert.deepEqual(daily({ leftOut: 13 }, { leftOut: 12 }), ["people_left_out"]);
+  assert.deepEqual(daily({ newerRuns: 1 }), ["newer_run"]);
+  assert.deepEqual(daily({ newerRuns: 1, newerCompletedRuns: 1, marked: 39 }), [
+    "marks_missing",
+    "newer_run",
+  ]);
+  assert.deepEqual(daily({ run: null }), ["run_unknown"]);
+
+  // While the daily load still runs, newer loads are expected, and they take marks away.
+  const trial = (facts: Partial<SealFacts>) => {
+    const { problems, warnings } = judged(facts, { trial: true });
+    return [problems, warnings];
+  };
+  assert.deepEqual(trial({}), [[], []]);
+  assert.deepEqual(trial({ newerRuns: 1, newerCompletedRuns: 1 }), [[], ["newer_run"]]);
+  assert.deepEqual(trial({ newerRuns: 1, newerCompletedRuns: 1, marked: 39 }), [
+    [],
+    ["newer_run", "marks_changed"],
+  ]);
+  // With no newer load to explain it, or one that never finished, a lost mark is a loss.
+  assert.deepEqual(trial({ marked: 39 }), [["marks_missing"], []]);
+  assert.deepEqual(trial({ newerRuns: 1, marked: 39 }), [["marks_missing"], ["newer_run"]]);
+  assert.deepEqual(trial({ newerRuns: 1, newerCompletedRuns: 1, rows: 999 }), [
+    ["rows_missing"],
+    ["newer_run"],
+  ]);
+});
+
+void test("check-seal: the setting and the daily check come only with a clean bill, and carry every count", () => {
   const runId = "lii-20261228T120000Z-0123abcd";
-  const good = sealReport(runId, { ...WHOLE, newerRuns: 1 }, null);
-  assert.equal(good.ok, true);
-  assert.deepEqual(good.warnings, ["newer_completed_run"]);
+  const good = sealReport(runId, { ...WHOLE, leftOut: 7 }, { ...FIRST, leftOut: 7 });
+  assert.deepEqual([good.ok, good.warnings], [true, []]);
+  assert.equal(good.exportTakenAt, "2026-12-28T12:00:00.000Z");
   assert.ok("setting" in good && good.setting === `EGGHEAD_LEGACY_IDENTITY_SEALED_RUN=${runId}`);
-  assert.equal(good.daily, `--check-seal ${runId} --expect-rows 1000 --expect-erasures 3`);
-  const bad = sealReport(runId, { ...WHOLE, rows: 10 }, null);
-  assert.deepEqual([bad.ok, bad.missing, bad.warnings], [false, 990, []]);
+  const daily = `--check-seal ${runId} --expect-rows 1000 --expect-marked 40 --expect-erasures 3 --expect-left-out 7`;
+  assert.equal(good.daily, daily);
+  const trial = sealReport(
+    runId,
+    { ...WHOLE, leftOut: 7, newerRuns: 1 },
+    { ...FIRST, leftOut: 7, trial: true },
+  );
+  assert.deepEqual([trial.ok, trial.warnings], [true, ["newer_run"]]);
+  assert.ok("daily" in trial && trial.daily === `${daily} --trial`);
+  const bad = sealReport(runId, { ...WHOLE, run: null }, FIRST);
+  assert.deepEqual([bad.ok, bad.problems, bad.exportTakenAt], [false, ["run_unknown"], null]);
   assert.ok(!("setting" in bad) && !("daily" in bad));
+});
+
+void test("check-seal reads in a transaction that can't write, and always ends it", async () => {
+  const runId = "lii-20261228T120000Z-0123abcd";
+  const read = async (failsAt: number | null) => {
+    const asked: string[] = [];
+    const client: SqlQueryClient = {
+      query: async (sql) => {
+        if (asked.push(sql) - 1 === failsAt) throw driverError();
+        return [sql.includes("AS total") ? [{ total: "0", part: "0" }] : [], []];
+      },
+    };
+    const facts = readSealFacts(client, runId, KEY_FINGERPRINT);
+    if (failsAt === null) assert.equal((await facts).run, null);
+    else
+      await assert.rejects(facts, (error) =>
+        assertValueFree(error, LegacyIdentityStoreFailed, "index_run_read_failed"),
+      );
+    assert.equal(asked[0], "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY");
+    assert.equal(asked.at(-1), "ROLLBACK");
+    for (const sql of asked.slice(1, -1)) assert.match(sql, /^SELECT [^;]*$/);
+  };
+  await Promise.all([null, 1, 2, 5].map((failsAt) => read(failsAt)));
 });
 
 void test("loader CLI: a bad seal check is refused before it connects, and a sealed index keeps its key", () => {
   const runId = "lii-20261228T120000Z-0123abcd";
   const url = "mysql://root:root@127.0.0.1:1/legacy_identity_test";
   const base = { ...env, DATABASE_URL: url };
+  const check = ["--check-seal", runId];
+  const day = ["--expect-rows", "5", "--expect-marked", "1", "--expect-erasures", "1"];
+  const rotation = ["--rotate-markers", "--max-rails-user-id", "10"];
   const cases: readonly [readonly string[], Record<string, string>, string][] = [
     [["--check-seal", "lii-2026"], {}, "run_id_invalid"],
-    [["--check-seal", runId, "--apply"], {}, "mode_conflict"],
-    [["--check-seal", runId, "--rotate-markers"], {}, "mode_conflict"],
-    [["--check-seal", runId, "--expect-rows", "5"], {}, "seal_baseline_invalid"],
+    [[...check, "--apply"], {}, "mode_conflict"],
+    [[...check, "--rotate-markers"], {}, "mode_conflict"],
+    [[...check, "--sealed-run", "none"], {}, "mode_conflict"],
+    [["--sealed-run", "none"], {}, "mode_conflict"],
+    // The counts of that day come together.
+    [[...check, "--expect-rows", "5"], {}, "seal_baseline_invalid"],
+    [[...check, ...day], {}, "seal_baseline_invalid"],
+    [[...check, ...day.slice(0, 4), "--expect-left-out", "0"], {}, "seal_baseline_invalid"],
+    [[...check, ...day.slice(2), "--expect-left-out", "0"], {}, "seal_baseline_invalid"],
+    [[...check, ...day, "--expect-left-out", "x"], {}, "seal_baseline_invalid"],
+    // Only the first check confirms what the load left out.
     [
-      ["--check-seal", runId, "--expect-rows", "5", "--expect-erasures", "x"],
+      [...check, ...day, "--expect-left-out", "0", "--expect-missing", "0"],
       {},
       "seal_baseline_invalid",
     ],
-    [["--expect-rows", "5", "--expect-erasures", "1"], {}, "seal_baseline_invalid"],
-    [["--check-seal", runId], {}, "target_unconfirmed"],
-    [["--check-seal", runId, "--confirm-target", "elsewhere"], {}, "wrong_target"],
-    [
-      ["--rotate-markers", "--max-rails-user-id", "10"],
-      { [LEGACY_INDEX_SEAL_ENV]: runId },
-      "index_sealed",
-    ],
+    [[...check, "--expect-missing", "all"], {}, "seal_baseline_invalid"],
+    [day, {}, "seal_baseline_invalid"],
+    [["--expect-left-out", "1"], {}, "seal_baseline_invalid"],
+    [["--expect-missing", "1"], {}, "seal_baseline_invalid"],
+    [["--trial"], {}, "seal_baseline_invalid"],
+    [check, {}, "target_unconfirmed"],
+    [[...check, "--expect-missing", "1", "--trial"], {}, "target_unconfirmed"],
+    [[...check, ...day, "--expect-left-out", "0"], {}, "target_unconfirmed"],
+    [[...check, "--confirm-target", "elsewhere"], {}, "wrong_target"],
+    // The setting is on web. Whoever rotates looks there and says that there is none.
+    [rotation, {}, "sealed_run_unstated"],
+    [[...rotation, "--sealed-run", runId], {}, "index_sealed"],
+    [[...rotation, "--sealed-run", ""], {}, "index_sealed"],
+    [[...rotation, "--sealed-run", "none"], { [LEGACY_INDEX_SEAL_ENV]: runId }, "index_sealed"],
   ];
   for (const [args, extra, code] of cases) {
     const run = runLoader(args, { ...base, ...extra });
     assert.equal(run.status, 1, code);
-    assert.equal(run.stderr.trim(), `legacy_identity_load_refused: ${code}`);
+    assert.equal(run.stderr.trim(), `legacy_identity_load_refused: ${code}`, args.join(" "));
     assert.equal(run.stdout, "");
   }
 });

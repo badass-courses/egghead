@@ -215,7 +215,7 @@ export class MissingCustomerError extends FixedMessageError {
     this.name = "MissingCustomerError";
   }
 }
-const missingAtStripe = (error: unknown) =>
+export const missingAtStripe = (error: unknown) =>
   error instanceof Error && "code" in error && error.code === "resource_missing";
 
 /** Logged here, so that checkout, delivery and the refund tool all say it. */

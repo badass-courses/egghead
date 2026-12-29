@@ -29,7 +29,7 @@ import {
 import { membershipCheckoutOrigin } from "./configuration";
 import { getMembershipDatabase, getMembershipSqlClient } from "./database";
 import { ensurePersonalOrganization } from "./personal-organization";
-import { membershipPortalConfiguration, strictBilling } from "./pilot";
+import { EndedPlanUnreadError, membershipPortalConfiguration, strictBilling } from "./pilot";
 import { getOwnedTeamSubscription } from "./team";
 import { reportSubscriptionWarning, safeErrorSummary } from "./alerts";
 import { type CheckoutRefusalCause, reportCheckoutRefused } from "./checkout-refusal-log";
@@ -394,6 +394,7 @@ export const TEAM_ATTEMPT_KEPT = "[team] Kept a refused checkout attempt";
 const TEAM_ATTEMPT_RELEASE_FAILED = "[team] Could not release a refused checkout attempt";
 type TeamRefusal =
   | "identity"
+  | "old-plan-unread"
   | "sign-in"
   | "price-changed"
   | "other-billing"
@@ -439,7 +440,13 @@ async function continueTeamCheckout(input: {
   const route = await resolveMembershipIdentity(
     { emailNormalized: normalizeSuppressionEmail(email), now: Date.now() },
     mysqlSignupRouteReaders(getMembershipSqlClient()),
-  );
+  ).catch((error: unknown) => {
+    // Whether they still have an old plan couldn't be read, which has been logged. A
+    // repeated click looks again by itself.
+    if (error instanceof EndedPlanUnreadError && decision.kind !== "repeat") return null;
+    throw error;
+  });
+  if (!route) return sendBack("old-plan-unread", teamPricing(quote) + "&error=checkout-retry");
   if (route.kind === "rails" || (user && route.kind !== "existing_cb_account"))
     return refuse("identity", route.kind === "rails" ? route.reason : "team-identity");
   if (!user && route.kind === "existing_cb_account") return sendBack("sign-in", teamSignIn(quote));

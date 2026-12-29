@@ -1614,6 +1614,16 @@ const refusals: Refusal[] = [
     },
   },
   {
+    name: "it can't be read whether their old plan still runs",
+    reason: "old-plan-unread",
+    refuse: async (checkout) => {
+      fixture.route.mockRejectedValueOnce(new EndedPlanUnreadError("plans", null));
+      expect(await checkout.click(6)).toBe(
+        teamPricing({ interval: "annual", quantity: 6 }) + "&error=checkout-retry",
+      );
+    },
+  },
+  {
     name: "the address now has an account",
     reason: "sign-in",
     only: "guest",
@@ -1945,6 +1955,14 @@ describe("a guest's team click that arrives again", () => {
       checkout.subscribeElsewhere("active");
       expect(await checkout.clickLink(link)).toBe(support);
       expect(refused()).toEqual(["team-other-billing"]);
+    });
+  });
+
+  it("looks again when it can't be read whether their old plan still runs", async () => {
+    const checkout = await start("annual", 5, true);
+    fixture.route.mockRejectedValueOnce(new EndedPlanUnreadError("plans", null));
+    await untouched(checkout, async () => {
+      expect(await checkout.clickLink(checkout.spentLink)).toBe(CHECKOUT_URL);
     });
   });
 

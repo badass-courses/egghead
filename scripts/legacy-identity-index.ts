@@ -34,7 +34,7 @@ import {
   legacyIdentityIndexWriter,
 } from "../apps/web/src/signup/legacy-identity-index";
 import { LEGACY_INDEX_SEAL_ENV } from "../apps/web/src/signup/signup-route";
-import { readSealFacts, sealReport, type SealBaseline } from "./legacy-identity-seal";
+import { readSealFacts, sealReport, type SealTerms } from "./legacy-identity-seal";
 import {
   LegacyIdentityLoadFailed,
   LegacyIdentityLoadRefused,
@@ -76,7 +76,12 @@ function cliArguments() {
         "rotate-markers": { type: "boolean", default: false },
         "check-seal": { type: "string" },
         "expect-rows": { type: "string" },
+        "expect-marked": { type: "string" },
         "expect-erasures": { type: "string" },
+        "expect-left-out": { type: "string" },
+        "expect-missing": { type: "string" },
+        trial: { type: "boolean", default: false },
+        "sealed-run": { type: "string" },
         manifest: { type: "string" },
         "expect-manifest-sha256": { type: "string" },
         "max-rails-user-id": { type: "string" },
@@ -157,14 +162,36 @@ function previousKey() {
 
 const COUNT = /^\d{1,9}$/;
 
-/** The counts of the day the index was sealed: both, or neither on that day itself. */
-function sealBaseline(values: CliArguments): SealBaseline | null {
-  const rows = values["expect-rows"];
-  const erasures = values["expect-erasures"];
-  if (rows === undefined && erasures === undefined) return null;
-  if (!rows || !erasures || !COUNT.test(rows) || !COUNT.test(erasures))
+/** Mean nothing without --check-seal. */
+const SEAL_COUNTS = [
+  "expect-rows",
+  "expect-marked",
+  "expect-erasures",
+  "expect-left-out",
+  "expect-missing",
+] as const;
+
+/** The counts of the day the index was sealed: the first four. On that day itself, only
+ * the last two, which confirm what the check found. */
+function sealTerms(values: CliArguments): SealTerms {
+  const [rows, marked, erasures, leftOut, missing] = SEAL_COUNTS.map((name) => {
+    const value = values[name];
+    if (value === undefined) return undefined;
+    if (!COUNT.test(value)) throw new LegacyIdentityLoadRefused("seal_baseline_invalid");
+    return Number(value);
+  });
+  const { trial } = values;
+  if (rows === undefined && marked === undefined && erasures === undefined)
+    return { baseline: null, missing: missing ?? 0, leftOut: leftOut ?? 0, trial };
+  if (
+    rows === undefined ||
+    marked === undefined ||
+    erasures === undefined ||
+    leftOut === undefined ||
+    missing !== undefined
+  )
     throw new LegacyIdentityLoadRefused("seal_baseline_invalid");
-  return { rows: Number(rows), erasures: Number(erasures) };
+  return { baseline: { rows, marked, erasures }, missing: 0, leftOut, trial };
 }
 
 /** Read-only: may this load seal the index, and is a sealed one still whole? */
@@ -182,11 +209,11 @@ async function checkSeal(values: CliArguments, runId: string) {
     values["abandon-run"] !== undefined
   )
     throw new LegacyIdentityLoadRefused("mode_conflict");
-  const baseline = sealBaseline(values);
+  const terms = sealTerms(values);
   const fingerprint = await legacyIdentityKeyFingerprint(await legacyIdentityKey(process.env));
   const db = await openConfirmedTarget(values, "read");
   try {
-    const report = sealReport(runId, await readSealFacts(db, runId, fingerprint), baseline);
+    const report = sealReport(runId, await readSealFacts(db, runId, fingerprint), terms);
     console.info(JSON.stringify(report));
     if (!report.ok) process.exitCode = 1;
   } finally {
@@ -204,6 +231,10 @@ async function rotate(values: CliArguments) {
   // Nothing can load a sealed index again, so a new key would lose it for good.
   if (process.env[LEGACY_INDEX_SEAL_ENV] !== undefined)
     throw new LegacyIdentityLoadRefused("index_sealed");
+  // The setting is on web and maybe not here, so the operator looks there and says so.
+  if (values["sealed-run"] === undefined)
+    throw new LegacyIdentityLoadRefused("sealed_run_unstated");
+  if (values["sealed-run"] !== "none") throw new LegacyIdentityLoadRefused("index_sealed");
   const raw = values["max-rails-user-id"];
   if (raw === undefined || !/^[1-9][0-9]{0,8}$/.test(raw))
     throw new LegacyIdentityLoadRefused("max_rails_user_id_invalid");
@@ -245,8 +276,10 @@ async function main() {
   const values = cliArguments();
   const abandonRunId = values["abandon-run"];
   const sealRunId = values["check-seal"];
+  if (values["sealed-run"] !== undefined && !values["rotate-markers"])
+    throw new LegacyIdentityLoadRefused("mode_conflict");
   if (sealRunId !== undefined) return checkSeal(values, sealRunId);
-  if (values["expect-rows"] !== undefined || values["expect-erasures"] !== undefined)
+  if (values.trial || SEAL_COUNTS.some((name) => values[name] !== undefined))
     throw new LegacyIdentityLoadRefused("seal_baseline_invalid");
   if (values["rotate-markers"]) return rotate(values);
   if (abandonRunId !== undefined) return abandon(values, abandonRunId);

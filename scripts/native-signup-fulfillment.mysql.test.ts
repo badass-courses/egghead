@@ -3569,12 +3569,15 @@ function stripeBooks(
   const { stripe } = services.payments;
   const books = {
     down: false,
+    /** Stripe goes down after this many more answers. */
+    answers: Infinity,
+    searchDown: false,
     customers: new Array<BookedCustomer>(),
     plans: new Array<{ customer: string }>(),
     sessions: new Map<string, { id: string; customer: string }>(),
   };
   const page = async (data: readonly unknown[]) => {
-    if (books.down) throw new Error("synthetic Stripe outage");
+    if (books.down || books.answers-- <= 0) throw new Error("synthetic Stripe outage");
     return { data, has_more: false };
   };
   const byEmail = (matches: (email: string) => boolean) =>
@@ -3584,8 +3587,11 @@ function stripeBooks(
       stripe.customers,
       {
         list: ({ email }: { email: string }) => byEmail((each) => each === email),
-        search: ({ query }: { query: string }) =>
-          byEmail((each) => query === `email:${JSON.stringify(each)}`),
+        // Unlike the list, it finds other spellings too.
+        search: async ({ query }: { query: string }) => {
+          if (books.searchDown) throw new Error("synthetic search outage");
+          return byEmail((each) => query === `email:${JSON.stringify(each.toLowerCase())}`);
+        },
         create: async ({ email, metadata }: Pick<BookedCustomer, "email" | "metadata">) => {
           const made = { id: `cus_${RUN}_${++sequence}`, email, metadata };
           books.customers.push(made);
@@ -3709,6 +3715,7 @@ for (const days of [4, 400])
       ended: railsId(),
       running: railsId(),
       member: railsId(),
+      spelled: railsId(),
     };
     const loadedAt = Date.now() - days * DAY_MS;
     const loaded = await applyLegacyIdentityLoad(
@@ -3731,15 +3738,21 @@ for (const days of [4, 400])
         now: () => loadedAt,
       },
     );
-    const oldPlan = (label: string, status: string, ended: number | null) => {
+    const oldPlan = (
+      label: string,
+      status: string,
+      ended: number | null,
+      email = person(label),
+    ) => {
       const customer = `cus_${RUN}_seal${days}_${label}`;
-      books.customers.push({ id: customer, email: person(label), metadata: {} });
+      books.customers.push({ id: customer, email, metadata: {} });
       const plan = { id: `sub_${customer}`, status, ended_at: ended, metadata: {}, customer };
       books.plans.push(Object.assign(plan, { items: oldPlanItems }));
     };
     oldPlan("ended", "canceled", Math.floor(Date.now() / 1000) - 86_400);
     oldPlan("running", "active", null);
     oldPlan("member", "canceled", Math.floor(Date.now() / 1000) - 86_400);
+    oldPlan("spelled", "active", null, person("spelled").toUpperCase());
 
     // Without the seal this index is too old, and nobody can buy.
     assert.deepEqual(await sealedStart(person("new")), {
@@ -3749,9 +3762,10 @@ for (const days of [4, 400])
     setSeal(loaded.runId);
 
     /** The start's link clicked, paid at Stripe: what the delivery then reads. */
-    const click = async (email: string) => {
+    const click = async (email: string, meanwhile = () => {}) => {
       const plan = await sealedStart(email);
       assert.ok(plan?.kind === "continue_checkout", JSON.stringify(plan?.kind));
+      meanwhile();
       const restarted: string[] = [];
       const outcome = await continueSignupCheckout(
         {
@@ -3824,13 +3838,21 @@ for (const days of [4, 400])
     assert.equal((await state(returning))?.["state"], "session_open");
     assert.equal((await usersFor(returning.email)).length, 0);
     books.down = false;
-    // The live delivery's billing check asks the same route again.
-    assert.equal(
-      await fulfilment
+    // The live delivery's billing check asks the same route again. Whichever of its reads
+    // Stripe doesn't answer, that is an error and never "they have another plan".
+    const billing = () =>
+      fulfilment
         .runtimeNativeFulfillmentDeps()
-        .billingOverlap(returning.email, returning.customerId, returning.subscriptionId),
-      false,
-    );
+        .billingOverlap(returning.email, returning.customerId, returning.subscriptionId);
+    books.answers = 1000;
+    assert.equal(await billing(), false);
+    const reads = 1000 - books.answers;
+    assert.ok(reads >= 10);
+    await mapInOrder([...Array(reads).keys()], async (answered) => {
+      books.answers = answered;
+      await assert.rejects(billing(), `after ${answered} answers`);
+    });
+    books.answers = Infinity;
     await hasAccess(returning, oldId.ended);
 
     // The same past member with an account here signs in to buy again. Checkout's billing
@@ -3843,17 +3865,38 @@ for (const days of [4, 400])
       JSON.stringify({ legacyRailsUserId: oldId.member }),
     ]);
     assert.equal((await sealedStart(person("member")))?.kind, "sign_in");
-    assert.equal(
-      await checkoutBilling(
+    const memberBilling = () =>
+      checkoutBilling(
         services.payments.stripe,
         person("member"),
         { kind: "signed-in", userId: memberId },
         { readers: runtimeLapsedReturnerReaders },
-      ),
-      "lapsed",
-    );
+      );
+    assert.equal(await memberBilling(), "lapsed");
+    // Access from the import counts, and only that of the account with this Rails id.
+    const grantImported = (userId: string) =>
+      pool.query(
+        "INSERT INTO egghead_Entitlement (id, entitlementType, userId, sourceType, sourceId, expiresAt) VALUES (?, 'egghead_all_access_subscription', ?, 'rails_account_subscription', ?, DATE_ADD(NOW(), INTERVAL 1 DAY))",
+        [userId, userId, userId],
+      );
+    const bystanderId = randomUUID();
+    await pool.query("INSERT INTO egghead_User (id, email, fields) VALUES (?, ?, ?)", [
+      bystanderId,
+      person("bystander"),
+      JSON.stringify({ legacyRailsUserId: railsId() }),
+    ]);
+    await grantImported(bystanderId);
+    assert.equal(await memberBilling(), "lapsed");
+    await grantImported(memberId);
+    assert.deepEqual(await memberBilling(), { refused: "stripe-history" });
 
     // Still paying for the old plan: no second one. The email says so, without a link to buy.
+    // Stripe can have their address in another spelling, which only its search finds.
+    const spelled = person("spelled");
+    assert.equal((await sealedStart(spelled))?.kind, "checkout_help");
+    books.searchDown = true;
+    assert.equal((await sealedStart(spelled))?.kind, "checkout_unavailable");
+    books.searchDown = false;
     const running = person("running");
     assert.deepEqual(await sealedStart(running), {
       kind: "checkout_help",
@@ -3867,8 +3910,25 @@ for (const days of [4, 400])
     });
     books.down = false;
     // The old plan ends, and the same person can buy. No load had to run for it.
-    for (const plan of books.plans)
-      if (plan.customer.endsWith("_running"))
-        Object.assign(plan, { status: "canceled", ended_at: Math.floor(Date.now() / 1000) - 60 });
+    const setRunning = (runs: boolean) => {
+      const over = { status: "canceled", ended_at: Math.floor(Date.now() / 1000) - 60 };
+      for (const plan of books.plans)
+        if (plan.customer.endsWith("_running"))
+          Object.assign(plan, runs ? { status: "active", ended_at: null } : over);
+    };
+    // The click asks again: a link sent while it was over opens no payment page once the
+    // plan runs again, or while Stripe can't be asked.
+    const sessionsBefore = books.sessions.size;
+    await mapInOrder(["runs", "unread"], async (at) => {
+      setRunning(false);
+      const clicked = await click(running, () => {
+        setRunning(at === "runs");
+        books.down = at === "unread";
+      });
+      books.down = false;
+      assert.deepEqual(clicked, { outcome: { kind: "check_email" }, restarted: [running] }, at);
+    });
+    assert.equal(books.sessions.size, sessionsBefore);
+    setRunning(false);
     await hasAccess(await pay(running), oldId.running);
   });
