@@ -17,7 +17,9 @@ it("real Next after without request context fails loudly and never sends inline"
   scheduleLoginOnlyEmail(send);
   await Promise.resolve();
   expect(send).not.toHaveBeenCalled();
-  expect(error.mock.calls).toEqual([[LOGIN_ONLY_EMAIL_FAILURE]]);
+  expect(error.mock.calls).toEqual([
+    [`${LOGIN_ONLY_EMAIL_FAILURE} cause=other alert=signin-email-not-sent`],
+  ]);
 });
 
 it("the response floor uses monotonic time, not the wall clock", async () => {

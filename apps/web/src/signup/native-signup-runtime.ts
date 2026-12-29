@@ -191,6 +191,7 @@ export function runtimeSignupStartDeps(
     firstRequest: (press, emailNormalized, now) => counted().first(press, emailNormalized, now),
     emailSent: async () => limit?.sent(new Date()),
     giveBackEmail: async () => limit?.giveBack(),
+    liftHold: async (emailNormalized) => counted().liftHold(emailNormalized),
     issueCheckoutLink: (input) => issueSignupCheckoutLink(getMembershipDatabase(), input),
     existingUserId: (emailNormalized) => existingUserId(auth(), emailNormalized),
     issueSignInLink: (input) => issueSignInLink(auth(), input),
