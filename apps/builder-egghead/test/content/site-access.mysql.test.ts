@@ -5,7 +5,6 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 
 import { getAbility } from "../../src/ability";
 import type { Post } from "../../src/lib/posts";
-import { createNewPostVersion } from "../../src/lib/posts-version-query";
 import { refreshPostInTypeSense, upsertPostToTypeSense } from "../../src/lib/typesense/post";
 import { getCourseBySlug } from "../../../web/src/content/course";
 import { getLessonBySlug } from "../../../web/src/content/lesson";
@@ -38,6 +37,8 @@ const mocks = vi.hoisted(() => ({
   rails: vi.fn(),
   /** Runs once, right before a save writes our row. */
   meanwhile: vi.fn(),
+  afterRead: vi.fn(),
+  afterCommit: vi.fn(),
 }));
 vi.mock("server-only", () => ({}));
 vi.mock("next/cache", () => ({
@@ -64,7 +65,6 @@ vi.mock("@/server/ability-for-request", () => ({ getUserAbilityForRequest: mocks
 vi.mock("@/inngest/inngest.server", () => ({ inngest: { send: vi.fn() } }));
 vi.mock("@/db/eggheadPostgres", () => ({ eggheadPgQuery: mocks.rails }));
 vi.mock("@/lib/egghead/auth", () => ({ getEggheadUserProfile: async () => ({ id: 7 }) }));
-vi.mock("@/lib/posts-version-query", () => ({ createNewPostVersion: vi.fn() }));
 vi.mock("@/lib/posts/refresh-web", () => ({ refreshWeb: vi.fn(), pagesBeforeDelete: vi.fn() }));
 vi.mock("@/lib/typesense/post", () => ({
   upsertPostToTypeSense: vi.fn(),
@@ -86,6 +86,7 @@ vi.mock("@planetscale/database", () => {
         await mocks.meanwhile();
         const result = await work(new Client({}, connection));
         await connection.commit();
+        await mocks.afterCommit();
         return result;
       } catch (error) {
         await connection.rollback();
@@ -97,6 +98,7 @@ vi.mock("@planetscale/database", () => {
     async execute(sql: string, params: unknown[], options: { as: string }) {
       const query = { sql, values: params, rowsAsArray: options.as === "array" };
       const [result] = await (this.held ?? pool).query(query);
+      if (this.held && Array.isArray(result)) await mocks.afterRead();
       return Array.isArray(result)
         ? { rows: result }
         : { rowsAffected: result.affectedRows, insertId: String(result.insertId) };
@@ -283,7 +285,14 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
       new URL("../fixtures/live-schema.sql", import.meta.url),
       "utf8",
     ).split(";");
-    for (const name of ["ContentResource", "ContentResourceResource", "ContentResourceTag", "Tag", "User"]) {
+    for (const name of [
+      "ContentResource",
+      "ContentResourceVersion",
+      "ContentResourceResource",
+      "ContentResourceTag",
+      "Tag",
+      "User",
+    ]) {
       const statement = ddl.find((part) =>
         part.trimStart().startsWith("CREATE TABLE `egghead_" + name + "` ("),
       );
@@ -318,6 +327,8 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
       vi.stubEnv(name, undefined);
     mocks.rails.mockResolvedValue({ rows: [{ id: 1 }] });
     mocks.meanwhile.mockReset();
+    mocks.afterRead.mockReset();
+    mocks.afterCommit.mockReset();
     const user = {
       id: "owner",
       roles: [{ id: "role", name: "contributor", active: true, description: null }],
@@ -417,6 +428,17 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
     expect(railsAccess()).toEqual([null]);
   });
 
+  const waitForRowLock = () =>
+    vi.waitFor(async () => {
+      const [waiting] = await pool.query<mysql.RowDataPacket[]>(
+        `SELECT 1 FROM performance_schema.data_lock_waits wait
+           JOIN performance_schema.data_locks held
+             ON held.ENGINE_LOCK_ID = wait.REQUESTING_ENGINE_LOCK_ID
+          WHERE held.OBJECT_SCHEMA = DATABASE()`,
+      );
+      expect(waiting).toHaveLength(1);
+    }, 10_000);
+
   it("waits for a save that is running, and keeps all it changed", async () => {
     const id = await lesson({ access: "free", summary: "old" });
     const before = await stored(id);
@@ -428,15 +450,7 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
         [id],
       );
       const saving = updatePost({ id, fields: { title: "Another title" } });
-      await vi.waitFor(async () => {
-        const [waiting] = await pool.query<mysql.RowDataPacket[]>(
-          `SELECT 1 FROM performance_schema.data_lock_waits wait
-             JOIN performance_schema.data_locks held
-               ON held.ENGINE_LOCK_ID = wait.REQUESTING_ENGINE_LOCK_ID
-            WHERE held.OBJECT_SCHEMA = DATABASE()`,
-        );
-        expect(waiting).toHaveLength(1);
-      }, 10_000);
+      await waitForRowLock();
       const theirs = { ...row?.["fields"], body: "theirs", summary: "theirs", ...chosen("pro") };
       await other.query("UPDATE egghead_ContentResource SET fields = ? WHERE id = ?", [
         JSON.stringify(theirs),
@@ -534,6 +548,20 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
       expect(mocks.rails).not.toHaveBeenCalled();
     });
 
+    it("makes an archive wait once the save has read the row", async () => {
+      const id = await lesson({});
+      let archive: ReturnType<typeof updatePost> | undefined;
+      mocks.afterRead.mockImplementationOnce(async () => {
+        archive = updatePost({ id, fields: { title: id } }, "archive");
+        // The archive can finish only after the save commits.
+        await waitForRowLock();
+      });
+      const response = await device(id);
+      await archive;
+      expect(response.status).toBe(200);
+      expect(await stored(id)).toMatchObject({ state: "archived", body: "edited" });
+    }, 30_000);
+
     it("keeps a text-only save when another connection archives the post", async () => {
       const id = await lesson({});
       mocks.meanwhile.mockImplementationOnce(() =>
@@ -573,6 +601,21 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
       }
     });
 
+    const versions = async (id: string) => {
+      const [rows] = await pool.query<mysql.RowDataPacket[]>(
+        "SELECT fields->>'$.body' AS body FROM egghead_ContentResourceVersion WHERE resourceId = ? ORDER BY versionNumber",
+        [id],
+      );
+      return rows.map((row) => row["body"]);
+    };
+
+    it("keeps the original text as the first version on a device save", async () => {
+      const id = await lesson({});
+      await pool.query("UPDATE egghead_ContentResource SET currentVersionId = NULL WHERE id = ?", [id]);
+      expect((await device(id)).status).toBe(200);
+      expect(await versions(id)).toEqual(["old", "edited"]);
+    });
+
     it("compares the device's last known state before publishing, even on a first edit", async () => {
       const id = await lesson({ state: "archived" });
       await pool.query("UPDATE egghead_ContentResource SET currentVersionId = NULL WHERE id = ?", [id]);
@@ -585,8 +628,37 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
         currentState: "archived",
       });
       expect(await stored(id)).toEqual(before);
-      expect(createNewPostVersion).not.toHaveBeenCalled();
+      expect(await versions(id)).toEqual([]);
       expect(upsertPostToTypeSense).not.toHaveBeenCalled();
+    });
+
+    it.each(["editor", "writer"])("leaves no version after a refused %s publish", async (caller) => {
+      const { writePostUpdateToDatabase } = await import("@/lib/posts/write-internal");
+      const id = await lesson({ state: "draft" });
+      await pool.query("UPDATE egghead_ContentResource SET currentVersionId = NULL WHERE id = ?", [id]);
+      mocks.meanwhile.mockImplementationOnce(() =>
+        pool.query(
+          "UPDATE egghead_ContentResource SET fields = JSON_SET(fields, '$.state', 'archived') WHERE id = ?",
+          [id],
+        ),
+      );
+      const postUpdate = { id, fields: { title: id, body: "edited" } };
+      const publishing = caller === "editor"
+        ? updatePost(postUpdate, "publish")
+        : writePostUpdateToDatabase({ postUpdate, action: "publish", updatedById: "owner" });
+      await expect(publishing).rejects.toMatchObject({ currentState: "archived" });
+      expect(await stored(id)).toMatchObject({ state: "archived", body: "old" });
+      expect(await versions(id)).toEqual([]);
+    });
+
+    it.each([
+      ["private", "public"],
+      ["public", "private"],
+    ] as const)("publishes with visibility changed from %s to %s during the request", async (before, visibility) => {
+      const id = await lesson({ state: "draft", visibility: before });
+      mocks.meanwhile.mockImplementationOnce(() => updatePost({ id, fields: { title: id, visibility } }));
+      expect((await device(id, "publish")).status).toBe(200);
+      expect(await stored(id)).toMatchObject({ state: "published", visibility, visibilityState: visibility });
     });
 
     it("only checks the device's last known state on publish", async () => {
@@ -618,6 +690,21 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
       expect((await device(id, "publish", "unknown")).status).toBe(200);
       expect(await stored(id)).toMatchObject({ state: "published", body: "edited" });
       expect(mocks.rails).toHaveBeenCalled();
+    });
+
+    it("reports a delete after the edit committed", async () => {
+      const { deletePost } = await import("@/lib/posts/write");
+      const id = await lesson({});
+      mocks.afterCommit.mockImplementationOnce(() => deletePost(id));
+      const response = await device(id);
+      expect(response.status).toBe(409);
+      expect(await response.json()).toMatchObject({
+        code: "post_state_conflict",
+        currentState: "deleted",
+        error: "Your changes were saved. The post was then deleted.",
+      });
+      expect(await stored(id)).toMatchObject({ state: "deleted", body: "edited" });
+      expect(upsertPostToTypeSense).not.toHaveBeenCalled();
     });
 
     it("tells the device when the post was deleted and leaves the text alone", async () => {
