@@ -5,17 +5,30 @@ import type { LessonForPage } from "./lesson";
 import type { CourseForPage, CourseLesson } from "./course";
 import type { PublicContentResource } from "./public-resource";
 import { pageRobots } from "./publication";
-import { SHARE_PICTURE } from "./share-picture";
+import { SHARE_PICTURE, sharePicture } from "./share-picture";
 
 const origin = "https://egghead.io";
 const site = { name: "egghead.io", url: origin + "/" };
-type Link = { title: string; canonicalPath: string };
-type Copy = Link & { description: string; headDescription?: string; unlisted?: boolean };
+type Link = {
+  title: string;
+  canonicalPath: string;
+  visibilityState?: string | null;
+  unlisted?: boolean | undefined;
+  unlistedForPicture?: boolean;
+};
+function hidePicture(page: Link) {
+  return (
+    page.unlisted ||
+    page.unlistedForPicture ||
+    page.visibilityState?.trim().toLowerCase() === "unlisted"
+  );
+}
+type Copy = Link & { description: string; headDescription?: string };
 type Head = Link & {
   kind: string;
+  hidePicture?: boolean;
   description: string;
   parent?: Link | undefined;
-  unlisted?: boolean | undefined;
   details?: Record<string, unknown>;
 };
 
@@ -30,7 +43,8 @@ function content(kind: string, source: Copy, parent?: Link): Head {
     kind,
     title: source.title,
     canonicalPath: source.canonicalPath,
-    parent,
+    parent: parent ? { title: parent.title, canonicalPath: parent.canonicalPath } : undefined,
+    hidePicture: hidePicture(source) || Boolean(parent && hidePicture(parent)),
     unlisted: source.unlisted,
     description:
       (source.headDescription ?? source.description) ||
@@ -116,7 +130,11 @@ export function publicHead(
 export function pageMetadata(page: Head): Metadata {
   const { title, description, parent } = page;
   const url = origin + page.canonicalPath;
-  const preview = { title, description, images: [SHARE_PICTURE] };
+  const preview = {
+    title,
+    description,
+    images: [page.hidePicture ? SHARE_PICTURE : sharePicture(page.canonicalPath, title)],
+  };
   return {
     title: [title, parent?.title, "egghead"].filter(Boolean).join(" | "),
     description,

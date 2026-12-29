@@ -15,13 +15,8 @@ import {
   type PublicContentFamily,
 } from "../../content/public-resource";
 import { renderPublicContentRoute } from "../../content/public-route";
-import {
-  pageMetadata,
-  courseHead,
-  lessonHead,
-  podcastHead,
-  publicHead,
-} from "../../content/page-head";
+import { pageMetadata } from "../../content/page-head";
+import { readPageHead } from "../../content/read-page-head";
 import { STANDALONE_PUBLIC_CONTENT_FAMILIES } from "../../content/routes";
 import { slugParamOrNotFound } from "../../routing/slug-param";
 
@@ -68,18 +63,8 @@ export async function generateStaticParams() {
 
 export async function generateMetadata({ params }: RootContentPageProps): Promise<Metadata> {
   const slug = await slugFromParams(params);
-  const course = await getCourseBySlug(slug);
-
-  if (course) return pageMetadata(courseHead(course));
-  const show = await getPodcastShowBySlug(slug);
-  if (show) return pageMetadata(podcastHead(show));
-  const resource = await getPublicContentBySlug(slug, [...STANDALONE_PUBLIC_CONTENT_FAMILIES]);
-  if (resource) return pageMetadata(publicHead(resource));
-  const lesson = await getLessonBySlug(slug);
-  if (lesson) return pageMetadata(lessonHead(lesson));
-  return {
-    title: "Content not found | egghead",
-  };
+  const page = await readPageHead(slug);
+  return page ? pageMetadata(page) : { title: "Content not found | egghead" };
 }
 
 export default async function RootContentPage({ params }: RootContentPageProps) {

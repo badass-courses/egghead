@@ -70,3 +70,16 @@ export const PICTURE_TAGS = {
   "twitter:image:height": "628",
   "twitter:image:alt": "egghead.io",
 };
+
+export function cardTags(path: string, title: string) {
+  const picture = "https://egghead.io/api/share" + (path === "/" ? "" : path);
+  return {
+    ...PICTURE_TAGS,
+    "og:image": picture,
+    "og:image:height": "630",
+    "og:image:alt": title,
+    "twitter:image": picture,
+    "twitter:image:height": "630",
+    "twitter:image:alt": title,
+  };
+}

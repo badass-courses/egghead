@@ -7,7 +7,7 @@ import { cn } from "@egghead/ui/utils";
 
 import { getHomeContent, type HomeContentItem, type HomeStats } from "../content/home";
 import { sitePage, StructuredData } from "../content/page-head";
-import { SHARE_PICTURE } from "../content/share-picture";
+import { sharePicture } from "../content/share-picture";
 
 const TITLE = "egghead.io - Learn Web Development from Expert Developers";
 
@@ -16,7 +16,7 @@ const PREVIEW = {
   title: TITLE,
   description:
     "Master modern web development with expert-led courses and tutorials on React, TypeScript, Next.js, and AI-powered development tools.",
-  images: [SHARE_PICTURE],
+  images: [sharePicture("/", "Learn web development from expert developers")],
 };
 
 export const metadata: Metadata = {

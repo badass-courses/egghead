@@ -37,6 +37,7 @@ export type PublicContentResource = {
   slug: string;
   description: string;
   headDescription?: string;
+  visibilityState?: string | null;
   datePublished?: string | undefined;
   dateModified?: string | undefined;
   body: string | null;
@@ -131,6 +132,7 @@ export async function getPublicContentBySlug(
       slug: resourceSlug,
       description: descriptionField(fields),
       headDescription: headExcerpt(fields),
+      visibilityState: stringField(fields, "visibilityState"),
       ...(resource.family === "article"
         ? {
             datePublished: articleDate(

@@ -10,7 +10,7 @@ import {
   numberField,
   stringField,
 } from "./fields";
-import { publishedResourceSql } from "./publication";
+import { isUnlisted, publishedResourceSql } from "./publication";
 import { contentResourceSlugSql } from "./resource-slug";
 import { canonicalPodcastPath, legacyPublicContentPath } from "./routes";
 
@@ -42,6 +42,8 @@ export type PodcastEpisode = {
   slug: string;
   description: string;
   headDescription?: string;
+  unlistedForPicture?: boolean;
+  visibilityState?: string | null;
   body: string | null;
   position: number;
   duration: number | null;
@@ -64,6 +66,8 @@ export type PodcastShowForPage = {
   slug: string;
   description: string;
   headDescription?: string;
+  unlistedForPicture?: boolean;
+  visibilityState?: string | null;
   body: string | null;
   canonicalPath: string;
   episodeCount: number;
@@ -93,6 +97,8 @@ function toPodcastEpisode(
     slug,
     description: descriptionField(fields),
     headDescription: headExcerpt(fields),
+    visibilityState: stringField(fields, "visibilityState"),
+    unlistedForPicture: isUnlisted(fields),
     body: markdownField(fields),
     position: row.position,
     duration: numberField(fields, "duration"),
@@ -132,6 +138,8 @@ function podcastEpisodeFromLookup(
     slug,
     description: descriptionField(fields),
     headDescription: headExcerpt(fields),
+    visibilityState: stringField(fields, "visibilityState"),
+    unlistedForPicture: isUnlisted(fields),
     body: markdownField(fields),
     position: 0,
     duration: numberField(fields, "duration"),
@@ -225,6 +233,8 @@ export async function getPodcastShowBySlug(slug: string): Promise<PodcastShowFor
       slug: showSlug,
       description: descriptionField(showFields),
       headDescription: headExcerpt(showFields),
+      visibilityState: stringField(showFields, "visibilityState"),
+      unlistedForPicture: isUnlisted(showFields),
       body: markdownField(showFields),
       canonicalPath: canonicalPodcastPath(showSlug, null, "podcast-show"),
       episodeCount: numberField(showFields, "episodeCount") ?? episodes.length,

@@ -65,7 +65,7 @@ import { metadata as podcastShows } from "../../src/app/podcasts/page";
 import { metadata as successStories } from "../../src/app/success-stories/page";
 import { metadata as talks } from "../../src/app/talks/page";
 import { generateMetadata as talkMetadata } from "../../src/app/talks/[slug]/page";
-import { finishedTags, PICTURE_TAGS } from "./finished-tags";
+import { finishedTags, PICTURE_TAGS, cardTags } from "./finished-tags";
 
 const tagsOf = (page: Metadata) => finishedTags(layout, page);
 
@@ -142,7 +142,7 @@ const about = (title: string) => ({
 it.each([...kinds, ...podcasts])("a shared %s shows egghead's picture", async (...kind) => {
   const [, read, title, store] = kind;
   store(false);
-  expect(await tagsOf(await read())).toEqual({ ...about(title), ...PICTURE_TAGS });
+  expect(await tagsOf(await read())).toEqual({ ...about(title), ...cardTags("/it", "it") });
 });
 
 it.each(kinds)("an unlisted %s still stays out of search", async (_, read, title, store) => {
@@ -166,7 +166,10 @@ const lists: [string, Metadata][] = [
 ];
 it.each(lists)("the list at %s shows it too", async (path, metadata) => {
   const tags = await tagsOf(metadata);
-  expect(tags).toMatchObject({ ...PICTURE_TAGS, canonical: `https://egghead.io${path}` });
+  expect(tags).toMatchObject({
+    ...cardTags(path, tags["og:title"] ?? ""),
+    canonical: `https://egghead.io${path}`,
+  });
   expect(tags["og:url"]).toBe(`https://egghead.io${path}`);
   expect(tags["title"]).toBe(`${tags["og:title"]} | egghead`);
   expect(tags["twitter:title"]).toBe(tags["og:title"]);
@@ -174,7 +177,7 @@ it.each(lists)("the list at %s shows it too", async (path, metadata) => {
 
 it("the home page keeps its own words", async () => {
   expect(await tagsOf(home)).toMatchObject({
-    ...PICTURE_TAGS,
+    ...cardTags("/", "Learn web development from expert developers"),
     "og:title": "egghead.io - Learn Web Development from Expert Developers",
     "og:site_name": "egghead.io",
     "og:type": "website",

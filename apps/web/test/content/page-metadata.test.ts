@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import type { Metadata } from "next";
 import { describe, expect, it, vi } from "vitest";
 
-import { finishedTags, PICTURE_TAGS } from "./finished-tags";
+import { finishedTags, cardTags } from "./finished-tags";
 
 const published = vi.hoisted(() => vi.fn());
 vi.mock("server-only", () => ({}));
@@ -132,6 +132,7 @@ describe("a public page has a title, a description and an address of its own", a
     expect(metadata?.openGraph?.url).toBe(`https://egghead.io${route}`);
     expect(metadata?.openGraph?.siteName).toBe("egghead.io");
     expect(metadata?.twitter?.site).toBe("@eggheadio");
+    expect(JSON.stringify(metadata?.openGraph?.images)).toContain("https://egghead.io/api/share");
     expect(general.metadataBase?.toString()).toBe("https://egghead.io/");
   });
   it.each(["title", "description"] as const)("no two have the same %s", (name) => {
@@ -159,7 +160,7 @@ it.each([
     "og:type": "website",
     "twitter:title": title,
     "twitter:description": description,
-    ...PICTURE_TAGS,
+    ...cardTags(route, title),
   });
 });
 

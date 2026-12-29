@@ -1,0 +1,109 @@
+import { expect, it, vi } from "vitest";
+import { GET } from "../../src/app/api/share/[[...path]]/route";
+import { drawCard } from "../../src/content/share-card";
+import { SHARE_PICTURE } from "../../src/content/share-picture";
+
+const io = vi.hoisted(() => ({
+  course: vi.fn(),
+  lesson: vi.fn(),
+  show: vi.fn(),
+  resource: vi.fn(),
+  workshop: vi.fn(),
+}));
+vi.mock("next/cache", () => ({ cacheLife: vi.fn() }));
+vi.mock("../../src/content/course", () => ({
+  getCourseBySlug: io.course,
+  getCourseLesson: (course: { lessons: { slug: string }[] }, slug: string) =>
+    course.lessons.find((l) => l.slug === slug),
+}));
+vi.mock("../../src/content/lesson", () => ({
+  getLessonBySlug: io.lesson,
+  getLessonById: io.lesson,
+}));
+vi.mock("../../src/content/podcast", () => ({
+  getPodcastShowBySlug: io.show,
+  getPodcastEpisode: vi.fn(),
+}));
+vi.mock("../../src/content/public-resource", () => ({ getPublicContentBySlug: io.resource }));
+vi.mock("../../src/workshops/catalog", () => ({ getPublishedWorkshop: io.workshop }));
+vi.mock("../../src/content/share-card", async (original) => ({
+  drawCard: vi.fn((await original<typeof import("../../src/content/share-card")>()).drawCard),
+}));
+const get = (...path: string[]) =>
+  GET(new Request("https://egghead.io/api/share/" + path.join("/") + "?title=Ignored"), {
+    params: Promise.resolve({ path }),
+  });
+const lesson = {
+  title: "Use `<State>` & __init__ " + "W".repeat(350),
+  description: "Body",
+  state: "published",
+  instructors: [],
+  unlisted: false,
+  canonicalPath: "/lesson",
+  videoPosterUrl: "https://image.mux.com/private",
+  transcript: "words",
+};
+it("draws a cached PNG from the page, including the right course, with no media or caller text", async () => {
+  io.lesson.mockResolvedValue(lesson);
+  io.course.mockResolvedValueOnce({
+    title: "Course",
+    canonicalPath: "/course",
+    lessons: [{ id: "1", slug: "lesson", canonicalPath: "/course/lesson" }],
+  });
+  const response = await get("course", "lesson");
+  expect(response.status).toBe(200);
+  expect(response.headers.get("Content-Type")).toBe("image/png");
+  expect(response.headers.get("Cache-Control")).toContain("public");
+  expect(vi.mocked(drawCard).mock.lastCall).toEqual([lesson.title, "lesson", "Course"]);
+  const png = new DataView(await response.arrayBuffer());
+  expect(png.getUint32(0)).toBe(0x89504e47);
+  expect([png.getUint32(16), png.getUint32(20)]).toEqual([1200, 630]);
+}, 15000);
+
+it.each([
+  { path: [], title: "Learn web development from expert developers" },
+  { path: ["q"], title: "Search egghead" },
+])("uses a fixed title for $title", async ({ path, title }) => {
+  vi.mocked(drawCard).mockResolvedValueOnce(new ArrayBuffer(1));
+  expect((await get(...path)).status).toBe(200);
+  expect(drawCard).toHaveBeenLastCalledWith(title, "egghead.io");
+});
+
+it("only draws a workshop while it is published", async () => {
+  io.workshop.mockResolvedValueOnce({ fields: { title: "Build a component" } });
+  vi.mocked(drawCard).mockResolvedValueOnce(new ArrayBuffer(1));
+  expect((await get("workshops", "sample")).status).toBe(200);
+  expect(drawCard).toHaveBeenLastCalledWith("Build a component", "workshop");
+  expect((await get("workshops", "sample")).status).toBe(404);
+});
+
+it("has no card for missing pages, unlisted titles or a lesson under the wrong course", async () => {
+  vi.mocked(drawCard).mockClear();
+  io.lesson.mockResolvedValue(null);
+  expect((await get("missing")).status).toBe(404);
+  expect((await get("workshops", "missing")).status).toBe(404);
+  io.lesson.mockResolvedValue({ ...lesson, unlisted: true });
+  expect((await get("lesson")).status).toBe(404);
+  io.resource.mockResolvedValueOnce({
+    ...lesson,
+    family: "article",
+    people: [],
+    visibilityState: "unlisted",
+  });
+  expect((await get("lesson")).status).toBe(404);
+  io.lesson.mockResolvedValue(lesson);
+  io.course.mockResolvedValueOnce({ title: "Other", lessons: [] });
+  expect((await get("other", "lesson")).status).toBe(404);
+  io.course.mockResolvedValueOnce({
+    title: "Hidden",
+    unlisted: true,
+    lessons: [{ id: "1", slug: "lesson", canonicalPath: "/course/lesson" }],
+  });
+  expect((await get("course", "lesson")).status).toBe(404);
+  expect(drawCard).not.toHaveBeenCalled();
+});
+it("falls back to the logo if rendering fails", async () => {
+  io.lesson.mockResolvedValue(lesson);
+  vi.mocked(drawCard).mockRejectedValueOnce(new Error("drawing failed"));
+  expect((await get("lesson")).headers.get("Location")).toBe(SHARE_PICTURE.url);
+});

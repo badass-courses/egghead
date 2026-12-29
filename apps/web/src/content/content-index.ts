@@ -45,7 +45,7 @@ export type ContentIndex = ContentIndexConfig & {
   items: ContentIndexItem[];
 };
 
-const CONTENT_INDEX_CONFIG = {
+export const CONTENT_INDEX_CONFIG = {
   article: {
     title: "Articles",
     eyebrow: "Articles",
