@@ -595,6 +595,7 @@ it("72h is the last eligible index. One millisecond later no buyer identity or p
       allowEmail: async () => true,
       emailSent: async () => {},
       giveBackEmail: async () => {},
+      liftHold: async () => async () => {},
       firstRequest: async () => true,
       issueCheckoutLink,
       existingUserId: async () => null,

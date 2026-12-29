@@ -509,8 +509,12 @@ it("a delivery outage stays generic and emits only the fixed redacted operationa
   );
   expect(fetches).toBe(0);
   expect(await count("Session")).toBe(0);
-  expect(safeLogs.filter((args) => args[0] === "[auth] Login-only email delivery failed")).toEqual([
-    ["[auth] Login-only email delivery failed"],
+  expect(
+    safeLogs.filter((args) =>
+      String(args[0]).startsWith("[auth] Login-only email delivery failed"),
+    ),
+  ).toEqual([
+    ["[auth] Login-only email delivery failed cause=unanswered alert=signin-email-not-sent"],
   ]);
   expect(JSON.stringify(safeLogs)).not.toContain(EMAIL);
   expect(JSON.stringify(safeLogs)).not.toContain("/callback/postmark?");

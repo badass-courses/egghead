@@ -3,8 +3,7 @@ import { notFound } from "next/navigation";
 
 import { PublicContentPage } from "./public-resource-page";
 import { getPublicContentBySlug, type PublicContentFamily } from "./public-resource";
-import { pageRobots } from "./publication";
-import { SHARE_PICTURE } from "./share-picture";
+import { publicHead, pageMetadata } from "./page-head";
 
 export async function getPublicContentMetadata({
   canonicalPrefix,
@@ -18,25 +17,11 @@ export async function getPublicContentMetadata({
   slug: string;
 }): Promise<Metadata> {
   const resource = await getPublicContentBySlug(slug, families);
-  const title = resource?.title ?? "Public resource not found";
-  const canonicalPath = resource ? resource.canonicalPath : `${canonicalPrefix}/${slug}`;
-
+  if (resource) return pageMetadata(publicHead(resource));
   return {
-    title: `${title} | egghead`,
-    description: resource?.description ?? `Browse egghead ${label.toLowerCase()} content.`,
-    alternates: {
-      canonical: `https://egghead.io${canonicalPath}`,
-    },
-    robots: pageRobots(resource),
-    openGraph: resource
-      ? {
-          title: resource.title,
-          description: resource.description,
-          url: `https://egghead.io${canonicalPath}`,
-          type: "article",
-          images: [SHARE_PICTURE],
-        }
-      : undefined,
+    title: "Public resource not found | egghead",
+    description: `Browse egghead ${label.toLowerCase()} content.`,
+    alternates: { canonical: `https://egghead.io${canonicalPrefix}/${slug}` },
   };
 }
 

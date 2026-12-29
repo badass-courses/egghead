@@ -25,7 +25,8 @@ import {
   SIGNIN_LINK_TTL_MS,
   signInLinkNext,
 } from "../apps/web/src/signup/signin-link";
-import { askPostmark, EmailUnansweredError } from "../apps/web/src/coursebuilder/email-delivery";
+import { askPostmark } from "../apps/web/src/coursebuilder/email-delivery";
+import { EmailUnansweredError } from "../apps/web/src/coursebuilder/email-failure";
 import { LINK_WINDOW_MS } from "../apps/web/src/coursebuilder/send-window";
 import { expireLocalSignupSession } from "../apps/web/src/signup/native-signup-checkout-runtime";
 import { resolvePaidSignupRoute } from "../apps/web/src/signup/signup-route";
@@ -98,6 +99,7 @@ function fakeDeps(route: SignupRoute, overrides: Partial<SignupStartPlanDeps> = 
       await save();
       calls.push("given back");
     },
+    liftHold: async () => async () => {},
     firstRequest: async (press, email) => {
       calls.push(`press:${press}:${email === EMAIL}`);
       return true;

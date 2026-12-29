@@ -45,6 +45,7 @@ export const SEND_WINDOW_PURPOSES = [
   "signin-link-send",
   "payment-note-send",
   "signup-form-send",
+  "hold-lift-send",
 ] as const;
 export type SendWindowPurpose = (typeof SEND_WINDOW_PURPOSES)[number];
 export function sendWindowIdentifier(purpose: SendWindowPurpose, identityHmac: string): string {

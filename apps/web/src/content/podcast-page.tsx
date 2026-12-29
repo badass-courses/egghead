@@ -1,3 +1,4 @@
+import { StructuredData, podcastHead } from "./page-head";
 import Image from "next/image";
 import Link from "next/link";
 import { Container } from "@egghead/ui/container";
@@ -112,6 +113,7 @@ export async function PodcastShowPageStatic({ show }: { show: PodcastShowForPage
 
   return (
     <Container as="main" size="narrow">
+      <StructuredData page={podcastHead(show)} />
       <Stack gap="loose">
         <SectionHeader description={show.description} eyebrow="Podcast" title={show.title} />
         <MarkdownContent label="Podcast body">{show.body}</MarkdownContent>
@@ -141,6 +143,7 @@ export async function PodcastEpisodePageStatic({
 
   return (
     <Container as="main" size="wide">
+      <StructuredData page={podcastHead(episode, show)} />
       <div className="egghead-collection-lesson-layout">
         <div className="egghead-collection-lesson-main">
           <Stack gap="loose">
