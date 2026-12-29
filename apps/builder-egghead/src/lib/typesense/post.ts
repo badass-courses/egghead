@@ -277,7 +277,7 @@ async function teacherOf(post: Post, entryId?: string) {
 	if (name) return { instructor_name: name, instructor: { name } }
 	if (!known) throw new Error(`Post ${post.id} has a teacher without a name`)
 	console.error(
-		`Post ${post.id}: the recorded teacher ${teacher.userId} has no name, search keeps "${known.instructor_name}"`,
+		`Post ${post.id}: the recorded teacher ${teacher.userId} has no name, search keeps ${known.instructor_name ? `"${known.instructor_name}"` : 'naming nobody'}`,
 	)
 	return known
 }

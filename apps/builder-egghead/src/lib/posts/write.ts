@@ -373,7 +373,7 @@ export async function updatePostInstructor(postId: string, userId: string) {
 				`Instructor ${userId} for post ${postId}: nothing changed here, egghead.io may have`,
 				error,
 			)
-			return
+			throw error
 		}
 	}
 
@@ -402,7 +402,7 @@ export async function updatePostInstructor(postId: string, userId: string) {
 	} catch (error) {
 		if (!native)
 			console.error(
-				`Post ${postId}: egghead.io names ${userId} as the instructor. Our row, record and search still name the one before.`,
+				`Post ${postId}: egghead.io was asked to name ${userId} as the instructor (it ignores courses). The change failed here, so our row, record and search should still name the one before.`,
 				error,
 			)
 		throw error

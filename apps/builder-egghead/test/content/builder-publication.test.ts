@@ -839,23 +839,25 @@ describe.each([
       else expect(documents.size).toBe(0);
     });
 
-    it("puts the new person into the old index", async () => {
+    it("puts the new person into the old index, not a coauthor", async () => {
+      // First by id. Only the post as it is after the change says who leads it.
+      rows(contentContributions).push({ ...credit, id: "a", userId: "coauthor" });
       vi.stubEnv("BUILDER_CB_INDEX", undefined);
       documents.set("10", { id: "10", type: "lesson", instructor_name: "Old Teacher" });
       legacy.getEggheadResource.mockResolvedValue({ id: 10 });
-      const instructor = { full_name: "Next Teacher" };
-      legacy.getEggheadUserProfile.mockImplementation(async (id?: string) =>
-        id === "next" ? { id: 7, instructor } : { id: 8 },
-      );
+      legacy.getEggheadUserProfile.mockImplementation(async (id?: string) => ({
+        id: 7,
+        instructor: { full_name: `Teacher ${id}` },
+      }));
       await updatePostInstructor("lesson", "next");
-      expect(documents.get("10")?.instructor_name).toBe("Next Teacher");
+      expect(documents.get("10")?.instructor_name).toBe("Teacher next");
     });
 
     const logged = () => vi.mocked(console.error).mock.lastCall?.[0];
 
     it("changes nothing here when Rails refuses, and doesn't say more than that", async () => {
       legacy.syncEggheadResourceInstructor.mockRejectedValue(new Error("Rails is down"));
-      await updatePostInstructor("lesson", "next");
+      await expect(updatePostInstructor("lesson", "next")).rejects.toThrow("Rails is down");
       expect(state()).toEqual(["writer", "writer"]);
       expect(logged()).toBe(
         "Instructor next for post lesson: nothing changed here, egghead.io may have",
@@ -893,7 +895,7 @@ describe.each([
       expect(state()).toEqual(["writer", "writer"]);
       expect(legacy.syncEggheadResourceInstructor).toHaveBeenCalledTimes(1);
       expect(logged()).toBe(
-        "Post lesson: egghead.io names next as the instructor. Our row, record and search still name the one before.",
+        "Post lesson: egghead.io was asked to name next as the instructor (it ignores courses). The change failed here, so our row, record and search should still name the one before.",
       );
       expect(mocks.refreshWeb).not.toHaveBeenCalled();
     });

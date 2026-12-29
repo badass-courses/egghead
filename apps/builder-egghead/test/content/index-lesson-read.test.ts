@@ -344,6 +344,11 @@ describe("the teacher in search", () => {
       expect(log).toHaveBeenLastCalledWith(
         'Post post_1: the recorded teacher teacher has no name, search keeps "Known Teacher"',
       );
+      inSearch("10", "lesson", {});
+      await save();
+      expect(log).toHaveBeenLastCalledWith(
+        "Post post_1: the recorded teacher teacher has no name, search keeps naming nobody",
+      );
       index.clear();
       mocks.upsert.mockClear();
       await expect(save()).rejects.toThrow("without a name");

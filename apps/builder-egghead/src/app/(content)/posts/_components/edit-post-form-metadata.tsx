@@ -340,9 +340,9 @@ export const PostMetadataFormFields: React.FC<{
 							} catch {
 								// Next hides the reason from the browser. The log has it.
 								toast({
-									title: 'The instructor was not changed',
+									title: 'The instructor change did not finish',
 									description:
-										'A post with several teachers has to be changed by hand.',
+										'egghead.io may already have it. The log says more. Posts with several teachers have to be changed by hand.',
 									variant: 'destructive',
 								})
 							}
