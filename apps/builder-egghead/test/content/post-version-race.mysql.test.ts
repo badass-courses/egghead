@@ -200,6 +200,25 @@ describe.skipIf(!mysqlUrl)("first version of a post, on MySQL", () => {
     ]);
     expect(arrived()).toBe(2);
     expect(results.map(({ status }) => status).toSorted()).toEqual(["fulfilled", "rejected"]);
-    expect(reasons(results).join()).toContain("Duplicate entry");
+    expect(reasons(results).join()).toContain("Post version belongs to another post");
+  });
+
+  it.each([2, 3])("starts a new chain when restoring the first of %i versions", async (length) => {
+    const first = await getPost("post_1");
+    if (!first?.currentVersionId) throw new Error("No first version");
+    const edit = { ...first };
+    const expected = [];
+    for (let n = 2; n <= length; n++) {
+      const parentVersionId = edit.currentVersionId;
+      edit.fields = { ...first.fields, title: "Edit " + n };
+      await createNewPostVersion(edit);
+      expected.push({ id: edit.currentVersionId, parentVersionId });
+    }
+    await pool.query(`DELETE FROM ${versions} WHERE id = ?`, [first.currentVersionId]);
+    await createNewPostVersion({ ...edit, fields: first.fields });
+    expect(await rows(`SELECT id, parentVersionId FROM ${versions} ORDER BY versionNumber`)).toEqual([
+      ...expected,
+      { id: first.currentVersionId, parentVersionId: null },
+    ]);
   });
 });

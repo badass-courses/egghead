@@ -15,6 +15,7 @@ import {
   PostUpdateIncomplete,
   writePostUpdateToDatabase,
 } from "@/lib/posts/write-internal";
+import { PostVersionCollisionError } from "@/lib/posts-version-query";
 import { getUserAbilityForRequest } from "@/server/ability-for-request";
 import { canAttachVideo } from "@/server/video-parent-access";
 import { subject } from "@casl/ability";
@@ -155,6 +156,12 @@ export async function PUT(request: NextRequest) {
   } catch (error) {
     if (error instanceof PostWriteRefusal) {
       return refusal(error);
+    }
+    if (error instanceof PostVersionCollisionError) {
+      return NextResponse.json(
+        { error: error.message, code: error.code },
+        { status: 409, headers: corsHeaders },
+      );
     }
     if (error instanceof PostStateConflict) {
       return NextResponse.json(
