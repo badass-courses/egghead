@@ -1,5 +1,5 @@
 import { inngest } from "./client";
-import { alertOnRetriesExhausted } from "./subscription-billing";
+import { alertScheduledOnRetriesExhausted } from "./subscription-billing";
 import { attemptRenewal, renewalCandidates } from "../subscriptions/renewal/handler";
 import { emitRenewalReport, runScheduledRenewals } from "../subscriptions/renewal/batch";
 import baseline from "../subscriptions/renewal/rails-baseline.json";
@@ -8,22 +8,7 @@ import { renewalDependencies, renewalSendingEnabled } from "../subscriptions/ren
 export const RENEWAL_CRON = "TZ=America/Chicago 10 0 * * *";
 
 export const RENEWAL_FUNCTION_ID = "yearly-subscription-renewal";
-export function alertRenewalOnRetriesExhausted({
-  error,
-  event,
-}: {
-  error: unknown;
-  event: unknown;
-}) {
-  // The cron event name identifies the timer, not the function that failed.
-  const data = typeof event === "object" && event !== null ? Reflect.get(event, "data") : undefined;
-  const eventError =
-    typeof data === "object" && data !== null ? Reflect.get(data, "error") : undefined;
-  alertOnRetriesExhausted({
-    error,
-    event: { data: { error: eventError, event: { name: RENEWAL_FUNCTION_ID } } },
-  });
-}
+export const alertRenewalOnRetriesExhausted = alertScheduledOnRetriesExhausted(RENEWAL_FUNCTION_ID);
 export const RENEWAL_FUNCTION_OPTIONS = {
   id: RENEWAL_FUNCTION_ID,
   retries: 3,

@@ -1183,3 +1183,18 @@
     grid-template-columns: minmax(0, 1fr) minmax(260px, 340px);
   }
 }
+
+/* A page that is printed as a document: no site header, footer or background. */
+@media print {
+  html:has([data-print-sheet]) {
+    color-scheme: light;
+  }
+
+  body:has([data-print-sheet]) {
+    background: none;
+  }
+
+  body:has([data-print-sheet]) > :is(header, div:has(> footer)) {
+    display: none;
+  }
+}
