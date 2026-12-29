@@ -197,6 +197,16 @@ async function world(f: Fixture) {
       .parse(JSON.parse(await readFile(out(), "utf8")));
     return { code, ...receipt };
   };
+  /** The first handoff: whom the Rails evidence has to cover. */
+  const handoff = async () => {
+    const at = path.join(f.dir, "prepare.json");
+    const pins = argv.slice(argv.indexOf("--native-requests"));
+    const args = [...f.args.slice(0, 4), ...pins, "--native-preflight", "--out", at];
+    assert.equal(await runCli(args, env, { http: emptyHttp, emit: f.emit }), 2);
+    return z
+      .object({ hmacs: z.array(z.string()) })
+      .parse(JSON.parse(await readFile(`${at}.candidates.json`, "utf8"))).hmacs;
+  };
   const apply = async (deps: CliDependencies = {}) => {
     const bytes = await readFile(out(), "utf8");
     const args = await f.applyArgs(out());
@@ -276,11 +286,11 @@ async function world(f: Fixture) {
     given,
     block,
     dry,
+    handoff,
     apply,
     seal,
     left,
     sharedFile: () => `${out()}.shared-addresses.json`,
-    candidates: () => `${out()}.candidates.json`,
     runs: () => runs,
   };
 }
@@ -470,6 +480,11 @@ void test("the evidence for a member who moved has to cover the address Rails st
   inWorld(async (w) => {
     await releasedAddress(w);
     const requests = [await w.request(HERE, { oldMember: true })];
+    await w.given({ requests }, []);
+    assert.deepEqual(
+      await w.handoff(),
+      (await Promise.all([HERE, FORMER].map((email) => hash(email)))).toSorted(),
+    );
     await w.block(requests);
     await w.given({ requests }, [[HERE, nobody]]);
     await assert.rejects(w.dry(), { code: "RAILS_CANDIDATE_SET_MISMATCH" });

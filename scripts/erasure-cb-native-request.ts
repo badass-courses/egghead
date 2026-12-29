@@ -730,6 +730,8 @@ async function main() {
     refuse("NATIVE_REQUEST_READ_ONLY");
   const { file, sha256 } = readNativeRequests(values.requests, values["requests-sha"]);
   const hmacs = file.requests.map((request) => request.hmac);
+  // Only answers about shared addresses: those need no block of their own.
+  if (values.apply && !hmacs.length) refuse("NATIVE_REQUEST_NOTHING_TO_WRITE");
   // Sol r1: eligibility first, read-only. Without a passing preflight, write nothing.
   const preflightBytes = values.preflight ? readFileSync(values.preflight) : null;
   if (values.apply || preflightBytes) {
@@ -760,8 +762,6 @@ async function main() {
   if (!confirmBranch) refuse("NATIVE_REQUEST_BRANCH_REQUIRED");
   const key = process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
   if (!key) refuse("NATIVE_REQUEST_KEY_REQUIRED");
-  // Only answers about shared addresses: those need no block of their own.
-  if (!hmacs.length) refuse("NATIVE_REQUEST_NOTHING_TO_WRITE");
   if (!preflightBytes) refuse("NATIVE_PREFLIGHT_PIN_REQUIRED");
   const databaseUrl = getDatabaseUrl();
   // The same operator-only maintenance capability as the Rails suppression load.

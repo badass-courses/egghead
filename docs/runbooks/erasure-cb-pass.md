@@ -203,7 +203,7 @@ Rails can note a sign-in or two from the browser someone deleted their account i
 
 **Where the count starts.** Rails can run a deletion again, and a client can still get a token while it runs. So if the last completion is at most 10 minutes after the first logged start, the count starts at that completion. If it's later, the person can have come back between the runs, and the count starts at the first start. A custody receipt works the same way with its `erasedAt` and `completedAt`. Without a `completedAt`, it starts at `erasedAt`.
 
-Activity after the deletion is a return even without a new sign-in: a browser or an app can still be signed in from before. If there's an erasure date and the count is missing, the person holds with `RAILS_ACTIVITY_NOT_READ`. Only a reviewed CourseBuilder-native request needs no count, because Rails never knew that person. No row in `session_activations` proves nothing by itself, because Rails removes it when somebody signs out.
+Activity after the deletion is a return even without a new sign-in: a browser or an app can still be signed in from before. If there's an erasure date and the count is missing, the person holds with `RAILS_ACTIVITY_NOT_READ`. Only a reviewed direct request needs no count: Rails never knew that person, or has no deletion of theirs to count from. For an old member a new sign-in there still counts. No row in `session_activations` proves nothing by itself, because Rails removes it when somebody signs out.
 
 Anything else is a return: a later sign-in, or anything dated after the erasure, such as a session, progress, a purchase or a subscription. If one of these facts is missing, the person holds. If one of the reads fails, the export stops and writes nothing. A custody receipt has no logged start, so there every later sign-in is a return.
 
@@ -258,7 +258,12 @@ Dry traversal reports both `timings.lockedRows` and projected `lockingRoundTrips
 
 Relation filters may be unindexed, so their scans are **always unlocked**. They now read explicit physical-primary-key windows before applying an unindexed filter to the bounded ID set; an index fast path is used only when its complete order covers the filter and cursor. An empty filtered page advances by the physical window, not by matching rows. [The full read/index inventory and budget contract](erasure-cb-reads.md) lists every dry-path query family and fixture index. Named `DB_READ_TIMEOUT:<query-name>` holds contain no SQL or parameters. Candidate-local timeouts reconnect and let other candidates continue. Broad discovery/bootstrap timeouts after a complete identity census hold every established candidate because unread global coverage cannot prove anyone unaffected. If the census or earlier metadata cannot complete, dry mode writes a zero-delete, `readyForApply: false` non-approval diagnostic and exits 3; it is not an approval receipt or a Rails handoff. No timeout is increased and no DDL is added. Before using their results, the transaction re-reads complete primary keys in `IN` batches of at most 100 with `FOR UPDATE` and requires identical contents and cardinality. Composite keys use full tuples, not a wider prefix/userId predicate. Already checked rows are not locked again. No non-primary filter is locked, including the sentinel check: its userId predicates are read unlocked, then only any found rows are locked/rechecked by their complete primary key. A two-connection native test proves that an unrelated membership can be updated while an unindexed `userId` relation is read and its target rows locked. This does not prove Vitess query plans. It also does not stop a new matching row being inserted; the second connection's read before COMMIT finds those (see [The writers stay on](#the-writers-stay-on)). Per-user reads and exact-key locks have a 10-second budget. Mutation calls have a 15-second budget and per-action readback an 18-second budget, with remaining-budget query timeouts. The 20-second PlanetScale transaction limit still needs live observation. Before subject reads, metadata from `information_schema.STATISTICS` identifies policy lookup columns without a leading index. The dry receipt's `unindexedLookups` lists them. That is no query-plan proof. It has no row counts: MySQL works those out for every table when asked, if its saved ones are missing or out of date, and that can take longer than a read may. No DDL runs. If live reads are too slow, the desk decides on indexes separately. A per-user read budget or MySQL query timeout becomes a local `TRANSACTION_READ_BUDGET_EXCEEDED` hold in dry planning and the all-user preflight; safe users continue. Expired connections are discarded and reconnected. Apply never treats the partial closure as absence or replays that held user. A slow post-commit or held-user readback is journaled as `readback_pending`; other users continue, no `clean_readback` is emitted and cleanup is forbidden. Real-clock tests inject slow native queries, not a fake monotonic time alone. Schema changes must wait until an apply has finished; no code in this packet stops them. The writers stay on.
 
-## CourseBuilder-native subjects (reviewed direct request)
+## Reviewed direct requests
+
+Two kinds of people are deleted by a direct request:
+
+- **People Rails never knew.** They signed up here.
+- **Old members, once Rails deletes nobody any more.** Their request says `"oldMember":true`. **Until Rails is frozen, send an old member through Rails first, as before.** One is different: [a member who changed their address here](#an-old-member).
 
 A person who only ever had a CourseBuilder account (native signup) has no Rails erasure, so no Axiom event or custody receipt can certify one. A custody receipt's `postErase` flags describe a Rails user, and for this person they would be vacuously true. So these subjects take a separate entry, `scripts/erasure-cb-native-request.ts` (Piston, 2026-12-15). Custody, Axiom and the Rails task are unchanged. The Ruby exporter gained one additive evidence field, `railsUserCount` (Piston, r1): **native requests need Rails evidence from the updated exporter.** Older evidence has no count, so it never qualifies a native request; it still works for everything else.
 
@@ -266,7 +271,14 @@ Each step waits on the one before:
 
 1. **Support verifies the person and cancels any live subscription.** A live Stripe subscription, or a CourseBuilder `Subscription` row still `active`, `trialing`, `past_due`, `unpaid`, `incomplete` or `paused` (resumable), holds the subject as `paid`. A Stripe subscription that is `paused` or `incomplete` isn't counted live, but it leaves Stripe coverage incomplete, so the subject holds with `Stripe evidence missing`; that is the shared check, unchanged for every path.
 2. **The desk writes the request file.** It is strict, canonical JSON (requests sorted by HMAC, compact, one trailing newline), and `canonicalNativeRequests` produces that form:
-   `{"version":1,"approval":"<desk review ref>","requests":[{"hmac":"<64-hex suppression HMAC>","requestedAt":"<when the person's own message arrived, ISO, in UTC>","reviewer":"<name>","supportReference":"<case ref>"}]}`
+   `{"version":2,"approval":"<desk review ref>","requests":[{"hmac":"<64-hex suppression HMAC>","requestedAt":"<when the person's own message arrived, ISO, in UTC>","reviewer":"<name>","supportReference":"<case ref>","provenBy":"<see below>"}]}`
+
+   For an old member, `"oldMember":true` comes right after `provenBy`. A file in the old format refuses with `NATIVE_REQUEST_FILE_OLD_VERSION`: write it again.
+
+   **`provenBy` says how the person showed that the account is theirs.** A request that nobody proved isn't filed.
+   - `own-address`: they wrote from the account's address, and answered when Support wrote back to it.
+   - `answered-mail`: they wrote from another address, and answered a mail that Support sent to the account's address.
+   - `signed-in`: they wrote from another address, and signed in to the account for this.
 
    **Copy `requestedAt` from the `Received` header our own mail provider added, normally the top one, and convert it to UTC.** The sender can write the others. Never estimate it, and never use the time it was filed. A date alone must be the UTC date, which can be a day off the local one. Too late a time can erase the address's new owner.
 
@@ -286,11 +298,13 @@ Each step waits on the one before:
 
 5. **Run the pass as usual,** adding `--native-requests <file> --native-requests-sha <sha>` to the dry run and the identical pair to apply. The SHA is recorded in the receipt (`nativeRequestSha256`, `nativeRequests`) and sealed into the plan. A changed or removed file refuses apply with `NATIVE_REQUEST_CHANGED` or `SEALED_NATIVE_REQUEST_CHANGED`. A wrong pin refuses with `NATIVE_REQUEST_PIN_REQUIRED`, and non-canonical bytes with `NATIVE_REQUEST_FILE_NONCANONICAL`.
 
-**Only a subject Rails never knew qualifies.** The Rails evidence for its HMAC must count exactly zero Rails users (`railsUserCount: 0`) and be otherwise empty. The exporter reports `coverage: partial` whenever it doesn't find exactly one user, so for a native subject `partial` is expected and accepted only with a zero count; one user, or several with no other trace, still holds. Also required: no erasure time or authority source, no conflict, no binding, no resolved Rails id, no Rails creation, sign-in or import date, and no Rails customers, subscriptions or purchases. On the CourseBuilder side:
+**Without `oldMember`, only a subject Rails never knew qualifies.** The Rails evidence for its HMAC must count exactly zero Rails users (`railsUserCount: 0`) and be otherwise empty. The exporter reports `coverage: partial` whenever it doesn't find exactly one user, so for a native subject `partial` is expected and accepted only with a zero count; one user, or several with no other trace, still holds. Also required: no erasure time or authority source, no conflict, no binding, no resolved Rails id, no Rails creation, sign-in or import date, and no Rails customers, subscriptions or purchases. On the CourseBuilder side:
 
 - its suppression row is unlifted, with `source = cb_native_request`;
 - its user has no `legacyRailsUserId`;
-- with the index table present, a keyed index read finds no row for it.
+- the index has no old account at the address, or somebody has said [whose it is](#a-shared-address).
+
+There are two people whose address Rails does have, under somebody else. The facts are then that person's, and the subject counts as unknown to Rails: the new owner of [a released address](#a-released-address), and whoever has the address of a member who is deleted already.
 
 Anything else holds that subject with `NATIVE_REQUEST_INELIGIBLE`, and other subjects continue. A request naming no selected candidate, or dated after the run, refuses the run (`NATIVE_REQUEST_SUBJECT_NOT_DISCOVERED`, `NATIVE_REQUEST_DATE_INVALID`).
 
@@ -345,7 +359,7 @@ With a `userId`, the preflight, dry run and apply all refuse with `NATIVE_REQUES
 
 **The account must be older than the request.** One created after `requestedAt` holds as `returned` and is never erased for it.
 
-**A member who came from Rails can't use this path,** with or without a `userId`. Rails knows them, so they hold with `NATIVE_REQUEST_INELIGIBLE`, as above. Their request goes to the Rails erasure first. This pass then takes its time from that erasure, like every other Rails member's.
+**A member who came from Rails needs `oldMember`,** with or without a `userId`. Without it they hold with `NATIVE_REQUEST_INELIGIBLE`. See ["An old member"](#an-old-member) for when to use it.
 
 **Never add the new owner's `userId` to someone else's request.** Only ever use a `userId` that the query returned, or the new owner's own for [a released address](#a-released-address). The run also refuses with `NATIVE_REQUEST_FORMER_ADDRESS` if any other member left the address, or was moved onto it, after `requestedAt`. If the new owner wants to be erased too, they make their own request, with its own date.
 
@@ -373,6 +387,51 @@ With a `userId`, the preflight, dry run and apply all refuse with `NATIVE_REQUES
 
 Activity or payment after the request still holds, as `returned` or `charged after erasure`. A `cb_native_request` row with no reviewed request has no erasure time, so it waits as `erasure-time-unknown` and is never deleted.
 
+### An old member
+
+The account says who they are, by its own Rails id. Their request is filed like any other, with `"oldMember":true`. The run then needs Rails evidence that is one whole account's, and that account's id has to be the one on the account here. Several accounts at the address, incomplete evidence or another id holds with `NATIVE_REQUEST_INELIGIBLE`. A running plan holds them as `paid`, and a sign-in on the old site after the request as `returned`.
+
+**If Rails has deleted them already, that deletion decides,** and the direct request holds. Take the ordinary path.
+
+**A member who changed their address here is still under the old one in Rails.** Rails never hears of it. So:
+
+- **Never delete them in Rails first once somebody else has the address they left.** Rails would block that address and lock the new owner out. File them with `oldMember`, also before Rails is frozen.
+- **The Rails evidence has to cover every address they had.** Give the [first handoff](#first-handoff-schema-and-hashed-candidates) the request file, with `--native-requests`, `--native-requests-sha` and `--native-preflight`. Its candidates file then lists those addresses too. Without them the run refuses `RAILS_CANDIDATE_SET_MISMATCH`.
+- A customer or plan that Rails has under the old address counts for them, and never for whoever has the address now.
+
+### A shared address
+
+The index can have another old account at the address of the person to be deleted. That account's row could be the only thing we know about somebody else. Sealed, no load brings it back. **So nobody is deleted until somebody has said whose it is.** This holds for people deleted through Rails too.
+
+The run holds the person, and writes `<out>.shared-addresses.json` next to the receipt: the address as a hash, the other account's Rails id, whether it has an account here, whether it pays on the old site, and the code. The file is private, like the candidates file.
+
+| Code                               | What to do                                                                                                                                                     |
+| ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `SHARED_ADDRESS_UNANSWERED`        | Support asks the person, then the desk files the answer, as below                                                                                              |
+| `SHARED_ADDRESS_NEEDS_OWN_REQUEST` | It is the same person's, and it has an account here that nobody asked to delete. Ask whether that one should go too, and file its own request                  |
+| `SHARED_ADDRESS_STILL_PAYS`        | It is the same person's, and the index has it as paying on the old site. End that plan first. Sealed, the mark stays: then stop and page Piston, with the case |
+
+**What Support asks is open:** "Which other addresses or accounts have you used with us?" **Never name the other account or address, and never hint that there is one.** It can be somebody else's.
+
+- They name it themselves, and prove that it's theirs: `same-person`.
+- They clearly don't know of one: `somebody-else`.
+- Support can't tell: don't file an answer. The person stays held. Page Piston.
+
+The answers go into the request file, after `requests`, sorted by `hmac` and `railsUserId`:
+
+`"sharedAddresses":[{"hmac":"<hash of the shared address>","railsUserId":"<from the private file>","is":"same-person","reviewer":"<name>","supportReference":"<case ref>"}]`
+
+For somebody deleted through Rails, `requests` is empty (`[]`), and step 4 is left out. The command would refuse `NATIVE_REQUEST_NOTHING_TO_WRITE`. An answer that fits nobody in the run changes nothing.
+
+**What the run then does with the other account:**
+
+- `somebody-else`: its row stays, by its id. The readback lets exactly that row stand, and `legacyIndexStays` counts it.
+- `same-person`, with no account here: all its rows go, and it gets a deletion mark of its own.
+- `same-person`, with an account here: its row stays until its own request takes it. Both can go in one run.
+- **No answer needed:** an account that is deleted already (its row at this address goes), and a member who moved away from [a released address](#a-released-address) (their row stays).
+
+**If the block on that address is lifted later,** nobody is taken for the other account: a lifted address only opens for the account it has here, and otherwise sign-up stays closed. Page Piston with the case.
+
 ### A released address
 
 An operator can [open a former address again](member-email-change.md#when-someone-else-needs-the-old-address) for somebody new. Two people have had it then, and a request that names it can come from either. So it always refuses with `NATIVE_REQUEST_FORMER_ADDRESS` until it is filed for one of the two. **Run the pass from the newest `main`:** an older copy doesn't know a released address.
@@ -381,7 +440,10 @@ Support finds out who is asking. **Reply to the address the request came from,**
 
 - **The member who left, and asked before they moved:** file it as under "One row" above, with their account's `userId`, the hash of the address they have now as `hmac`, and the released address as `askedHmac`.
 - **The member who left, and asked after they moved:** file only the hash of the address they have now, with neither `userId` nor `askedHmac`. With them the run refuses, because the account no longer had the released address when they asked.
+- **In both cases:** if they came from Rails, add `oldMember`. **Don't delete them in Rails:** that would block the released address, and lock its new owner out.
 - **The new owner:** only if they also answer a mail that we send to the released address, and say there that they want **their own** account erased. An answer that doesn't say so isn't enough: the request may be from the member who left. A request from before the release can't be the new owner's. Then find the account that has the address now, and file the request with that account's `userId`. `hmac` and `askedHmac` are both the hash of this address, and `requestedAt` is the exact time their own message arrived.
+
+**The other of the two keeps everything.** The new owner's deletion leaves the old member's account, row, plan and mark alone. The old member's leaves the new owner alone. Once the old member is deleted, the record of their move is gone too, so the new owner's own request is then an ordinary one, without `userId`.
 
 The run then checks that nobody was moved off or onto the address since the request, that the named account is the only one that has it, and that the account is older than the request. Withdraw the refused file, as above.
 
@@ -805,14 +867,14 @@ Non-null buyer references use a fixed synthetic erased-user row, with no account
 
 `egghead_LegacyIdentityIndex` maps an email HMAC under the **index key** to a Rails user id. For each deletable subject the pass deletes every index row whose `railsUserId` is the subject's bound Rails id (the CB user's `legacyRailsUserId`, or the Rails evidence's resolved id) **or** whose `emailHmac` is one of the subject's addresses digested under the index key. The policy lives in `scripts/erasure-cb-legacy-index.ts`. The suppression key and the index key are never compared with each other.
 
-**A shared address goes for everyone.** When two Rails users share an erased address, the pass deletes both rows for it, and the sealed count includes both. This is the policy, not a side effect: the address is tombstoned, so sign-up never links through it and the loader never writes it again, and the index is derived routing data (the worst case is routing to Rails). Only the erased subject's own Rails ids get markers; the other user's remaining addresses are untouched.
+**Another old account at the address keeps its row until somebody has said whose it is.** Until then the person holds. See ["A shared address"](#a-shared-address). Before the seal the row was derived data that the next load could repair, and both went. Sealed, it can be the only thing we know about somebody.
 
 The same transaction records an **erased-Rails-id marker** for each of the subject's Rails ids in `egghead_LegacyIdentityErasure`: `railsIdHmac` is an index-key HMAC of the Rails id under its own label (`legacyRailsIdMarker`), with the key's fingerprint. The loader withholds every export row whose Rails id carries a marker, so a stale export that still lists the erased Rails user under a scrambled or changed address cannot bring the mapping back. Markers are never purged.
 
-- **Counts, sealed.** The receipt carries only per-subject and per-table delete counts for the index (`tables.egghead_LegacyIdentityIndex`) the custody state `legacyIdentityIndex` (`absent` or `keyed`), and marker counts (`legacyIndexMarkers`, total and per target). No digest, key or fingerprint appears in a receipt, journal or error.
+- **Counts, sealed.** The receipt carries only per-subject and per-table delete counts for the index (`tables.egghead_LegacyIdentityIndex`), the custody state `legacyIdentityIndex` (`absent` or `keyed`), marker counts (`legacyIndexMarkers`) and how many other accounts keep their row (`legacyIndexStays`), both in total and per target. No digest, key or fingerprint appears in a receipt, journal or error.
 - **Custody.** Table absent: no key, nothing to do. Table present: the key is required, even with no rows, and its fingerprint must match every run that wrote a stored row, the newest completed run and every stored marker. Otherwise the pass refuses before any read, with `LEGACY_INDEX_KEY_MISSING`, `LEGACY_INDEX_KEY_INVALID`, `LEGACY_INDEX_KEY_MISMATCH` (also for rows left by a rotated key) or `LEGACY_INDEX_ROW_RUN_UNKNOWN`. Partial DDL refuses with `LEGACY_INDEX_RUN_TABLE_MISSING`, `LEGACY_INDEX_LOCK_TABLE_MISSING` or `LEGACY_INDEX_MARKER_TABLE_MISSING`. **Key rotation:** first re-digest the markers: `scripts/legacy-identity-index.ts --rotate-markers --sealed-run none --max-rails-user-id <above the largest Rails id> --confirm-target <target>`, approved like apply, with the new key in `EGGHEAD_LEGACY_IDENTITY_HMAC_KEY` and the old one in `EGGHEAD_LEGACY_IDENTITY_HMAC_KEY_PREVIOUS`. Markers are one-way, so it digests every Rails id up to the bound under the old key; it refuses `marker_rotation_incomplete` and writes nothing unless every stored marker matched, then swaps the generations in one transaction under the loader lock and prints only a count. Until markers rotate, a load under the new key refuses `index_marker_key_mismatch`; after, erasure passes refuse `LEGACY_INDEX_KEY_MISMATCH` until the index is reloaded and purged. Then load the whole index under the new key until its run completes. Then, in one transaction, take `SELECT id FROM egghead_LegacyIdentityIndexLock WHERE id = 1 FOR UPDATE` and run `LEGACY_INDEX_ROTATION_PURGE_SQL` from `scripts/erasure-cb-legacy-index.ts`, then commit. The purge deletes every row written under any other key, and every row whose run is unknown. It reads the newest completed run's fingerprint from the table, so no value is handled. Erasure passes between the marker rotation and the purge refuse `LEGACY_INDEX_KEY_MISMATCH`: a delay, not a skip.
 - **Loader fence.** Each apply transaction takes the loader's lock row (`egghead_LegacyIdentityIndexLock`) before reading index rows and repeats the custody check, then writes the markers after the delete readback and counts them inside the transaction (`LEGACY_INDEX_MARKER_WRITE_FAILED`). A loader batch therefore lands either before that read (its rows change the sealed plan, so apply refuses as drift) or after the commit, when it sees the markers.
-- **Readback.** After commit, zero index rows may still select each deleted subject, by Rails id or index HMAC, or the run stops with `LEGACY_INDEX_READBACK_FAILED`, and every marker must be present, or `LEGACY_INDEX_MARKER_READBACK_FAILED`. Readback-only continuation repeats both from the sealed readback plan, inside one read-only transaction that holds the loader's lock row (`FOR SHARE`) and repeats the key-generation custody check under it. No loader batch, rotation reload or purge can land between that check and the last index or marker query. The continuation's database credential therefore needs locking reads on `egghead_LegacyIdentityIndexLock` (in MySQL 8, `SELECT` plus one of `UPDATE`, `DELETE` or `LOCK TABLES`). A continuation can wait behind a running loader batch, up to its read budget, and then stays pending.
+- **Readback.** After commit, zero index rows may still select each deleted subject, by Rails id or index HMAC, except the rows that stay by their id, or the run stops with `LEGACY_INDEX_READBACK_FAILED`, and every marker must be present, or `LEGACY_INDEX_MARKER_READBACK_FAILED`. Readback-only continuation repeats both from the sealed readback plan, inside one read-only transaction that holds the loader's lock row (`FOR SHARE`) and repeats the key-generation custody check under it. No loader batch, rotation reload or purge can land between that check and the last index or marker query. The continuation's database credential therefore needs locking reads on `egghead_LegacyIdentityIndexLock` (in MySQL 8, `SELECT` plus one of `UPDATE`, `DELETE` or `LOCK TABLES`). A continuation can wait behind a running loader batch, up to its read budget, and then stays pending.
 - **Sealed pending plan.** A pending readback plan (`*.readback-sealed`) holds each subject's Rails ids, index HMACs and the index key's fingerprint, inside the existing AES-GCM seal under the suppression key: on disk it is only `iv`, `tag` and `ciphertext`.
 - **Continuation across a key rotation refuses.** The sealed HMACs and markers belong to the index key in use at apply. A continuation under any other key refuses `LEGACY_INDEX_CONTINUATION_KEY_ROTATED` (or `LEGACY_INDEX_CONTINUATION_KEY_UNKNOWN` for a plan that has HMACs but no sealed key generation) instead of reading a zero that proves nothing. Finish every pending continuation before `--rotate-markers`.
 - **DDL landing mid-pass.** With the index decided absent at custody, every apply transaction checks the table is still absent and refuses `LEGACY_INDEX_APPEARED` if not, so no subject commits without its markers. If it lands after a subject's commit, the readback (or a continuation's index readback) refuses `LEGACY_INDEX_APPEARED_DURING_APPLY` and never reports clean: no address row or marker was planned, so zero cannot be proved. Rerun the pass with the index key. A continuation started after the DDL already refuses `READBACK_SOURCE_OR_SCHEMA_CHANGED`.
@@ -873,7 +935,7 @@ Nobody who joined Rails or started to pay there after `exportTakenAt` is in the 
 
 **The seal has to name the last load.** A trial keeps working: rows of later loads count too, so a short or an old file can hide nobody. But a row an older load wrote also still counts. If someone changed their address on Rails after that load and another person took the old one, the address then belongs to two people, and neither can buy (`ambiguous_index`). If a later load didn't finish, run a full one and name that.
 
-**The daily check is the only one that sees a damaged table.** Before the seal the next load repaired it. An empty table makes every old member look new without a single error. Each deletion mark made since that day explains one missing row and one missing mark. Some deletions take two rows and one mark, and then raise the alarm: the person's address changed during a trial, so they have a row from each load, or they shared it with another old account, whose row goes too. Look, then take new counts. After such a look, run `--check-seal` again without that day's counts, confirm the four numbers as above, and use its new `daily` arguments.
+**The daily check is the only one that sees a damaged table.** Before the seal the next load repaired it. An empty table makes every old member look new without a single error. Each deletion mark made since that day explains one missing row and one missing mark. Some deletions take two rows and one mark, and then raise the alarm: the person's address changed during a trial, so they have a row from each load, or a row of somebody deleted earlier was at their address. Look, then take new counts. After such a look, run `--check-seal` again without that day's counts, confirm the four numbers as above, and use its new `daily` arguments.
 
 **Never rotate the index key after the seal.** A new key would need a new load. `--rotate-markers` refuses `index_sealed` while the variable is in its environment. The variable is on web and maybe not where you are, so look there first. `--sealed-run none` says that web has none, and without it the command refuses `sealed_run_unstated`.
 
