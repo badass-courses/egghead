@@ -894,8 +894,17 @@ void test("a click on a discounted link that lost its offer counts and emails a 
   const realFetch = globalThis.fetch;
   const sent: { to: string; subject: string; text: string }[] = [];
   let answer = 200;
+  let held = false;
   globalThis.fetch = async (input, init) => {
+    if (
+      held &&
+      input === "https://api.postmarkapp.com/message-streams/outbound/suppressions/delete"
+    ) {
+      held = false;
+      return Response.json({ Suppressions: [{ Status: "Deleted" }] });
+    }
     assert.equal(input, "https://api.postmarkapp.com/email");
+    if (held) return Response.json({ ErrorCode: 406 }, { status: 422 });
     const mail = z
       .object({ To: z.string(), Subject: z.string(), TextBody: z.string() })
       .parse(JSON.parse(z.string().parse(init?.body)));
@@ -1033,8 +1042,19 @@ void test("a click on a discounted link that lost its offer counts and emails a 
     const unclear = await clickLost("lost-unclear@example.invalid");
     assert.deepEqual([unclear.outcome, unclear.counted, unclear.alarms], [retry, 1, alarm]);
 
-    // The third is the last in this quarter of an hour. That is no failure.
+    // Postmark holds the address back: the hold is lifted once, and the email goes.
     answer = 200;
+    held = true;
+    const lifted = await clickLost("lost-held@example.invalid");
+    assert.ifError(lifted.failure);
+    assert.deepEqual([lifted.outcome, lifted.counted], [{ kind: "check_email" }, 1]);
+    assert.deepEqual([held, sent.length], [false, 1]);
+    held = true;
+    const again = await clickLost("lost-held@example.invalid");
+    assert.deepEqual([again.outcome, again.counted, again.alarms], [retry, 1, alarm]);
+    held = false;
+
+    // The third is the last in this quarter of an hour. That is no failure.
     assert.deepEqual((await clickLost(buyer)).outcome, { kind: "check_email" });
     assert.deepEqual((await clickLost(buyer)).outcome, { kind: "check_email" });
     const warnings = t.mock.method(console, "warn", () => {});
