@@ -732,7 +732,7 @@ describe.each([
       addTagToPost: () => addTagToPost("lesson", "other"),
       setPrimaryTagToPost: () => setPrimaryTagToPost("lesson", "topic"),
       removeTagFromPost: () => removeTagFromPost("lesson", "topic"),
-      updatePostInstructor: async () => {
+      writePostInstructor: async () => {
         signIn("staff", "admin");
         await updatePostInstructor("lesson", "next");
       },

@@ -28,8 +28,17 @@ export function socketOf(connection: object) {
  * a second error that nobody listens for, and that ends the process.
  */
 export function closeNow(connection: Pick<mysql.Connection, "destroy">) {
+  cut(connection, inside(connection));
+}
+
+/** The same for a connection without a promise around it. */
+export function closeInnerNow(inner: EventEmitter & Pick<mysql.Connection, "destroy">) {
+  const socket = socketOf(inner);
+  cut(inner, socket && { inner, socket });
+}
+
+function cut(connection: Pick<mysql.Connection, "destroy">, found: ReturnType<typeof inside>) {
   connection.destroy();
-  const found = inside(connection);
   if (!found || found.socket.destroyed) return;
   found.inner.on("error", () => {});
   found.socket.destroy(

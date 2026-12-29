@@ -3,7 +3,6 @@ import { Either, Schema } from "effect";
 import { z } from "zod";
 import { createPostContract, updatePostContract } from "@egghead/core/contracts/content";
 import { PostActionSchema, PostStateSchema } from "@/lib/posts";
-import { publishWarnings } from "@/lib/posts/publish-checklist";
 import type { authenticateDevice } from "@/server/device-identity";
 import { contentActor } from "./actor";
 import {
@@ -17,9 +16,17 @@ import {
 const update = z.strictObject({
   id: z.string().min(1).max(200),
   fields: z.unknown().optional(),
+  version: z.string().min(1).max(200).optional(),
   videoResourceId: z.string().min(1).max(200).optional(),
   lastKnownState: PostStateSchema.optional(),
 });
+
+function operation(method: string) {
+  if (method === "GET") return "read";
+  if (method === "POST") return "create";
+  if (method === "DELETE") return "delete";
+  return "save";
+}
 
 export async function devicePostRequest(
   request: Request,
@@ -44,8 +51,7 @@ export async function devicePostRequest(
     if (request.method === "DELETE") {
       const id = params.get("id");
       if (!id) return invalid();
-      await deleteDevicePost(ability, id, audit);
-      return respond({ message: "Post deleted successfully" });
+      return respond(await deleteDevicePost(ability, id, audit));
     }
     const body: unknown = await request.json().catch(() => null);
     if (request.method === "POST") {
@@ -62,11 +68,11 @@ export async function devicePostRequest(
     const action = PostActionSchema.safeParse(params.get("action") ?? "save");
     const parsed = update.safeParse(body);
     if (!parsed.success || !action.success) return invalid();
-    const { id, fields = {}, videoResourceId, lastKnownState } = parsed.data;
-    if (action.data === "publish" && !lastKnownState)
-      return respond({ error: "lastKnownState is required" }, 400);
+    const { id, fields = {}, videoResourceId, lastKnownState, version } = parsed.data;
+    if (action.data === "publish" && (!lastKnownState || !version))
+      return respond({ error: "lastKnownState and version are required" }, 400);
     const decoded = Schema.decodeUnknownEither(updatePostContract.input)(
-      { id, fields },
+      { id, fields, version },
       { onExcessProperty: "error" },
     );
     if (Either.isLeft(decoded)) return invalid();
@@ -75,15 +81,24 @@ export async function devicePostRequest(
       { ...decoded.right, action: action.data, videoResourceId, lastKnownState },
       audit,
     );
-    return respond(action.data === "publish" ? { ...post, warnings: publishWarnings } : post);
+    return respond(post);
   } catch (error) {
-    const failure = publicationError(error);
+    const failure = await publicationError(error, operation(request.method));
     const [status, code] = (
       {
         NotFound: [404, "NotFound"],
         Unauthorized: [403, "Unauthorized"],
         Conflict: [409, failure.currentState ? "post_state_conflict" : "Conflict"],
         UnsupportedPost: [422, "unsupported_post"],
+        UnsupportedCredits: [422, "unsupported_credits"],
+        AuthorUnavailable: [422, "author_unavailable"],
+        InvalidTranscript: [422, "invalid_transcript"],
+        TranscriptUnavailable: [422, "transcript_unavailable"],
+        VideoParentConflict: [409, "video_parent_conflict"],
+        TranscriptSavedIncomplete: [500, "transcript_saved_incomplete"],
+        UnsupportedCourse: [422, "unsupported_course"],
+        StructurePaused: [503, "structure_paused"],
+        LessonAccessChange: [409, "lesson_access_change"],
         VersionCollision: [409, "post_version_collision"],
         StoreUnavailable: [503, "StoreUnavailable"],
         SavedIncomplete: [500, "post_saved_update_incomplete"],
@@ -95,6 +110,8 @@ export async function devicePostRequest(
         code,
         id: failure.id,
         currentState: failure.currentState,
+        warnings: failure.warnings,
+        changes: failure.changes,
         fields: failure.fields,
       },
       status,

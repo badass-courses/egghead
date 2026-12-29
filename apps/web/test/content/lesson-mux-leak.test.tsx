@@ -377,7 +377,10 @@ beforeEach(() => {
 
 /** The names a page shows as its teachers, in order. */
 const teachersOn = (page: string) =>
-  [...page.matchAll(/aria-label="Instructor: ([^"]+)"/g)].map(([, name]) => name);
+  page
+    .split('<span class="sr-only">Instructor: </span>')
+    .slice(1)
+    .map((person) => /<span class="truncate">([^<]+)</.exec(person)?.[1]);
 
 describe("a lesson page names who teaches it", () => {
   const ada = { contentId: "synthetic-lesson-id", userId: "ada", name: "Ada Teacher", image: null };

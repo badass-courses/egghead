@@ -9,7 +9,7 @@ export const TELLS_EGGHEAD = [
   "addTagToPost",
   "setPrimaryTagToPost",
   "removeTagFromPost",
-  "updatePostInstructor",
+  "writePostInstructor",
   "addResourceToResource",
   "updateResourcePosition",
   "updateResourcePositions",
@@ -21,14 +21,20 @@ export const TELLS_EGGHEAD = [
 /** Functions that write to the same tables, and why they aren't in the list above. */
 export const OTHER_WRITERS: Record<string, string> = {
   // They tell egghead.io as well, in every mode, and are tested elsewhere.
+  writeCourseOrder: "switchb/whole-way.test.ts checks a refresh after the order commits",
   replacePostVideo: "video-attach-authz.test.ts",
   detachVideoResourceFromPost: "video-attach-authz.test.ts",
-  updateTranscriptForCaller: "sends the event that starts the job in video-web-refresh.ts",
+  saveTranscript: "sends the event that starts the job in video-web-refresh.ts",
+  storeFields: "saves a transcript and its audit in the same transaction",
   // Parts of a function above.
   replaceCourseBuilderTags: "updatePostTags",
   changeCourseBuilderTag: "the three tag functions",
   deleteCourseBuilderResource: "deletePostFromDatabase and removeSection",
   appendResource: "addResourceToResource",
+  addLink: "appendResource and saveCourseOrder",
+  moveLink: "updateResourcePosition, updateResourcePositions and saveCourseOrder",
+  removeLink: "removePostFromCoursePost and saveCourseOrder",
+  saveCourseOrder: "writeCourseOrder",
   savePostFields: "writePostUpdateToDatabase",
   moveTeacherCredit: "updatePostInstructor",
   // A new post is a draft.

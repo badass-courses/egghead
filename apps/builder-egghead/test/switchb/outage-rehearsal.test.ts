@@ -1,5 +1,6 @@
 import { BUILDER_HOST, MEMBER_PATH, SETUP_PATH } from '@egghead/core/membership-request'
 import { VIDEO_RESOURCE_CREATED_EVENT } from '@coursebuilder/core/events/video'
+import { getAbility } from '@/ability'
 import { NextRequest } from 'next/server'
 import { afterEach, expect, it, vi } from 'vitest'
 import { pauses, switches } from './modes'
@@ -8,13 +9,25 @@ import { paymentMatrix } from './payments'
 const fixture = vi.hoisted(() => ({
 	authImports: 0,
 	send: vi.fn(),
+	parentOwner: 'editor',
 }))
 vi.mock('server-only', () => ({}))
 vi.mock('@/db', () => ({
-	db: {},
-	courseBuilderAdapter: {
-		getVideoResource: async (id: string) => ({ id, muxPlaybackId: 'local' }),
+	db: {
+		transaction: (work: (tx: unknown) => Promise<unknown>) => {
+			const query = {
+				select: () => query,
+				from: () => query,
+				innerJoin: () => query,
+				where: () => query,
+				for: vi.fn()
+					.mockResolvedValueOnce([{ id: 'video', fields: { muxPlaybackId: 'local' } }])
+					.mockResolvedValueOnce([{ post: { id: 'post', type: 'post', createdById: fixture.parentOwner } }]),
+			}
+			return work(query)
+		},
 	},
+	courseBuilderAdapter: {},
 }))
 vi.mock('@/inngest/inngest.server', () => ({ inngest: { send: fixture.send } }))
 
@@ -28,12 +41,17 @@ it('reprocesses a transcript through the shared event without the retired video 
 	vi.doMock('@/server/auth', () => ({
 		getServerAuthSession: async () => ({
 			session: { user: { id: 'editor' } },
-			ability: {
-				can: (verb: string, subject: string) => verb === 'create' && subject === 'Content',
-			},
+			ability: getAbility({ user: {
+				id: 'editor',
+				roles: [{ id: 'role', name: 'contributor', active: true, description: null }],
+			} }),
 		}),
 	}))
 	const { reprocessTranscript } = await import('@/app/(content)/posts/[slug]/edit/actions')
+	fixture.parentOwner = 'other'
+	await expect(reprocessTranscript({ videoResourceId: 'video' })).rejects.toThrow('Unauthorized')
+	expect(fixture.send).not.toHaveBeenCalled()
+	fixture.parentOwner = 'editor'
 	await reprocessTranscript({ videoResourceId: 'video' })
 	expect(fixture.send).toHaveBeenCalledOnce()
 	expect(fixture.send).toHaveBeenCalledWith(
@@ -42,6 +60,8 @@ it('reprocesses a transcript through the shared event without the retired video 
 			data: expect.objectContaining({ videoResourceId: 'video' }),
 		}),
 	)
+	fixture.send.mockRejectedValueOnce(new Error('local send failure'))
+	await expect(reprocessTranscript({ videoResourceId: 'video' })).rejects.toThrow(/did not confirm/i)
 })
 
 const blocked = [

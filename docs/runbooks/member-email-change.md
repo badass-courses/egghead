@@ -267,6 +267,12 @@ shut for the member and the change can't be undone.
 `TRY_AGAIN` and `UNEXPECTED_FAILURE` mean run the same command again, too. If it
 keeps happening, a person has to look.
 
+`MARKETING_LIST_UNAVAILABLE` means check `EGGHEAD_MARKETING_OPT_OUT` first.
+This refusal is expected between steps 1 and 5 of the
+[marketing setup](../../apps/web/src/marketing/README.md#before-enabling).
+After setup, check the marketing key, marker and database permissions.
+A move or undo already waiting on Stripe can finish without the marketing list.
+
 **`CHANGED_SINCE`: run the same command once more, and only once.** Two runs at the
 same time can stop one of them with nothing wrong.
 

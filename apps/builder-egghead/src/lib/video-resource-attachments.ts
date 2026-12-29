@@ -35,9 +35,10 @@ export async function attachVideoResourceToPost(
 	await requireAttachableVideo(ability, videoResourceId)
 
 	try {
-		const removed = await db.transaction((tx) =>
-			replacePostVideo(tx, postId, videoResourceId),
-		)
+		// The commit can succeed even if its reply is lost.
+		const removed = await db
+			.transaction((tx) => replacePostVideo(tx, postId, videoResourceId))
+			.finally(() => refreshWeb([postId]))
 		for (const id of removed) {
 			try {
 				await inngest.send({
@@ -72,7 +73,6 @@ export async function attachVideoResourceToPost(
 			})
 		}
 
-		refreshWeb([postId])
 		return true
 	} catch (error) {
 		console.error('post.video.attach.failed', {

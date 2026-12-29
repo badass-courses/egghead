@@ -1,3 +1,4 @@
+import { postVersion } from "@/lib/posts/utils";
 import { Effect, Layer, Schema } from "effect";
 import { ContentStore, type ContentAudit } from "@egghead/core/content";
 import { ContentFailure, DraftPost } from "@egghead/core/contracts/content";
@@ -44,7 +45,7 @@ const decode = (post: StoredPost) => {
     ),
   );
 };
-export type PublishingStore = Omit<typeof ContentStore.Service, "list">;
+export type PublishingStore = Omit<typeof ContentStore.Service, "list" | "create">;
 export function contentStoreLayer(persistence: ContentPersistence, publishing?: PublishingStore) {
   const read = (id: string) => operation(() => persistence.read(id));
   return Layer.succeed(ContentStore, {
@@ -57,7 +58,11 @@ export function contentStoreLayer(persistence: ContentPersistence, publishing?: 
       Effect.gen(function* () {
         const rows = yield* operation(() => persistence.list(input));
         const page = rows.slice(0, input.limit);
-        const posts = yield* Effect.forEach(page, decode);
+        const posts = yield* Effect.forEach(page, (row) =>
+          decode(row).pipe(
+            Effect.map((post) => (publishing ? { ...post, version: postVersion(post) } : post)),
+          ),
+        );
         return { posts, nextCursor: rows.length > input.limit ? (page.at(-1)?.id ?? null) : null };
       }),
     create: (input, audit) =>

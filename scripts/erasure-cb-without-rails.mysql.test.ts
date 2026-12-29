@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { test } from "node:test";
+import { markerRow } from "../apps/web/src/marketing/marker";
 import {
   mysqlSignupRouteReaders,
   resolvePaidSignupRoute,
@@ -18,6 +19,7 @@ import {
   BYSTANDER,
   FORMER,
   HERE,
+  MARKETING_KEY,
   deletedInRails,
   erased,
   hash,
@@ -929,6 +931,7 @@ void test("a no to marketing goes with whoever it is of, and the new owner's at 
     assert.deepEqual(
       await queryRows(w.db, "SELECT id, endedAt FROM egghead_MarketingOptOut ORDER BY id"),
       [
+        { id: markerRow(MARKETING_KEY).id, endedAt: null },
         { id: "new-address", endedAt: null },
         { id: "new-user", endedAt: null },
       ],
@@ -945,7 +948,8 @@ void test("a no to marketing of the other old account at the address goes with t
     const requests = [await w.request(HERE, { oldMember: true })];
     await w.given({ requests }, eachAt());
     await erased(w, requests);
-    assert.deepEqual(await queryRows(w.db, "SELECT id FROM egghead_MarketingOptOut"), [
+    assert.deepEqual(await queryRows(w.db, "SELECT id FROM egghead_MarketingOptOut ORDER BY id"), [
+      { id: markerRow(MARKETING_KEY).id },
       { id: "somebody" },
     ]);
   }));

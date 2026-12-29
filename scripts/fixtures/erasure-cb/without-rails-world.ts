@@ -7,6 +7,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
+import { markerRow } from "../../../apps/web/src/marketing/marker";
 import {
   legacyIdentityHmac,
   legacyIdentityKey,
@@ -28,7 +29,7 @@ import { judgeSeal, readSealFacts, type SealBaseline } from "../../legacy-identi
 import { emptyHttp, fixture, key, runCli, type setup } from "./cli-fixture";
 
 export const INDEX_KEY = { EGGHEAD_LEGACY_IDENTITY_HMAC_KEY: "a1".repeat(32) };
-const MARKETING_KEY = "synthetic-marketing";
+export const MARKETING_KEY = "synthetic-marketing";
 const RUN = "lii-20260101T000000Z-0badcafe";
 export const REQUESTED_AT = "2026-06-01T09:30:00.000Z";
 /** Every move here happened long before anybody asked. */
@@ -239,6 +240,7 @@ export async function world(f: Fixture) {
         "utf8",
       ),
     );
+    await db.query("INSERT INTO egghead_MarketingOptOut SET ?", [markerRow(MARKETING_KEY)]);
     await writeFile(f.schemaPath, await schemaSql(db, await inventory(db)));
     await sequence([...entries], async ([id, event, kind, of]) => {
       await db.execute(

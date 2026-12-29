@@ -3,14 +3,13 @@
 import { revalidatePath, revalidateTag } from 'next/cache'
 import { redirect } from 'next/navigation'
 import { courseBuilderAdapter } from '@/db'
-import { inngest } from '@/inngest/inngest.server'
+import { restartTranscript } from '@/lib/transcript-query'
 import type { PostAccess, PostAction, PostUpdate } from '@/lib/posts'
 import { PostWriteRefusal } from '@/lib/posts-new-query'
 import { updatePost } from '@/lib/posts/write'
 import { getServerAuthSession } from '@/server/auth'
 import { requireContentEditor } from '@/server/require-editor'
 
-import { VIDEO_RESOURCE_CREATED_EVENT } from '@coursebuilder/core/events/video'
 import { ContentResource } from '@coursebuilder/core/schemas'
 
 export async function reprocessTranscript({
@@ -18,27 +17,9 @@ export async function reprocessTranscript({
 }: {
 	videoResourceId?: string | null
 }) {
-	// template for the url to download the mp4 file from mux
-	// https://stream.mux.com/{PLAYBACK_ID}/{MP4_FILE_NAME}?download={FILE_NAME}
 	const { session, ability } = await getServerAuthSession()
-
-	if (!session || !ability.can('create', 'Content')) {
-		throw new Error('Unauthorized')
-	}
-
-	const videoResource =
-		await courseBuilderAdapter.getVideoResource(videoResourceId)
-
-	if (videoResource?.id) {
-		await inngest.send({
-			name: VIDEO_RESOURCE_CREATED_EVENT,
-			data: {
-				videoResourceId: videoResource.id,
-				originalMediaUrl: `https://stream.mux.com/${videoResource.muxPlaybackId}/low.mp4?download=${videoResource.id}`,
-			},
-			user: session.user,
-		})
-	}
+	if (!session?.user?.id || !videoResourceId) throw new Error('Unauthorized')
+	await restartTranscript(ability, videoResourceId, session.user.id)
 }
 
 /**

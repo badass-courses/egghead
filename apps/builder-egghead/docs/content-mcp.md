@@ -35,26 +35,50 @@ If any one is missing or off, the device API keeps its original behavior and MCP
 
 `postType` is `lesson`, `article`, `podcast` or `course`. Allowed `fields` are `description`, `summary`, `image`, `ogImage`, `github` and `gitpod`. An empty fields object is valid. Send just the changes. An empty string clears a text field. Draft tools reject state, visibility, access, ownership, tags, integration IDs and audit data. Unknown properties are rejected, including nested properties.
 
-With publishing off, the draft tools use the original unlisted draft store. With publishing on, they use the editor's writers. A new post starts as a public-visibility Pro draft with author credit and a first version. It stays out of search until published. `update_draft` checks the state again when saving. Use `create_post` for retries because `create_draft` has no retry key.
+With publishing off, the draft tools use the original unlisted draft store. With publishing on, they use the editor's writers and `create_draft` also requires an `idempotencyKey`. Both create tools share keys for the same person. Use a new key for each new post. If the reply is lost, repeat the same call with the same key.
+
+A new post in publishing mode starts as a public-visibility Pro draft with author credit and a first version. It stays out of search until published. `update_draft` checks the state again when saving.
 
 ## Publish a lesson
 
 1. Call `create_post` with a new `idempotencyKey`, a `title` and a `postType`. You may also send `body`, draft `fields` and an uploaded `videoResourceId`. If the answer gets lost, repeat the same key. Concurrent calls return the same post for that person. Only the first call returns `created: true`. A repeat returns `created: false` and ignores changes to the input. Use a new key if that post was deleted.
 2. Call `update_post` with `id` and only the `fields` that changed. Along with the draft fields it accepts `title`, `body`, `access` (free or pro) and `visibility` (public, unlisted or private). It keeps the current state.
 3. Upload a video through `/api/uploads` if needed. Call `attach_video` with `id` and `videoResourceId` to replace the previous video. The caller needs permission for the video and its current parent posts.
-4. Read `get_post`. Check `video.ready` and keep `fields.state`. The answer also includes access, visibility, first publication, tags with the primary tag marked, course membership and the egghead.io address.
-5. Call `publish_post` with `id` and the state you read as `lastKnownState`. Every save that leaves a lesson published needs exactly one ready video with a playback ID. If the lesson points to a different playback ID, attach the video again. Review the checklist in `warnings` beside the returned `post`.
+4. Read `get_post`. Check `video.ready` and keep `version` and `fields.state`. The answer also includes access, visibility, first publication, tags with the primary tag marked, course membership and the egghead.io address.
+5. Call `publish_post` with `id`, `version` and the state you read as `lastKnownState`. Publishing a lesson or replacing its video while published needs one ready video with a playback ID. Other edits and taking the lesson down can continue while a video processes. If the lesson points to a different playback ID, attach the video again. Review the checklist in `warnings` beside the returned `post`.
 6. Call `unpublish_post` with `id` to return to draft or `archive_post` with `id` to archive. Edits refresh search and the website after the write commits. Revoke the token with `POST /oauth/revoke` when finished.
+
+## Choose tags
+
+Use `list_tags` for the available IDs and names. Send `set_tags` the post `id`, the complete ordered `tagIds` and a `primaryTagId` from that list. To clear all tags, send an empty list and `null`. An unknown tag returns its ID and leaves the previous list in place.
+
+## Read and order a course
+
+Call `get_course` with the course `id`. Its `items` list has lesson and section details in order. A section can have a title without a slug or access setting. Keep the entire `order` array, including empty sections. Both course tools omit the text version. Read the course text and `version` with `get_post` before publishing.
+
+Call `set_course_lessons` with `id`, the original `order` as `lastKnown`, and the full new `order`. Use `{"id":"lesson-a"}` for a direct lesson and `{"id":"section-a","lessonIds":["lesson-b","lesson-c"]}` for a section. Keep all existing sections and use each lesson at most once. The response names the lessons that left this course in `removedLessonIds`. Their posts and other courses stay intact.
+
+The writer compares the full order under lock. On a conflict, read again and review the new order before retrying. You need permission to manage the course. A linked lesson you cannot read shows only its `id` and `kind`. You can reorder it within the same parent. Adding, removing or moving a lesson between parents requires permission to manage the lesson and the parents involved.
+
+Course posts with lesson posts and one level of existing sections are supported. Imported courses, moves of imported lessons, nested sections and changes to a shared section return `UnsupportedCourse`. A link to another kind of item also prevents an order change. The response includes its ID. When `BUILDER_STRUCTURE_PAUSED` is true, reads still work and order changes return `StructurePaused`.
+
+An explicit lesson access setting normally follows the lesson. Without a clear setting, membership in a published course can change who can watch. The writer checks what the site would show before and after the change. If access would change, it rolls back the entire order. The `LessonAccessChange` error lists each affected lesson in `changes` with its `id`, access `before` and `after`, and a `next` step. For a lesson post, set `fields.access` explicitly with `update_post`, then send the order again. Imported lesson rows cannot be marked here.
+
+If search fails for part of a saved order, the writer still tries every remaining post. `SavedIncomplete` includes the course `id` and the `failedIds` to refresh. Check `get_course`, then call `update_post` with just the ID for each failed post you manage. Ask the owner to refresh any others.
 
 ## Device API
 
 Use the same bearer token on `/api/posts`. The optional `X-Actor-Label` defaults to `device-api`. Send JSON with `POST` using the `create_post` arguments. Supply an `idempotencyKey` on every create. A new post returns 201 and `created: true`. A repeat returns 200 and `created: false`. Reusing a deleted post's key returns 409. Read with `GET ?id=...` or `GET ?slug=...`.
 
-Send `PUT` with `id` and optional `fields` and `videoResourceId`. Set `?action=publish`, `?action=unpublish` or `?action=archive` to change the state. Publish requires `lastKnownState` in the body and returns the post with `warnings`. The video, edits and state change commit together. The existing `DELETE ?id=...` operation also records the device and requires CourseBuilder in this mode.
+Send `PUT` with `id` and optional `fields` and `videoResourceId`. Set `?action=publish`, `?action=unpublish` or `?action=archive` to change the state. Publish requires `lastKnownState` and `version` in the body and returns the post with `warnings`. The video, edits and state change commit together. The existing `DELETE ?id=...` operation also records the device and requires CourseBuilder in this mode.
+
+Post responses include `version`. It is calculated from the current title, body, description and address on every read and checked under lock. Access, visibility, tags and video can change independently. Supply the version on publish. You can also send it on `update_post` or `PUT` to protect an edit. If another writer changed the text, read it again with `get_post` or `GET /api/posts`. Review the new text and its version before deciding whether to retry.
 
 An unavailable post returns `NotFound`. A state conflict returns `currentState`. Read again before deciding whether to publish. For an unsupported post, MCP returns `UnsupportedPost` and the API returns `unsupported_post` with the field names only.
 
-If the post was saved but the final read or search refresh failed, MCP returns `SavedIncomplete` and the API returns `post_saved_update_incomplete`. Both include `id` and `currentState`. Read the post again, then call `update_post` or `PUT` with just the ID to refresh search and the website. For a deleted post, repeat `DELETE` with the same ID to finish cleanup. It checks permission again without recording a second deletion.
+If a write returns `StoreUnavailable`, check what was stored before retrying. For a new post, repeat the same create call with its original key to get its ID. If an edit is there, call `update_post` or `PUT` with just the ID to refresh search and the website. If a delete is uncertain and the post is still there, read it again and decide whether to delete it.
+
+If the post was saved but the final read or search refresh failed, MCP returns `SavedIncomplete` and the API returns `post_saved_update_incomplete`. Both include `id` and, when a fresh read succeeds, `currentState`. Read the post again, then call `update_post` or `PUT` with just the ID to refresh search and the website. If someone deleted the post after your edit, stop. Only repeat `DELETE` to finish your own deletion when the post is still deleted. It checks permission again without recording a second deletion.
 
 Each device change appends the person, token hash, actor label and time to the private `contentMcpAudit` history. Clients cannot set it. The writers omit `post/created` because its only listener sends a Slack message to the author.
 

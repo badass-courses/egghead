@@ -12,12 +12,14 @@ type Options = {
 };
 const mocks = vi.hoisted(() => ({
   useQuery: vi.fn<(input: unknown, options: Options) => Query>(),
+  reprocess: vi.fn(),
+  toast: vi.fn(),
 }));
 vi.mock("@/trpc/react", () => ({
   api: { videoResources: { get: { useQuery: mocks.useQuery } } },
 }));
-vi.mock("@/app/(content)/posts/[slug]/edit/actions", () => ({ reprocessTranscript: vi.fn() }));
-vi.mock("@coursebuilder/ui", () => ({ useToast: () => ({ toast: vi.fn() }) }));
+vi.mock("@/app/(content)/posts/[slug]/edit/actions", () => ({ reprocessTranscript: mocks.reprocess }));
+vi.mock("@coursebuilder/ui", () => ({ useToast: () => ({ toast: mocks.toast }) }));
 
 const { useEditorVideo } = await import("@/hooks/use-editor-video");
 const { SLOW_AFTER_MS } = await import("@/utils/video-wait");
@@ -61,6 +63,20 @@ describe("useEditorVideo", () => {
     vi.setSystemTime(later);
     expect(interval(processing)).toBe(30_000);
     expect(interval({ ...processing, state: "errored" })).toBe(false);
+  });
+
+  it("keeps the editor message when transcription cannot be confirmed", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      mocks.reprocess.mockRejectedValueOnce(new Error("Unconfirmed"));
+      await editorAfter({ data: processing, dataUpdatedAt: opened, errorUpdatedAt: 0 })?.reprocess();
+      expect(mocks.toast).toHaveBeenCalledWith({
+        title: "The transcript could not be reprocessed",
+        variant: "destructive",
+      });
+    } finally {
+      log.mockRestore();
+    }
   });
 
   it.each(["errored", "deleted"])("a video that is %s has failed", (state) => {
