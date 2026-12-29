@@ -36,7 +36,13 @@ it.each([
     { body: '<mux-player title="a > b" playback-id="private"></mux-player>\n\nA safe paragraph.' },
     "A safe paragraph.",
   ],
-  [{ summary: "Use `playbackId=private` for the video.", body: "Visible copy." }, "Visible copy."],
+  [
+    {
+      summary: "Use `playbackId=private` for the video.",
+      body: "Or `playback_id=private`.\n\nVisible copy.",
+    },
+    "Visible copy.",
+  ],
   [
     { description: "## Intro\n\nA full sentence about TypeScript." },
     "A full sentence about TypeScript.",
