@@ -117,6 +117,8 @@ const writes = [
   "publish_post",
   "unpublish_post",
   "archive_post",
+  "list_tags",
+  "set_tags",
 ];
 
 const settings = [

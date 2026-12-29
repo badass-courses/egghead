@@ -12,7 +12,12 @@ import {
 } from "@egghead/core/contracts/content";
 import type { AppAbility } from "@/ability";
 import { db } from "@/db";
-import { contentResource, contentResourceResource, contentResourceTag } from "@/db/schema";
+import {
+  contentResource,
+  contentResourceResource,
+  contentResourceTag,
+  tag as tagTable,
+} from "@/db/schema";
 import {
   PostSchema,
   PostStateSchema,
@@ -25,6 +30,8 @@ import { PostWriteRefusal, writeNewPostToDatabase } from "@/lib/posts-new-query"
 import { isDuplicatePostKey, PostVersionCollisionError } from "@/lib/posts-version-query";
 import {
   deletePostFromDatabase,
+  replaceCourseBuilderTags,
+  UnknownTag,
   linkedCourses,
   PostOwnerConflict,
   PostVersionConflict,
@@ -73,6 +80,12 @@ async function savedIncomplete({ id, operation }: PostUpdateIncomplete) {
 
 export async function publicationError(error: unknown) {
   if (error instanceof ContentFailure) return error;
+  if (error instanceof UnknownTag)
+    return new ContentFailure({
+      code: "Conflict",
+      id: error.id,
+      message: "Unknown tag: " + error.id,
+    });
   if (error instanceof PostVersionConflict)
     return new ContentFailure({
       code: "Conflict",
@@ -320,6 +333,33 @@ export function publishingStore(ability: AppAbility): PublishingStore {
         ),
       ),
     publishing: {
+      listTags: () =>
+        run(async () => {
+          requireLocal();
+          const rows = await db.query.tag.findMany({
+            where: isNull(tagTable.deletedAt),
+            orderBy: asc(tagTable.id),
+            columns: { id: true, fields: true },
+          });
+          return {
+            tags: rows.flatMap(({ id, fields }) =>
+              typeof fields?.name === "string" ? [{ id, name: fields.name }] : [],
+            ),
+          };
+        }),
+      setTags: (post, { tagIds, primaryTagId }, audit) =>
+        run(async () => {
+          requireLocal();
+          if (new Set(tagIds).size !== tagIds.length) throw conflict("Give each tag once.");
+          if (primaryTagId === null ? tagIds.length : !tagIds.includes(primaryTagId))
+            throw conflict("Choose a primary tag from the list.");
+          await replaceCourseBuilderTags(post.id, [...tagIds], {
+            ownerId: post.createdById,
+            primaryTagId,
+            audit,
+          });
+          return readSavedPost(ability, post.id);
+        }),
       create: (input, audit) => run(() => createDevicePost(ability, input, audit)),
       change: ({ id }, change, audit) =>
         run(() =>

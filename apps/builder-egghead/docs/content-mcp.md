@@ -46,6 +46,10 @@ With publishing off, the draft tools use the original unlisted draft store. With
 5. Call `publish_post` with `id`, `version` and the state you read as `lastKnownState`. Publishing a lesson or replacing its video while published needs one ready video with a playback ID. Other edits and taking the lesson down can continue while a video processes. If the lesson points to a different playback ID, attach the video again. Review the checklist in `warnings` beside the returned `post`.
 6. Call `unpublish_post` with `id` to return to draft or `archive_post` with `id` to archive. Edits refresh search and the website after the write commits. Revoke the token with `POST /oauth/revoke` when finished.
 
+## Choose tags
+
+Use `list_tags` for the available IDs and names. Send `set_tags` the post `id`, the complete ordered `tagIds` and a `primaryTagId` from that list. To clear all tags, send an empty list and `null`. An unknown tag returns its ID and leaves the previous list in place.
+
 ## Device API
 
 Use the same bearer token on `/api/posts`. The optional `X-Actor-Label` defaults to `device-api`. Send JSON with `POST` using the `create_post` arguments. Supply an `idempotencyKey` on every create. A new post returns 201 and `created: true`. A repeat returns 200 and `created: false`. Reusing a deleted post's key returns 409. Read with `GET ?id=...` or `GET ?slug=...`.

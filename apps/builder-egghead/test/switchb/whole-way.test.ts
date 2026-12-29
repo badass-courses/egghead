@@ -610,12 +610,45 @@ it.skipIf(!mysqlUrl)(
 		expect(await (await program('GET', `/api/posts?slug=${slug}`)).text()).not.toContain(
 			'contentMcpAudit',
 		)
+		await pool.query(
+			"INSERT INTO egghead_Tag (id,type,fields) VALUES ('one','topic',JSON_OBJECT('name','One')), ('two','topic',JSON_OBJECT('name','Two'))",
+		)
+		expect(await mcp('list_tags', {})).toEqual({
+			tags: [
+				{ id: 'one', name: 'One' },
+				{ id: 'two', name: 'Two' },
+			],
+		})
+		const tagging = { id, tagIds: ['two', 'one'], primaryTagId: 'one' }
+		expect(await mcp('set_tags', tagging)).toMatchObject({
+			version: publishedPost.version,
+			tags: [
+				{ id: 'two', name: 'Two', primary: false },
+				{ id: 'one', name: 'One', primary: true },
+			],
+		})
+		expect(wires.found.get(id)).toMatchObject({ _tags: ['Two', 'One'], primaryTagId: 'one' })
+		const tagged = await stored(id)
+		expect(tagged.post?.fields.contentMcpAudit).toHaveLength(8)
+		expect(await refusal('set_tags', { ...tagging, tagIds: ['one', 'missing'] })).toMatchObject({
+			code: 'Conflict',
+			id: 'missing',
+		})
+		expect(await refusal('set_tags', { ...tagging, tagIds: ['two'] })).toMatchObject({
+			code: 'Conflict',
+		})
+		expect(await stored(id)).toEqual(tagged)
+		expect(await mcp('set_tags', { id, tagIds: [], primaryTagId: null })).toMatchObject({
+			tags: [],
+		})
+		expect(wires.found.get(id)).toMatchObject({ _tags: [], primaryTagId: null })
+		await mcp('set_tags', { id, tagIds: ['one'], primaryTagId: 'one' })
 		expect(await mcp('unpublish_post', { id })).toMatchObject({ fields: { state: 'draft' } })
 		expect(wires.found.has(id)).toBe(false)
 		expect(await mcp('archive_post', { id })).toMatchObject({ fields: { state: 'archived' } })
 		expect(wires.found.has(id)).toBe(false)
 		await Promise.all(wires.later)
-		expect(told).toEqual(Array.from({ length: 8 }, () => ({ ids: [id], slugs: [slug] })))
+		expect(told).toEqual(Array.from({ length: 11 }, () => ({ ids: [id], slugs: [slug] })))
 		told.length = wires.later.length = 0
 
 		// It publishes: the lesson is in search under its own id, and egghead.io is told.
@@ -900,6 +933,7 @@ it.skipIf(!mysqlUrl)(
 			['update_draft', { title: 'Revised article' }],
 			['update_post', { fields: { body: 'Edited article' } }],
 			['attach_video', { videoResourceId: VIDEO }],
+			['set_tags', { tagIds: ['one'], primaryTagId: 'one' }],
 			['publish_post', { lastKnownState: 'draft' }],
 			['unpublish_post', {}],
 			['archive_post', {}],
@@ -935,17 +969,6 @@ it.skipIf(!mysqlUrl)(
 		await pool.query(
 			"INSERT INTO egghead_ContentResourceResource (resourceOfId,resourceId) VALUES (?, 'section'), ('section', ?)",
 			[course.id, id],
-		)
-		await pool.query(
-			"INSERT INTO egghead_Tag (id,type,fields) VALUES ('one','topic',JSON_OBJECT('name','One'))",
-		)
-		await pool.query(
-			"INSERT INTO egghead_ContentResourceTag (contentResourceId,tagId) VALUES (?, 'one')",
-			[id],
-		)
-		await pool.query(
-			"UPDATE egghead_ContentResource SET fields=JSON_SET(fields,'$.primaryTagId','one') WHERE id=?",
-			[id],
 		)
 		expect(await mcp('get_post', { id })).toMatchObject({
 			courses: [{ id: course.id, title: 'A course', slug: course.fields.slug }],

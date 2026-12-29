@@ -14,6 +14,8 @@ import {
   getPostContract,
   readPostContract,
   listPostsContract,
+  listTagsContract,
+  setTagsContract,
   publishPostContract,
   unpublishPostContract,
   updateDraftContract,
@@ -56,6 +58,12 @@ export class ContentStore extends Context.Tag("egghead/ContentStore")<
       audit: ContentAudit,
     ) => Effect.Effect<ContentPost, ContentFailure>;
     readonly publishing?: {
+      listTags: () => Effect.Effect<typeof listTagsContract.output.Type, ContentFailure>;
+      setTags: (
+        post: ContentPost,
+        input: typeof setTagsContract.input.Type,
+        audit: ContentAudit,
+      ) => Effect.Effect<ContentPost, ContentFailure>;
       create: (
         input: typeof createPostContract.input.Type,
         audit: ContentAudit,
@@ -189,6 +197,19 @@ export const archivePost = implement(archivePostContract, ({ id }) =>
   change(id, { action: "archive" }),
 );
 
+export const listTags = implement(listTagsContract, () =>
+  Effect.gen(function* () {
+    if (!(yield* ContentActor).canList) return yield* Effect.fail(missing());
+    return yield* (yield* publisher).listTags();
+  }),
+);
+export const setTags = implement(setTagsContract, (input) =>
+  Effect.gen(function* () {
+    const { current, publishing, audit } = yield* managed(input.id);
+    return yield* publishing.setTags(current, input, audit);
+  }),
+);
+
 export const contentCapabilities = [listPosts, getPost, createDraft, updateDraft] as const;
 export const publishingCapabilities = [
   implement(listVersionedPostsContract, listPostsHandler),
@@ -201,6 +222,8 @@ export const publishingCapabilities = [
   publishPost,
   unpublishPost,
   archivePost,
+  listTags,
+  setTags,
 ] as const;
 export type ContentCapability =
   | (typeof contentCapabilities)[number]

@@ -194,3 +194,18 @@ export const archivePostContract = defineContract("archive_post", {
   output: ContentPost,
   annotations: write,
 });
+
+export const listTagsContract = defineContract("list_tags", {
+  ...common,
+  description: "List available tags by ID and name.",
+  input: Schema.Struct({}),
+  output: Schema.Struct({ tags: Schema.Array(Schema.Struct({ id, name: Schema.String })) }),
+  annotations: read,
+});
+export const setTagsContract = defineContract("set_tags", {
+  ...common,
+  description: "Replace all tags in order. Give one primary ID, or null for an empty list.",
+  input: Schema.Struct({ id, tagIds: Schema.Array(id), primaryTagId: Schema.NullOr(id) }),
+  output: ContentPost,
+  annotations: write,
+});

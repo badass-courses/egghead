@@ -88,9 +88,19 @@ export function invalidatePosts(ids: Iterable<string>, slugs: string[] = []) {
 	for (const slug of new Set(slugs)) revalidatePath(`/${slug}`)
 }
 
-async function replaceCourseBuilderTags(postId: string, tags: EggheadTag[]) {
+export class UnknownTag extends Error {
+	constructor(readonly id: string) {
+		super('Unknown tag')
+	}
+}
+
+export async function replaceCourseBuilderTags(
+	postId: string,
+	ids: string[],
+	device?: { ownerId: string; primaryTagId: string | null; audit: ContentAudit },
+) {
+	requirePublishingOpen()
 	requireStagedIndex()
-	const ids = [...new Set(tags.map(({ id }) => id))]
 	await db.transaction(async (tx) => {
 		const [post] = await tx
 			.select()
@@ -105,13 +115,15 @@ async function replaceCourseBuilderTags(postId: string, tags: EggheadTag[]) {
 			.for('update')
 		if (!post || post.id !== postId) throw new Error('Post unavailable')
 
+		if (device && post.createdById !== device.ownerId)
+			throw new PostOwnerConflict('Post unavailable')
 		if (ids.length) {
 			const found = await tx.query.tag.findMany({
 				where: and(inArray(tag.id, ids), isNull(tag.deletedAt)),
 				columns: { id: true },
 			})
 			const known = new Set(found.map(({ id }) => id))
-			if (ids.some((id) => !known.has(id))) throw new Error('Unknown tag')
+			for (const id of ids) if (!known.has(id)) throw new UnknownTag(id)
 		}
 		await tx
 			.delete(contentResourceTagTable)
@@ -128,15 +140,22 @@ async function replaceCourseBuilderTags(postId: string, tags: EggheadTag[]) {
 				)
 		}
 		const primary = post.fields?.primaryTagId
-		const primaryTagId = ids.includes(primary) ? primary : (ids[0] ?? null)
+		const primaryTagId = device
+			? device.primaryTagId
+			: ids.includes(primary) ? primary : (ids[0] ?? null)
 		await tx
 			.update(contentResource)
-			.set({ fields: { ...post.fields, primaryTagId } })
+			.set({ fields: { ...post.fields, primaryTagId, ...recordPostWrite(post.fields, device?.audit) } })
 			.where(eq(contentResource.id, postId))
 	})
-	invalidatePosts([postId])
-	refreshWeb([postId])
-	await refreshPostInTypeSense(postId)
+	try {
+		invalidatePosts([postId])
+		refreshWeb([postId])
+		await refreshPostInTypeSense(postId)
+	} catch (error) {
+		if (!device) throw error
+		throw new PostUpdateIncomplete(error, postId)
+	}
 }
 
 /**
@@ -144,7 +163,8 @@ async function replaceCourseBuilderTags(postId: string, tags: EggheadTag[]) {
  */
 export async function updatePostTags(postId: string, tags: EggheadTag[]) {
 	requirePublishingOpen()
-	if (usesCourseBuilderPosts()) return replaceCourseBuilderTags(postId, tags)
+	if (usesCourseBuilderPosts())
+		return replaceCourseBuilderTags(postId, [...new Set(tags.map(({ id }) => id))])
 	await db
 		.transaction(async (trx) => {
 			await trx
