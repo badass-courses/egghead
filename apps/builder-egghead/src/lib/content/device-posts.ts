@@ -4,6 +4,7 @@ import { z } from "zod";
 import { createPostContract, updatePostContract } from "@egghead/core/contracts/content";
 import { PostActionSchema, PostStateSchema } from "@/lib/posts";
 import type { authenticateDevice } from "@/server/device-identity";
+import { decodeCreation } from "./create-input";
 import { contentActor } from "./actor";
 import {
   changeDevicePost,
@@ -57,11 +58,8 @@ export async function devicePostRequest(
     if (request.method === "POST") {
       const input = z.record(z.string(), z.unknown()).safeParse(body);
       if (!input.success) return invalid();
-      const decoded = Schema.decodeUnknownEither(createPostContract.input)(
-        { postType: "lesson", ...input.data },
-        { onExcessProperty: "error" },
-      );
-      if (Either.isLeft(decoded)) return invalid();
+      const decoded = decodeCreation(createPostContract.input, { postType: "lesson", ...input.data });
+      if (Either.isLeft(decoded)) return respond({ code: "InvalidInput", error: decoded.left }, 400);
       const post = await createDevicePost(ability, decoded.right, audit);
       return respond(post, post.created ? 201 : 200);
     }

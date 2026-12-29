@@ -75,6 +75,10 @@ const wires = vi.hoisted(() => {
 })
 
 vi.mock('server-only', () => ({}))
+vi.mock('@coursebuilder/core/providers/deepgram', async (original) => {
+	const renderer = await original<typeof import('@coursebuilder/core/providers/deepgram')>()
+	return { ...renderer, srtFromTranscriptResult: vi.fn(renderer.srtFromTranscriptResult) }
+})
 vi.mock('next/headers', () => ({ headers: async () => wires.headers }))
 vi.mock('next/cache', () => ({
 	unstable_cache: (read: unknown) => read,
@@ -459,6 +463,11 @@ it.skipIf(!mysqlUrl)(
 
 		// It creates a lesson with the video: a draft in its owner's name, not in search.
 		expect((await program('POST', '/api/posts', { title: 'Missing key' })).status).toBe(400)
+		const invalidCreate = await program('POST', '/api/posts', { title: 'x' })
+		expect(invalidCreate.status).toBe(400)
+		const invalidFields = await invalidCreate.json()
+		expect(invalidFields.error).toContain('title')
+		expect(invalidFields.error).toContain('idempotencyKey')
 		const created = await program('POST', '/api/posts', {
 			idempotencyKey: 'first lesson',
 			title: 'A lesson from a program',
@@ -1408,9 +1417,13 @@ it.skipIf(!mysqlUrl)(
 		const privateChange = "Lesson private-lesson: you can't read it. Tell its owner that this course changed."
 		const newlyFree = ['Lesson leaving: pro to free', 'Lesson older-lesson: pro to free', privateChange]
 		const restricted = ['Lesson leaving: free to pro', 'Lesson older-lesson: free to pro', privateChange]
+		await pool.query("UPDATE egghead_ContentResource SET fields=JSON_SET(fields,'$.state','draft') WHERE id IN ('older-lesson','private-lesson')")
 		const hiddenCourse = await mcp('update_post', { ...close, fields: { visibility: 'private' } })
 		expect(hiddenCourse.fields).toMatchObject({ state: 'published', visibility: 'private' })
-		expect(hiddenCourse.warnings).toEqual(expect.arrayContaining(newlyFree))
+		expect(hiddenCourse.warnings).toEqual(expect.arrayContaining([
+			'Lesson leaving: pro to free', 'Lesson older-lesson (draft): pro to free', privateChange,
+		]))
+		await pool.query("UPDATE egghead_ContentResource SET fields=JSON_SET(fields,'$.state','published') WHERE id IN ('older-lesson','private-lesson')")
 		expect(hiddenCourse.warnings).toHaveLength(3)
 		expect((await mcp('get_post', { id: 'leaving' })).fields).toMatchObject({ access: 'free' })
 		const visibleCourse = await program('PUT', '/api/posts', { ...close, fields: { visibility: 'public' } })
@@ -1858,11 +1871,13 @@ it.skipIf(!mysqlUrl)(
 		tooLong.utterances[0]!.end = 30
 		const noCaption = timed('Missing')
 		noCaption.channels[0]!.alternatives[0]!.words[0]!.punctuated_word = ' '
+		const { srtFromTranscriptResult: captions } = await import('@coursebuilder/core/providers/deepgram')
 		for (const deepgramResults of [{}, timed(''), { channels: [], utterances: [] }, backwards, tooLong, noCaption]) {
 			expect(await refusal('set_transcript', { ...fix, deepgramResults })).toMatchObject({
 				code: 'InvalidTranscript',
 			})
 		}
+		expect(captions).not.toHaveBeenCalled()
 		expect(await media()).toEqual(initialMedia)
 		expect(wires.job.mock.calls).toHaveLength(jobCount)
 		// Both caption formats and the editable words change together or not at all.
@@ -1923,7 +1938,7 @@ it.skipIf(!mysqlUrl)(
 		const previousJobs = wires.job.mock.calls.length
 		for (const partial of [line('Changed', 'Original'), line('Original', 'Changed')]) {
 			expect(await refusal('set_transcript', correction(originalLine.version, partial))).toMatchObject({
-				code: 'InvalidTranscript', message: expect.stringMatching(/words.*paragraphs/i),
+				code: 'InvalidTranscript', message: expect.stringMatching(/punctuated_word.*sentence.*text/i),
 			})
 			expect(await media()).toEqual(beforeCorrection)
 			expect(wires.job.mock.calls).toHaveLength(previousJobs)
@@ -1952,18 +1967,47 @@ it.skipIf(!mysqlUrl)(
 		expect(keptTimes.transcript).toContain('Fixed')
 		expect(await refusal('set_transcript', correction(keptTimes.version, line('Other', 'Other', 1, 3))))
 			.toMatchObject({ code: 'InvalidTranscript' })
+		// An earlier word may finish later than the last one and the rounded video duration.
+		const unsorted = timed('Repair')
+		unsorted.channels = [{ alternatives: [{
+			transcript: 'Repair times',
+			words: [
+				{ word: 'Repair', punctuated_word: 'Repair', start: 1, end: 2.5, confidence: 1 },
+				{ word: 'times', punctuated_word: 'times', start: 0, end: 1, confidence: 1 },
+			],
+		}] }]
+		await pool.query(
+			"UPDATE egghead_ContentResource SET fields=JSON_SET(fields,'$.deepgramResults',CAST(? AS JSON)) WHERE id=?",
+			[JSON.stringify(unsorted), rawId],
+		)
+		await pool.query("UPDATE egghead_ContentResource SET fields=JSON_SET(fields,'$.duration',2) WHERE id=?", [videoResourceId])
+		const beforeRepair = await mcp('get_transcript', video)
+		const repaired = await mcp('set_transcript', correction(beforeRepair.version, line('Repaired', 'Repaired', 2.5)))
+		expect(repaired.transcript).toContain('Repaired')
+		expect(await refusal('set_transcript', correction(repaired.version, line('Long', 'Long', 2.6))))
+			.toMatchObject({ code: 'InvalidTranscript' })
+		const denied = await refusal('redo_transcript', video, other)
+		expect(denied.code).toBe('Unauthorized')
+		const checkDenied = async (videoResourceId: string) => {
+			for (const name of ['get_transcript', 'set_transcript', 'redo_transcript'])
+				expect(await refusal(name, name === 'set_transcript' ? { ...fix, videoResourceId } : { videoResourceId }, other))
+					.toEqual(denied)
+		}
+		await checkDenied('absent-video')
 		const restarts = wires.job.mock.calls.length
 		await pool.query(
 			"INSERT INTO egghead_ContentResourceResource (resourceOfId,resourceId) VALUES (?,?)",
 			[series.id, videoResourceId],
 		)
 		const { reprocessTranscript } = await import('@/app/(content)/posts/[slug]/edit/actions')
+		await checkDenied(videoResourceId)
 		wires.headers = owner.headers()
 		await expect(reprocessTranscript(video)).rejects.toThrow(/one post/i)
 		expect(await refusal('redo_transcript', video, admin)).toMatchObject({
 			code: 'VideoParentConflict', message: expect.stringMatching(/one post/i),
 		})
 		await pool.query("DELETE FROM egghead_ContentResourceResource WHERE resourceId=?", [videoResourceId])
+		await checkDenied(videoResourceId)
 		expect(await refusal('redo_transcript', video, admin)).toMatchObject({
 			code: 'VideoParentConflict', message: expect.stringMatching(/no post/i),
 		})
