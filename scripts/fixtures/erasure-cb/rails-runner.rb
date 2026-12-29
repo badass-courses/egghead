@@ -1,4 +1,5 @@
 # Plain-Ruby fixture runner. All model/connection boundaries are in-memory stubs.
+require 'date'
 require 'json'
 require 'time'
 require_relative '../../rails-erasure-cb-support' unless defined?(ErasureCbSupport)
@@ -11,11 +12,17 @@ end
 
 class FixtureRow
   def initialize(data); @data = data; end
-  def [](key); @data[key.to_s]; end
+  def [](key)
+    value = @data[key.to_s]
+    return value && Date.iso8601(value) if key.to_s == 'currentPeriodEnd'
+    key.to_s == 'expires_on' && value ? Time.iso8601(value) : value
+  end
   def has_attribute?(key); @data.key?(key.to_s); end
   def method_missing(name, *args)
     return super unless args.empty? && @data.key?(name.to_s)
     value = @data.fetch(name.to_s)
+    # As the models of AccountSubscription and Account do (StandInStripeId).
+    return nil if value.is_a?(String) && value.match?(/\A(?:sub|cus)_(?:gift_)?not_in_stripe/)
     name.to_s.end_with?('_at') && value ? Time.iso8601(value) : value
   end
   def respond_to_missing?(name, include_private = false); @data.key?(name.to_s) || super; end

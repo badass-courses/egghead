@@ -94,6 +94,7 @@ function syntheticLesson(id: string): LessonForPage {
     parentCourseSlug: null,
     parentCourseTitle: null,
     parentCourseLegacyRailsPlaylistId: null,
+    coursePlaylistIds: [],
     canonicalPath: `/${id}`,
     legacyPath: `/lessons/${id}`,
     hasTranscript: false,

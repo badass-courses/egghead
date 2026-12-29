@@ -46,6 +46,13 @@ vi.mock("../../src/db/local-docker", () => ({
   }),
 }));
 
+const inSitemap = async () =>
+  (await getEggheadSitemapEntriesUncached()).map(({ url }) =>
+    url.replace("https://egghead.io", ""),
+  );
+const inOpenClass = async () =>
+  (await getCourseBySlug("open-class"))?.lessons.map((lesson) => lesson.canonicalPath);
+
 /** The rows of the unlisted cases in what a reader returned, without its other rows. */
 const mine = (ids: readonly string[]) =>
   ids.flatMap((id) => id.match(/(?:open|quiet)-[a-z]+/g)?.at(-1) ?? []).toSorted();
@@ -331,6 +338,31 @@ describe.skipIf(!testUrl)("archive plans and public listing parity", () => {
       expect(mine(urls)).toEqual(open(...kinds.map(([name]) => name)));
       expect(urls).toContain("https://egghead.io/open-class/open-nested");
     });
+
+    // The course's page and its lesson pages leave such a lesson out as well.
+    it.each([
+      ["right in the course", "open-class", "open-linked", "/open-class/open-linked"],
+      ["in a part of it", "part", "open-nested", "/open-class/open-nested"],
+      ["with the whole part", "open-class", "part", "/open-class/open-nested"],
+    ])(
+      "a lesson taken out of its course leaves the sitemap: %s",
+      async (_, from, taken, address) => {
+        await db.query("SAVEPOINT taken");
+        try {
+          const before = await inSitemap();
+          expect(before).toContain(address);
+          expect(await inOpenClass()).toContain(address);
+          await db.execute(
+            "UPDATE egghead_ContentResourceResource SET deletedAt = NOW() WHERE resourceOfId = ? AND resourceId = ?",
+            [from, taken],
+          );
+          expect(await inSitemap()).toEqual(before.filter((path) => path !== address));
+          expect(await inOpenClass()).not.toContain(address);
+        } finally {
+          await db.query("ROLLBACK TO SAVEPOINT taken");
+        }
+      },
+    );
 
     it("is in no feed of new lessons", async () => {
       const feed = await readProFeedLessons([]);
