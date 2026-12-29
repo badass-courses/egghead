@@ -13,6 +13,7 @@ import { StripePaymentAdapter } from "@coursebuilder/commerce/stripe-provider";
 import { EGGHEAD_STRIPE_CATALOGUE } from "@egghead/core/egghead-catalogue";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import {
+  hostedSignupCheckout,
   membershipCustomerMetadata,
   signupGuestCustomerMetadata,
 } from "@egghead/core/membership-offer";
@@ -29,11 +30,23 @@ import {
   normalizeLegacyIdentityEmail,
   suppressionKeyFingerprint,
 } from "../apps/web/src/signup/legacy-identity-hmac";
+import {
+  fulfillNativeSignupCheckout,
+  runtimeNativeFulfillmentDeps,
+} from "../apps/web/src/signup/native-signup-fulfillment";
+import {
+  claimSignupCheckoutLink,
+  issueSignupCheckoutLink,
+  recordSignupCheckoutSession,
+} from "../apps/web/src/signup/native-signup-intent-store";
 import { existingUserId } from "../apps/web/src/signup/signin-link";
 import {
   mysqlSignupRouteReaders,
   resolvePaidSignupRoute,
 } from "../apps/web/src/signup/signup-route";
+import { closeEggheadMysqlPool, getEggheadMysqlPool } from "../apps/web/src/db/local-docker";
+import { getMembershipDatabase } from "../apps/web/src/subscriptions/database";
+import { PRO_PRODUCT, proSeatCents } from "../apps/web/src/subscriptions/public-offer";
 import { fixtureStatements } from "./fixtures/erasure-cb/schema";
 import {
   connectFromEnvironment,
@@ -49,6 +62,7 @@ import {
   type RefusalCode,
 } from "./member-email-change-model";
 import { privateScratchRoot } from "./private-scratch";
+import { installProFixture, proFixturePrice } from "./subscription-pro-fixture";
 
 const raw = process.env["MEMBER_EMAIL_CHANGE_MYSQL_URL"];
 if (!raw) throw new Error("MEMBER_EMAIL_CHANGE_MYSQL_URL must name a disposable loopback MySQL");
@@ -70,6 +84,7 @@ await admin.query(`CREATE DATABASE \`${schema}\` CHARACTER SET utf8mb4 COLLATE u
 const db = await mysql.createConnection({ uri: schemaUrl.href, timezone: "Z" });
 const root = await mkdtemp(join(await privateScratchRoot(), "email-change-"));
 after(async () => {
+  await closeEggheadMysqlPool();
   await db.end();
   await admin.query(`DROP DATABASE IF EXISTS \`${schema}\``);
   await admin.end();
@@ -226,7 +241,7 @@ let sequence = 0;
 const hash = (email: string) => suppressionHmac(email, KEY);
 const readRows = async (sql: string, values: unknown[] = []) =>
   z.array(z.record(z.string(), z.unknown())).parse((await db.query(sql, values))[0]);
-const recorded = z.enum(["stripe_pending", "done", "undo_pending", "undone"]);
+const recorded = z.enum(["stripe_pending", "done", "undo_pending", "undone", "released"]);
 
 async function member(options: { railsUserId?: string; role?: string; fields?: object } = {}) {
   const n = ++sequence;
@@ -275,8 +290,14 @@ const suppress = async (email: string, by: Pick<Connection, "query"> = db) =>
   by.query("INSERT INTO egghead_ErasureSuppression (hmac, source) VALUES (?, 'fixture')", [
     await hash(email),
   ]);
-const intent = (identity: string, state: string, userId: string | null, days = 1) =>
-  db.query(
+const intent = (
+  identity: string,
+  state: string,
+  userId: string | null,
+  days = 1,
+  by: Pick<Connection, "query"> = db,
+) =>
+  by.query(
     "INSERT INTO egghead_NativeSignupIntent (identityHmac, intentId, state, userId, expiresAt) VALUES (?, ?, ?, ?, UTC_TIMESTAMP(3) + INTERVAL ? DAY)",
     [identity, randomUUID(), state, userId, days],
   );
@@ -320,11 +341,11 @@ async function railsBilling(fake: Fake, who: Member, sourceId: string, email: st
 // --- Running the script ----------------------------------------------------
 
 type Hook = (connection: Connection) => Promise<unknown> | void;
-function script(fake: Fake, hook: Hook = () => undefined, target = "f".repeat(64)) {
+function script(fake: Fake, hook: Hook = () => undefined, target = "f".repeat(64), live = false) {
   return async (): Promise<ChangeDeps> => {
     const connection = await mysql.createConnection({ uri: schemaUrl.href, timezone: "Z" });
     await hook(connection);
-    return { db: connection, stripe: fake.stripe, target, live: false, hash };
+    return { db: connection, stripe: fake.stripe, target, live, hash };
   };
 }
 /** Runs `act` before each statement that starts this way. It can wait or throw. */
@@ -1698,6 +1719,680 @@ void test("undo refuses once something else changed", async () => {
 
 // --- What is kept and printed ----------------------------------------------
 
+// --- Opening a former address again ----------------------------------------
+
+async function releaseFile(releaseEmail: string, overrides: object = {}) {
+  const path = join(await dir(), "release.json");
+  const request = {
+    version: 1,
+    releaseEmail,
+    supportReference: "case-2",
+    reviewer: "Synthetic Reviewer",
+    ...overrides,
+  };
+  await writeFile(path, JSON.stringify(request), { mode: 0o600 });
+  return path;
+}
+
+/** The same files through both steps, as an operator would. */
+async function releasing(fake: Fake, address: string, request?: string) {
+  const plan = join(await dir(), "plan.json");
+  const source = request ?? (await releaseFile(address));
+  const base = ["--release", source, "--plan", plan, "--database", schema, "--branch", "local"];
+  const run = async (argv: string[], connect = script(fake)) => {
+    try {
+      const result = outcome.parse(await runMemberEmailChange(argv, connect));
+      namesNobody(JSON.stringify(result));
+      return result;
+    } catch (error) {
+      // What a failed run says reaches the terminal too.
+      namesNobody(String(error));
+      throw error;
+    } finally {
+      printed.forEach(namesNobody);
+    }
+  };
+  const dry = await run(base);
+  const argv = [...base, "--apply", "--expect-plan", dry.planSha256 ?? "0".repeat(64)];
+  return { dry, plan, argv, run, apply: (connect = script(fake)) => run(argv, connect) };
+}
+/** A member who was moved off their old address. */
+async function left(fake: Fake, options: Parameters<typeof member>[0] = {}) {
+  const who = await member(options);
+  const run = await change(fake, who);
+  assert.equal((await run.apply()).state, "done");
+  return { who, run };
+}
+const statesAt = async (address: string) =>
+  (
+    await readRows("SELECT state FROM egghead_MemberEmailChange WHERE oldHmac = ? ORDER BY state", [
+      await hash(address),
+    ])
+  ).map((row) => row["state"]);
+const FORMER_ROUTE = { kind: "rails", reason: "former_address" };
+
+void test("a released address takes a new sign-up, and the member who left it keeps everything", async () => {
+  const fake = fakeStripe();
+  const who = await member();
+  const customer = await pays(fake, who);
+  const bystander = (await left(fake)).who;
+  const run = await change(fake, who);
+  await run.apply();
+  await signIn(who.userId, 2);
+  const before = await account(who);
+  const release = await releasing(fake, who.oldEmail);
+  assert.deepEqual(release.dry, {
+    mode: "dry-run",
+    release: true,
+    refusals: [],
+    planSha256: bridgeHash(await readFile(release.plan, "utf8")),
+    changes: 1,
+    customersAtAddress: 0,
+  });
+  assert.equal((await stat(release.plan)).mode & 0o777, 0o600);
+  assert.deepEqual(await route(who.oldEmail), FORMER_ROUTE, "a dry run opens nothing");
+
+  assert.deepEqual(await release.apply(), {
+    mode: "apply",
+    release: true,
+    state: "released",
+    changes: 1,
+  });
+  assert.deepEqual(await route(who.oldEmail), { kind: "cb_new" });
+  assert.deepEqual(await account(who), { ...before, state: "released" });
+  assert.equal(fake.customers.get(customer)?.email, who.newEmail);
+  assert.equal(await existingUserId(db, who.oldEmail), null);
+  // Only this address opened.
+  assert.deepEqual(await route(bystander.oldEmail), FORMER_ROUTE);
+
+  // Again: nothing to do, for the release and for the change before it.
+  assert.equal((await release.apply())["alreadyDone"], true);
+  const repeated = await run.apply();
+  assert.deepEqual([repeated.state, repeated["alreadyDone"]], ["released", true]);
+  assert.deepEqual((await releasing(fake, who.oldEmail)).dry.refusals, ["CHANGE_RELEASED"]);
+  assert.deepEqual(await account(who), { ...before, state: "released" });
+});
+
+void test("a release has no undo, before or after somebody signs up with the address", async () => {
+  const fake = fakeStripe();
+  const { who, run } = await left(fake);
+  const planned = await change(fake, who, { undo: run.receipt });
+  assert.deepEqual(planned.dry.refusals, []);
+  await (await releasing(fake, who.oldEmail)).apply();
+  const before = await account(who);
+  await refuses(planned.apply(), "CHANGE_RELEASED");
+  assert.deepEqual((await change(fake, who, { undo: run.receipt })).dry.refusals, [
+    "CHANGE_RELEASED",
+  ]);
+  await db.query("INSERT INTO egghead_User (id, email) VALUES (?, ?)", [
+    `next-${who.userId}`,
+    who.oldEmail,
+  ]);
+  assert.deepEqual(await route(who.oldEmail), { kind: "existing_cb_account" });
+  await refuses(planned.apply(), "NEW_ADDRESS_TAKEN", "CHANGE_RELEASED");
+  assert.deepEqual(await account(who), before);
+  assert.deepEqual(await statesAt(who.oldEmail), ["released"]);
+});
+
+void test("an undo whose record isn't the one it read moves nobody back", async () => {
+  const fake = fakeStripe();
+  const { who, run } = await left(fake);
+  const undo = await change(fake, who, { undo: run.receipt });
+  // The run's row lock rules this out today. So the run itself does it, after it looked.
+  const releasedMeanwhile: Hook = (connection) => {
+    const query = connection.query.bind(connection);
+    Object.assign(connection, {
+      query: async (sql: string, values?: unknown[]) => {
+        if (sql.startsWith("UPDATE egghead_MemberEmailChange SET state = 'undo_pending'"))
+          await query("UPDATE egghead_MemberEmailChange SET state = 'released' WHERE userId = ?", [
+            who.userId,
+          ]);
+        return query(sql, values);
+      },
+    });
+  };
+  await refuses(undo.apply(0, script(fake, releasedMeanwhile)), "CHANGED_SINCE");
+  assert.deepEqual(await statesAt(who.oldEmail), ["done"]);
+  assert.deepEqual(await statesAt(who.newEmail), []);
+  assert.equal((await account(who)).email, who.newEmail);
+  assert.equal((await undo.apply()).state, "undone");
+});
+
+void test("a repeated release doesn't call an address open that another change has closed again", async () => {
+  const fake = fakeStripe();
+  const { who } = await left(fake);
+  const release = await releasing(fake, who.oldEmail);
+  await release.apply();
+  const stopped = randomUUID();
+  const at = await hash(who.oldEmail);
+  await db.query(...recordedChange(stopped, "second-leaver", at, "stripe_pending"));
+  assert.deepEqual(await route(who.oldEmail), FORMER_ROUTE);
+  await refuses(release.apply(), "ANOTHER_CHANGE_UNFINISHED");
+  await db.query("DELETE FROM egghead_MemberEmailChange WHERE id = ?", [stopped]);
+  assert.equal((await release.apply())["alreadyDone"], true);
+});
+
+void test("another member can be moved onto a released address, and off it again", async () => {
+  const fake = fakeStripe();
+  const { who } = await left(fake);
+  const next = await member();
+  const onto = { request: await requestFile(next, { newEmail: who.oldEmail }) };
+  assert.deepEqual((await change(fake, next, onto)).dry.refusals, [
+    "NEW_ADDRESS_WAS_ANOTHER_MEMBERS",
+  ]);
+  const unused = await releasing(fake, who.oldEmail);
+  await (await releasing(fake, who.oldEmail)).apply();
+  assert.equal((await (await change(fake, next, onto)).apply()).state, "done");
+  assert.deepEqual((await releasing(fake, who.oldEmail)).dry.refusals, [
+    "CHANGE_RELEASED",
+    "NEW_ADDRESS_TAKEN",
+  ]);
+  // The second to leave it closes it again, until it is released once more.
+  const offAgain = { oldEmail: who.oldEmail, newEmail: next.newEmail };
+  await (await change(fake, next, { request: await requestFile(next, offAgain) })).apply();
+  assert.deepEqual(await route(who.oldEmail), FORMER_ROUTE);
+  // A plan for the first to leave says nothing about the second.
+  await refuses(unused.apply(), "PLAN_MISMATCH");
+  assert.deepEqual(await statesAt(who.oldEmail), ["done", "released"]);
+  const second = await releasing(fake, who.oldEmail);
+  assert.equal(second.dry["changes"], 1);
+  assert.equal((await second.apply()).state, "released");
+  assert.deepEqual(await statesAt(who.oldEmail), ["released", "released"]);
+  assert.deepEqual(await route(who.oldEmail), { kind: "cb_new" });
+});
+
+const customerAtOld = (who: Member, metadata: Record<string, string> = {}) => ({
+  id: `cus_left${who.userId.replace("-", "")}`,
+  email: who.oldEmail,
+  metadata,
+  livemode: false,
+});
+
+void test("every reason not to release, each on its own, and nothing is written", async () => {
+  type Case = [RefusalCode, (who: Member, fake: Fake) => Promise<unknown> | void];
+  const cases: Case[] = [
+    [
+      "ANOTHER_CHANGE_UNFINISHED",
+      async (who) =>
+        db.query(
+          "INSERT INTO egghead_MemberEmailChange (id, userId, oldHmac, newHmac, state) VALUES (?, 'another-leaver', ?, ?, 'stripe_pending')",
+          [randomUUID(), await hash(who.oldEmail), "0".repeat(64)],
+        ),
+    ],
+    ["ADDRESS_SUPPRESSED", (who) => suppress(who.oldEmail)],
+    // Lifted or not: the erasure pass still has a say in the address.
+    [
+      "ADDRESS_SUPPRESSED",
+      async (who) => {
+        await suppress(who.oldEmail);
+        await db.query(
+          "UPDATE egghead_ErasureSuppression SET liftedAt = UTC_TIMESTAMP(3) WHERE hmac = ?",
+          [await hash(who.oldEmail)],
+        );
+      },
+    ],
+    [
+      "NEW_ADDRESS_TAKEN",
+      (who) =>
+        db.query("INSERT INTO egghead_User (id, email) VALUES (?, ?)", [
+          `folded-${who.userId}`,
+          who.oldEmail.replace("old", "öld"),
+        ]),
+    ],
+    [
+      "CHECKOUT_IN_PROGRESS",
+      async (who) => intent(await hash(who.oldEmail), "session_open", null, -1),
+    ],
+    ["CHECKOUT_IN_PROGRESS", async (who) => intent(await hash(who.oldEmail), "started", null)],
+    ["CHECKOUT_IN_PROGRESS", async (who) => intent(await hash(who.oldEmail), "parked", null)],
+    // Until retention deletes it, sign-up would name the account that left.
+    [
+      "CHECKOUT_IN_PROGRESS",
+      async (who) => intent(await hash(who.oldEmail), "fulfilled", who.userId, -1),
+    ],
+    [
+      "CHANGE_RAILS_FIRST",
+      async (who) => {
+        await db.query(
+          "UPDATE egghead_User SET fields = JSON_SET(fields, '$.legacyRailsUserId', '88001') WHERE id = ?",
+          [who.userId],
+        );
+        await inIndex(who.oldEmail, "88001");
+      },
+    ],
+    // Rails has it on someone no account here is linked to.
+    ["CHANGE_RAILS_FIRST", (who) => inIndex(who.oldEmail, "88002")],
+    [
+      "RAILS_INDEX_UNAVAILABLE",
+      () => db.query("UPDATE egghead_LegacyIdentityIndexRun SET completedAt = completedAt - 1e9"),
+    ],
+    [
+      "STRIPE_CUSTOMER_UNCLEAR",
+      (who, fake) => {
+        const found = customerAtOld(who, { userId: "someone" });
+        fake.customers.set(found.id, found);
+      },
+    ],
+    [
+      "STRIPE_CUSTOMER_UNCLEAR",
+      async (who, fake) => {
+        const found = customerAtOld(who);
+        fake.customers.set(found.id, found);
+        await db.query(
+          "INSERT INTO egghead_MerchantCustomer (id, userId, merchantAccountId, identifier, status) VALUES (?, ?, 'account', ?, 1)",
+          [`row-${found.id}`, who.userId, found.id],
+        );
+      },
+    ],
+    [
+      "STRIPE_CUSTOMER_UNCLEAR",
+      (who, fake) => {
+        const found = customerAtOld(who);
+        fake.customers.set(found.id, found);
+        fake.subscriptions.push({
+          id: "sub_left",
+          customer: found.id,
+          status: "past_due",
+          ended_at: null,
+        });
+      },
+    ],
+    // More plans than one read shows: nobody can say that they are all over.
+    [
+      "STRIPE_CUSTOMER_UNCLEAR",
+      (who, fake) => {
+        const found = customerAtOld(who);
+        fake.customers.set(found.id, found);
+        for (let n = 0; n < 26; n++)
+          fake.subscriptions.push({
+            id: `sub_over${n}`,
+            customer: found.id,
+            status: "canceled",
+            ended_at: 1,
+          });
+      },
+    ],
+    [
+      "STRIPE_READ_INCOMPLETE",
+      (who, fake) => {
+        for (let n = 0; n < 26; n++)
+          fake.customers.set(`cus_many${n}`, { ...customerAtOld(who), id: `cus_many${n}` });
+      },
+    ],
+  ];
+  await mapInOrder([...cases.entries()], async ([n, [code, arrange]]) => {
+    const fake = fakeStripe();
+    const { who } = await left(fake);
+    const planned = await releasing(fake, who.oldEmail);
+    assert.deepEqual(planned.dry.refusals, [], `case ${n}`);
+    await arrange(who, fake);
+    try {
+      const states = await statesAt(who.oldEmail);
+      const run = await releasing(fake, who.oldEmail);
+      assert.deepEqual(run.dry.refusals, [code], `case ${n}`);
+      assert.equal(run.dry.planSha256, null);
+      await assert.rejects(readFile(run.plan), { code: "ENOENT" });
+      // An apply approved before it refuses for the same reason.
+      await refuses(planned.apply(), code);
+      assert.deepEqual(await statesAt(who.oldEmail), states, `case ${n}`);
+    } finally {
+      if (code === "RAILS_INDEX_UNAVAILABLE")
+        await db.query("UPDATE egghead_LegacyIdentityIndexRun SET completedAt = completedAt + 1e9");
+      if (code === "CHANGE_RAILS_FIRST") await clearIndex();
+    }
+  });
+
+  // Nobody was moved off these, or was moved back.
+  const fake = fakeStripe();
+  const who = await member();
+  assert.deepEqual((await releasing(fake, "stranger@example.invalid")).dry.refusals, [
+    "CHANGE_NOT_RECORDED",
+  ]);
+  const run = await change(fake, who);
+  await run.apply();
+  // The address they have now isn't one they left.
+  assert.deepEqual((await releasing(fake, who.newEmail)).dry.refusals, [
+    "CHANGE_NOT_RECORDED",
+    "NEW_ADDRESS_TAKEN",
+  ]);
+  await (await change(fake, who, { undo: run.receipt })).apply();
+  assert.deepEqual((await releasing(fake, who.newEmail)).dry.refusals, ["CHANGE_NOT_RECORDED"]);
+  assert.deepEqual((await releasing(fake, who.oldEmail)).dry.refusals, [
+    "CHANGE_NOT_RECORDED",
+    "NEW_ADDRESS_TAKEN",
+  ]);
+  await refuses(releasing(fake, "not-an-address"), "NEW_ADDRESS_UNUSABLE");
+  await refuses(releasing(fake, "öld-1@example.invalid"), "NEW_ADDRESS_UNUSABLE");
+});
+
+void test("what doesn't stand in a release's way is counted, or left alone", async () => {
+  const fake = fakeStripe();
+  const { who } = await left(fake);
+  // A sign-up nobody finished, and a customer of nobody's.
+  await intent(await hash(who.oldEmail), "started", null, -1);
+  fake.customers.set("cus_nobodys", {
+    id: "cus_nobodys",
+    email: who.oldEmail,
+    metadata: {},
+    livemode: false,
+  });
+  fake.subscriptions.push({
+    id: "sub_over",
+    customer: "cus_nobodys",
+    status: "canceled",
+    ended_at: 1,
+  });
+  const release = await releasing(fake, who.oldEmail);
+  assert.deepEqual(release.dry.refusals, []);
+  assert.equal(release.dry["customersAtAddress"], 1);
+  // Somebody looked at one customer. A second needs a look of its own.
+  const another = { ...customerAtOld(who), id: "cus_nobodys2" };
+  fake.customers.set(another.id, another);
+  await refuses(release.apply(), "PLAN_MISMATCH");
+  fake.customers.delete(another.id);
+  assert.deepEqual(await statesAt(who.oldEmail), ["done"]);
+  assert.equal((await release.apply()).state, "released");
+  assert.deepEqual(await route(who.oldEmail), { kind: "cb_new" });
+  // One that comes later changes nothing about a release that is done.
+  fake.customers.set(another.id, another);
+  assert.equal((await release.apply())["alreadyDone"], true);
+  assert.deepEqual(fake.state.updates, []);
+});
+
+void test("two members who left one address are both released, or neither", async () => {
+  const fake = fakeStripe();
+  const { who } = await left(fake);
+  const earlier = randomUUID();
+  await db.query(...recordedChange(earlier, "earlier-leaver", await hash(who.oldEmail), "done"));
+  const release = await releasing(fake, who.oldEmail);
+  assert.equal(release.dry["changes"], 2);
+  // One of them came back since: that isn't what was approved.
+  const set = "UPDATE egghead_MemberEmailChange SET state = ? WHERE id = ?";
+  await db.query(set, ["undone", earlier]);
+  await refuses(release.apply(), "PLAN_MISMATCH");
+  assert.deepEqual(await statesAt(who.oldEmail), ["done", "undone"]);
+  await db.query(set, ["done", earlier]);
+  assert.deepEqual(await release.apply(), {
+    mode: "apply",
+    release: true,
+    state: "released",
+    changes: 2,
+  });
+  assert.deepEqual(await statesAt(who.oldEmail), ["released", "released"]);
+});
+
+void test("an undo that stopped at Stripe keeps its address closed to a release", async () => {
+  const fake = fakeStripe();
+  const who = await member();
+  await pays(fake, who);
+  const run = await change(fake, who);
+  await run.apply();
+  const planned = await releasing(fake, who.oldEmail);
+  const undo = await change(fake, who, { undo: run.receipt });
+  fake.state.failure = "before";
+  await refuses(undo.apply(), "STRIPE_FAILED", "CHANGE_PENDING");
+  fake.state.failure = null;
+  // Nobody is away from it any more: the member has it back.
+  const codes: RefusalCode[] = ["CHANGE_NOT_RECORDED", "NEW_ADDRESS_TAKEN"];
+  assert.deepEqual((await releasing(fake, who.oldEmail)).dry.refusals, codes);
+  await refuses(planned.apply(), ...codes);
+  assert.deepEqual(await statesAt(who.oldEmail), ["undo_pending"]);
+  assert.equal((await undo.apply())["resumed"], true);
+  assert.equal((await account(who)).email, who.oldEmail);
+});
+
+void test("somebody signs up and pays at a released address: an account and a customer of their own", async () => {
+  const fake = fakeStripe();
+  const who = await member();
+  const leavers = await pays(fake, who);
+  await (await change(fake, who)).apply();
+  // Nobody's customer from long ago still has the address.
+  const nobodys = customerAtOld(who);
+  fake.customers.set(nobodys.id, nobodys);
+  await (await releasing(fake, who.oldEmail)).apply();
+  await signIn(who.userId, 2);
+  const before = await account(who);
+  assert.deepEqual(await route(who.oldEmail), { kind: "cb_new" });
+
+  process.env["SUBSCRIPTION_MYSQL_URL"] = schemaUrl.href;
+  process.env["STRIPE_SECRET_TOKEN"] = "sk_test_synthetic";
+  await db.query(
+    "INSERT INTO egghead_MerchantAccount (id, label, identifier, status) VALUES ('it-preview', 'stripe', 'it-preview-stripe', 1)",
+  );
+  await installProFixture(getEggheadMysqlPool());
+  const writer = getMembershipDatabase();
+  const now = new Date();
+  // Their own confirmed address, as the click in the mail leaves it.
+  const link = await issueSignupCheckoutLink(writer, {
+    identityHmac: await hash(who.oldEmail),
+    emailNormalized: who.oldEmail,
+    now,
+  });
+  assert.equal(link.kind, "issued");
+  const claimed = await claimSignupCheckoutLink(writer, { linkToken: link.linkToken, now });
+  assert.ok(claimed);
+  const ids = { id: "cs_test_next", customer: "cus_next", subscription: "sub_next" };
+  await recordSignupCheckoutSession(writer, {
+    claimed,
+    sessionId: ids.id,
+    sessionExpiresAt: new Date(now.getTime() + 3_600_000),
+    now,
+  });
+  const price = proFixturePrice("monthly");
+  const { metadata } = hostedSignupCheckout({
+    signupIntentId: claimed.intentId,
+    productId: PRO_PRODUCT,
+    priceId: `${PRO_PRODUCT}-monthly`,
+    country: "US",
+    stripePriceId: price.id,
+    customerId: ids.customer,
+    origin: "https://egghead.example",
+  });
+  const cents = proSeatCents("monthly", 1);
+  // Routing, the account and its rows are real: no reader is replaced.
+  await fulfillNativeSignupCheckout(
+    { ...ids, livemode: false },
+    {
+      stripeSubscriptionId: ids.subscription,
+      stripeCustomerId: ids.customer,
+      status: "active",
+      seats: 1,
+      currentPeriodEnd: Math.floor(now.getTime() / 1000) + 30 * 86_400,
+      event: { id: "evt_next", createdAt: 1, observedAt: 1, kind: "checkout" },
+    },
+    {
+      id: ids.id,
+      status: "complete",
+      mode: "subscription",
+      payment_status: "paid",
+      livemode: false,
+      currency: "usd",
+      amount_subtotal: cents,
+      amount_total: cents,
+      payment_method_types: ["card"],
+      client_reference_id: claimed.intentId,
+      customer: {
+        id: ids.customer,
+        livemode: false,
+        email: who.oldEmail,
+        metadata: signupGuestCustomerMetadata(claimed.intentId),
+      },
+      metadata,
+      subscription: {
+        id: ids.subscription,
+        livemode: false,
+        customer: ids.customer,
+        metadata,
+        items: {
+          has_more: false,
+          data: [
+            {
+              quantity: 1,
+              price: {
+                id: price.id,
+                product: price.product,
+                currency: "usd",
+                livemode: false,
+                recurring: price.recurring,
+              },
+            },
+          ],
+        },
+      },
+    },
+    runtimeNativeFulfillmentDeps(),
+  );
+
+  const next = await existingUserId(db, who.oldEmail);
+  assert.ok(next && next !== who.userId);
+  const owned = "SELECT identifier FROM egghead_MerchantCustomer WHERE userId = ?";
+  assert.deepEqual(await readRows(owned, [next]), [{ identifier: ids.customer }]);
+  assert.deepEqual(await readRows(owned, [who.userId]), [{ identifier: leavers }]);
+  // The member who left keeps their account, address, session and seat as they were.
+  assert.deepEqual(await account(who), before);
+  assert.equal(fake.customers.get(leavers)?.email, who.newEmail);
+  assert.deepEqual(
+    await readRows(
+      "SELECT DISTINCT userId FROM egghead_OrganizationMembership WHERE userId IN (?, ?)",
+      [next, who.userId],
+    ),
+    [{ userId: next }],
+  );
+  assert.deepEqual(await route(who.oldEmail), { kind: "existing_cb_account" });
+  // An undo of the move still can't take the address back.
+  assert.deepEqual(await statesAt(who.oldEmail), ["released"]);
+});
+
+void test("a release leaves the record of an undone change as it is", async () => {
+  const fake = fakeStripe();
+  const { who, run } = await left(fake);
+  await (await change(fake, who, { undo: run.receipt })).apply();
+  await (await change(fake, who)).apply();
+  assert.deepEqual(await statesAt(who.oldEmail), ["done", "undone"]);
+  const release = await releasing(fake, who.oldEmail);
+  assert.equal(release.dry["changes"], 1);
+  assert.equal((await release.apply()).state, "released");
+  assert.deepEqual(await statesAt(who.oldEmail), ["released", "undone"]);
+  // The erasure pass counts moves back against undone changes.
+  assert.deepEqual(await statesAt(who.newEmail), ["moved_back"]);
+});
+
+void test("a release applies exactly what was approved, for a day", async (t) => {
+  const fake = fakeStripe();
+  const { who } = await left(fake);
+  const other = await left(fake);
+  const release = await releasing(fake, who.oldEmail);
+  const theirs = await releasing(fake, other.who.oldEmail);
+  await refuses(release.run(without(release.argv, "--expect-plan")), "PLAN_MISMATCH");
+  await refuses(
+    release.run(swapped(release.argv, "--expect-plan", "0".repeat(64))),
+    "PLAN_MISMATCH",
+  );
+  // Another request, another reviewer, another database: not what was approved.
+  await mapInOrder(
+    [
+      await releaseFile(other.who.oldEmail),
+      await releaseFile(who.oldEmail, { reviewer: "Synthetic Other" }),
+      await releaseFile(who.oldEmail, { supportReference: "case-3" }),
+    ],
+    (request) => refuses(release.run(swapped(release.argv, "--release", request)), "PLAN_MISMATCH"),
+  );
+  await refuses(release.apply(script(fake, undefined, "e".repeat(64))), "PLAN_MISMATCH");
+  // Nor is one approved from Stripe's other mode.
+  await refuses(release.apply(script(fake, undefined, undefined, true)), "PLAN_MISMATCH");
+  // A release never takes a change's plan.
+  const next = await change(fake, await member());
+  const changePlan = await readFile(next.plan, "utf8");
+  await refuses(
+    release.run(
+      swapped(swapped(release.argv, "--plan", next.plan), "--expect-plan", bridgeHash(changePlan)),
+    ),
+    "PLAN_MISMATCH",
+  );
+  // Another member left the address since the dry run, so more would open.
+  const added = randomUUID();
+  await db.query(
+    "INSERT INTO egghead_MemberEmailChange (id, userId, oldHmac, newHmac, state) VALUES (?, 'second-leaver', ?, ?, 'done')",
+    [added, await hash(who.oldEmail), "0".repeat(64)],
+  );
+  await refuses(release.apply(), "PLAN_MISMATCH");
+  await db.query("DELETE FROM egghead_MemberEmailChange WHERE id = ?", [added]);
+
+  const real = Date.now.bind(Date);
+  const clock = t.mock.method(Date, "now", () => real() + 24 * 60 * 60 * 1000 + 1000).mock;
+  await refuses(release.apply(), "PLAN_EXPIRED");
+  clock.restore();
+  assert.deepEqual(await statesAt(who.oldEmail), ["done"]);
+  assert.equal((await release.apply()).state, "released");
+  assert.deepEqual(await statesAt(other.who.oldEmail), ["done"]);
+  assert.equal((await theirs.apply()).state, "released");
+});
+
+const RELEASE = "UPDATE egghead_MemberEmailChange SET state = 'released'";
+
+void test("nothing slips in while an address is being released", async () => {
+  const fake = fakeStripe();
+  const { who } = await left(fake);
+  const release = await releasing(fake, who.oldEmail);
+  const rival = await mysql.createConnection({ uri: schemaUrl.href });
+  await rival.query("SET innodb_lock_wait_timeout = 1");
+  let checked = false;
+  const during = beforeEach(RELEASE, async () => {
+    await blocked(suppress(who.oldEmail, rival));
+    await blocked(intent(await hash(who.oldEmail), "started", null, 1, rival));
+    await blocked(
+      rival.query("INSERT INTO egghead_User (id, email) VALUES ('quick', ?)", [who.oldEmail]),
+    );
+    await blocked(
+      rival.query("UPDATE egghead_MemberEmailChange SET state = 'undo_pending' WHERE userId = ?", [
+        who.userId,
+      ]),
+    );
+    checked = true;
+  });
+  try {
+    assert.equal((await release.apply(script(fake, during))).state, "released");
+    assert.ok(checked);
+    // One that lands first, once the release has begun, is seen.
+    const second = (await left(fake)).who;
+    const planned = await releasing(fake, second.oldEmail);
+    const first = beforeEach("SELECT hmac FROM egghead_ErasureSuppression", () =>
+      suppress(second.oldEmail, rival),
+    );
+    await refuses(planned.apply(script(fake, first)), "ADDRESS_SUPPRESSED");
+    assert.deepEqual(await statesAt(second.oldEmail), ["done"]);
+  } finally {
+    await rival.end();
+  }
+});
+
+void test("a release that can't get its locks, or fails, writes nothing and can run again", async () => {
+  const fake = fakeStripe();
+  const { who } = await left(fake);
+  const release = await releasing(fake, who.oldEmail);
+  const holder = await mysql.createConnection({ uri: schemaUrl.href });
+  try {
+    await holder.beginTransaction();
+    await holder.query("SELECT id FROM egghead_MemberEmailChange WHERE userId = ? FOR UPDATE", [
+      who.userId,
+    ]);
+    const impatient = script(fake, (connection) =>
+      connection.query("SET innodb_lock_wait_timeout = 1"),
+    );
+    await refuses(release.apply(impatient), "TRY_AGAIN");
+  } finally {
+    await holder.end();
+  }
+  const failing = script(fake, fails(RELEASE, new Error("synthetic write failure")));
+  await assert.rejects(release.apply(failing), /synthetic write failure/);
+  assert.deepEqual(await statesAt(who.oldEmail), ["done"]);
+  // Written, and then the commit fails.
+  await assert.rejects(release.apply(script(fake, uncommitted)), /synthetic commit failure/);
+  assert.deepEqual(await statesAt(who.oldEmail), ["done"]);
+  assert.deepEqual(await route(who.oldEmail), FORMER_ROUTE);
+  assert.equal((await release.apply()).state, "released");
+});
+
 void test("the table holds hashes only, and the files are private", async () => {
   const fake = fakeStripe();
   const who = await member();
@@ -1867,6 +2562,11 @@ void test("the command line refuses loose files, the wrong database and the wron
   const base = ["--plan", join(await dir(), "plan.json"), "--database", schema];
   await refuses(run(...base, "--branch", "local"), "INPUT_INVALID");
   await refuses(run("--request", request, ...base), "INPUT_INVALID");
+  const release = await releaseFile(who.oldEmail);
+  const both = ["--request", request, "--release", release, ...base, "--branch", "local"];
+  await refuses(run(...both), "INPUT_INVALID");
+  await refuses(run("--release", request, ...base, "--branch", "local"), "INPUT_INVALID");
+  await refuses(run("--request", release, ...base, "--branch", "local"), "INPUT_INVALID");
   const open = join(await dir(), "open.json");
   await writeFile(open, await readFile(request, "utf8"), { mode: 0o644 });
   await refuses(run("--request", open, ...base, "--branch", "local"), "INPUT_INVALID");

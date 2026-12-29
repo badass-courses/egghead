@@ -1,6 +1,8 @@
 # Builder Switch B rehearsal
 
-Run from the repository root with a disposable local MySQL 8.0.37 database.
+`builder-schema.yml` runs this for every pull request that changes the builder or
+a package it uses, with both databases. To run it yourself, start from
+the repository root with a disposable local MySQL 8.0.37 database.
 Use UTC for both MySQL and the test process so that the expiry clock matches.
 The staff race creates randomly prefixed tables and drops them on exit.
 The invite tests use temporary tables. Both URLs must use loopback and a
