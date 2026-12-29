@@ -516,11 +516,21 @@ async function removePost(
 	}
 }
 
-async function refreshCurrentPost(id: string) {
+async function refreshCurrentPost(id: string, retries = 1): Promise<void> {
 	const collection = await stagedCollection()
+	async function removeAndRecheck() {
+		await removePost(collection, id)
+		// Another worker may have published while our delete was in flight.
+		// Rebuild from the latest row without queuing behind this refresh.
+		if (!(await isPublicPost(id))) return
+		if (retries === 0)
+			throw new Error('Post changed again during search refresh')
+		await refreshCurrentPost(id, retries - 1)
+	}
+
 	const document = await searchDocument(id)
 	// Parent lookups can overlap an unpublish in another worker.
-	if (!document || !(await isPublicPost(id))) return removePost(collection, id)
+	if (!document || !(await isPublicPost(id))) return removeAndRecheck()
 
 	try {
 		await collection.documents().upsert(document)
@@ -528,10 +538,10 @@ async function refreshCurrentPost(id: string) {
 		// A timed-out write may have landed. Verify even on failure and
 		// remove the hit if we can no longer confirm public visibility.
 		const visible = await isPublicPost(id).catch(async (error: unknown) => {
-			await removePost(collection, id)
+			await removeAndRecheck()
 			throw error
 		})
-		if (!visible) await removePost(collection, id)
+		if (!visible) await removeAndRecheck()
 	}
 }
 

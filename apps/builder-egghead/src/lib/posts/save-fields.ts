@@ -2,7 +2,19 @@ import 'server-only'
 
 import { db } from '@/db'
 import { contentResource } from '@/db/schema'
+import { PostSchema } from '@/lib/posts'
+import { createNewPostVersion } from '@/lib/posts-version-query'
 import { eq } from 'drizzle-orm'
+
+type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0]
+
+function isDeadlock(error: unknown) {
+	// mysql2 exposes the number directly. PlanetScale includes it in the message.
+	return error instanceof Error && (
+		('errno' in error && error.errno === 1213) ||
+		/\(errno 1213\)/.test(error.message)
+	)
+}
 
 /**
  * Puts these fields over the stored ones. The adapter's
@@ -17,7 +29,7 @@ export async function savePostFields(
 		row: typeof contentResource.$inferSelect,
 	) => Record<string, unknown>,
 ) {
-	await db.transaction(async (tx) => {
+	const save = async (tx: Transaction) => {
 		const [row] = await tx
 			.select()
 			.from(contentResource)
@@ -26,9 +38,22 @@ export async function savePostFields(
 		if (!row) throw new Error(`Post with id ${id} not found.`)
 		// Decide what can be published while we still hold the row lock.
 		const publication = publicationFields?.(row)
+		// Keep the original text and its first edit together. A refused
+		// publish must leave the version history alone.
+		if (publicationFields && !row.currentVersionId)
+			await createNewPostVersion(PostSchema.parse(row), row.createdById, tx)
 		await tx
 			.update(contentResource)
 			.set({ fields: { ...row.fields, ...fields, ...publication } })
 			.where(eq(contentResource.id, id))
-	})
+	}
+
+	try {
+		await db.transaction(save)
+	} catch (error) {
+		// A first read can lock the version before the post. If MySQL
+		// rolls our save back, take a fresh lock and check publication again.
+		if (!publicationFields || !isDeadlock(error)) throw error
+		await db.transaction(save)
+	}
 }

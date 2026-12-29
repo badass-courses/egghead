@@ -245,21 +245,23 @@ export async function writePostUpdateToDatabase(input: {
 			: undefined,
 	)
 
-	// Keep the original text on a first edit, but only once the save has
-	// succeeded. A refused publish must leave the version history alone.
-	if (local && !currentPost.currentVersionId)
-		await createNewPostVersion(currentPost)
-
 	if (local)
 		invalidatePosts([currentPost.id], [currentPost.fields.slug, postSlug])
 	refreshWeb([currentPost.id], [currentPost.fields.slug])
 	const updatedPost = await getPost(currentPost.id)
 
-	if (local && !updatedPost)
-		throw new PostStateConflict(
-			'deleted',
-			'Your changes were saved. The post was then deleted.',
-		)
+	if (local && !updatedPost) {
+		// An unreadable post also returns null. Confirm the deletion by ID.
+		const row = await db.query.contentResource.findFirst({
+			where: eq(contentResource.id, currentPost.id),
+			columns: { deletedAt: true },
+		})
+		if (row?.deletedAt)
+			throw new PostStateConflict(
+				'deleted',
+				'Your changes were saved. The post was then deleted.',
+			)
+	}
 	if (!updatedPost || (local && updatedPost.id !== currentPost.id)) {
 		throw new Error(`Post with id ${currentPost.id} not found.`)
 	}
