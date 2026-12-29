@@ -337,7 +337,6 @@ async function assertErasureProofs(
     throw new StoreRefusal("index_export_predates_erasure");
 }
 
-/** Locking read of one run's state, or a fixed refusal. */
 /** Under the lock: a mark of another key can't be compared with any row. */
 async function assertMarkerKey(client: SqlQueryClient, keyFingerprint: string): Promise<void> {
   const [foreign] = await client.query(
@@ -348,6 +347,7 @@ async function assertMarkerKey(client: SqlQueryClient, keyFingerprint: string): 
     throw new StoreRefusal("index_marker_key_mismatch");
 }
 
+/** Locking read of one run's state, or a fixed refusal. */
 async function lockedRunState(client: SqlQueryClient, runId: string) {
   const [rows] = await client.query(
     "SELECT CAST(seq AS CHAR) AS seq, CAST(completedAt AS CHAR) AS completedAt, CAST(abandonedAt AS CHAR) AS abandonedAt, keyFingerprint, CAST(exportCapturedAt AS CHAR) AS exportCapturedAt FROM egghead_LegacyIdentityIndexRun WHERE runId = ? FOR UPDATE",
