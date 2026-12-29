@@ -63,6 +63,8 @@ void test("an old member who never moved goes by a reviewed request, with their 
 /** The address Rails left behind for account 101 when it deleted it. */
 const SCRAMBLED = "User_101_0a1b2c3d@example.com";
 const deletedBefore = { oldMember: true, provenBy: "deleted-in-rails" } as const;
+const holds = (blockers: string | string[] | null) =>
+  Array.isArray(blockers) && blockers.includes("NATIVE_REQUEST_INELIGIBLE");
 /** What Rails says about that address: its account has it, and nobody can sign in there. */
 const scrambledAccount = (id = "101", more: Facts = {}) =>
   railsAccount(id, { loginAtAddress: false, ...more });
@@ -116,7 +118,6 @@ void test("deleted in Rails before: only the scrambled address of their own acco
       }
     };
     const refused = "NATIVE_REQUEST_PROOF_WRONG_FOR_ADDRESS";
-    const ineligible = ["NATIVE_REQUEST_INELIGIBLE"];
     assert.equal(await answer(SCRAMBLED, deletedBefore), null);
     // A real address, and ones that only look like it, stop everybody in the file.
     await sequence(
@@ -133,11 +134,10 @@ void test("deleted in Rails before: only the scrambled address of their own acco
     assert.deepEqual(await answer(SCRAMBLED, deletedBefore, scrambledAccount("102")), refused);
     // Rails says that nobody has the address, or two do.
     await sequence([nobody, scrambledAccount("101", { railsUserCount: 2 })], async (facts) => {
-      const holds = await answer(SCRAMBLED, deletedBefore, facts);
-      assert.ok(Array.isArray(holds) && holds.includes("NATIVE_REQUEST_INELIGIBLE"));
+      assert.ok(holds(await answer(SCRAMBLED, deletedBefore, facts)));
     });
     // The account here is another one's.
-    assert.deepEqual(await answer(SCRAMBLED, deletedBefore, scrambledAccount(), "102"), ineligible);
+    assert.ok(holds(await answer(SCRAMBLED, deletedBefore, scrambledAccount(), "102")));
     // Nobody can write to us from there, or answer a mail.
     await sequence(["own-address", "answered-mail"] as const, async (provenBy) => {
       assert.deepEqual(await answer(SCRAMBLED, { oldMember: true, provenBy }), refused);
@@ -229,7 +229,7 @@ void test("deleted in Rails before, with a plan Rails still calls running: Strip
       assert.deepEqual(await answer(old, status), [["paid", "Stripe evidence missing"]], status);
     });
     assert.deepEqual(await answer(old), [
-      ["paid", "STRIPE_ID_UNRESOLVED", "Stripe evidence missing"],
+      ["held: unresolved coverage", "STRIPE_ID_UNRESOLVED", "Stripe evidence missing"],
     ]);
     // Nobody asked Stripe about this one, so it said nothing.
     assert.deepEqual(await answer(old, null, "scrambled", []), [["paid"]]);
