@@ -2,6 +2,7 @@ import { NextResponse, type NextRequest } from "next/server";
 
 import { retiredMemberFeed } from "./feeds/retired";
 import {
+  contentForward,
   contentGapDestination,
   courseHomeDestination,
   legacyPricingDestination,
@@ -83,6 +84,19 @@ export function proxy(request: NextRequest) {
           status: 307,
           headers: PRIVATE_HEADERS,
         });
+    }
+    const forward = publicRead && contentForward(pathname);
+    if (forward) {
+      const target = new URL(forward.destination, EGGHEAD_ORIGIN);
+      if (target.search) {
+        const fixedKeys = new Set(target.searchParams.keys());
+        for (const [key, value] of request.nextUrl.searchParams) {
+          if (!fixedKeys.has(key)) target.searchParams.append(key, value);
+        }
+      } else {
+        target.search = request.nextUrl.search;
+      }
+      return NextResponse.redirect(target, { status: forward.status, headers: PRIVATE_HEADERS });
     }
     const permanent =
       courseHomeDestination(pathname) ??

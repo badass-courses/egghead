@@ -145,7 +145,7 @@ async function refused(destination: string) {
 }
 it("routes current subscribers to the page that knows their subscription", async () => {
   ports.subscription.mockResolvedValue({ id: "existing" });
-  await refused("/pricing?checkout=individual&plan=monthly");
+  await refused("/pricing?checkout=individual&plan=monthly&coupon=SAVE");
 });
 it("routes imported access to courses", async () => {
   ports.covered.mockResolvedValue(true);
@@ -171,7 +171,7 @@ it.each([
   await refused("/checkout/support");
   expect(ports.list).not.toHaveBeenCalled();
 });
-const billing = "/pricing?checkout=individual&plan=monthly&error=billing-elsewhere";
+const billing = "/pricing?checkout=individual&plan=monthly&coupon=SAVE&error=billing-elsewhere";
 it("asks about unimported buyers by address, and about no one else", async () => {
   // Past the account checks, the unread customer history refuses the sale.
   ports.list.mockResolvedValue({ has_more: true, data: [] });
@@ -214,7 +214,7 @@ it("keeps out someone the old site bills, whatever address Stripe has for them",
 it("asks them to try again when the old site's plans can't be read", async () => {
   const log = vi.spyOn(console, "error").mockImplementation(() => {});
   ports.oldSite.mockRejectedValue(new Error("payer@example.invalid"));
-  await refused("/pricing?checkout=individual&plan=monthly&error=checkout-retry");
+  await refused("/pricing?checkout=individual&plan=monthly&coupon=SAVE&error=checkout-retry");
   expect(log.mock.calls).toEqual([["[billing] Old-site plan was not read", "other"]]);
 });
 it("doesn't look for an old plan once access already decides", async () => {

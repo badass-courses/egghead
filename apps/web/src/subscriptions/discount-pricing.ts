@@ -1,4 +1,6 @@
 import { discountKey, resolveDiscount, type DiscountTerms } from "@egghead/discounts/catalog";
+import { contentReturnPath } from "@egghead/core/content-return";
+import { discountQuery, individualPlan, individualPricing } from "./individual-pricing";
 import type { ProInterval } from "./public-offer";
 
 export type DisplayDiscount = {
@@ -37,6 +39,44 @@ export function displayDiscount(
   } catch {
     return "unavailable";
   }
+}
+
+/** The coupon or regional price an address asks for, to keep in the next one. Only while
+ * it holds for this plan: pricing has no button for one that doesn't, so there the buyer
+ * gets the usual price. A sale is never kept, because pricing finds it by itself.
+ */
+export function keptDiscount(
+  query: Record<string, string | string[] | undefined>,
+  plan: ProInterval | null,
+  country: string,
+) {
+  const discount = plan ? displayDiscount(query, plan, country) : null;
+  if (!discount || discount === "unavailable" || discount.selection === "sale") return undefined;
+  return discount.selection;
+}
+
+/** The same for the one a submitted form names. */
+export function postedDiscount(
+  form: Pick<FormData, "getAll">,
+  field: string,
+  plan: ProInterval | null,
+  country: string,
+) {
+  const [selection, ...more] = form.getAll(field);
+  if (typeof selection !== "string" || more.length > 0) return undefined;
+  const query = new URLSearchParams(discountQuery(selection));
+  return keptDiscount(Object.fromEntries(query), plan, country);
+}
+
+/** The plans, for someone on the sign-in page who has no account yet. They came from a
+ * lesson, or from pricing with one to go back to: keep it either way, and their discount. */
+export function plansFromSignIn(callback: string, country: string) {
+  const query = new URLSearchParams(callback.split("?")[1]);
+  const returnTo = contentReturnPath(callback) ?? contentReturnPath(query.get("returnTo"));
+  const plan = callback.startsWith("/pricing?") ? individualPlan(query.get("plan")) : null;
+  const discount = keptDiscount(Object.fromEntries(query), plan, country);
+  if (discount) return individualPricing(plan, "start", returnTo) + discountQuery(discount);
+  return returnTo ? individualPricing(null, "start", returnTo) : "/pricing";
 }
 
 /** One plan's price without and with the buyer's regional discount. The regional one

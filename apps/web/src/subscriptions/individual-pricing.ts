@@ -26,15 +26,6 @@ export function postedReturn(form: Pick<FormData, "getAll">) {
   return paths.length === 1 ? contentReturnPath(paths[0]) : null;
 }
 
-/** The plans, for someone on the sign-in page who has no account yet. They came from a
- * lesson, or from pricing with one to go back to: keep it either way. */
-export function plansFromSignIn(callback: string) {
-  const returnTo =
-    contentReturnPath(callback) ??
-    contentReturnPath(new URLSearchParams(callback.split("?")[1]).get("returnTo"));
-  return returnTo ? individualPricing(null, "start", returnTo) : "/pricing";
-}
-
 export function classicPricing(plan?: ProInterval | null) {
   return "https://egghead.io/pricing?checkout=classic" + (plan ? `&plan=${plan}` : "");
 }
@@ -54,6 +45,10 @@ export function individualSignIn(
   return `/login?callbackUrl=${encodeURIComponent(individualPricing(plan, intent, returnTo) + discountQuery(selection))}`;
 }
 
+const addsDiscount = (callback: string, path: string) =>
+  callback.startsWith(path) &&
+  /^&(ppp=1|coupon=[A-Za-z0-9_-]{1,64})$/.test(callback.slice(path.length));
+
 // Only the initial visit may offer signup elsewhere. If a submitted form
 // lost its session, return to that plan without offering another payment.
 export function membershipLogin(callback: string) {
@@ -68,13 +63,10 @@ export function membershipLogin(callback: string) {
   for (const plan of [null, "monthly", "quarterly", "annual"] as const) {
     const start = individualPricing(plan, "start", returnTo);
     if (callback === start) return { signup: classicPricing(plan) };
-    if (
-      plan &&
-      callback.startsWith(start) &&
-      /^&(ppp=1|coupon=[A-Za-z0-9_-]{1,64})$/.test(callback.slice(start.length))
-    )
+    const resume = individualPricing(plan, "resume", returnTo);
+    if (callback === resume) return { signup: null };
+    if (plan && [start, resume].some((path) => addsDiscount(callback, path)))
       return { signup: null };
-    if (callback === individualPricing(plan, "resume", returnTo)) return { signup: null };
   }
   return null;
 }

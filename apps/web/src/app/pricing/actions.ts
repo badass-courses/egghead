@@ -3,7 +3,7 @@
 import { teamAction } from "./team-action";
 import { teamEntryReady } from "../../subscriptions/team-review";
 import { startSignupQuote } from "../../signup/signup-discount";
-import { discountCountry } from "../../subscriptions/discount-pricing";
+import { discountCountry, postedDiscount } from "../../subscriptions/discount-pricing";
 import { headers } from "next/headers";
 import { isEggheadFreeMode } from "../../free-mode";
 import { redirect } from "next/navigation";
@@ -13,6 +13,7 @@ import { createMembershipCheckout } from "../../subscriptions/checkout";
 import { subscriptionCheckoutReady } from "../../subscriptions/configuration";
 import { parseCheckoutSelection } from "../../subscriptions/checkout-selection";
 import {
+  discountQuery,
   individualPlan,
   individualPricing,
   individualSignIn,
@@ -54,14 +55,20 @@ export async function startSubscriptionCheckout(formData: FormData) {
     typeof priceId === "string" && priceId.startsWith("egghead-pro-")
       ? individualPlan(priceId.slice("egghead-pro-".length))
       : null;
+  const kept =
+    offer === "individual"
+      ? postedDiscount(formData, "discountSelection", plan, discountCountry(requestHeaders))
+      : undefined;
   const pricing =
-    offer === "individual" || returnTo ? individualPricing(plan, "start", returnTo) : "/pricing";
+    offer === "individual" || returnTo
+      ? individualPricing(plan, "start", returnTo) + discountQuery(kept)
+      : "/pricing";
   const failureUrl = `${pricing}${pricing.includes("?") ? "&" : "?"}error=`;
   const user = await getCurrentUser();
   if (!user?.id)
     redirect(
       offer === "individual"
-        ? individualSignIn(plan, "resume", returnTo)
+        ? individualSignIn(plan, "resume", returnTo, kept)
         : "/login?callbackUrl=/pricing",
     );
   if (!user.email) redirect(failureUrl + "missing-email");
@@ -117,14 +124,17 @@ export async function startNativeSignup(formData: FormData) {
     await teamAction(formData, "email");
   const plan = individualPlan(formData.get("plan"));
   const returnTo = postedReturn(formData);
-  const pricing = individualPricing(plan, "start", returnTo);
+  const requestHeaders = await headers();
+  const kept = postedDiscount(formData, "discountSelection", plan, discountCountry(requestHeaders));
+  const pricing = individualPricing(plan, "start", returnTo) + discountQuery(kept);
   if (!subscriptionCheckoutReady()) redirect(pricing);
-  if (!nativeSignupStartAvailable(process.env)) redirect(individualSignIn(plan, "start", returnTo));
+  if (!nativeSignupStartAvailable(process.env))
+    redirect(individualSignIn(plan, "start", returnTo, kept));
   const user = await getCurrentUser();
   if (user?.id) redirect(pricing);
   const accepted = acceptSignupStart(formData);
   if (!accepted.ok) redirect(`${pricing}&error=${accepted.error}`);
-  const quote = startSignupQuote(formData, plan, await headers());
+  const quote = startSignupQuote(formData, plan, requestHeaders);
   if (quote === "changed") redirect(pricing + "&error=offer-changed");
   await deferSignupStart(
     {
