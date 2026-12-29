@@ -84,6 +84,9 @@ export const LEGACY_IDENTITY_STORE_CODES = [
   "index_suppression_key_mismatch",
   /** The export was captured before the last recorded erasure (plus skew). */
   "index_export_predates_erasure",
+  "index_deleted_rows_failed",
+  /** Not exactly the rows the check counted: nothing was deleted. */
+  "index_deleted_rows_changed",
 ] as const;
 export type LegacyIdentityStoreCode = (typeof LEGACY_IDENTITY_STORE_CODES)[number];
 
@@ -334,6 +337,16 @@ async function assertErasureProofs(
     throw new StoreRefusal("index_export_predates_erasure");
 }
 
+/** Under the lock: a mark of another key can't be compared with any row. */
+async function assertMarkerKey(client: SqlQueryClient, keyFingerprint: string): Promise<void> {
+  const [foreign] = await client.query(
+    "SELECT COUNT(*) AS n FROM egghead_LegacyIdentityErasure WHERE keyFingerprint <> ? FOR SHARE",
+    [keyFingerprint],
+  );
+  if (Number(countRows.parse(foreign)[0]?.n ?? 0) > 0)
+    throw new StoreRefusal("index_marker_key_mismatch");
+}
+
 /** Locking read of one run's state, or a fixed refusal. */
 async function lockedRunState(client: SqlQueryClient, runId: string) {
   const [rows] = await client.query(
@@ -468,12 +481,7 @@ export function legacyIdentityIndexWriter(client: SqlQueryClient) {
           );
           const erased = new Set(tombstoneRows.parse(tombstones).map((row) => row.hmac));
           // Erased Rails ids: markers the erasure pass recorded under this key.
-          const [foreign] = await client.query(
-            "SELECT COUNT(*) AS n FROM egghead_LegacyIdentityErasure WHERE keyFingerprint <> ? FOR SHARE",
-            [state.keyFingerprint],
-          );
-          if (Number(countRows.parse(foreign)[0]?.n ?? 0) > 0)
-            throw new StoreRefusal("index_marker_key_mismatch");
+          await assertMarkerKey(client, state.keyFingerprint);
           const [marked] = await client.query(
             "SELECT railsIdHmac FROM egghead_LegacyIdentityErasure WHERE railsIdHmac IN (?) FOR SHARE",
             [[...new Set(rows.map((row) => row.railsIdMarker))]],
@@ -555,6 +563,26 @@ export function legacyIdentityIndexWriter(client: SqlQueryClient) {
           if (affected.parse(removed).affectedRows !== input.pairs.length)
             throw new Error("rotation count drift");
           return input.pairs.length;
+        }),
+      ),
+    /** After a restore only: rows of people who were deleted before it. All of them in
+     * one transaction, and none if they aren't exactly `expected`, or if a mark is of
+     * another key: its person can't be found, and would stay without a word. */
+    deleteRowsOf: (
+      railsUserIds: readonly RailsUserId[],
+      expected: number,
+      keyFingerprint: string,
+    ): Promise<number> =>
+      sanitized("index_deleted_rows_failed", () =>
+        underLock(client, async () => {
+          await assertMarkerKey(client, fingerprint.parse(keyFingerprint));
+          const [removed] = await client.query(
+            "DELETE FROM egghead_LegacyIdentityIndex WHERE railsUserId IN (?)",
+            [railsUserIds],
+          );
+          if (affected.parse(removed).affectedRows !== expected)
+            throw new StoreRefusal("index_deleted_rows_changed");
+          return expected;
         }),
       ),
     countRun: (run: StartedRun): Promise<number> =>
