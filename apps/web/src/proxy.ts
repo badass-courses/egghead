@@ -116,7 +116,10 @@ export function proxy(request: NextRequest) {
     });
   }
   if (route.kind === "redirect") {
-    return NextResponse.redirect(route.location, { status: 301, headers: PRIVATE_HEADERS });
+    return NextResponse.redirect(route.location, {
+      status: route.status,
+      headers: PRIVATE_HEADERS,
+    });
   }
   return route.path === request.nextUrl.pathname && !request.nextUrl.search
     ? NextResponse.next()

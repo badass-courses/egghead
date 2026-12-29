@@ -36,8 +36,15 @@ const LEGACY_MAGIC_LINK = /^\/token\/[^/]+$/;
 const RETIRED_API = /^\/(?:oauth(?:\/|$)|api\/v1(?:\/|$)|graphql(?:\/|$)|current_user(?:\.json)?$)/;
 const RETIRED_SAML =
   /^\/(?:saml-(?:login|consume|metadata)|saml_(?:sessions|certificates))(?:\/|$)/;
-const WEBHOOK =
-  /^\/(?:stripe_events\.json$|webhooks\/stripe$|cio_events\/unsubscribe$|convertkit_events(?:\/|$))/;
+const WEBHOOKS = new Set([
+  "/stripe_events",
+  "/stripe_events.json",
+  "/webhooks/stripe",
+  "/cio_events/unsubscribe",
+  "/kit/webhook",
+]);
+const KIT_EVENTS = /^\/(?:kcd_)?convertkit_events(?:\/|$)/;
+const OLD_MAIL = /^\/(?:mailkick\/subscriptions\/|unsubscribed$|confirm\/)/;
 const PROFILE = /^\/users\/\d+$/;
 const CONTENT_PAGE = /^\/(?:courses|playlists|series|lessons)\/[a-z0-9][a-z0-9_~-]*$/i;
 const LESSON_EMBED = /^\/lessons\/[a-z0-9][a-z0-9_~-]*\/embed$/i;
@@ -46,7 +53,7 @@ const BROWSE_TAG = /^\/browse\/[a-z0-9_-]+\/([a-z0-9][a-z0-9_-]*)$/i;
 
 type RailsHostRoute =
   | { kind: "serve-feed"; path: string }
-  | { kind: "redirect"; location: string }
+  | { kind: "redirect"; location: string; status: 301 | 307 }
   | { kind: "retire"; reason: "member-feed" | "magic-link" | "legacy-api" | "saml" }
   | { kind: "retry-webhook" }
   | { kind: "unmapped" };
@@ -57,14 +64,17 @@ export function railsHostRoute(pathname: string): RailsHostRoute {
   if (LEGACY_MAGIC_LINK.test(path)) return { kind: "retire", reason: "magic-link" };
   if (RETIRED_API.test(path)) return { kind: "retire", reason: "legacy-api" };
   if (RETIRED_SAML.test(path)) return { kind: "retire", reason: "saml" };
-  if (WEBHOOK.test(path)) return { kind: "retry-webhook" };
+  if (WEBHOOKS.has(path) || KIT_EVENTS.test(path)) return { kind: "retry-webhook" };
+  if (OLD_MAIL.test(path)) {
+    return { kind: "redirect", location: `${EGGHEAD_ORIGIN}/contact`, status: 307 };
+  }
   if (PUBLIC_FEEDS.has(path)) return { kind: "serve-feed", path };
 
   const target = canonicalPath(path);
   // No query-string relay, wildcard origin, or fallback to an app handler.
   return target === null
     ? { kind: "unmapped" }
-    : { kind: "redirect", location: `${EGGHEAD_ORIGIN}${target}` };
+    : { kind: "redirect", location: `${EGGHEAD_ORIGIN}${target}`, status: 301 };
 }
 
 function canonicalPath(path: string): string | null {

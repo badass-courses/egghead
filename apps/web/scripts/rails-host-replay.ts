@@ -1,11 +1,13 @@
+import { realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { METHODS } from "node:http";
 import { setTimeout as pause } from "node:timers/promises";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { NextRequest } from "next/server";
 
 import { proxy } from "../src/proxy";
+import { isLegacyShortLinkPath } from "../src/routing/legacy-short-links";
 import { RAILS_HOST, railsHostRoute } from "../src/routing/rails-host";
 
 const help = `pnpm exec tsx apps/web/scripts/rails-host-replay.ts FILE [--check-origin URL]
@@ -16,23 +18,26 @@ Use uppercase methods and positive counts. The caller count is a lower bound.
 Remove queries and replace personal values with TOKEN or ADDRESS before export.
 Rails logs unknown paths as /404. The original path is lost, so omit those rows.
 
-Offline by default. This tests the origin. Short links that reach it are gone.
-Review "no rule" rows, including refused methods (405) and webhook retries (503).
---check-origin checks distinct redirect paths on the supplied HTTP(S) origin.
+Offline by default. Offline reports always have complete=false.
+--check-origin checks distinct redirect targets, feeds and pages on the new site.
 It sends one GET at a time, 250 ms apart, and never follows redirects.
-Exit 2 if a path with multiple callers has no rule. Exit 1 for invalid input
-or failed target checks. Otherwise exit 0.`;
+Short links need a separate check at the edge.
+Exit 2 for any "no rule", "retry" or "not checked" row, even if targets also fail.
+Exit 1 for invalid input, offline runs or failed target checks.
+Exit 0 only when the checked run passes.`;
 
 class InputError extends Error {}
 
 export function describeResponse(path: string, response: Response) {
   const { status } = response;
+  if (isLegacyShortLinkPath(path)) return { kind: "not checked", status } as const;
+  if (status === 503) return { kind: "retry", status } as const;
   const target = response.headers.get("location");
   if (status >= 300 && status < 400 && target) return { kind: "redirect", status, target } as const;
   if (status === 410) return { kind: "gone", status } as const;
   if (status === 200) {
     const kind = railsHostRoute(path).kind === "serve-feed" ? "feed" : "page";
-    return { kind, status } as const;
+    return { kind, status, target: path } as const;
   }
   return { kind: "no rule", status } as const;
 }
@@ -77,12 +82,15 @@ async function checkTargets(origin: string, targets: Set<string>) {
   if (!base || !["http:", "https:"].includes(base.protocol) || base.href !== base.origin + "/") {
     throw new InputError("Supply an HTTP(S) origin without credentials, path or query.");
   }
+  if (base.hostname.replace(/\.+$/, "") === RAILS_HOST) {
+    throw new InputError("Supply the new site as the origin.");
+  }
   const failures: { target: string; status: number | "unavailable" }[] = [];
   await [...targets].reduce(async (previous, target, index) => {
     await previous;
     if (index > 0) await pause(250);
     const url = new URL(base);
-    url.pathname = new URL(target).pathname;
+    url.pathname = new URL(target, base).pathname;
     try {
       const response = await fetch(url, {
         method: "GET",
@@ -104,19 +112,26 @@ export async function replay(input: string, origin?: string) {
     .split(/\r?\n/)
     .map(replayLine)
     .toSorted((a, b) => b.requests - a.requests);
-  const targets = new Set(rows.flatMap((row) => (row.kind === "redirect" ? [row.target] : [])));
+  const targets = new Set(rows.flatMap((row) => ("target" in row ? [row.target] : [])));
   const failedTargets = origin === undefined ? [] : await checkTargets(origin, targets);
-  const missing = rows.some((row) => row.kind === "no rule" && row.callersAtLeast > 1);
+  const needsReview = rows.some(
+    ({ kind }) => kind === "no rule" || kind === "retry" || kind === "not checked",
+  );
+  const complete = origin !== undefined && !needsReview && failedTargets.length === 0;
   const checkedTargets = origin === undefined ? 0 : targets.size;
   return {
     rows,
     checkedTargets,
     failedTargets,
-    exitCode: missing ? 2 : failedTargets.length ? 1 : 0,
+    complete,
+    exitCode: needsReview ? 2 : complete ? 0 : 1,
   };
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (
+  process.argv[1] &&
+  realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))
+) {
   try {
     const { values, positionals } = parseArgs({
       allowPositionals: true,
