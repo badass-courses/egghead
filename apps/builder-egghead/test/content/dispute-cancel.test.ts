@@ -165,8 +165,15 @@ it.each(['past_due', 'unpaid', 'incomplete', 'paused', 'trialing'])(
 	}
 )
 
-it('leaves a plan alone that was bought after the bank took the money', async () => {
+it('leaves a plan alone that was bought after the bank took the money, also when some came back later', async () => {
 	const f = await disputed([plan, { ...sibling, created: 2001 }])
+	f.readDispute.mockResolvedValue({
+		...dispute,
+		balance_transactions: [
+			{ amount: 1000, created: 3000 },
+			{ amount: -2500, created: 2000 },
+		],
+	})
 	expect((await f.send(other)).status).toBe(503)
 	expect(f.cancel).not.toHaveBeenCalled()
 	expect(reasons()).toEqual([{ reason: 'newer-plan' }])
