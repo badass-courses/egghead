@@ -188,7 +188,11 @@ async function askForLift(address: string, request: PostmarkRequest) {
  *
  * With `ownLift` false, an earlier request asked for the lift, up to two minutes ago, and
  * may still be waiting itself. This one's link can be the only one that works, so it waits
- * as long, counted from now. It was refused a moment ago, so it doesn't try at once.
+ * as long, counted from now. It was refused a moment ago, so it doesn't try at once. If
+ * Postmark never answers that lift, this one waits for nothing, and the next press gets it.
+ *
+ * When our block list can't be read, that try is left out and nothing goes. The later ones
+ * read it again.
  *
  * Deferred work gives its place in the queue to the next one first, so nobody else's email
  * waits for this.
@@ -200,14 +204,25 @@ async function sendAfterLift(
 ) {
   const start = performance.now();
   const lastStart = leaveLoginOnlyPlace() ?? start + LIFTED_FOREGROUND_MS;
-  const attempt = async ([after, ...later]: readonly number[]): Promise<"sent" | "erased"> => {
-    if (after === undefined) throw new EmailHeldError(ownLift);
-    const wait = Math.max(0, start + after - performance.now());
-    if (performance.now() + wait > lastStart) throw new EmailHeldError(ownLift);
+  const attempt = async (
+    [after, ...later]: readonly number[],
+    unread?: { readonly error: unknown },
+  ): Promise<"sent" | "erased"> => {
+    const wait = Math.max(0, start + (after ?? 0) - performance.now());
+    if (after === undefined || performance.now() + wait > lastStart) {
+      if (unread) throw unread.error;
+      throw new EmailHeldError(ownLift);
+    }
     if (wait) await new Promise((resolve) => globalThis.setTimeout(resolve, wait));
     // They may have been put on our list since. Asked each time, because any try can be
     // the one that goes.
-    if (await isSuppressed(email.to)) return "erased";
+    try {
+      if (await isSuppressed(email.to)) return "erased";
+    } catch (error) {
+      return attempt(later, { error });
+    }
+    // Reading it can take a while.
+    if (performance.now() > lastStart) throw new EmailHeldError(ownLift);
     try {
       await postEmail(email, { ...request, signal: AbortSignal.timeout(LIFTED_EMAIL_MS) }, true);
     } catch (error) {
