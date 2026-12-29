@@ -22,6 +22,7 @@ const talk: PublicContentResource = {
   slug: "synthetic-talk",
   description: "A synthetic talk",
   body: null,
+  people: [],
   canonicalPath: "/synthetic-talk",
   unlisted: false,
   imageUrl: "https://old-host.example/image.png",
@@ -65,6 +66,25 @@ for (const videoHlsUrl of [
     );
   });
 }
+
+it("names who gave a talk, right under its title and text", async () => {
+  const people = [
+    { name: "Ada Speaker", image: null },
+    { name: "Zoe Speaker", image: null },
+  ];
+  const html = await render({ people, videoHlsUrl: "https://old-host.example/talk.mp4" });
+  const [, under = ""] = html.split("A synthetic talk</p>");
+  const beforeVideo = under.split("<video")[0] ?? "";
+  const labels = [...beforeVideo.matchAll(/aria-label="([^"]+)"/g)].map(([, label]) => label);
+  expect(labels).toEqual(["Speaker: Ada Speaker", "Speaker: Zoe Speaker"]);
+  expect(html).not.toContain("Instructor");
+  expect(await render({ family: "article", people })).toContain('aria-label="Author: Ada Speaker"');
+});
+
+it("leaves no line and no gap when nobody is recorded", async () => {
+  const html = await render({ videoHlsUrl: "https://old-host.example/talk.mp4" });
+  expect(html).toContain("A synthetic talk</p></header><video");
+});
 
 it("keeps a plain file in a plain video", async () => {
   const html = await render({ videoHlsUrl: "https://old-host.example/talk.mp4" });
