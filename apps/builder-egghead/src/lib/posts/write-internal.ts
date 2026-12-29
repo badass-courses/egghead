@@ -245,7 +245,7 @@ export async function writePostUpdateToDatabase(input: {
 	// A partial edit leaves a concurrent title and its address together.
 	const keepTitle = input.device && !input.device.titleSupplied
 	if (keepTitle) delete patch.title
-	const savedState = await savePostFields(
+	await savePostFields(
 		currentPost.id,
 		{
 			...patch,
@@ -257,6 +257,7 @@ export async function writePostUpdateToDatabase(input: {
 					updatedById,
 					audit: input.device?.audit,
 					videoResourceId: input.device?.videoResourceId,
+					publishing: action === 'publish',
 					publicationFields: (row) =>
 						publicationFields(
 							row,
@@ -271,7 +272,7 @@ export async function writePostUpdateToDatabase(input: {
 	)
 
 	if (local)
-		return finishCourseBuilderUpdate(currentPost, postSlug, action, input.device && savedState)
+		return finishCourseBuilderUpdate(currentPost, postSlug, action, !!input.device)
 
 	refreshWeb([currentPost.id], [currentPost.fields.slug])
 	const updatedPost = await getPost(currentPost.id)
@@ -313,7 +314,7 @@ export class PostUpdateIncomplete extends Error {
 	constructor(
 		cause: unknown,
 		readonly id: string,
-		readonly currentState: PostState,
+		readonly operation: 'save' | 'delete' = 'save',
 	) {
 		super('Your changes were saved, but finishing the update failed.', { cause })
 	}
@@ -323,10 +324,9 @@ async function finishCourseBuilderUpdate(
 	current: Post,
 	slug: string,
 	action: PostAction,
-	deviceState?: PostState,
+	device: boolean,
 ) {
 	const { id } = current
-	let state = deviceState ?? current.fields.state
 	try {
 		invalidatePosts([id], [current.fields.slug, slug])
 		refreshWeb([id], [current.fields.slug])
@@ -344,7 +344,6 @@ async function finishCourseBuilderUpdate(
 				)
 		}
 		if (!post || post.id !== id) throw new Error('Post unavailable')
-		state = post.fields.state
 		await upsertPostToTypeSense(post, action)
 		return post
 	} catch (error) {
@@ -354,11 +353,8 @@ async function finishCourseBuilderUpdate(
 		} catch {
 			// The indexer logs its own failure. Keep the original result for the caller.
 		}
-		if (error instanceof PostStateConflict) {
-			if (!deviceState) throw error
-			state = error.currentState
-		}
-		throw new PostUpdateIncomplete(error, id, state)
+		if (!device && error instanceof PostStateConflict) throw error
+		throw new PostUpdateIncomplete(error, id)
 	}
 }
 
@@ -570,7 +566,7 @@ function publicationFields(
  */
 export async function deletePostFromDatabase(
 	id: string,
-	device?: { audit: ContentAudit; post: Post },
+	device?: { audit: ContentAudit; post: Post; wasDeleted: boolean },
 ) {
 	requirePublishingOpen()
 	if (device && !usesCourseBuilderPosts()) throw new Error('CourseBuilder posts required')
@@ -587,7 +583,7 @@ export async function deletePostFromDatabase(
 			id,
 			'post',
 			post.fields.slug,
-			device && { audit: device.audit, ownerId: post.createdById },
+			device && { audit: device.audit, ownerId: post.createdById, wasDeleted: device.wasDeleted },
 		)
 		return true
 	}
@@ -626,7 +622,7 @@ export async function deleteCourseBuilderResource(
 	id: string,
 	type: 'post' | 'section',
 	slug?: string,
-	device?: { audit: ContentAudit; ownerId: string },
+	device?: { audit: ContentAudit; ownerId: string; wasDeleted: boolean },
 ) {
 	requireStagedIndex()
 	const row = await db.transaction(async (tx) => {
@@ -645,7 +641,12 @@ export async function deleteCourseBuilderResource(
 		if (device && resource.createdById !== device.ownerId)
 			throw new PostOwnerConflict('Post unavailable')
 		// A second authorized delete still finishes the index and page refresh.
-		if (resource.deletedAt) return resource
+		if (resource.deletedAt || (device && resource.fields?.state === 'deleted')) return resource
+		if (device?.wasDeleted)
+			throw new PostStateConflict(
+				PostStateSchema.parse(resource.fields?.state ?? 'draft'),
+				'This post was restored. It was not deleted.',
+			)
 		await tx
 			.update(contentResource)
 			.set({
@@ -670,7 +671,7 @@ export async function deleteCourseBuilderResource(
 		])
 	} catch (error) {
 		if (!device) throw error
-		throw new PostUpdateIncomplete(error, id, 'deleted')
+		throw new PostUpdateIncomplete(error, id, 'delete')
 	}
 }
 

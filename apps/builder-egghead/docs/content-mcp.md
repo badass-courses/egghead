@@ -43,7 +43,7 @@ With publishing off, the draft tools use the original unlisted draft store. With
 2. Call `update_post` with `id` and only the `fields` that changed. Along with the draft fields it accepts `title`, `body`, `access` (free or pro) and `visibility` (public, unlisted or private). It keeps the current state.
 3. Upload a video through `/api/uploads` if needed. Call `attach_video` with `id` and `videoResourceId` to replace the previous video. The caller needs permission for the video and its current parent posts.
 4. Read `get_post`. Check `video.ready` and keep `fields.state`. The answer also includes access, visibility, first publication, tags with the primary tag marked, course membership and the egghead.io address.
-5. Call `publish_post` with `id` and the state you read as `lastKnownState`. Every save that leaves a lesson published needs exactly one ready video with a playback ID. If the lesson points to a different playback ID, attach the video again. Review the checklist in `warnings` beside the returned `post`.
+5. Call `publish_post` with `id` and the state you read as `lastKnownState`. Publishing a lesson or replacing its video while published needs one ready video with a playback ID. Other edits and taking the lesson down can continue while a video processes. If the lesson points to a different playback ID, attach the video again. Review the checklist in `warnings` beside the returned `post`.
 6. Call `unpublish_post` with `id` to return to draft or `archive_post` with `id` to archive. Edits refresh search and the website after the write commits. Revoke the token with `POST /oauth/revoke` when finished.
 
 ## Device API
@@ -54,7 +54,7 @@ Send `PUT` with `id` and optional `fields` and `videoResourceId`. Set `?action=p
 
 An unavailable post returns `NotFound`. A state conflict returns `currentState`. Read again before deciding whether to publish. For an unsupported post, MCP returns `UnsupportedPost` and the API returns `unsupported_post` with the field names only.
 
-If the post was saved but the final read or search refresh failed, MCP returns `SavedIncomplete` and the API returns `post_saved_update_incomplete`. Both include `id` and `currentState`. Read the post again, then call `update_post` or `PUT` with just the ID to refresh search and the website. For a deleted post, repeat `DELETE` with the same ID to finish cleanup. It checks permission again without recording a second deletion.
+If the post was saved but the final read or search refresh failed, MCP returns `SavedIncomplete` and the API returns `post_saved_update_incomplete`. Both include `id` and, when a fresh read succeeds, `currentState`. Read the post again, then call `update_post` or `PUT` with just the ID to refresh search and the website. If someone deleted the post after your edit, stop. Only repeat `DELETE` to finish your own deletion when the post is still deleted. It checks permission again without recording a second deletion.
 
 Each device change appends the person, token hash, actor label and time to the private `contentMcpAudit` history. Clients cannot set it. The writers omit `post/created` because its only listener sends a Slack message to the author.
 

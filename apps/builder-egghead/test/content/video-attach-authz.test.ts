@@ -280,6 +280,7 @@ describe("attaching someone else's video is refused, so its transcript stays the
     expect(linksTo("video_a")).toEqual(["post_a"]);
     expect(linksTo("video_loose_a")).toEqual([]);
     expect(mocks.send).not.toHaveBeenCalled();
+    expect(mocks.refreshWeb.mock.calls).toEqual([[["post_a"]]]);
   });
 
   it("tells egghead.io once about a replaced or removed video, and nothing about a refused one", async () => {

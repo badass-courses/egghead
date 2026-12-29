@@ -13,7 +13,13 @@ import {
 import type { AppAbility } from "@/ability";
 import { db } from "@/db";
 import { contentResource, contentResourceResource, contentResourceTag } from "@/db/schema";
-import { PostSchema, type Post, type PostAction, type PostState } from "@/lib/posts";
+import {
+  PostSchema,
+  PostStateSchema,
+  type Post,
+  type PostAction,
+  type PostState,
+} from "@/lib/posts";
 import { PostWriteRefusal, writeNewPostToDatabase } from "@/lib/posts-new-query";
 import { isDuplicatePostKey, PostVersionCollisionError } from "@/lib/posts-version-query";
 import {
@@ -33,11 +39,28 @@ import type { PublishingStore } from "./store";
 
 const missing = () => new ContentFailure({ code: "NotFound", message: "Post not found" });
 const conflict = (message: string) => new ContentFailure({ code: "Conflict", message });
-function savedIncomplete(id: string, currentState: PostState) {
-  const next =
-    currentState === "deleted"
+async function savedIncomplete({ id, operation }: PostUpdateIncomplete) {
+  // Another editor may have changed the post since this request committed.
+  let currentState: PostState | undefined;
+  try {
+    const row = await db.query.contentResource.findFirst({
+      where: eq(contentResource.id, id),
+      columns: { deletedAt: true, fields: true },
+    });
+    currentState = row?.deletedAt ? "deleted" : PostStateSchema.safeParse(row?.fields?.state).data;
+  } catch {
+    // The caller still needs the saved id even if we cannot confirm the state.
+  }
+  const deleted = currentState === "deleted";
+  let next =
+    "Read the post again. Call update_post with only the id to refresh search and the website.";
+  if (operation === "delete") {
+    next = deleted
       ? "Retry DELETE with the same id to finish search cleanup."
-      : "Read the post again. Call update_post with only the id to refresh search and the website.";
+      : "Read the post before deciding whether to delete it again.";
+  } else if (deleted) {
+    next = "The post has been deleted since. Nothing to do.";
+  }
   return new ContentFailure({
     code: "SavedIncomplete",
     id,
@@ -46,7 +69,7 @@ function savedIncomplete(id: string, currentState: PostState) {
   });
 }
 
-export function publicationError(error: unknown) {
+export async function publicationError(error: unknown) {
   if (error instanceof ContentFailure) return error;
   if (error instanceof PostOwnerConflict)
     return conflict("The post owner changed. Nothing was saved. Read the post again.");
@@ -58,17 +81,24 @@ export function publicationError(error: unknown) {
     });
   if (error instanceof PostVersionCollisionError)
     return new ContentFailure({ code: "VersionCollision", message: error.message });
-  if (error instanceof PostUpdateIncomplete) return savedIncomplete(error.id, error.currentState);
+  if (error instanceof PostUpdateIncomplete) return savedIncomplete(error);
   if (error instanceof PostWriteRefusal)
     return new ContentFailure({
       code: error.status === 403 ? "Unauthorized" : "StoreUnavailable",
       message: error.message,
     });
   if (error instanceof LessonVideoRequired) return conflict(error.message);
-  return new ContentFailure({ code: "StoreUnavailable", message: "Content store unavailable" });
+  return new ContentFailure({
+    code: "StoreUnavailable",
+    message: "We couldn't tell whether it was saved. Read the post first.",
+  });
 }
 const run = <A>(work: () => Promise<A>) =>
-  Effect.tryPromise({ try: work, catch: publicationError });
+  Effect.tryPromise({ try: work, catch: (error) => error }).pipe(
+    Effect.catchAll((error) =>
+      Effect.promise(() => publicationError(error)).pipe(Effect.flatMap(Effect.fail)),
+    ),
+  );
 
 async function load(
   ability: AppAbility,
@@ -164,11 +194,11 @@ export async function readDevicePost(
   });
 }
 
-async function readSavedPost(ability: AppAbility, id: string, state: PostState) {
+async function readSavedPost(ability: AppAbility, id: string) {
   try {
     return await readDevicePost(ability, { id });
-  } catch {
-    throw savedIncomplete(id, state);
+  } catch (error) {
+    throw new PostUpdateIncomplete(error, id);
   }
 }
 
@@ -212,13 +242,17 @@ export async function createDevicePost(ability: AppAbility, input: Create, audit
     const existing = await readDevicePost(ability, { id }, audit.userId);
     return { ...existing, created: false };
   }
-  return { ...(await readSavedPost(ability, created.id, created.fields.state)), created: true };
+  return { ...(await readSavedPost(ability, created.id)), created: true };
 }
 
 export async function deleteDevicePost(ability: AppAbility, id: string, audit: ContentAudit) {
   requireLocal();
-  const { post } = await load(ability, { id }, "delete");
-  return deletePostFromDatabase(post.id, { audit, post });
+  const { post, row } = await load(ability, { id }, "delete");
+  return deletePostFromDatabase(post.id, {
+    audit,
+    post,
+    wasDeleted: !!row.deletedAt || post.fields.state === "deleted",
+  });
 }
 
 type Change = {
@@ -250,7 +284,7 @@ export async function changeDevicePost(ability: AppAbility, input: Change, audit
       videoResourceId: input.videoResourceId,
     },
   });
-  return readSavedPost(ability, saved.id, saved.fields.state);
+  return readSavedPost(ability, saved.id);
 }
 
 export function publishingStore(ability: AppAbility): PublishingStore {

@@ -66,7 +66,7 @@ const wires = vi.hoisted(() => {
 		/** The search collection: what a visitor could find. */
 		found: new Map<string, unknown>(),
 		searchOffline: false,
-		afterCommit: vi.fn<() => void>(),
+		afterCommit: vi.fn<() => void | Promise<void>>(),
 		beforeLock: vi.fn<() => Promise<void>>(),
 		beforeRead: vi.fn<() => void>(),
 	}
@@ -122,7 +122,7 @@ vi.mock('@planetscale/database', () => {
 				await connection.beginTransaction()
 				const result = await work(new Client({}, connection))
 				await connection.commit()
-				wires.afterCommit()
+				await wires.afterCommit()
 				return result
 			} catch (error) {
 				await connection.rollback()
@@ -710,7 +710,10 @@ it.skipIf(!mysqlUrl)(
 			[apiLesson.id],
 		)
 		expect(
-			await refusal('update_post', { id: apiLesson.id, fields: { summary: 'Edit' } }),
+			await mcp('update_post', { id: apiLesson.id, fields: { summary: 'Edit' } }),
+		).toMatchObject({ fields: { summary: 'Edit' } })
+		expect(
+			await refusal('publish_post', { id: apiLesson.id, lastKnownState: 'published' }),
 		).toMatchObject({
 			code: 'Conflict',
 			message: expect.stringMatching(/attach the video again/i),
@@ -737,12 +740,33 @@ it.skipIf(!mysqlUrl)(
 		expect(wires.found.get(apiLesson.id)).toMatchObject({ title: 'Updated lesson' })
 		expect((await stored(apiLesson.id)).versions).toEqual(savedVersions)
 
+		// A video that's still processing cannot stop a correction or taking a page down.
+		await pool.query(
+			"UPDATE egghead_ContentResource SET fields=JSON_SET(fields,'$.state','processing') WHERE id=?",
+			[VIDEO],
+		)
+		await mcp('update_post', { id: apiLesson.id, fields: { summary: 'Processing' } })
+		await mcp('update_post', { id: apiLesson.id })
 		for (const action of ['unpublish', 'archive']) {
-			expect(
-				(await program('PUT', '/api/posts?action=' + action, { id: apiLesson.id })).status,
-			).toBe(200)
+			wires.found.set(apiLesson.id, { id: apiLesson.id })
+			wires.searchOffline = true
+			const response = await program('PUT', '/api/posts?action=' + action, { id: apiLesson.id })
+			expect(await response.json()).toMatchObject({
+				code: 'post_saved_update_incomplete',
+				currentState: action === 'unpublish' ? 'draft' : 'archived',
+			})
+			wires.searchOffline = false
+			expect(wires.found.has(apiLesson.id)).toBe(true)
+			await mcp('update_post', { id: apiLesson.id })
+			expect(wires.found.has(apiLesson.id)).toBe(false)
+			wires.found.set(apiLesson.id, { id: apiLesson.id })
+			expect((await program('PUT', '/api/posts', { id: apiLesson.id })).status).toBe(200)
 			expect(wires.found.has(apiLesson.id)).toBe(false)
 		}
+		await pool.query(
+			"UPDATE egghead_ContentResource SET fields=JSON_SET(fields,'$.state','ready') WHERE id=?",
+			[VIDEO],
+		)
 
 		await pool.query('UPDATE egghead_ContentResource SET deletedAt=NOW() WHERE id=?', [pending])
 		expect(
@@ -891,6 +915,52 @@ it.skipIf(!mysqlUrl)(
 			fields: { title: create.title },
 		})
 
+		// The reply to an edit must still describe the edit if someone deletes it.
+		const gone = Post.parse(
+			await mcp('create_post', { ...create, idempotencyKey: 'deleted after save' }),
+		)
+		wires.afterCommit.mockImplementationOnce(async () => {
+			await pool.query(
+				"UPDATE egghead_ContentResource SET deletedAt=NOW(), fields=JSON_SET(fields,'$.state','deleted') WHERE id=?",
+				[gone.id],
+			)
+		})
+		const goneReply = await refusal('update_post', {
+			id: gone.id,
+			fields: { title: 'Saved first' },
+		})
+		expect(goneReply).toMatchObject({
+			code: 'SavedIncomplete',
+			currentState: 'deleted',
+			message: expect.stringMatching(/nothing to do/i),
+		})
+		expect(goneReply.message).not.toContain('DELETE')
+		expect((await stored(gone.id)).post?.fields.title).toBe('Saved first')
+
+		wires.afterCommit.mockImplementationOnce(() => {
+			wires.beforeRead.mockImplementationOnce(() => {
+				throw new Error('Read interrupted')
+			})
+			wires.beforeRead.mockImplementationOnce(() => {
+				throw new Error('Read interrupted')
+			})
+		})
+		const unknown = await refusal('create_post', { ...create, idempotencyKey: 'unknown state' })
+		expect(unknown.code).toBe('SavedIncomplete')
+		expect(unknown).not.toHaveProperty('currentState')
+		wires.beforeRead.mockReset()
+		wires.afterCommit.mockImplementationOnce(() => {
+			throw new Error('Commit interrupted')
+		})
+		const interrupted = await refusal('create_post', {
+			...create,
+			idempotencyKey: 'unknown commit',
+		})
+		expect(interrupted).toMatchObject({
+			code: 'StoreUnavailable',
+			message: expect.stringMatching(/read the post first/i),
+		})
+
 		// A transfer after authorization must be checked against the locked row.
 		const transfer = async () => {
 			await pool.query("UPDATE egghead_ContentResource SET createdById='other' WHERE id=?", [
@@ -936,19 +1006,63 @@ it.skipIf(!mysqlUrl)(
 		})
 		const retired = (await stored(apiLesson.id)).post
 		expect(retired?.fields.state).toBe('deleted')
-		expect(retired?.fields.contentMcpAudit).toHaveLength(9)
+		expect(retired?.fields.contentMcpAudit).toEqual(beforeRetry.post?.fields.contentMcpAudit)
+		wires.beforeLock.mockImplementationOnce(async () => {
+			await pool.query("UPDATE egghead_ContentResource SET createdById='other' WHERE id=?", [
+				apiLesson.id,
+			])
+		})
+		expect((await remove()).status).toBe(409)
+		await pool.query('UPDATE egghead_ContentResource SET createdById=? WHERE id=?', [
+			author.id,
+			apiLesson.id,
+		])
+		wires.beforeLock.mockImplementationOnce(async () => {
+			await pool.query(
+				"UPDATE egghead_ContentResource SET deletedAt=NULL, fields=JSON_SET(fields,'$.state','draft') WHERE id=?",
+				[apiLesson.id],
+			)
+		})
+		expect((await remove()).status).toBe(409)
+		expect((await stored(apiLesson.id)).post?.deletedAt).toBeNull()
+
+		// The editor replaces the link in one transaction, even on a database error.
+		wires.headers = owner.headers()
+		const { attachVideoResourceToPost } = await import('@/lib/video-resource-attachments')
+		await pool.query(
+			"CREATE TRIGGER reject_link BEFORE INSERT ON egghead_ContentResourceResource FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Insert failed'",
+		)
+		try {
+			expect(await attachVideoResourceToPost(apiLesson.id, VIDEO)).toBe(false)
+			expect((await stored(apiLesson.id)).linked).toEqual([{ resourceId: VIDEO }])
+		} finally {
+			await pool.query('DROP TRIGGER reject_link')
+		}
 		await Promise.all(wires.later)
-		for (const missing of [
+		const settings = [
 			'BUILDER_HEADLESS_PUBLISHING',
 			'BUILDER_CB_POSTS',
 			'BUILDER_CB_INDEX',
 			'EGGHEAD_BUILDER_NATIVE_STAFF_LOGIN',
-		]) {
-			vi.stubEnv(missing, undefined)
+		]
+		for (const missing of settings) {
+			for (const setting of settings) vi.stubEnv(setting, setting === missing ? undefined : 'true')
 			try {
 				const legacy = await program('GET', '/api/posts?slug=' + draft.fields.slug)
 				expect(legacy.status).toBe(200)
 				expect(await legacy.json()).not.toHaveProperty('url')
+				// Stop before any legacy service calls. The original handlers return
+				// their own validation errors, including the original header list.
+				for (const method of ['POST', 'PUT', 'DELETE']) {
+					const invalid = await program(method, '/api/posts', {})
+					expect(invalid.status).toBe(400)
+					expect(invalid.headers.get('Access-Control-Allow-Headers')).toBe(
+						'Content-Type, Authorization',
+					)
+					const { error } = await invalid.json()
+					if (method === 'DELETE') expect(error).toBe('Missing post ID')
+					else expect(error).toMatchObject({ name: 'ZodError' })
+				}
 			} finally {
 				vi.unstubAllEnvs()
 			}
