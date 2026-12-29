@@ -11,6 +11,53 @@ import {
 } from "../../src/content/page-head";
 
 it.each([
+  [
+    { description: "You need to define a `<template>` to be able to use it" },
+    "You need to define a <template> to be able to use it",
+  ],
+  [
+    { summary: "creating a new component `<InnerList />` which" },
+    "creating a new component <InnerList /> which",
+  ],
+  [{ body: "(`<span>Hello</span><span>World</span>`)" }, "(<span>Hello</span><span>World</span>)"],
+  [
+    { body: "<p>Use <strong>two</strong> `<br />` tags and `a  * b`.</p>" },
+    "Use two <br /> tags and a  * b.",
+  ],
+  [
+    { body: "Render `</script>` safely with `__init__`." },
+    "Render </script> safely with __init__.",
+  ],
+  [{ body: "Use `https://stream.mux.com/example.m3u8` here." }, ""],
+  [
+    { description: "## Intro\n\nA full sentence about TypeScript." },
+    "A full sentence about TypeScript.",
+  ],
+  [
+    {
+      body: "# An opening heading that is long enough on its own\n\nHere is the first paragraph of this lesson.",
+    },
+    "Here is the first paragraph of this lesson.",
+  ],
+  [
+    { summary: "*Go ^1.12*", body: "Use Go modules to compile WebAssembly." },
+    "Use Go modules to compile WebAssembly.",
+  ],
+  [
+    { body: "*Go ^1.12*\r\n\r\nUse Go modules to compile WebAssembly." },
+    "Use Go modules to compile WebAssembly.",
+  ],
+  [{ body: "## Intro" }, "Intro"],
+  [{ body: "## Intro\n\nA short sentence." }, "A short sentence."],
+  [{ body: "A short sentence." }, "A short sentence."],
+  [
+    {
+      summary: "Short",
+      description: "A hidden description that isn't in the page.",
+      body: "Shown",
+    },
+    "Short",
+  ],
   [{ summary: "**One**", description: "Two", body: "Three" }, "One"],
   [
     { summary: " ", description: "<p>Use `__init__` &amp; **use_state**.</p>" },
@@ -34,6 +81,13 @@ it.each([
 ] as const)("only uses readable copy from %o", (fields, expected) =>
   expect(headExcerpt(fields)).toBe(expected),
 );
+
+it("keeps a complete code name at the excerpt boundary", () => {
+  const lead = "Learn ".repeat(40);
+  expect(headExcerpt({ body: lead + "a `ReadonlyArray<T>` type instead." })).toBe(
+    lead + "a ReadonlyArray<T>…",
+  );
+});
 
 // The schema.org properties we publish, with their domains and ranges.
 const text = z.string().min(1);

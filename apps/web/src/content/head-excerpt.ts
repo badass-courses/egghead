@@ -10,12 +10,20 @@ const entities: Record<string, string> = {
   "#39": "'",
 };
 
-function preview(value: string) {
+function* paragraphsForHead(value: string) {
+  // Keep inline code verbatim. Remove any existing markers before numbering the spans.
+  const code: string[] = [];
   const paragraphs = value
     .slice(0, 8192)
+    .replaceAll("\uFFFC", " ")
     .replace(/(?:~~~|\x60{3})[\s\S]*?(?:~~~|\x60{3}|$)/g, " ")
+    .replace(
+      /(\x60{1,2})([^\n]+?)\1/g,
+      (_match, _ticks, literal: string) => "\uFFFC" + (code.push(literal) - 1) + "\uFFFC",
+    )
     .replace(/<!--[\s\S]*?(?:-->|$)|<(script|style)\b[^>]*>[\s\S]*?(?:<\/\1>|$)/gi, " ")
     .replace(/<\/(?:p|div|li|h[1-6])>|<br\s*\/?>/gi, "\n\n")
+    .replace(/^(#{1,6}[ \t]+[^\n]*)$/gm, "$1\n\n")
     .split(/\n\s*\n/);
   for (const paragraph of paragraphs) {
     const part = paragraph.trim();
@@ -32,7 +40,8 @@ function preview(value: string) {
         Object.hasOwn(entities, key) ? (entities[key] ?? match) : match,
       )
       .replace(/\s+/g, " ")
-      .trim();
+      .trim()
+      .replace(/\uFFFC(\d+)\uFFFC/g, (_match, index: string) => code[Number(index)] ?? "");
     if (
       !/[\p{L}\p{N}]/u.test(text) ||
       /content manifest rehearsal|legacy public archive route preserved|mux\.com|\.m3u8\b/i.test(
@@ -40,20 +49,29 @@ function preview(value: string) {
       )
     )
       continue;
-    const chars = Array.from(text);
-    return chars.length <= 260
-      ? text
-      : chars
-          .slice(0, 257)
-          .join("")
-          .replace(/\s+\S*$/, "") + "...";
+    yield { text, heading: /^(?:#{1,6}\s|<h[1-6]\b)/i.test(part) };
   }
-  return "";
 }
 
-/** Only the heading excerpt and the Markdown rendered below it are public copy.
- * A separate description behind a summary and a body isn't shown. */
+function shorten(text: string) {
+  const chars = Array.from(text);
+  if (chars.length <= 260) return text;
+  const prefix = chars.slice(0, 259).join("");
+  return (/\s/.test(chars[259] ?? "") ? prefix : prefix.replace(/\s+\S*$/, "")).trimEnd() + "…";
+}
+
+/** Only the visible heading excerpt and the Markdown rendered below it are public copy. */
 export function headExcerpt(fields: JsonFields) {
-  const heading = stringField(fields, "summary") ?? stringField(fields, "description");
-  return preview(heading?.split(/\n{2,}/, 1)[0] ?? "") || preview(markdownField(fields) ?? "");
+  const summary = stringField(fields, "summary") ?? stringField(fields, "description");
+  const intro = summary?.split(/\r?\n\s*\n/, 1)[0] ?? "";
+  let short = "";
+  let title = "";
+  for (const source of [intro, markdownField(fields) ?? ""]) {
+    for (const { text, heading } of paragraphsForHead(source)) {
+      if (heading) title ||= text;
+      else if (text.length < 25) short ||= text;
+      else return shorten(text);
+    }
+  }
+  return short || shorten(title);
 }
