@@ -690,7 +690,7 @@ void test("who the pricing page's form and an invitation's button may email when
       return { made, delivery, subjects: sent.map((mail) => mail.subject) };
     };
     /** "Email me a link" on a team invitation to this address: what goes out. */
-    const invited = async (email: string) => {
+    const invited = async (email: string, reason?: "index_unavailable" | "former_address") => {
       sent.length = 0;
       const plan = await planTeamInviteSignIn(
         {
@@ -700,8 +700,15 @@ void test("who the pricing page's form and an invitation's button may email when
         },
         {
           inviteState: async () => "open",
-          route: (emailNormalized) =>
-            resolvePaidSignupRoute({ emailNormalized, now: Date.now() }, readers),
+          // A later answer of the route, once the block list has let the address through.
+          route: async (emailNormalized) => {
+            const route = await resolvePaidSignupRoute(
+              { emailNormalized, now: Date.now() },
+              readers,
+            );
+            const open = route.kind !== "rails" || route.reason !== "suppressed";
+            return open && reason ? { kind: "rails", reason } : route;
+          },
           existingUserId: (emailNormalized) => existingUserId(db, emailNormalized),
           holdsSeat: async () => false,
           issueSignInLink: (input) => issueSignInLink(db, input),
@@ -747,6 +754,9 @@ void test("who the pricing page's form and an invitation's button may email when
     await listed(open, { lifted: 5 });
     assert.deepEqual(await start(open), signIn);
     assert.deepEqual(await invited(open), ["team_invite_sign_in", 1]);
+    // They can't be seated: they hear of it.
+    assert.deepEqual(await invited(open, "former_address"), ["team_invite_help", 1]);
+    assert.deepEqual(await invited(open, "index_unavailable"), ["team_invite_unavailable", 1]);
     // We have a payment of theirs: they hear of it, and get no link.
     assert.deepEqual(await start(open, true), {
       made: [],
@@ -781,6 +791,7 @@ void test("who the pricing page's form and an invitation's button may email when
       assert.deepEqual(await start(email), nothing, why);
       assert.deepEqual(await start(email, true), nothing, why);
       assert.deepEqual(await invited(email), [null, 0], why);
+      assert.deepEqual(await invited(email, "former_address"), [null, 0], why);
       // The sender asks for itself, whatever was planned. Only the plan knows of accounts.
       const mail = { from: "f@example.invalid", to: email, subject: "s", text: "t", html: "h" };
       const { status } = await sendAccountEmail(mail, { apiKey: "synthetic", log: () => {} });
@@ -792,8 +803,8 @@ void test("who the pricing page's form and an invitation's button may email when
     assert.deepEqual(await start(before), nothing);
     assert.deepEqual(await invited(before), [null, 0]);
 
-    // A lift opens those three emails and no other, not even another one of the form's or
-    // the button's.
+    // A lift opens those emails and no other, not even another one of the form's, or the
+    // button's link for somebody new.
     sent.length = 0;
     const mail = { from: "f@example.invalid", to: open, subject: "s", text: "t", html: "h" };
     const options = { apiKey: "synthetic", log: () => {} };
@@ -805,9 +816,6 @@ void test("who the pricing page's form and an invitation's button may email when
         assert.deepEqual(await deliverSignupStartEmail({ kind, url }, open), { status: "erased" }),
     );
     await sendTeamInviteSignInEmail({ kind: "team_invite_join", url }, open);
-    await mapInOrder(["team_invite_help", "team_invite_unavailable"] as const, (kind) =>
-      sendTeamInviteSignInEmail({ kind }, open),
-    );
     assert.deepEqual(sent, []);
     // A block that lands after the plan was made still stops it.
     await db.query("UPDATE egghead_ErasureSuppression SET liftedAt = NULL WHERE hmac = ?", [
@@ -817,6 +825,7 @@ void test("who the pricing page's form and an invitation's button may email when
       status: "erased",
     });
     await sendTeamInviteSignInEmail({ kind: "team_invite_sign_in", url }, open);
+    await sendTeamInviteSignInEmail({ kind: "team_invite_help" }, open);
     assert.deepEqual(sent, []);
     // Without the key nobody can be looked up, so nothing goes.
     Reflect.deleteProperty(process.env, "EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY");

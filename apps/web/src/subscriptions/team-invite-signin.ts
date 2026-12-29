@@ -134,11 +134,12 @@ export async function planTeamInviteSignIn(
 
 export type TeamInviteSignInSend = (plan: TeamInviteSignInPlan, to: string) => Promise<void>;
 
-/** Postmark through the shared delivery path, which re-checks suppression. The sign-in link
- * also reaches a lifted address: only a plan that found an account has one. */
+/** Postmark through the shared delivery path, which re-checks suppression. All but the first
+ * link for somebody new also reach a lifted address: its route finds the account first, or
+ * there is no email. */
 export const sendTeamInviteSignInEmail: TeamInviteSignInSend = async (plan, to) => {
   const from = getEnv("POSTMARK_FROM_EMAIL") ?? "egghead <no-reply@egghead.local>";
-  const send = plan.kind === "team_invite_sign_in" ? sendAccountEmail : sendEmail;
+  const send = plan.kind === "team_invite_join" ? sendEmail : sendAccountEmail;
   await send(signupEmail({ ...plan, to, from }), { apiKey: getEnv("POSTMARK_API_KEY") });
 };
 
