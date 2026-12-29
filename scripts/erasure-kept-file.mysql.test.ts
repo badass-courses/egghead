@@ -7,6 +7,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { setTimeout } from "node:timers/promises";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
+import { markerRow } from "../apps/web/src/marketing/marker";
 import { z } from "zod";
 import { legacyIdentityHmac, legacyIdentityKey } from "../apps/web/src/signup/legacy-identity-hmac";
 import { errorCode } from "./erasure-cb-evidence";
@@ -1080,6 +1081,16 @@ void test("their refusals of marketing mail go with them, unless one is somebody
     const address = await suppressionHmac(OLD_ONLY, listKey);
     const other = await suppressionHmac("other@example.invalid", listKey);
     await w.listed(OLD_ONLY, "101");
+    // The key and the switch, and no list yet: that isn't the database they are for.
+    const early = await oldSite(w, f, await keep(w, f, [person("101", OLD_ONLY)]));
+    await assert.rejects(
+      runOldSiteOnly(
+        early.argv,
+        { ...early.env, ...list },
+        { connect: fixtureConnect, http: emptyHttp },
+      ),
+      { code: "MARKETING_LIST_UNAVAILABLE" },
+    );
     await w.db.query(await migration("marketing/migrations/0001-marketing-opt-out"));
     const refused = (
       id: string,
@@ -1106,7 +1117,7 @@ void test("their refusals of marketing mail go with them, unless one is somebody
     await refused("own-4", "c", "contact", "guid-1", "own-1");
     await refused("own-5", "d", "contact", "guid-1");
     await refused("zz-other", "e", "contact", "profile-1");
-    // The list's own marker, even in the same event.
+    // A marker of the list's key is nobody's refusal, even in the same event.
     await refused("zz-marker", "a", "key", "synthetic-marker");
     await refused("zz-third", "f", "address", other);
     const file = await keep(w, f, [person("101", OLD_ONLY)]);
@@ -1120,17 +1131,31 @@ void test("their refusals of marketing mail go with them, unless one is somebody
         );
       return { run, at };
     };
-    // The list is there, and the key isn't, or isn't its own.
+    const unavailable = { code: "MARKETING_LIST_UNAVAILABLE" };
+    const marker = markerRow(listKey);
+    const mark = (row: object) => w.db.query("INSERT INTO egghead_MarketingOptOut SET ?", [row]);
+    const unmark = () =>
+      w.db.query("DELETE FROM egghead_MarketingOptOut WHERE id = ?", [marker.id]);
+    // The right key, but the list doesn't say that it is, or says that it is another one.
+    await assert.rejects((await again()).run([]), unavailable);
+    await mark(markerRow("another-synthetic-key"));
+    await assert.rejects((await again()).run([]), unavailable);
+    await unmark();
+    await mark(marker);
+    // The list is there, and the switch or the key isn't, or the key isn't its own.
     const wrong = [
       {},
+      { ...list, EGGHEAD_MARKETING_OPT_OUT: "" },
+      { ...list, EGGHEAD_MARKETING_HMAC_KEY: "another-synthetic-key" },
       { ...list, EGGHEAD_MARKETING_HMAC_KEY: "" },
       { ...list, EGGHEAD_MARKETING_HMAC_KEY: `${listKey}\n` },
       { ...list, EGGHEAD_MARKETING_HMAC_KEY: key },
     ];
     await sequence(wrong, async (own) => {
-      await assert.rejects((await again()).run([], own), { code: "MARKETING_LIST_UNAVAILABLE" });
+      await assert.rejects((await again()).run([], own), unavailable);
     });
     const all = [
+      marker.id,
       "own-0",
       "own-1",
       "own-2",
@@ -1158,30 +1183,46 @@ void test("their refusals of marketing mail go with them, unless one is somebody
       await w.db.query("DELETE FROM egghead_MarketingOptOut WHERE id = 'link'");
     });
     const ready = z.object({ planSha256: z.string(), refusals: z.number() });
-    const early = await again();
-    const planned = ready.parse(await early.run([]));
+    const approved = await again();
+    const planned = ready.parse(await approved.run([]));
     assert.equal(planned.refusals, 6);
     // One more since then: not what was approved.
     await refused("own-6", "8", "cio", "profile-1");
-    await assert.rejects(early.run(["--apply", "--expect-plan", planned.planSha256]), {
-      code: "PLAN_MISMATCH",
-    });
-    assert.deepEqual(await left(), [
-      "own-0",
-      "own-1",
-      "own-2",
-      "own-3",
-      "own-4",
-      "own-5",
-      "own-6",
-      "zz-marker",
-      "zz-other",
-      "zz-third",
-    ]);
+    const apply = () => approved.run(["--apply", "--expect-plan", planned.planSha256]);
+    await assert.rejects(apply(), { code: "PLAN_MISMATCH" });
+    assert.deepEqual(await left(), [...all, "own-6"].toSorted());
     await w.db.query("DELETE FROM egghead_MarketingOptOut WHERE id = 'own-6'");
+    // The list gets another key while it runs. Seen under the lock, and nothing goes.
+    const load = await fixtureConnect(f.env["ERASURE_CB_DATABASE_URL"] ?? "", "read-write");
+    try {
+      await load.beginTransaction();
+      await load.query("SELECT id FROM egghead_LegacyIdentityIndexLock WHERE id = 1 FOR UPDATE");
+      const applied = apply().then(
+        () => "deleted",
+        (error: unknown) => errorCode(error),
+      );
+      await lockWaited(w, "egghead_LegacyIdentityIndexLock");
+      await unmark();
+      await mark(markerRow("another-synthetic-key"));
+      await load.commit();
+      assert.equal(await applied, "MARKETING_LIST_UNAVAILABLE");
+    } finally {
+      await load.end();
+    }
+    assert.deepEqual(await blocks(w), []);
+    await unmark();
+    await mark(marker);
     assert.deepEqual(await left(), all);
-    await early.run(["--apply", "--expect-plan", planned.planSha256]);
-    assert.deepEqual(await left(), ["zz-marker", "zz-other", "zz-third"]);
+    const others = () =>
+      queryRows(
+        w.db,
+        "SELECT * FROM egghead_MarketingOptOut WHERE id = ? OR id LIKE 'zz-%' ORDER BY id",
+        [marker.id],
+      );
+    const untouched = await others();
+    await apply();
+    assert.deepEqual(await left(), [marker.id, "zz-marker", "zz-other", "zz-third"]);
+    assert.deepEqual(await others(), untouched);
     await w.left({ people: [], rows: [], marks: ["101"] });
   }));
 
@@ -1194,6 +1235,9 @@ void test("an id that very many refusals share is nobody's to delete by", () =>
     const address = await suppressionHmac(OLD_ONLY, list.EGGHEAD_MARKETING_HMAC_KEY);
     await w.listed(OLD_ONLY, "101");
     await w.db.query(await migration("marketing/migrations/0001-marketing-opt-out"));
+    await w.db.query("INSERT INTO egghead_MarketingOptOut SET ?", [
+      markerRow(list.EGGHEAD_MARKETING_HMAC_KEY),
+    ]);
     await w.db.query(
       "INSERT INTO egghead_MarketingOptOut (id,eventKey,kind,identifier,source,refusedAt) VALUES ('own',REPEAT('a',64),'address',?,'synthetic','2024-01-01'), ('own-id',REPEAT('a',64),'cio','shared','synthetic','2024-01-01')",
       [address],

@@ -3,6 +3,7 @@
 // them. The links are the ones the erasure pass follows (apps/web/src/marketing/README.md).
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { z } from "zod";
+import { markerMatches, markerSql } from "../apps/web/src/marketing/marker";
 import { refuse } from "./erasure-cb-evidence";
 import type { Column } from "./erasure-cb-model";
 import { queryRows, type Db } from "./erasure-cb-store";
@@ -30,6 +31,15 @@ export function refusalKey(columns: readonly Column[], env: NodeJS.ProcessEnv, k
   if (columns.some((column) => column.table === TABLE) !== usable)
     refuse("MARKETING_LIST_UNAVAILABLE");
   return usable ? own : null;
+}
+
+/**
+ * Refuses unless the list was made with this key. Under another one every address has
+ * another hash, and a person's refusals would look like none.
+ */
+export async function assertRefusalKey(db: Db, key: string | null, lock: "" | " FOR SHARE" = "") {
+  if (key !== null && !markerMatches(await queryRows(db, `${markerSql}${lock}`), key))
+    refuse("MARKETING_LIST_UNAVAILABLE");
 }
 
 /**

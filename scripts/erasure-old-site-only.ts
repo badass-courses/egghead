@@ -53,7 +53,12 @@ import { discover } from "./erasure-cb-reads";
 import { sequence } from "./erasure-cb-sequence";
 import { connect, inventory, queryRows, type Db } from "./erasure-cb-store";
 import { readStripe } from "./erasure-cb-stripe";
-import { deleteRefusals, readRefusals, refusalKey } from "./erasure-old-site-only-refusals";
+import {
+  assertRefusalKey,
+  deleteRefusals,
+  readRefusals,
+  refusalKey,
+} from "./erasure-old-site-only-refusals";
 
 const PLAN_MAX_AGE_MS = 60 * 60 * 1000;
 const FEED_TOKEN_TABLE = "egghead_LegacyFeedToken";
@@ -424,6 +429,7 @@ async function deletePerson(input: {
   try {
     // No load and no other deletion writes the index until this commits.
     await fenceLegacyIndexWriter(db, access);
+    await assertRefusalKey(db, refusalsKey, " FOR SHARE");
     const now = await readHere(db, columns, access, subject, " FOR SHARE");
     if (
       now.accountHere ||
@@ -531,6 +537,7 @@ export async function runOldSiteOnly(
     const access = await legacyIndexAccess(db, columns, env, key);
     if (access.kind !== "keyed") return refuse("LEGACY_INDEX_ABSENT");
     const refusalsKey = refusalKey(columns, env, key);
+    await assertRefusalKey(db, refusalsKey);
     /** Whether they are gone. Null if not, or if it isn't this command that did it. */
     const done = async (railsUserId: string) => {
       const here = await readHere(db, columns, access, {
