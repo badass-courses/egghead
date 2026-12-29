@@ -56,13 +56,10 @@ const placed = (stored: string | null, move: Move) => {
   return email === move.from ? "from" : email === move.to ? "to" : "other";
 };
 
+type IndexAnswer = Extract<Awaited<ReturnType<typeof readIndex>>, { kind: "hits" }>;
+
 /** Which of the member's addresses Rails has, by the newest full index load. */
-async function railsPlace(db: Connection, move: Move, railsUserId: string | null) {
-  const readers = mysqlSignupRouteReaders(db);
-  const now = Date.now();
-  const from = await readIndex(readers, move.from, now);
-  const to = await readIndex(readers, move.to, now);
-  if (from.kind === "unavailable" || to.kind === "unavailable") return "unavailable";
+function railsPlace(from: IndexAnswer, to: IndexAnswer, railsUserId: string | null) {
   const only = (index: typeof from) =>
     railsUserId !== null &&
     index.hits.length > 0 &&
@@ -72,6 +69,46 @@ async function railsPlace(db: Connection, move: Move, railsUserId: string | null
   if (from.hits.length === 0 && only(to)) return "moved";
   if (to.hits.length === 0 && only(from)) return "first";
   return "conflict";
+}
+
+/**
+ * What the identity index says about this move. Sealed, it stays as it was on the day
+ * of its last load, so it can't say whether Rails has the new address yet. The account's
+ * own link says who the member is, and only another Rails account at one of the
+ * addresses is in the way.
+ */
+async function readRails(
+  db: Connection,
+  move: Move,
+  railsUserId: string | null,
+): Promise<Pick<DatabaseFacts, "rails" | "sealed" | "otherRailsAccounts">> {
+  const readers = mysqlSignupRouteReaders(db);
+  const now = Date.now();
+  const from = await readIndex(readers, move.from, now);
+  const to = await readIndex(readers, move.to, now);
+  if (from.kind === "unavailable" || to.kind === "unavailable")
+    return { rails: "unavailable", sealed: false, otherRailsAccounts: { found: 0, here: 0 } };
+  const others = [
+    ...new Set(
+      [...from.hits, ...to.hits]
+        .map((hit) => String(hit.railsUserId))
+        .filter((id) => id !== railsUserId),
+    ),
+  ];
+  const here = others.length
+    ? await select(
+        db,
+        z.object({ id: z.string() }),
+        `SELECT id FROM egghead_User WHERE legacyRailsUserId IN (${others.map(() => "?").join(", ")})`,
+        others,
+      )
+    : [];
+  const sealed = from.sealed && to.sealed;
+  return {
+    rails: sealed ? (others.length ? "conflict" : "account") : railsPlace(from, to, railsUserId),
+    sealed,
+    otherRailsAccounts: { found: others.length, here: here.length },
+  };
 }
 
 /** Links that could still sign someone in through the old address or as this
@@ -278,7 +315,7 @@ export async function readDatabase(
     suppressed,
     toReserved: open.some((intent) => intent.identityHmac === move.toHmac),
     checkoutOpen: reservationOpen || open.some((intent) => intent.identityHmac !== move.toHmac),
-    rails: await railsPlace(db, move, user?.legacyRailsUserId ?? null),
+    ...(await readRails(db, move, user?.legacyRailsUserId ?? null)),
     accounts: accounts.map((account) => ({
       provider: account.provider,
       // Keyed: provider ids are short numbers, so a plain hash could be reversed.
