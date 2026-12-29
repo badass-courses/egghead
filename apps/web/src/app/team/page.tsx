@@ -15,6 +15,7 @@ import { overCapacityCopy } from "../../subscriptions/over-capacity-copy";
 import { getOwnedTeamSubscription } from "../../subscriptions/team";
 import { createTeamInviteToken } from "../../subscriptions/team-invite-token";
 import { teamWritesAllowed } from "../../subscriptions/write-policy";
+import { NavAccountFollows } from "../nav-account-follows";
 import {
   claimTeamSeat,
   inviteTeamMember,
@@ -268,6 +269,7 @@ async function TeamContent({ searchParams }: { searchParams: Promise<TeamSearchP
               </p>
             </div>
             <form action={claimTeamSeat}>
+              <NavAccountFollows />
               <input name="subscriptionId" type="hidden" value={team.id} />
               <Button disabled={!writesAllowed} type="submit" variant="navy">
                 Claim my seat
