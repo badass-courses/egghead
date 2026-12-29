@@ -80,6 +80,7 @@ function syntheticLesson(id: string): LessonForPage {
     title: id,
     slug: id,
     description: "",
+    instructors: [],
     body: null,
     duration: null,
     freeForever: true,

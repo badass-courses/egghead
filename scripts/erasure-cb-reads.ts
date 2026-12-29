@@ -43,6 +43,7 @@ import {
   type LegacyIndexAccess,
 } from "./erasure-cb-legacy-index";
 import { fenceLegacyIndexWriter } from "./erasure-cb-legacy-index-db";
+import type { Neighbour } from "./erasure-cb-shared-address";
 import {
   NATIVE_SIGNUP_INTENT_TABLE,
   SIGNUP_LINK_TOKEN_NAMESPACE,
@@ -217,6 +218,8 @@ export async function discover(
     fullPayloads?: boolean;
     references?: Map<string, Set<string>>;
     expectedCandidateSha?: string;
+    /** Hashes the evidence has to cover besides everyone found here. */
+    alsoInCandidates?: readonly string[];
     requiredHashes?: string[];
     /** People already deleted, with the ids of their deleted memberships. */
     requiredSubjects?: { id: string; hmac: string; memberships: string[] }[];
@@ -352,7 +355,10 @@ export async function discover(
   await sequence(["egghead_User", "egghead_Account"], (table) => scan(table, true));
   const matchedHashes = new Set([...result.matches.values()].map((m) => m.hmac));
   const candidateSha = sha(
-    JSON.stringify({ version: 2, hmacs: [...matchedHashes].toSorted() }) + "\n",
+    JSON.stringify({
+      version: 2,
+      hmacs: [...new Set([...matchedHashes, ...(options.alsoInCandidates ?? [])])].toSorted(),
+    }) + "\n",
   );
   if (options.expectedCandidateSha && candidateSha !== options.expectedCandidateSha)
     refuse("RAILS_CANDIDATE_SET_MISMATCH");
@@ -488,8 +494,12 @@ export async function targeted(input: {
   lock?: boolean;
   deadlineAt?: number;
   onLocks?: (cost: { rows: number; roundTrips: number }) => void;
-  /** The index custody decision and this subject's Rails facts. */
-  legacyIndex?: { access: LegacyIndexAccess; rail: RailsFacts | undefined };
+  /** The index custody decision, this subject's Rails facts and who else is at their address. */
+  legacyIndex?: {
+    access: LegacyIndexAccess;
+    rail: RailsFacts | undefined;
+    neighbours: readonly Neighbour[];
+  };
 }): Promise<Snapshot> {
   const { db, columns: allColumns, id, match, discovery, lock } = input;
   const columns = allColumns.filter((column) => isOwnedTable(column.table));
@@ -619,6 +629,7 @@ export async function targeted(input: {
       user: (data["egghead_User"] ?? []).find((row) => row["id"] === id),
       rawEmails: match.rawEmails,
       rail: input.legacyIndex.rail,
+      neighbours: input.legacyIndex.neighbours,
     });
     await read(LEGACY_INDEX_TABLE, "railsUserId", [...subject.railsUserIds]);
     await read(LEGACY_INDEX_TABLE, "emailHmac", [...subject.emailHmacs]);

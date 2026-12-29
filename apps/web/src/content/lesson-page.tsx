@@ -24,6 +24,7 @@ import {
 import type { CourseForPage } from "./course";
 import { CourseCurriculum, courseDurationLabel } from "./course-lesson-list";
 import { isHlsStream } from "./hls-stream";
+import { InstructorNames } from "./instructor-names";
 import { lessonRequiresAccess } from "./lesson-access";
 import { LessonHtmlVideo } from "./lesson-html-video";
 import { LessonMuxPlayer } from "./lesson-mux-player";
@@ -304,15 +305,20 @@ export async function LessonAccessExperience({
 
 export function CourseLessonDetails({
   header,
+  instructors,
   navigation,
 }: {
   header: ReactNode;
+  instructors: LessonForPage["instructors"];
   navigation: ReactNode;
 }) {
   return (
     <>
       {navigation}
-      <div className="order-2 min-[960px]:order-3 min-[960px]:col-span-2">{header}</div>
+      <div className="order-2 grid grid-cols-1 gap-3 min-[960px]:order-3 min-[960px]:col-span-2">
+        {header}
+        <InstructorNames instructors={instructors} />
+      </div>
     </>
   );
 }
@@ -374,7 +380,10 @@ function LessonMain({
   return (
     <MuxPlayerProvider>
       <Stack gap="loose">
-        <SectionHeader description={lesson.description} eyebrow={eyebrow} title={lesson.title} />
+        <div className="grid grid-cols-1 gap-3">
+          <SectionHeader description={lesson.description} eyebrow={eyebrow} title={lesson.title} />
+          <InstructorNames instructors={lesson.instructors} />
+        </div>
         <Suspense fallback={<LessonAccessFallback lesson={lesson} />}>{accessComponent}</Suspense>
         <MarkdownContent label="Lesson body">{lesson.body}</MarkdownContent>
         <Suspense>
@@ -443,6 +452,7 @@ export async function CourseLessonPageStatic({
                         }
                       />
                     }
+                    instructors={lesson.instructors}
                     navigation={
                       <CourseLessonNavigation activeLessonSlug={lesson.slug} course={course} />
                     }

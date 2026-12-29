@@ -142,6 +142,7 @@ void test("actual Ruby exporter runs read-only model fixture and Node opens its 
               "authoritySource",
               "firstDeletionStartedAt",
               "lastDeletionCompletedAt",
+              "loginAtAddress",
               "onlyOwnScrambledAddress",
               "previousSignInAt",
               "sameSignInIp",
