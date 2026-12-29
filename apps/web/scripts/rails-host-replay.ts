@@ -8,7 +8,7 @@ import { NextRequest } from "next/server";
 
 import { proxy } from "../src/proxy";
 import { isLegacyShortLinkPath } from "../src/routing/legacy-short-links";
-import { RAILS_HOST, railsHostRoute } from "../src/routing/rails-host";
+import { isLegacyGiftPath, RAILS_HOST, railsHostRoute } from "../src/routing/rails-host";
 
 const help = `pnpm exec tsx apps/web/scripts/rails-host-replay.ts FILE [--check-origin URL]
 
@@ -16,11 +16,14 @@ Keep the file and report private. Supply headerless TSV, one row per method and 
 METHOD<TAB>PATH<TAB>REQUESTS<TAB>DISTINCT_CALLERS
 Use uppercase methods and positive counts. The caller count is a lower bound.
 Remove queries and replace personal values with TOKEN or ADDRESS before export.
+Use paths without . or .. segments. The URL parser would remove them.
 Rails logs unknown paths as /404. The original path is lost, so omit those rows.
 
 Offline by default. Offline reports always have complete=false.
 --check-origin checks distinct redirect targets, feeds and pages on the new site.
-It sends one GET at a time, 250 ms apart, and never follows redirects.
+It sends one GET at a time, 250 ms apart. It follows up to three redirects
+on the same origin and drops queries. Login redirects and HTTP 401 appear
+in signInRequired. The tool never signs in.
 Short links need a separate check at the edge.
 Exit 2 for any "no rule", "retry" or "not checked" row, even if targets also fail.
 Exit 1 for invalid input, offline runs or failed target checks.
@@ -36,8 +39,10 @@ export function describeResponse(path: string, response: Response) {
   if (status >= 300 && status < 400 && target) return { kind: "redirect", status, target } as const;
   if (status === 410) return { kind: "gone", status } as const;
   if (status === 200) {
-    const kind = railsHostRoute(path).kind === "serve-feed" ? "feed" : "page";
-    return { kind, status, target: path } as const;
+    const route = railsHostRoute(path);
+    return route.kind === "serve-feed"
+      ? ({ kind: "feed", status, target: route.path } as const)
+      : ({ kind: "page", status, target: path } as const);
   }
   return { kind: "no rule", status } as const;
 }
@@ -53,6 +58,7 @@ function replayLine(line: string, index: number) {
     !method ||
     !METHODS.includes(method) ||
     !path ||
+    /\/(?:\.|%2e){1,2}(?:\/|$)/i.test(path) ||
     !Number.isSafeInteger(requests) ||
     callersAtLeast > requests
   ) {
@@ -70,14 +76,55 @@ function replayLine(line: string, index: number) {
   }
   return {
     method,
-    path,
+    path: isLegacyGiftPath(path) ? "/gifts" : path,
     requests,
     callersAtLeast,
     ...describeResponse(request.nextUrl.pathname, proxy(request)),
   };
 }
 
-async function checkTargets(origin: string, targets: Set<string>) {
+type TargetResult = {
+  status: number | "unavailable";
+  reason?: "off-origin" | "loop" | "redirect limit" | "sign-in-required";
+};
+
+async function checkTarget(url: URL, visited = new Set<string>()): Promise<TargetResult> {
+  visited.add(url.href);
+  const response = await fetch(url, {
+    method: "GET",
+    redirect: "manual",
+    signal: AbortSignal.timeout(10_000),
+  });
+  await response.body?.cancel();
+  const { status } = response;
+  if (status === 401) return { status, reason: "sign-in-required" };
+  const location = response.headers.get("location");
+  if (!location || ![301, 302, 303, 307, 308].includes(status)) return { status };
+
+  const next = URL.parse(location, url);
+  if (
+    !next ||
+    next.origin !== url.origin ||
+    next.protocol !== url.protocol ||
+    next.username ||
+    next.password
+  ) {
+    return { status, reason: "off-origin" };
+  }
+  next.search = "";
+  next.hash = "";
+  if (visited.has(next.href)) return { status, reason: "loop" };
+  if (visited.size > 3) return { status, reason: "redirect limit" };
+  if (/^\/login\/?$/.test(next.pathname)) return { status, reason: "sign-in-required" };
+
+  await pause(250);
+  return checkTarget(next, visited);
+}
+
+async function checkTargets(origin: string | undefined, targets: Set<string>) {
+  const failedTargets: (TargetResult & { target: string })[] = [];
+  const signInRequired: { target: string; status: number | "unavailable" }[] = [];
+  if (origin === undefined) return { failedTargets, signInRequired };
   const base = URL.parse(origin);
   if (!base || !["http:", "https:"].includes(base.protocol) || base.href !== base.origin + "/") {
     throw new InputError("Supply an HTTP(S) origin without credentials, path or query.");
@@ -85,25 +132,23 @@ async function checkTargets(origin: string, targets: Set<string>) {
   if (base.hostname.replace(/\.+$/, "") === RAILS_HOST) {
     throw new InputError("Supply the new site as the origin.");
   }
-  const failures: { target: string; status: number | "unavailable" }[] = [];
   await [...targets].reduce(async (previous, target, index) => {
     await previous;
     if (index > 0) await pause(250);
     const url = new URL(base);
     url.pathname = new URL(target, base).pathname;
     try {
-      const response = await fetch(url, {
-        method: "GET",
-        redirect: "manual",
-        signal: AbortSignal.timeout(10_000),
-      });
-      await response.body?.cancel();
-      if (response.status !== 200) failures.push({ target: url.href, status: response.status });
+      const result = await checkTarget(url);
+      if (result.reason === "sign-in-required") {
+        signInRequired.push({ target: url.href, status: result.status });
+      } else if (result.status !== 200) {
+        failedTargets.push({ target: url.href, ...result });
+      }
     } catch {
-      failures.push({ target: url.href, status: "unavailable" });
+      failedTargets.push({ target: url.href, status: "unavailable" });
     }
   }, Promise.resolve());
-  return failures;
+  return { failedTargets, signInRequired };
 }
 
 export async function replay(input: string, origin?: string) {
@@ -113,7 +158,7 @@ export async function replay(input: string, origin?: string) {
     .map(replayLine)
     .toSorted((a, b) => b.requests - a.requests);
   const targets = new Set(rows.flatMap((row) => ("target" in row ? [row.target] : [])));
-  const failedTargets = origin === undefined ? [] : await checkTargets(origin, targets);
+  const { failedTargets, signInRequired } = await checkTargets(origin, targets);
   const needsReview = rows.some(
     ({ kind }) => kind === "no rule" || kind === "retry" || kind === "not checked",
   );
@@ -123,6 +168,7 @@ export async function replay(input: string, origin?: string) {
     rows,
     checkedTargets,
     failedTargets,
+    signInRequired,
     complete,
     exitCode: needsReview ? 2 : complete ? 0 : 1,
   };

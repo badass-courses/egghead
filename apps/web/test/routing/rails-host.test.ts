@@ -68,6 +68,71 @@ void test("legacy page redirects go straight to a real canonical route without c
   assert.equal(proxy(request("/users/sign_in", "POST")).status, 405);
 });
 
+for (const [from, to, status] of [
+  ["/gifts", "/gifts/claim", 307],
+  ["/gifts/sample", "/gifts/claim", 307],
+  ["/gifts/claim/sample", "/gifts/claim", 307],
+  ["/instructors", "/instructors", 301],
+  ["/instructors/example-name", "/instructors/example-name", 301],
+  ["/browse", "/q", 301],
+  ["/browse/lessons", "/q", 301],
+  ["/browse/lessons/Vue.js", "/q/Vue.js", 301],
+  ["/playlists", "/courses", 301],
+  ["/users/edit", "/profile", 301],
+  ["/about", "/", 301],
+] as const) {
+  void test(`legacy ${from} sends only GET and HEAD to ${to}`, () => {
+    for (const method of ["GET", "HEAD"]) {
+      const response = proxy(request(`${from}/?discard=yes`, method));
+      assert.equal(response.status, status);
+      assert.equal(response.headers.get("location"), `https://egghead.io${to}`);
+      assert.equal(response.headers.get("cache-control"), "no-store");
+      assert.equal(response.headers.get("referrer-policy"), "no-referrer");
+    }
+    const post = proxy(request(from, "POST"));
+    assert.equal(post.status, 405);
+    assert.equal(post.headers.get("location"), null);
+  });
+}
+
+void test("gift details stay out of headers, bodies, logs and the replay report", async (t) => {
+  const log = (["log", "info", "warn", "error", "debug"] as const).map(
+    (level) => t.mock.method(console, level, () => {}).mock,
+  );
+  for (const path of ["/gifts/sample-code", "/gifts/claim/sample-code"]) {
+    for (const method of ["GET", "HEAD", "POST"]) {
+      const response = proxy(request(`${path}?code=sample-code`, method));
+      assert.doesNotMatch(JSON.stringify([...response.headers]), /sample-code/);
+      assert.equal(response.body, null);
+    }
+  }
+  const report = await replay(sampleRequest("/gifts/claim/sample-code"));
+  assert.doesNotMatch(JSON.stringify(report), /sample-code/);
+  assert.ok(log.every((entry) => entry.callCount() === 0));
+});
+
+void test("browse accepts dots only inside a tag and leaves unrelated paths unmapped", () => {
+  for (const tag of [".", "..", ".vue", "vue.", "vue..js", "..%2fadmin", "one%2Ftwo", "%2e%2e"]) {
+    assert.equal(railsHostRoute(`/browse/x/${tag}`).kind, "unmapped");
+  }
+  for (const path of [
+    "/browse/x/..%2fadmin",
+    "/browse/x/one%2Ftwo",
+    "/admin",
+    "/admin/example",
+    "/tags",
+    "/tags/example",
+    "/downloads",
+    "/users/auth/example",
+    "/gifts-other",
+  ]) {
+    const response = proxy(request(path));
+    assert.equal(response.status, 404, path);
+    assert.equal(response.headers.get("location"), null);
+  }
+  assert.equal(proxy(request("/instructors/example/feed")).status, 410);
+});
+
 void test("password reset redirects discard reset tokens and the entire query", () => {
   for (const path of ["/users/password/new", "/users/password/edit"]) {
     for (const method of ["GET", "HEAD"]) {
@@ -316,6 +381,14 @@ void test("Rails tokens and APIs never fall through to CourseBuilder", async () 
   }
 });
 
+function sampleRequest(path: string) {
+  return `GET\t${path}\t1\t1`;
+}
+
+function redirect(location: string, status = 302) {
+  return new Response(null, { status, headers: { location } });
+}
+
 void describe("legacy address replay", () => {
   for (const [line, kind] of [
     ["GET\t/missing.txt\t1\t1", "no rule"],
@@ -335,7 +408,7 @@ void describe("legacy address replay", () => {
 
   void test("only a checked replay can pass", async (t) => {
     const get = t.mock.method(globalThis, "fetch", async () => new Response());
-    const input = "GET\t/courses/sample\t1\t1";
+    const input = sampleRequest("/courses/sample");
     const offline = await replay(input);
     assert.equal(offline.complete, false);
     assert.equal(offline.exitCode, 1);
@@ -420,6 +493,17 @@ void describe("legacy address replay", () => {
     });
   });
 
+  void test("checks the feed path selected by the proxy after removing the trailing slash", async (t) => {
+    const calls: string[] = [];
+    t.mock.method(globalThis, "fetch", async (url: URL) => {
+      calls.push(url.pathname);
+      return new Response();
+    });
+    const result = await replay(sampleRequest("/lessons/feed.rss/"), "https://example.test");
+    assert.deepEqual(calls, ["/lessons/feed.rss"]);
+    assert.equal(result.complete, true);
+  });
+
   void test("a feed passed through the proxy can fail at the origin", async (t) => {
     const get = t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 404 }));
     const result = await replay("HEAD\t/lessons/feed.rss\t1\t1", "https://example.test");
@@ -451,6 +535,9 @@ void describe("legacy address replay", () => {
       "GET\t/test?discard=yes\t1\t1",
       "GET\t//example.test/x\t1\t1",
       "GET\t/test#fragment\t1\t1",
+      sampleRequest("/browse/x/."),
+      sampleRequest("/browse/x/.."),
+      sampleRequest("/browse/x/%2e%2e"),
       "GET\ttest\t1\t1",
       "get\t/test\t1\t1",
       "GET\t/test\t0\t0",
@@ -468,6 +555,80 @@ void describe("legacy address replay", () => {
     );
     assert.equal(get.mock.callCount(), 0);
   });
+
+  const origin = "https://example.test";
+  const start = "/courses/sample";
+  const target = origin + start;
+
+  void test("follows up to three same-origin redirects by GET without queries or fragments", async (t) => {
+    const calls: string[] = [];
+    const answers = [
+      redirect("next?discard=yes", 301),
+      redirect("/second#part", 303),
+      redirect(origin + "/final", 308),
+      new Response(),
+    ];
+    t.mock.method(globalThis, "fetch", async (url: URL, options: RequestInit) => {
+      assert.equal(options.method, "GET");
+      assert.equal(options.redirect, "manual");
+      calls.push(url.href);
+      return answers.shift();
+    });
+    const result = await replay(sampleRequest(start), origin);
+    assert.deepEqual(calls, [
+      target,
+      origin + "/courses/next",
+      origin + "/second",
+      origin + "/final",
+    ]);
+    assert.equal(result.complete, true);
+  });
+
+  for (const [name, steps, reason] of [
+    ["another host", ["//other.test/login"], "off-origin"],
+    ["another port", ["https://example.test:8080/next"], "off-origin"],
+    ["another scheme", ["http://example.test/next"], "off-origin"],
+    ["a loop", ["/next", start + "?again=yes"], "loop"],
+    ["a fourth redirect", ["/first", "/second", "/third", "/fourth"], "redirect limit"],
+  ] as const) {
+    void test(`reports ${name} without following it`, async (t) => {
+      const calls: string[] = [];
+      const locations = [...steps];
+      t.mock.method(globalThis, "fetch", async (url: URL) => {
+        calls.push(url.pathname);
+        return redirect(locations.shift() ?? "/unexpected");
+      });
+      const result = await replay(sampleRequest(start), origin);
+      assert.deepEqual(calls, [start, ...steps.slice(0, -1)]);
+      assert.deepEqual(result.failedTargets, [{ target, status: 302, reason }]);
+      assert.equal(result.exitCode, 1);
+    });
+  }
+
+  void test("keeps the final status with the original target", async (t) => {
+    t.mock.method(globalThis, "fetch", async (url: URL) =>
+      url.pathname === start ? redirect("/final") : new Response(null, { status: 404 }),
+    );
+    const result = await replay(sampleRequest(start), origin);
+    assert.deepEqual(result.failedTargets, [{ target, status: 404 }]);
+  });
+
+  for (const status of [307, 401]) {
+    void test(`lists sign-in separately for ${status}`, async (t) => {
+      const calls: string[] = [];
+      t.mock.method(globalThis, "fetch", async (url: URL) => {
+        calls.push(url.pathname);
+        return status === 401
+          ? new Response(null, { status })
+          : redirect("/login?callbackUrl=discard", status);
+      });
+      const result = await replay(sampleRequest("/profile"), origin);
+      assert.deepEqual(calls, ["/profile"]);
+      assert.deepEqual(result.signInRequired, [{ target: origin + "/profile", status }]);
+      assert.deepEqual(result.failedTargets, []);
+      assert.equal(result.exitCode, 0);
+    });
+  }
 
   void test("checks each target once by GET and retains failures alongside missing rules", async (t) => {
     const calls: string[] = [];

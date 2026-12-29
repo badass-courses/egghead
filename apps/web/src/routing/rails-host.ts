@@ -11,9 +11,11 @@ export const RAILS_HOST_CONDITION = { type: "host", value: "app\\.egghead\\.io" 
 
 const PAGE_REDIRECTS = new Map([
   ["/", "/"],
+  ["/about", "/"],
   ["/robots.txt", "/robots.txt"],
   ["/sitemap.xml", "/sitemap.xml"],
   ["/profile", "/profile"],
+  ["/users/edit", "/profile"],
   ["/login", "/login"],
   ["/users/sign_in", "/login"],
   ["/users/sign_up", "/pricing"],
@@ -21,6 +23,8 @@ const PAGE_REDIRECTS = new Map([
   ["/users/password/new", "/login"],
   ["/users/password/edit", "/login"],
   ["/courses", "/courses"],
+  ["/playlists", "/courses"],
+  ["/instructors", "/instructors"],
   ["/lessons", "/lessons"],
   ["/articles", "/blog"],
   ["/search", "/q"],
@@ -46,10 +50,14 @@ const WEBHOOKS = new Set([
 const KIT_EVENTS = /^\/(?:kcd_)?convertkit_events(?:\/|$)/;
 const OLD_MAIL = /^\/(?:mailkick\/subscriptions\/|unsubscribed$|confirm\/)/;
 const PROFILE = /^\/users\/\d+$/;
-const CONTENT_PAGE = /^\/(?:courses|playlists|series|lessons)\/[a-z0-9][a-z0-9_~-]*$/i;
+const CONTENT_PAGE = /^\/(?:courses|playlists|series|lessons|instructors)\/[a-z0-9][a-z0-9_~-]*$/i;
 const LESSON_EMBED = /^\/lessons\/[a-z0-9][a-z0-9_~-]*\/embed$/i;
 const ARTICLE_PAGE = /^\/articles\/([a-z0-9][a-z0-9_~-]*)$/i;
-const BROWSE_TAG = /^\/browse\/[a-z0-9_-]+\/([a-z0-9][a-z0-9_-]*)$/i;
+const BROWSE = /^\/browse\/[a-z0-9_-]+(?:\/([a-z0-9][a-z0-9_-]*(?:\.[a-z0-9_-]+)*))?$/i;
+
+export function isLegacyGiftPath(path: string) {
+  return path === "/gifts" || path.startsWith("/gifts/");
+}
 
 type RailsHostRoute =
   | { kind: "serve-feed"; path: string }
@@ -68,6 +76,9 @@ export function railsHostRoute(pathname: string): RailsHostRoute {
   if (OLD_MAIL.test(path)) {
     return { kind: "redirect", location: `${EGGHEAD_ORIGIN}/contact`, status: 307 };
   }
+  if (isLegacyGiftPath(path)) {
+    return { kind: "redirect", location: `${EGGHEAD_ORIGIN}/gifts/claim`, status: 307 };
+  }
   if (PUBLIC_FEEDS.has(path)) return { kind: "serve-feed", path };
 
   const target = canonicalPath(path);
@@ -84,6 +95,7 @@ function canonicalPath(path: string): string | null {
   if (CONTENT_PAGE.test(path) || LESSON_EMBED.test(path)) return path;
   const article = ARTICLE_PAGE.exec(path)?.[1];
   if (article) return `/blog/${article}`;
-  const tag = BROWSE_TAG.exec(path)?.[1];
-  return tag ? `/q/${tag}` : null;
+  const browse = BROWSE.exec(path);
+  if (!browse) return null;
+  return browse[1] ? `/q/${browse[1]}` : "/q";
 }
