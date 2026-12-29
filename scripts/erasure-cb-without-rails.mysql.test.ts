@@ -26,7 +26,7 @@ import {
   type NativeRequest,
   type NativeRequestFile,
 } from "./erasure-cb-native-request";
-import { sha } from "./erasure-cb-model";
+import { sha, TOMBSTONE } from "./erasure-cb-model";
 import { inventory, queryRows } from "./erasure-cb-store";
 import { schemaSql } from "./erasure-cb-reads";
 import { sequence } from "./erasure-cb-sequence";
@@ -579,7 +579,16 @@ for (const first of ["old", "new"] as const)
       if (first === "old") {
         await leaver();
         await w.left({ people: ["new"], rows: [], marks: ["101"] });
+        // Their customer's row stays without a name, and Rails still has the customer at
+        // this address. It isn't the new owner's.
+        await w.db.execute(
+          "INSERT INTO egghead_MerchantCustomer (id,userId,merchantAccountId,identifier,createdAt) VALUES ('mc-old',?,'account','cus_old','2020-01-01 00:00:00')",
+          [TOMBSTONE],
+        );
         await owner();
+        assert.deepEqual(await queryRows(w.db, "SELECT id, userId FROM egghead_MerchantCustomer"), [
+          { id: "mc-old", userId: TOMBSTONE },
+        ]);
       } else {
         await owner();
         await w.left({ people: ["old"], rows: [["101", FORMER]], marks: [] });
@@ -835,6 +844,25 @@ void test("somebody who came back to the old site under a new account isn't dele
     assert.equal((await answered("somebody-else")).expectedDeleteCount, 1);
     assert.equal(await w.apply(), 0);
     await w.left({ people: [], rows: [["202", HERE]], marks: ["101"] });
+  }));
+
+void test("the same person's second account appears here between the plan and the delete: both stay", () =>
+  inWorld(async (w) => {
+    await sharedAddress(w);
+    const requests = [await w.request(HERE, { oldMember: true })];
+    const sharedAddresses = [await w.shared(HERE, "202", "same-person")];
+    await w.block(requests);
+    await w.given({ requests, sharedAddresses }, oneRails);
+    assert.equal((await w.dry()).expectedDeleteCount, 1);
+    assert.equal(
+      await w.apply({
+        beforeTransaction: async () => {
+          await w.person("second", "second@example.invalid", "202");
+        },
+      }),
+      2,
+    );
+    await w.left({ people: ["old", "second"], rows: [...bothRows], marks: [] });
   }));
 
 void test("a row that lands between the plan and the delete holds the person", () =>
