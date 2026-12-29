@@ -1,5 +1,6 @@
 import type { PoolConnection } from "mysql2";
 
+import { getEnv } from "../env";
 import { closeInnerNow, socketOf } from "./close-connection";
 
 /** `database`: when PlanetScale ends a statement itself, reads and writes alike. Less than the 20
@@ -23,18 +24,33 @@ function limitsInUse(): typeof QUERY_LIMITS | null {
   return typeof database === "number" && typeof ours === "number" ? { database, ours } : null;
 }
 
-/** PlanetScale's own word that a statement ran into its limit. */
-const CUT_BY_DATABASE = 3024;
+/** How Vitess says that it ended a statement or a whole transaction: a time ran out, the
+ * transaction was already ended, or the call was given up. PlanetScale sends all three as 1105,
+ * its number for any error of its own, and only the text tells them from the others. */
+const ENDED = /\bcode = (DeadlineExceeded|Aborted|Canceled)\b/;
+
+/** What the database ended the work with, or null for any other error. A deadlock or a wrong
+ * table name keeps its own number, and its connection stays. */
+function endedByDatabase(error: unknown): string | null {
+  if (!(error instanceof Error) || !("errno" in error)) return null;
+  // Other versions of MySQL and Vitess have numbers for it.
+  if (error.errno === 3024 || error.errno === 1317) return String(error.errno);
+  return (error.errno === 1105 && ENDED.exec(error.message)?.[1]) || null;
+}
 
 /**
  * Puts the limits on each new connection of a pool.
  *
  * After a cut the connection is closed at once, before the caller hears of it. PlanetScale ends
- * the transaction with the statement, but the statement after the next would run outside of it
- * and be kept. On a closed connection nothing can follow.
+ * the transaction with the statement, but the next statement would run outside of it and be
+ * kept. On a closed connection nothing can follow.
  */
 export function queryLimiter(pool: string, planetScale: boolean) {
-  let refused = false;
+  let warned = false;
+  const warnOnce = (name: string, detail: object) => {
+    if (!warned) console.warn(`[egghead-db] warning=${name} ${JSON.stringify(detail)}`);
+    warned = true;
+  };
   return (connection: PoolConnection) => {
     const limits = limitsInUse();
     const socket = socketOf(connection);
@@ -48,10 +64,10 @@ export function queryLimiter(pool: string, planetScale: boolean) {
       timer ??= setTimeout(quiet, limits.ours).unref();
       timer.refresh();
     };
-    const cut = (by: "database" | "us") => {
+    const cut = (by: "database" | "us", code?: string) => {
       clearTimeout(timer);
       const ms = Math.round(performance.now() - heardAt);
-      console.warn(`[egghead-db] warning=query-cut ${JSON.stringify({ by, pool, ms })}`);
+      console.warn(`[egghead-db] warning=query-cut ${JSON.stringify({ by, pool, ms, code })}`);
       closeInnerNow(connection);
     };
     const waiting = () => Boolean(Reflect.get(connection, "_command"));
@@ -74,24 +90,25 @@ export function queryLimiter(pool: string, planetScale: boolean) {
       const onResult: unknown = Reflect.get(command, "onResult");
       if (typeof onResult === "function")
         Reflect.set(command, "onResult", (...result: unknown[]) => {
-          const [error] = result;
-          if (error instanceof Error && "errno" in error && error.errno === CUT_BY_DATABASE)
-            cut("database");
+          const code = endedByDatabase(result[0]);
+          // The text of the error names the database's inside. It stays out of the log.
+          if (code) cut("database", code);
           Reflect.apply(onResult, command, result);
         });
       if (!waiting()) heard();
       return Reflect.apply(addCommand, connection, [command]);
     });
 
-    // Plain MySQL doesn't know it. First in line, before the pool's owner sends anything.
-    if (!planetScale) return;
+    // Plain MySQL doesn't know it. On the live site that would be a surprise.
+    if (!planetScale) {
+      if (getEnv("EGGHEAD_RUNTIME") === "production")
+        warnOnce("query-limit-unknown-host", { pool });
+      return;
+    }
+    // First in line, before the pool's owner sends anything.
     connection.query(`SET query_timeout = ${limits.database}`, (error) => {
       // Never a reason to have no database. A connection that is lost says so itself.
-      if (!error || error.fatal || refused) return;
-      refused = true;
-      console.warn(
-        `[egghead-db] warning=query-limit-refused ${JSON.stringify({ pool, errno: error.errno })}`,
-      );
+      if (error && !error.fatal) warnOnce("query-limit-refused", { pool, errno: error.errno });
     });
   };
 }
