@@ -622,6 +622,51 @@ await test("a legacy row's owner page reads every grant, so it agrees with the s
   assert.equal(attempt.status, "full");
 });
 
+await test("a deleted customer's marker is written in order: every subscription, or none", async () => {
+  const { recordDeletedCustomer, DELETED_CUSTOMER_MARKER_FIELD } =
+    await import("../apps/web/src/subscriptions/deleted-customers");
+  const first = await seed({ seats: 2, assigned: [`marker-owner-${RUN}`] });
+  const customer = customerFor(first.stripeSubscriptionId);
+  const all = [
+    first,
+    await seed({ seats: 2, assigned: [`marker-owner-${RUN}`] }),
+    await seed({ seats: 2, assigned: [`marker-owner-${RUN}`] }),
+  ].map(({ subscriptionId }) => subscriptionId);
+  await pool.query(
+    "UPDATE egghead_MerchantSubscription ms JOIN egghead_Subscription s ON s.merchantSubscriptionId = ms.id SET ms.merchantCustomerId = (SELECT id FROM egghead_MerchantCustomer WHERE identifier = ?) WHERE s.id IN (?)",
+    [customer, all],
+  );
+  const marked = async () =>
+    (
+      await rows(
+        `SELECT id FROM egghead_Subscription WHERE id IN (?) AND JSON_EXTRACT(fields, '$.${DELETED_CUSTOMER_MARKER_FIELD}') IS NOT NULL`,
+        [all],
+      )
+    ).length;
+  const input = { stripeCustomerId: customer, metadata: { egghead_owner: "cb" } };
+  const connection = await localDocker.createLocalMysqlConnection();
+  try {
+    // The server ends the transaction with the first update, as it does for a deadlock.
+    const send = connection.query.bind(connection);
+    let updates = 0;
+    mock.method(connection, "query", async (query: { sql: string }, values?: unknown[]) => {
+      if (/^update /i.test(query.sql) && ++updates === 1) {
+        await send("ROLLBACK");
+        throw new Error("synthetic lost update");
+      }
+      return send(query, values);
+    });
+    const lost = drizzle(connection, { mode: "default", schema: checkoutSchema });
+    await assert.rejects(recordDeletedCustomer(input, lost));
+    assert.equal(updates, 1);
+  } finally {
+    await connection.end();
+  }
+  assert.equal(await marked(), 0);
+  assert.equal(await recordDeletedCustomer(input), 3);
+  assert.equal(await marked(), 3);
+});
+
 await test("a deleted CB customer's cancellation routes by its recorded marker and revokes grants", async () => {
   const { recordDeletedCustomer, readDeletedCustomerRecord } =
     await import("../apps/web/src/subscriptions/deleted-customers");
