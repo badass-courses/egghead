@@ -598,7 +598,8 @@ export async function targeted(input: {
     const expand = async (offset: number, round: number): Promise<void> => {
       if (offset === found.length) return;
       if (round === 16) refuse("MARKETING_PROFILE_READ_LIMIT");
-      const next = found.slice(offset).filter((row) => row["kind"] !== "key");
+      const end = found.length;
+      const next = found.slice(offset, end).filter((row) => row["kind"] !== "key");
       await read(
         marketing,
         "id",
@@ -620,7 +621,7 @@ export async function targeted(input: {
         "identifier",
         profiles.map((row) => row["identifier"] ?? null),
       );
-      return expand(offset + next.length, round + 1);
+      return expand(end, round + 1);
     };
     await expand(0, 0);
   }

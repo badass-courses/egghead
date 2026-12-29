@@ -8,8 +8,9 @@ Sign-in links, receipts and renewal notices use their own mail rules.
 Use separate marketing and erasure keys. A space or newline on either end
 of a key is an error. Never trim it. Keep verification off throughout the load.
 
-1. Pause erasure. The database operator applies [the manual SQL](migrations/0001-marketing-opt-out.sql)
-   after approval. A table without an active list stops every erasure.
+1. Pause erasure, address changes and releases. The database operator applies
+   [the manual SQL](migrations/0001-marketing-opt-out.sql) after approval.
+   Once the table exists, these tools require the switch and matching key.
 2. Check site reads and membership writer reads and inserts. Address changes
    and erasure also need update permission. Only erasure deletes rows.
    Verify how the provider reports a missing column, table or permission.
@@ -26,7 +27,8 @@ of a key is an error. Never trim it. Keep verification off throughout the load.
    its counts and the marker before resuming erasure.
 5. The release operator sets the same key and `EGGHEAD_MARKETING_OPT_OUT=true`
    for the site and address changes. Leave this on permanently to record
-   refusals during moves and releases. Marketing stays blocked.
+   refusals during moves and releases. Resume address changes and releases.
+   Marketing stays blocked.
 6. Import again to include changes since the first export. The mailing list
    owner corrects mismatched member IDs and compares each person and the
    totals against the approved sources. Repeat on activation
@@ -34,8 +36,9 @@ of a key is an error. Never trim it. Keep verification off throughout the load.
    comparison with zero unexplained differences does the release operator
    set `EGGHEAD_MARKETING_LIST_VERIFIED=true`.
 
-A missing or different marker stops marketing, address changes, releases
-and erasure, including resumed checks. A signup alarms and keeps the paid
+A missing or different marker stops marketing, new address changes, releases
+and erasure, including resumed erasure checks. A change or undo waiting on
+Stripe has already copied refusals and can finish. A signup alarms and keeps the paid
 seat after checking the new account. A refusal alarms and throws for retry.
 Confirmation cannot end a refusal under another key. The marker never
 counts toward a nonempty list.
@@ -60,11 +63,19 @@ ends any existing refusal. Only the legacy member ID identifies an account.
 Check mismatched profiles before export. Use separate event IDs for separate
 choices. Contact GUIDs are lowercased and profile IDs keep their case.
 
-Use `timeUnknown: true` with a fallback time. Without a member, a refusal
+When the time is unknown, use `timeUnknown: true` and set `refusedAt` to
+the moment of export. Omit `laterYesAt` on these lines. Without a member, a refusal
 before or at a move, or with unknown time, needs review. See `review` in
 the private plan. A reserved mailbox keeps its refusal. A released mailbox
-holds that line without writing it. Neither can clear the comparison until
-the list owner supplies the verified legacy ID or profile evidence.
+holds that line without writing it. A member and address that disagree
+without a recorded move appear as `mismatch`. The address alone cannot
+prove the member is covered. Each case keeps verification off until the
+list owner checks the history and corrects the file.
+
+Give a corrected line a **new event ID**. An existing event cannot acquire
+a new owner or address. The plan lists such a correction as `incomplete`.
+`noIdentity` means the legacy member is gone and the row has no other
+identifier. Check these lines privately. The remaining lines can still load.
 
 1. Run `pnpm --silent marketing:import --file "$file"`. Review the counts
    and approve the printed plan hash. Keep the private plan beside the input.
@@ -72,14 +83,18 @@ the list owner supplies the verified legacy ID or profile evidence.
 2. Run `pnpm --silent marketing:import --file "$file" --apply --plan "$hash"`
    within 24 hours with the same login, file, rules and keys. Run close to the
    database. Each line locks only for its own transaction. A changed line is
-   skipped and counted. Exit 3 means review those changes. After interruption
+   skipped and counted. Exit 3 means review changed or incomplete lines. After interruption
    or skipped lines, plan again, review existing and pending counts and get
    new approval. Replaying a refusal cannot reopen an ended event.
-3. Compare the **full** export, including overlaps between sources, with
-   `pnpm --silent marketing:compare --file "$full" --differences "$newFile"`.
-   Use a fresh output path. The reader checks one snapshot. Exit 0 means clean,
+3. Pause address changes, releases and erasures for the comparison. Use
+   the same **full** export, including overlaps between sources, for both tools.
+   Run `pnpm --silent marketing:compare --file "$file" --differences "$newFile"`.
+   Use a fresh output path. The reader checks pages independently. If
+   address history or the block count changes, `CHANGED_WHILE_READING`
+   means start over with the pause in place. Exit 0 means clean,
    1 means unexplained differences, and 2 means the check could not finish.
    Inspect the private line numbers and row references before repeating.
+   Resume the paused operations after the check.
 
 ## What the comparison must explain
 
@@ -87,12 +102,16 @@ Every person in each source must fall into exactly one group. A held line
 keeps that person in `people.unexplained` even when another line matches.
 `heldLines` counts the individual lines that need an address history review.
 
-- An open refusal matches the member, contact, profile or address.
-- The address is on the deletion block list. Even a lifted block prevents marketing.
+- An open refusal covers the member ID or the member's current mailbox.
+  Without a member, check the supplied address. Only a line with neither
+  uses the exact contact or profile ID.
+- The applicable mailbox is on the deletion block list. Even a lifted block prevents marketing.
 - A later request to subscribe has a recorded click and time.
 - The source records a topic choice only.
 
-Also check that every open refusal has a source. One unexplained difference
+A recorded later click on the list must cover one of those same identifiers.
+`partial` means only a different identifier matched. Check that every open
+refusal has a source. One unexplained difference
 keeps verification off. If the nightly comparison finds one later, the
 release operator turns verification off again.
 
@@ -124,7 +143,8 @@ Check the linked events and profile history with the list owner before retrying.
    with the original refusal time. For a contact use `--contact "$guid"`
    instead of `--profile`. Review the dry run, then repeat with `--apply`.
    Name the proven owner even when that is another member. An operator link takes priority over ordinary events.
-   Conflicting operator links keep the request on hold.
+   Conflicting operator links keep the request on hold. An ended link
+   remains in the history. A later refusal needs its own original time.
 3. Run a new erasure dry run and review its counts before approval. The pass
    follows the direct link, keeps other members' copies and retains address
    hashes without a verified deletion block.

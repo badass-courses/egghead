@@ -7390,6 +7390,21 @@ void test("marketing erasure stops if another connection changes a refusal after
     );
   }));
 
+void test("marketing erasure skips the key marker even if an identifier matches it", async () =>
+  fixture(async (f) => {
+    await marketingTarget(f);
+    await f.db.execute(
+      "INSERT INTO egghead_MarketingOptOut (id,eventKey,kind,identifier,source,refusedAt) VALUES ('one','event','user','target','test',NOW()), ('two','event','cio',?,'test',NOW())",
+      [markerRow("synthetic-marketing").identifier],
+    );
+    await f.dry();
+    const apply = await f.applyArgs();
+    assert.equal(await runCli(apply.argv, f.env, { http: emptyHttp, emit: f.emit }), 0);
+    assert.deepEqual(await queryRows(f.db, "SELECT kind FROM egghead_MarketingOptOut"), [
+      { kind: "key" },
+    ]);
+  }));
+
 void test("marketing erasure refuses a wrong key, whitespace or a missing marker", async () =>
   fixture(async (f) => {
     await marketingTarget(f);

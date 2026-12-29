@@ -14,9 +14,11 @@ import { users } from "../apps/web/src/db/schema";
 import { checkMarker } from "../apps/web/src/marketing/marker";
 import {
   blockKey,
+  eventDigest,
   marketingEnabled,
+  marketingError,
   marketingKey,
-  saveMarketingOptOut,
+  saveMarketingOptOutIn,
   validIdentifier,
 } from "../apps/web/src/marketing/opt-out";
 import { readPaidPrivate } from "./access-bridge-private";
@@ -60,10 +62,6 @@ async function run(argv: string[], report: Report) {
   const connection = await connect(url, values.apply ? "read-write" : "read-only");
   try {
     const db = drizzle(connection);
-    if (mode === "compare") {
-      await connection.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ");
-      await connection.query("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY");
-    }
     await assertSuppressionKey(connection, blockKey());
     return await (mode === "link"
       ? link(db, values, report)
@@ -106,43 +104,67 @@ async function link(
     .parse(values.contact?.toLowerCase() ?? values.profile);
   const source = "operator-link";
   const owner = alias(stops, "owner");
-  await db.transaction(
-    async (tx) => {
-      await checkMarker(tx, marketingKey(), values.apply);
-      const query = tx.select({ id: users.id }).from(users).where(eq(users.id, userId));
-      const [user] = await (values.apply ? query.for("update") : query);
-      if (user?.id !== userId) {
-        report["code"] = "MEMBER_MISSING";
-        throw new Error();
-      }
-      const links = tx
-        .select({ user: owner.identifier })
-        .from(stops)
-        .leftJoin(
-          owner,
-          and(eq(owner.eventKey, stops.eventKey), eq(owner.kind, "user"), isNull(owner.originalId)),
-        )
-        .where(
-          and(eq(stops.identifier, identifier), eq(stops.kind, kind), eq(stops.source, source)),
+  const eventId = JSON.stringify([kind, identifier, userId, refusedAt]);
+  const eventKey = eventDigest(source, eventId);
+  const checkAndLink = () =>
+    db.transaction(
+      async (tx) => {
+        await checkMarker(tx, marketingKey(), values.apply);
+        const query = tx.select({ id: users.id }).from(users).where(eq(users.id, userId));
+        const [user] = await (values.apply ? query.for("update") : query);
+        if (user?.id !== userId) {
+          report["code"] = "MEMBER_MISSING";
+          throw new Error();
+        }
+        const links = tx
+          .select({
+            user: owner.identifier,
+            userEnded: owner.endedAt,
+            ended: stops.endedAt,
+            event: stops.eventKey,
+          })
+          .from(stops)
+          .leftJoin(
+            owner,
+            and(
+              eq(owner.eventKey, stops.eventKey),
+              eq(owner.kind, "user"),
+              isNull(owner.originalId),
+            ),
+          )
+          .where(
+            and(eq(stops.identifier, identifier), eq(stops.kind, kind), eq(stops.source, source)),
+          );
+        const existing = await (values.apply ? links.for("update") : links);
+        if (existing.some((row) => row.user !== userId)) {
+          report["code"] = "LINK_CONFLICT";
+          throw new Error();
+        }
+        const skip = existing.some(
+          (row) => row.event === eventKey || (!row.ended && !row.userEnded),
         );
-      const existing = await (values.apply ? links.for("update") : links);
-      if (existing.some((row) => row.user !== userId)) {
-        report["code"] = "LINK_CONFLICT";
-        throw new Error();
-      }
-      report["existing"] = existing.length;
-      if (!existing.length && values.apply)
-        await saveMarketingOptOut(tx, {
-          userId,
-          source,
-          refusedAt,
-          eventId: JSON.stringify([kind, identifier, userId, refusedAt]),
-          ...(kind === "contact" ? { contactGuids: [identifier] } : { cioIds: [identifier] }),
-        });
-      report["written"] = Number(!existing.length && values.apply);
-    },
-    { isolationLevel: "repeatable read" },
-  );
+        report["existing"] = Number(skip);
+        if (!skip && values.apply)
+          await saveMarketingOptOutIn(tx, {
+            userId,
+            source,
+            refusedAt,
+            eventId,
+            ...(kind === "contact" ? { contactGuids: [identifier] } : { cioIds: [identifier] }),
+          });
+        return Number(!skip && values.apply);
+      },
+      { isolationLevel: "repeatable read" },
+    );
+  const attempt = async (left: number): Promise<number> => {
+    try {
+      return await checkAndLink();
+    } catch (error) {
+      if (left && marketingError(error).errno === 1213) return attempt(left - 1);
+      throw error;
+    }
+  };
+  report["written"] = await attempt(3);
   return 0;
 }
 

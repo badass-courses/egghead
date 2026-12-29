@@ -3,9 +3,35 @@ import { checkMarker } from "../apps/web/src/marketing/marker";
 import { drizzle } from "drizzle-orm/mysql2";
 import { z } from "zod";
 import type { Connection } from "mysql2/promise";
-import { eventDigest, marketingEnabled, marketingKey } from "../apps/web/src/marketing/opt-out";
+import {
+  eventDigest,
+  marketingEnabled,
+  marketingError,
+  marketingKey,
+} from "../apps/web/src/marketing/opt-out";
 import { refuseChange } from "./member-email-change-model";
 import { select } from "./member-email-change-read";
+
+export function refuseMarketing(error: unknown): never {
+  if ([1205, 1213].includes(marketingError(error).errno)) refuseChange("TRY_AGAIN");
+  refuseChange("MARKETING_LIST_UNAVAILABLE");
+}
+
+export async function checkMarketingList(db: Connection, lock = false) {
+  try {
+    if (marketingEnabled()) return await checkMarker(drizzle(db), marketingKey(), lock);
+    // Before installation the address tool needs no list or marketing key.
+    const tables = await select(
+      db,
+      z.object({ present: z.literal(1) }),
+      "SELECT 1 AS present FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name=?",
+      ["egghead_MarketingOptOut"],
+    );
+    if (tables.length) refuseChange("MARKETING_LIST_UNAVAILABLE");
+  } catch (error) {
+    refuseMarketing(error);
+  }
+}
 
 /** Only a refusal strictly before the recorded move can leave this mailbox.
  * A later click, a tie or uncertain ownership keeps the mailbox blocked. */
@@ -15,11 +41,11 @@ export async function releaseMarketing(
   oldHmac: string,
   approved?: string,
 ) {
+  await checkMarketingList(db, approved !== undefined);
   if (!marketingEnabled()) {
     if (approved !== undefined) refuseChange("PLAN_MISMATCH");
     return undefined;
   }
-  await checkMarker(drizzle(db), marketingKey(), approved !== undefined);
   const lock = approved !== undefined ? " FOR UPDATE" : "";
   const address = await suppressionHmac(email, marketingKey());
   const members = await select(

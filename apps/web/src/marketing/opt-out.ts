@@ -304,7 +304,7 @@ export async function saveMarketingOptOut(db: MySql2Database, input: Refusal) {
   if (!marketingEnabled()) return;
   const attempt = async (retries: number): Promise<void> => {
     try {
-      await saveRefusal(db, input);
+      await db.transaction((tx) => saveMarketingOptOutIn(tx, input));
     } catch (error) {
       const safe = marketingError(error);
       const retry = safe.errno === 1213 || error instanceof MarketingAddressChanged;
@@ -321,7 +321,9 @@ async function prepareRefusal(tx: Transaction, input: Refusal, batch?: ImportCon
   if (!input.eventId.trim() || !/^[a-zA-Z0-9_-]{1,64}$/.test(input.source))
     throw new Error("Invalid marketing event");
   const eventKey = eventDigest(input.source, input.eventId);
-  const entries = await resolveRefusal(tx, usableIdentifiers(input, batch), batch);
+  const entries = batch?.reasons.includes("noIdentity")
+    ? []
+    : await resolveRefusal(tx, usableIdentifiers(input, batch), batch);
   const query = tx.select().from(stops).where(eq(stops.eventKey, eventKey)).orderBy(stops.id);
   const prior = await (batch?.lock === false ? query : query.for("update"));
   // A retry can finish profile discovery, but cannot bind a different address or owner.
@@ -360,16 +362,14 @@ export async function writeRefusal(
     .onDuplicateKeyUpdate({ set: { id: sql`id` } });
 }
 
-async function saveRefusal(db: MySql2Database, input: Refusal) {
-  await db.transaction(async (tx) => {
-    await checkMarker(tx, marketingKey(), true);
-    const action = await prepareRefusal(tx, input);
-    if (!action.entries.length)
-      console.error("marketing_not_stored count=1 alert=marketing-blocked");
-    else if (action.ended)
-      console.error("marketing_not_stored count=1 alert=marketing-ended-replay");
-    else await writeRefusal(tx, action);
-  });
+/** One attempt. The caller owns the transaction and retries it as a whole. */
+export async function saveMarketingOptOutIn(tx: Transaction, input: Refusal) {
+  if (!marketingEnabled()) return;
+  await checkMarker(tx, marketingKey(), true);
+  const action = await prepareRefusal(tx, input);
+  if (!action.entries.length) console.error("marketing_not_stored count=1 alert=marketing-blocked");
+  else if (action.ended) console.error("marketing_not_stored count=1 alert=marketing-ended-replay");
+  else await writeRefusal(tx, action);
 }
 
 export type ComparisonSnapshot = {
@@ -410,7 +410,11 @@ export async function planImportedRefusal(
     const query = tx.select(memberFields).from(users).where(eq(users.legacyRailsUserId, legacy));
     const [member] = await (lock ? query.for("update") : query);
     batch.member = member;
-    if (!member) batch.reasons.push("missingMember");
+    if (!member) {
+      batch.reasons.push("missingMember");
+      if (!input.email && !input.contactGuids?.length && !input.cioIds?.length)
+        batch.reasons.push("noIdentity");
+    }
   }
   const action = await prepareRefusal(tx, { ...input, userId: batch.member?.id ?? "" }, batch);
   const { member, move, reasons } = batch;

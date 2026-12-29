@@ -49,6 +49,7 @@ const schema = z
     laterYesId: id.optional(),
   })
   .strict()
+  .refine((row) => !row.timeUnknown || !row.laterYesAt)
   .refine((row) => row.railsUserId || row.email || row.contactId || row.cioId);
 export type Entry = z.infer<typeof schema>;
 export type Report = Record<string, unknown>;
@@ -83,7 +84,7 @@ export const choice = (row: Entry) =>
       ? "laterYes"
       : undefined;
 export const reviewReason = (reasons: string[]) =>
-  reasons.find((r) => r === "released" || r === "reserved");
+  reasons.find((r) => r === "released" || r === "reserved" || r === "mismatch");
 export function refusal(row: Entry) {
   const { source, eventId, refusedAt, email, contactId, cioId, timeUnknown = false } = row;
   return {
@@ -125,7 +126,7 @@ export async function loadFile(
   let bootstrap = await empty(db);
   // Advance the version when an operator would be approving different rules.
   const scope = eventDigest(
-    "import-v2",
+    "import-v4",
     sha(bytes),
     databaseTarget(url),
     markerRow(marketingKey()).identifier,
@@ -144,7 +145,15 @@ export async function loadFile(
     fresh(plan.at);
   }
   const remaining = lines.length;
-  const counts = { done: 0, remaining, existing: 0, pending: 0, written: 0, changed: 0 };
+  const counts = {
+    done: 0,
+    remaining,
+    existing: 0,
+    pending: 0,
+    written: 0,
+    changed: 0,
+    incomplete: 0,
+  };
   const totals: Record<string, number> = {};
   report["reasons"] = totals;
   await sequence(lines, async ({ entry, line, duplicate }) => {
@@ -165,13 +174,21 @@ export async function loadFile(
         entry.railsUserId,
         !!plan,
       );
-      if (plan) {
-        if (plan.actions[line - 1] !== digest) return { status: "changed", reasons };
-        if (action.pending.length) {
-          if (bootstrap) await tx.insert(marketingOptOut).values(markerRow(marketingKey()));
-          await writeRefusal(tx, action);
-        }
-      } else actions.push(digest);
+      if (!plan) actions.push(digest);
+      else if (plan.actions[line - 1] !== digest) return { status: "changed", reasons };
+      if (
+        action.prior.length &&
+        action.entries.some(
+          ({ kind, identifier }) =>
+            (kind === "user" || kind === "address") &&
+            !action.prior.some((row) => row.kind === kind && row.identifier === identifier),
+        )
+      )
+        return { status: "incomplete", reasons };
+      if (plan && action.pending.length) {
+        if (bootstrap) await tx.insert(marketingOptOut).values(markerRow(marketingKey()));
+        await writeRefusal(tx, action);
+      }
       if (action.pending.length) return { status: plan ? "written" : "pending", reasons };
       if (action.ended) return { status: "ended", reasons };
       return { status: action.prior.length ? "existing" : "skipped", reasons };
@@ -191,8 +208,14 @@ export async function loadFile(
       : plan
         ? await apply(3)
         : await processLine(db);
-    const reasonForReview = reviewReason(result.reasons);
+    const reasonForReview =
+      result.status === "incomplete"
+        ? "incomplete"
+        : result.reasons.includes("noIdentity")
+          ? "noIdentity"
+          : reviewReason(result.reasons);
     if (reasonForReview) review.push({ line, reason: reasonForReview });
+    if (result.status === "incomplete") counts.incomplete++;
     if (result.status === "changed") counts.changed++;
     if (result.status === "pending") counts.pending++;
     if (result.status === "written") {
@@ -214,5 +237,5 @@ export async function loadFile(
     await writeBridgePrivate(await paidPrivatePath(path(hash)), saved);
     report["plan"] = hash;
   }
-  return counts.changed ? 3 : 0;
+  return counts.changed || (plan && counts.incomplete) ? 3 : 0;
 }

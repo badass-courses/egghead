@@ -25,13 +25,12 @@ import {
   getDatabaseUrl,
   mysqlConnectionOptionsFromUrl,
 } from "../apps/web/src/db/local-docker";
-import { checkMarker } from "../apps/web/src/marketing/marker";
-import { marketingEnabled, marketingKey } from "../apps/web/src/marketing/opt-out";
 import { copyAddressRefusals } from "../apps/web/src/marketing/copy";
 import { suppressionKeyFingerprint } from "../apps/web/src/signup/legacy-identity-hmac";
 import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
 import { readPaidPrivate, writeBridgePrivate } from "./access-bridge-private";
 import { sourceFingerprint } from "./erasure-cb-evidence";
+import { checkMarketingList, refuseMarketing } from "./member-email-change-marketing";
 import {
   draftPlan,
   EmailChangeRefused,
@@ -108,7 +107,7 @@ export async function planChange(
   await db.beginTransaction();
   let database: DatabaseFacts;
   try {
-    if (marketingEnabled()) await checkMarker(drizzle(db), marketingKey());
+    await checkMarketingList(db);
     database = await readDatabase(db, id, move);
   } finally {
     await db.rollback();
@@ -163,7 +162,7 @@ async function moveAccount(
       customers,
     );
     if (planText(now) !== planText(plan)) refuseChange("PLAN_MISMATCH");
-    await copyAddressRefusals(drizzle(db), move.userId, move.from);
+    await copyAddressRefusals(drizzle(db), move.userId, move.from).catch(refuseMarketing);
     // Unverified until the member signs in through the new address.
     await db.query("UPDATE egghead_User SET email = ?, emailVerified = NULL WHERE id = ?", [
       move.to,
@@ -254,7 +253,6 @@ export async function applyChange(
   },
 ) {
   const { db, stripe } = deps;
-  if (marketingEnabled()) await checkMarker(drizzle(db), marketingKey());
   const { plan, receipt } = input;
   const undo = receipt !== null;
   const move = await moveFor(deps, input.request, undo);
@@ -287,6 +285,8 @@ export async function applyChange(
   if (state !== pending) {
     // Only the first write: a change that stopped partway must still finish.
     if (!(Date.now() - Date.parse(plan.createdAt) <= PLAN_MAX_AGE_MS)) refuseChange("PLAN_EXPIRED");
+    // Pending changes already copied refusals in the account transaction.
+    await checkMarketingList(db);
     // Stripe is read before the lock, so no row is held while it answers. The
     // transaction then compares everything with the approved plan.
     const { mappedCustomers } = await readDatabase(db, plan.id, move);

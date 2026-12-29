@@ -1,4 +1,6 @@
-import { asc, desc, gt, inArray, sql } from "drizzle-orm";
+import { isDeepStrictEqual } from "node:util";
+import { suppressionHmac } from "@egghead/core/erasure-suppression";
+import { count, gt, inArray } from "drizzle-orm";
 import type { MySql2Database } from "drizzle-orm/mysql2";
 import { customerIoSources } from "../apps/web/src/coursebuilder/customer-io";
 import { marketingOptOut as stops } from "../apps/web/src/db/marketing-opt-out";
@@ -10,6 +12,7 @@ import {
 } from "../apps/web/src/db/member-email-changes";
 import { checkMarker } from "../apps/web/src/marketing/marker";
 import {
+  blockKey,
   comparisonTargets,
   marketingKey,
   UnknownMarketingIdentity,
@@ -30,13 +33,32 @@ const size = 5000;
 const identity = ({ kind, identifier }: { kind: string; identifier: string }) =>
   kind + ":" + identifier;
 
+async function history(db: MySql2Database) {
+  await checkMarker(db, marketingKey());
+  const [blocksAtRead] = await db.select({ size: count() }).from(blocks);
+  if (!blocksAtRead?.size) throw new Error();
+  const moves: (typeof changes.$inferSelect)[] = [];
+  const read = async (after = ""): Promise<void> => {
+    const page = await db
+      .select()
+      .from(changes)
+      .where(gt(changes.id, after))
+      .orderBy(changes.id)
+      .limit(size);
+    moves.push(...page);
+    if (page.length === size) await read(page.at(-1)?.id);
+  };
+  await read();
+  return { moves, blockCount: blocksAtRead.size };
+}
+
 export async function compareFile(
   db: MySql2Database,
   lines: ReturnType<typeof readInput>,
   path: string,
   report: Report,
 ) {
-  await checkMarker(db, marketingKey());
+  const before = await history(db);
   const snapshot: ComparisonSnapshot = { blocks: new Set(), moves: new Map() };
   const members = new Map<string, Parameters<typeof comparisonTargets>[2]>();
   const legacy = [
@@ -57,14 +79,14 @@ export async function compareFile(
       for (const member of found) if (member.legacy) members.set(member.legacy, member);
     },
   );
-  const moves = await db
-    .select()
-    .from(changes)
-    .where(inArray(changes.state, [...MOVED_OFF_STATES]))
-    .orderBy(asc(changes.createdAt), desc(changes.id));
-  for (const move of moves) {
-    snapshot.moves.set(JSON.stringify([move.oldHmac, move.userId]), move);
-    snapshot.moves.set(JSON.stringify([move.oldHmac, ""]), move);
+  for (const move of before.moves) {
+    if (!MOVED_OFF_STATES.some((state) => move.state === state)) continue;
+    // Pages are in id order. As in the writer, the smaller id wins a time tie.
+    for (const user of [move.userId, ""]) {
+      const key = JSON.stringify([move.oldHmac, user]);
+      const prior = snapshot.moves.get(key);
+      if (!prior || prior.createdAt < move.createdAt) snapshot.moves.set(key, move);
+    }
   }
   const readBlocks = async (after = ""): Promise<void> => {
     const page = await db
@@ -110,9 +132,7 @@ export async function compareFile(
     if (page.length === size) return readStops(page.at(-1)?.id);
   };
   await readStops();
-  if (!total || !snapshot.blocks.size) throw new Error();
-  // All facts are in memory. Release the snapshot before matching the private file.
-  await db.execute(sql`COMMIT`);
+  if (!total) throw new Error();
   const groups = ["unexplained", "open", "blocked", "laterYes", "topicOnly"];
   const people = new Map<string, number>();
   let heldLines = 0;
@@ -123,33 +143,40 @@ export async function compareFile(
       refusal(entry),
       member,
       snapshot,
-    ).catch((error: unknown) => {
+    ).catch((error: unknown): Awaited<ReturnType<typeof comparisonTargets>> => {
       if (error instanceof UnknownMarketingIdentity) return { targets: [], reasons: [] };
       throw error;
     });
-    const ids = targets.map(identity);
-    const blocked = reasons.some((reason) => reason === "blocked");
-    const match = ids.some((id) => open.has(id));
-    const yes = ids.some((id) => (click.get(id) ?? 0) > entry.refusedAt.getTime());
+    const mailbox = member ? member.email : entry.email;
+    const ids = member ? ["user:" + member.id] : [];
+    if (mailbox) ids.push("address:" + (await suppressionHmac(mailbox, marketingKey())));
+    else if (!member) ids.push(...targets.map(identity));
+    const blocked = mailbox && snapshot.blocks.has(await suppressionHmac(mailbox, blockKey()));
+    const newer = (id: string) => (click.get(id) ?? 0) > entry.refusedAt.getTime();
     const hold = reviewReason(reasons);
     let reason = "unexplained";
     if (!hold) {
-      if (match) reason = "open";
+      if (ids.some((id) => open.has(id))) reason = "open";
       else if (blocked) reason = "blocked";
-      else if (yes) reason = "laterYes";
+      else if (ids.some(newer)) reason = "laterYes";
     }
     reason = choice(entry) ?? reason;
-    const person = ["user", "cio", "contact", "address"]
-      .map((k) => targets.find((t) => t.kind === k))
-      .find(Boolean);
-    const group =
-      entry.source + ":" + (person ? identity(person) : (entry.email ?? entry.railsUserId ?? line));
+    const group = entry.source + ":" + (ids[0] ?? entry.railsUserId ?? line);
     if (reason === "unexplained") {
       if (hold) heldLines++;
-      differences.push({ line, reason: hold ?? reason });
+      const other = targets.map(identity);
+      // A released mailbox is omitted by the writer. It can only explain a partial match.
+      if (!hold && member && entry.email && entry.email !== mailbox)
+        other.push("address:" + (await suppressionHmac(entry.email, marketingKey())));
+      const partial = reasons.includes("blocked") || other.some((id) => open.has(id) || newer(id));
+      differences.push({ line, reason: hold ?? (partial ? "partial" : reason) });
     }
     people.set(group, Math.min(people.get(group) ?? groups.length, groups.indexOf(reason)));
   });
+  if (snapshot.blocks.size !== before.blockCount || !isDeepStrictEqual(before, await history(db))) {
+    report["code"] = "CHANGED_WHILE_READING";
+    return 2;
+  }
   const counts = groups.map(() => 0);
   for (const i of people.values()) counts[i] = (counts[i] ?? 0) + 1;
   report["people"] = Object.fromEntries(groups.map((name, index) => [name, counts[index]]));
