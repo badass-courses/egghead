@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { emitRenewalReport, runRenewalBatch, type RenewalBatchInput } from "./batch";
 import { attemptRenewal, renewalCandidates, type RenewalDeps } from "./handler";
-import { chicagoDayOffset, renewalRunDays } from "./policy";
+import { chicagoDayOffset, renewalDays, renewalRunDays } from "./policy";
 import type { JournalState, RenewalJournal } from "./journal";
 
 afterEach(() => vi.restoreAllMocks());
@@ -261,6 +261,44 @@ describe("isolated collection, not replayed emission", () => {
       await runRenewalBatch({ ...input, firstDay: day, untilDay: "2026-02-20", day, discover }),
     ).toMatchObject({ alerts: [{ code: "renewal-cutover-day-invalid", level: "error" }] });
     expect(discover).not.toHaveBeenCalled();
+  });
+  // Rails' spec has the same table (spec/services/egghead_mail_handover_spec.rb), so every
+  // day has one sender on both sides. Change both or neither.
+  it.each([
+    [undefined, undefined, "rails"],
+    ["", "", "rails"],
+    ["2026-02-22", undefined, "rails"],
+    ["2026-02-21", undefined, "web"],
+    ["2026-02-21", "", "web"],
+    ["2026-02-20", undefined, "web"],
+    ["2026-02-01", "2026-02-22", "web"],
+    ["2026-02-01", "2026-02-21", "rails"],
+    ["2026-02-01", "2026-02-20", "rails"],
+    [undefined, "2026-02-22", "unreadable"],
+    ["", "2026-02-22", "unreadable"],
+    ["  ", undefined, "unreadable"],
+    ["  ", "  ", "unreadable"],
+    ["2026-02-01", "  ", "unreadable"],
+    [" 2026-02-01", undefined, "unreadable"],
+    ["2026-02-01 ", undefined, "unreadable"],
+    ["2026-02-01", " 2026-02-22", "unreadable"],
+    ["2026-02-01\n", undefined, "unreadable"],
+    ["2026-02-21", "2026-02-21", "unreadable"],
+    ["2026-02-21", "2026-02-20", "unreadable"],
+    ["2026-02-01", "2027-02-30", "unreadable"],
+    ["2026-02-30", undefined, "unreadable"],
+    ["2026-2-1", undefined, "unreadable"],
+    ["2026-02-01T00:00:00Z", undefined, "unreadable"],
+    ["2026-W05-7", undefined, "unreadable"],
+    ["soon", undefined, "unreadable"],
+  ])("from %j until %j: %s sends the notices of 2026-02-21", async (firstDay, untilDay, sender) => {
+    const { input } = fixture();
+    const discover = vi.fn(async (_day: string) => []);
+    const today = "2026-02-21";
+    await runRenewalBatch({ ...input, firstDay, untilDay, day: today, discover });
+    expect(discover.mock.calls.flat().includes(today)).toBe(sender === "web");
+    const invalid = renewalDays({ firstDay, untilDay }).state === "invalid";
+    expect(invalid).toBe(sender === "unreadable");
   });
   it("default off performs no reads and queues no alert", async () => {
     const { input } = fixture();
