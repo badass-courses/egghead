@@ -73,7 +73,7 @@ export async function belongsToEgghead(
   // metadata still establish tenancy.
   const customer = tagged.parse(await read("customers", idOf(subscription.customer)));
   if (!isEggheadSubscription(raw, customer.metadata, catalogue)) return false;
-  const products = await Promise.all(
+  const products = await Promise.allSettled(
     subscription.items.data.map(async (item) => {
       const product = item.price?.product ?? item.plan?.product;
       if (!product) return false;
@@ -81,5 +81,8 @@ export async function belongsToEgghead(
       return isEggheadSubscription(raw, metadata, catalogue);
     }),
   );
-  return products.every(Boolean);
+  // One product of another site settles it, also when another one couldn't be read.
+  if (products.some((product) => product.status === "fulfilled" && !product.value)) return false;
+  for (const product of products) if (product.status === "rejected") throw product.reason;
+  return true;
 }
