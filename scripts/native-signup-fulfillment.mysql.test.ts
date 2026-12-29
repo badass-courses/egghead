@@ -3082,7 +3082,8 @@ for (const [selection, duration, credit, swap] of [
 // parks with no user, seat or grant, and a retry can't park itself on an
 // account its own first attempt made.
 const { StripePaymentAdapter } = await import("@coursebuilder/commerce/stripe-provider");
-const { checkoutBillingRefused } = await import("../apps/web/src/subscriptions/lapsed-returner");
+const { checkoutBilling, checkoutBillingRefused, runtimeLapsedReturnerReaders } =
+  await import("../apps/web/src/subscriptions/lapsed-returner");
 const { EGGHEAD_STRIPE_CATALOGUE } = await import("../packages/core/src/egghead-catalogue");
 
 /** The same session with every livemode flag set, as a live delivery reads it. */
@@ -3532,3 +3533,342 @@ for (const signedIn of [true, false])
           assert.equal((await getOwnedTeamSubscription(userId))?.usedSeats, 2);
         });
       });
+
+// The signup index sealed for good: the whole sale through the production ports (the
+// emailed start, the click, the payment's delivery, access), on an index the real loader
+// wrote days ago. Only Stripe is synthetic, so the seal's question to it is a real call.
+const { LEGACY_INDEX_SEAL_ENV } = await import("../apps/web/src/signup/signup-route");
+const { runtimeSignupStartDeps } = await import("../apps/web/src/signup/native-signup-runtime");
+const { runtimeSignupCheckoutDeps } =
+  await import("../apps/web/src/signup/native-signup-checkout-runtime");
+const { legacyIdentityIndexWriter } = await import("../apps/web/src/signup/legacy-identity-index");
+const { legacyIdentityKey, suppressionKeyFingerprint } =
+  await import("../apps/web/src/signup/legacy-identity-hmac");
+const { applyLegacyIdentityLoad, exportFileSha256, planLegacyIdentityLoad } =
+  await import("../apps/web/src/signup/legacy-identity-load");
+const { EndedPlanUnreadError } = await import("../apps/web/src/subscriptions/pilot");
+const DAY_MS = 24 * 60 * 60 * 1000;
+const oldPlanItems = {
+  data: [{ price: { product: EGGHEAD_STRIPE_CATALOGUE.products[0], id: "price_rails" } }],
+  has_more: false,
+};
+const INDEX_TABLES = ["Index", "IndexRun", "IndexLock", "Erasure"] as const;
+
+type BookedCustomer = { id: string; email: string; metadata: Record<string, string> };
+const stripeCustomer = (found: BookedCustomer) => ({
+  ...found,
+  object: "customer",
+  livemode: false,
+  balance: 0,
+});
+/** Every Stripe client of this process reads these books until the test ends. */
+function stripeBooks(
+  services: ReturnType<typeof localServices>,
+  onEnd: (undo: () => void) => void,
+) {
+  const { stripe } = services.payments;
+  const books = {
+    down: false,
+    customers: new Array<BookedCustomer>(),
+    plans: new Array<{ customer: string }>(),
+    sessions: new Map<string, { id: string; customer: string }>(),
+  };
+  const page = async (data: readonly unknown[]) => {
+    if (books.down) throw new Error("synthetic Stripe outage");
+    return { data, has_more: false };
+  };
+  const byEmail = (matches: (email: string) => boolean) =>
+    page(books.customers.filter(({ email }) => matches(email)).map((each) => stripeCustomer(each)));
+  const stubs: readonly (readonly [object, Record<string, unknown>])[] = [
+    [
+      stripe.customers,
+      {
+        list: ({ email }: { email: string }) => byEmail((each) => each === email),
+        search: ({ query }: { query: string }) =>
+          byEmail((each) => query === `email:${JSON.stringify(each)}`),
+        create: async ({ email, metadata }: Pick<BookedCustomer, "email" | "metadata">) => {
+          const made = { id: `cus_${RUN}_${++sequence}`, email, metadata };
+          books.customers.push(made);
+          return stripeCustomer(made);
+        },
+        retrieve: async (id: string) => {
+          const found = books.customers.find((each) => each.id === id);
+          assert.ok(found);
+          return stripeCustomer(found);
+        },
+      },
+    ],
+    [
+      stripe.subscriptions,
+      {
+        list: (query: { customer: string }) =>
+          page(books.plans.filter((plan) => plan.customer === query.customer)),
+      },
+    ],
+    [stripe.invoices, { list: () => page([]) }],
+    [stripe.prices, { retrieve: async () => proFixturePrice("monthly") }],
+    [stripe.products, { retrieve: async () => proFixtureProduct }],
+    [
+      stripe.checkout.sessions,
+      {
+        create: async (body: Record<string, unknown> & { customer: string }) => {
+          const id = `cs_test_${RUN}_${++sequence}`;
+          const session = {
+            client_reference_id: body["client_reference_id"],
+            metadata: body["metadata"],
+            expires_at: body["expires_at"],
+            customer: body.customer,
+            id,
+            url: `https://checkout.stripe.com/${id}`,
+            status: "open",
+            livemode: false,
+            created: Math.floor(Date.now() / 1000),
+            amount_total: proSeatCents("monthly", 1),
+            subscription: null,
+            payment_intent: null,
+          };
+          books.sessions.set(id, session);
+          return session;
+        },
+        retrieve: async (id: string) => books.sessions.get(id),
+        list: (query: { customer: string }) =>
+          page([...books.sessions.values()].filter((each) => each.customer === query.customer)),
+      },
+    ],
+  ];
+  for (const [resource, methods] of stubs) {
+    // Each checkout builds its own client, and they share the resources' methods.
+    const shared = z.instanceof(Object).parse(Object.getPrototypeOf(resource));
+    const saved = Object.getOwnPropertyDescriptors(shared);
+    Object.assign(shared, methods);
+    onEnd(() => {
+      for (const name of Object.keys(methods)) {
+        const before = saved[name];
+        if (before) Object.defineProperty(shared, name, before);
+        else Reflect.deleteProperty(shared, name);
+      }
+    });
+  }
+  return books;
+}
+
+/** What the emailed start sends, by the production route and payment reads. */
+const sealedStart = (email: string) =>
+  planSignupStartEmail(
+    { emailNormalized: email, plan: "monthly", origin: "http://localhost:3008" },
+    {
+      ...runtimeSignupStartDeps(),
+      classicSells: () => false,
+      reserveSend: async () => true,
+      allowEmail: async () => true,
+      existingUserId: (address) => existingUserId(pool, address),
+      issueSignInLink: async () => "s".repeat(43),
+      signInOrigin: async () => "http://localhost:3008",
+    },
+  );
+
+for (const days of [4, 400])
+  void test(`the signup index sealed ${days} days ago: every kind of buyer buys, and an old plan still counts`, async (t) => {
+    const services = localServices((restore) => t.after(restore));
+    const books = stripeBooks(services, (undo) => t.after(undo));
+    const setSeal = (runId: string | null) => {
+      if (runId === null) Reflect.deleteProperty(process.env, LEGACY_INDEX_SEAL_ENV);
+      else process.env[LEGACY_INDEX_SEAL_ENV] = runId;
+    };
+    process.env["EGGHEAD_LEGACY_IDENTITY_HMAC_KEY"] = "c4".repeat(32);
+    const ddl = readFileSync(
+      new URL("../apps/web/src/signup/migrations/0001-legacy-identity-index.sql", import.meta.url),
+      "utf8",
+    )
+      .split("\n")
+      .filter((line) => !line.startsWith("--"))
+      .join("\n")
+      .split(";")
+      .map((statement) => statement.trim())
+      .filter(Boolean);
+    const connection = await pool.getConnection();
+    // Another test here needs a database without them.
+    t.after(async () => {
+      setSeal(null);
+      Reflect.deleteProperty(process.env, "EGGHEAD_LEGACY_IDENTITY_HMAC_KEY");
+      await mapInOrder(INDEX_TABLES, (name) =>
+        connection.query(`DROP TABLE IF EXISTS egghead_LegacyIdentity${name}`),
+      );
+      connection.release();
+    });
+    await mapInOrder(ddl, (statement) => connection.query(statement));
+    const suppressionKey = z.string().parse(process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"]);
+    await connection.query(
+      "UPDATE egghead_LegacyIdentityIndexLock SET suppressionKeyFingerprint = ?, lastErasureAppliedAt = 1, lastErasureRunSha256 = ? WHERE id = 1",
+      [await suppressionKeyFingerprint(suppressionKey), "0".repeat(64)],
+    );
+
+    const person = (label: string) => `${RUN}-seal${days}-${label}@example.invalid`;
+    const oldId = {
+      quiet: railsId(),
+      ended: railsId(),
+      running: railsId(),
+      member: railsId(),
+    };
+    const loadedAt = Date.now() - days * DAY_MS;
+    const loaded = await applyLegacyIdentityLoad(
+      legacyIdentityIndexWriter(connection),
+      await planLegacyIdentityLoad(
+        Object.entries(oldId).map(([label, id]) => ({
+          railsUserId: parseRailsUserId(id),
+          email: person(label),
+          // Rails still has an open plan row for everyone but this one.
+          hasLiveRailsSubscription: label !== "quiet",
+        })),
+        await legacyIdentityKey(process.env),
+        suppressionKey,
+      ),
+      {
+        inputSha256: exportFileSha256(`${RUN}-${days}`),
+        startedAt: loadedAt - 1000,
+        exportCapturedAt: loadedAt - 1000,
+        batchSize: 100,
+        now: () => loadedAt,
+      },
+    );
+    const oldPlan = (label: string, status: string, ended: number | null) => {
+      const customer = `cus_${RUN}_seal${days}_${label}`;
+      books.customers.push({ id: customer, email: person(label), metadata: {} });
+      const plan = { id: `sub_${customer}`, status, ended_at: ended, metadata: {}, customer };
+      books.plans.push(Object.assign(plan, { items: oldPlanItems }));
+    };
+    oldPlan("ended", "canceled", Math.floor(Date.now() / 1000) - 86_400);
+    oldPlan("running", "active", null);
+    oldPlan("member", "canceled", Math.floor(Date.now() / 1000) - 86_400);
+
+    // Without the seal this index is too old, and nobody can buy.
+    assert.deepEqual(await sealedStart(person("new")), {
+      kind: "checkout_unavailable",
+      url: "http://localhost:3008/pricing",
+    });
+    setSeal(loaded.runId);
+
+    /** The start's link clicked, paid at Stripe: what the delivery then reads. */
+    const click = async (email: string) => {
+      const plan = await sealedStart(email);
+      assert.ok(plan?.kind === "continue_checkout", JSON.stringify(plan?.kind));
+      const restarted: string[] = [];
+      const outcome = await continueSignupCheckout(
+        {
+          linkToken: new URL(plan.url).searchParams.get("t"),
+          selection: {
+            plan: "monthly",
+            country: "US",
+            priceId: "egghead-pro-monthly",
+            origin: "http://localhost:3008",
+            quotedCents: String(proSeatCents("monthly", 1)),
+          },
+        },
+        {
+          ...runtimeSignupCheckoutDeps("http://localhost:3008"),
+          restart: async ({ emailNormalized }) => {
+            restarted.push(emailNormalized);
+          },
+        },
+      );
+      return { outcome, restarted };
+    };
+    const pay = async (email: string): Promise<Guest> => {
+      const { outcome } = await click(email);
+      assert.ok(outcome.kind === "redirect", JSON.stringify(outcome));
+      const identityHmac = await signupIdentityHmac(email);
+      const [intent] = await rows(
+        "SELECT intentId, sessionId FROM egghead_NativeSignupIntent WHERE identityHmac = ?",
+        [identityHmac],
+      );
+      const sessionId = z.string().parse(intent?.["sessionId"]);
+      const session = books.sessions.get(sessionId);
+      assert.ok(session && outcome.url.endsWith(sessionId));
+      const buyer = {
+        email,
+        identityHmac,
+        intentId: z.string().parse(intent?.["intentId"]),
+        sessionId,
+        customerId: session.customer,
+        subscriptionId: `sub_${RUN}_${++sequence}`,
+      };
+      // The plan just bought is at Stripe under this address before we know of it.
+      const { subscription } = expanded(buyer);
+      books.plans.push(Object.assign(subscription, { status: "active", ended_at: null }));
+      return buyer;
+    };
+    const arrives = (buyer: Guest) =>
+      deliver(buyer, expanded(buyer), { deps: fulfilment.runtimeNativeFulfillmentDeps() });
+    const hasAccess = async (buyer: Guest, railsUserId: string | null) => {
+      const { outcome, held } = await arrives(buyer);
+      assert.deepEqual(held, []);
+      assert.ok("subscriptionId" in outcome && outcome.subscriptionId);
+      const [user, ...others] = await rows(
+        "SELECT id, CAST(legacyRailsUserId AS CHAR) AS railsUserId FROM egghead_User WHERE email = ?",
+        [buyer.email],
+      );
+      assert.deepEqual([user?.["railsUserId"], others], [railsUserId, []]);
+      assert.equal(await hasLibraryAccess(z.string().parse(user?.["id"])), true);
+      assert.equal((await state(buyer))?.["state"], "fulfilled");
+    };
+
+    await hasAccess(await pay(person("new")), null);
+    await hasAccess(await pay(person("quiet")), oldId.quiet);
+
+    // The mark says "paying on the old site", and Stripe says that plan is over. Stripe
+    // goes down between the payment and its delivery: the order is delivered again, and
+    // is never parked for Support.
+    const returning = await pay(person("ended"));
+    books.down = true;
+    await assert.rejects(arrives(returning), EndedPlanUnreadError);
+    assert.equal((await state(returning))?.["state"], "session_open");
+    assert.equal((await usersFor(returning.email)).length, 0);
+    books.down = false;
+    // The live delivery's billing check asks the same route again.
+    assert.equal(
+      await fulfilment
+        .runtimeNativeFulfillmentDeps()
+        .billingOverlap(returning.email, returning.customerId, returning.subscriptionId),
+      false,
+    );
+    await hasAccess(returning, oldId.ended);
+
+    // The same past member with an account here signs in to buy again. Checkout's billing
+    // check finds the ended plan and asks the route, which must not refuse them for a row
+    // that Rails never closed.
+    const memberId = randomUUID();
+    await pool.query("INSERT INTO egghead_User (id, email, fields) VALUES (?, ?, ?)", [
+      memberId,
+      person("member"),
+      JSON.stringify({ legacyRailsUserId: oldId.member }),
+    ]);
+    assert.equal((await sealedStart(person("member")))?.kind, "sign_in");
+    assert.equal(
+      await checkoutBilling(
+        services.payments.stripe,
+        person("member"),
+        { kind: "signed-in", userId: memberId },
+        { readers: runtimeLapsedReturnerReaders },
+      ),
+      "lapsed",
+    );
+
+    // Still paying for the old plan: no second one. The email says so, without a link to buy.
+    const running = person("running");
+    assert.deepEqual(await sealedStart(running), {
+      kind: "checkout_help",
+      url: "http://localhost:3008/login",
+    });
+    // Stripe can't be asked: they hear that they can try again later.
+    books.down = true;
+    assert.deepEqual(await sealedStart(running), {
+      kind: "checkout_unavailable",
+      url: "http://localhost:3008/pricing",
+    });
+    books.down = false;
+    // The old plan ends, and the same person can buy. No load had to run for it.
+    for (const plan of books.plans)
+      if (plan.customer.endsWith("_running"))
+        Object.assign(plan, { status: "canceled", ended_at: Math.floor(Date.now() / 1000) - 60 });
+    await hasAccess(await pay(running), oldId.running);
+  });

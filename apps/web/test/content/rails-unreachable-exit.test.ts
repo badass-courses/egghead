@@ -1510,6 +1510,31 @@ describe("Apex checkout with synthetic Builder and Stripe responses", () => {
       }
     },
   );
+  it("sealed, a stamped fulfilment that can't read the old plan is tried again, not held", async () => {
+    const { store, signed, expanded, snapshot } = await stampedOrder();
+    const hasRunningOldPlan = vi.fn<() => Promise<boolean>>();
+    const marked = [{ railsUserId: parseRailsUserId("105"), hasLiveRailsSubscription: true }];
+    ports.identity.mockImplementation(() => {
+      // Loaded 400 days ago, under the seal.
+      const data = readers(Date.now() - 400 * 24 * 60 * 60 * 1000, true);
+      return {
+        ...data,
+        legacyIndex: { ...data.legacyIndex, lookup: async () => marked },
+        seal: { run: data.legacyIndex.newestCompletedRun, hasRunningOldPlan },
+      };
+    });
+    const { captureDataError } = await import("../../src/inngest/subscription-billing");
+    const { EndedPlanUnreadError } = await import("../../src/subscriptions/pilot");
+    const deliver = () =>
+      captureDataError(() => fulfillMembershipCheckout(signed, snapshot, expanded));
+    hasRunningOldPlan.mockRejectedValueOnce(new EndedPlanUnreadError("plans", null));
+    // Thrown past the handler's wrapper, so the event comes again.
+    await expect(deliver()).rejects.toThrow(EndedPlanUnreadError);
+    expect(store.subscriptions).toHaveLength(0);
+    hasRunningOldPlan.mockResolvedValue(false);
+    expect(await deliver()).toMatchObject({ ok: true });
+    expect(store.subscriptions).toHaveLength(1);
+  });
   // PR 230 r5 (Astra B1): a drift in case alone is a different Stripe list.
   it("a live plan listed only under a case-drifted Stripe address refuses", async () => {
     const store = commerceStore();

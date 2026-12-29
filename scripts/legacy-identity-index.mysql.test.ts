@@ -35,6 +35,7 @@ import {
 import {
   LEGACY_INDEX_MAX_AGE_MS,
   LEGACY_INDEX_MAX_SKEW_MS,
+  LEGACY_INDEX_SEAL_ENV,
   mysqlSignupRouteReaders,
   resolveSignupRoute,
   type SignupRoute,
@@ -1411,6 +1412,246 @@ void test("stale export: a run refuses an export captured before the last record
     abandonViaCli(started.runId);
   } finally {
     await stamp("1");
+  }
+});
+
+const DAY = 24 * 60 * 60 * 1000;
+let sealLoads = 0;
+/** One load through the real loader code, completed. */
+async function completedLoad(loaded: Awaited<ReturnType<typeof plan>>) {
+  await sleep(1100);
+  return applyLegacyIdentityLoad(legacyIdentityIndexWriter(db), loaded, {
+    inputSha256: exportFileSha256(`seal-${++sealLoads}`),
+    startedAt: Date.now(),
+    exportCapturedAt: Date.now(),
+    batchSize: 2,
+  });
+}
+/** Every person's route on a day after the load, with the seal naming `runId`. */
+const sealedRoutes = (runId: string | undefined, days: number, oldPlan = true) =>
+  withEnv({ ...ON, [LEGACY_INDEX_SEAL_ENV]: runId }, () =>
+    mapInOrder(HEALTHY, async ([email]) => {
+      const readers = mysqlSignupRouteReaders(db);
+      return resolveSignupRoute(
+        { emailNormalized: email.trim().toLowerCase(), now: Date.now() + days * DAY },
+        // Stripe and the import are asked elsewhere (old-plan.test.ts).
+        readers.seal
+          ? { ...readers, seal: { ...readers.seal, hasRunningOldPlan: async () => oldPlan } }
+          : readers,
+      );
+    }),
+  );
+const ALL_HEALTHY = HEALTHY.map(([, expected]) => expected);
+const UNAVAILABLE = HEALTHY.map(([, expected]) =>
+  expected.kind === "rails" && expected.reason === "suppressed"
+    ? expected
+    : { kind: "rails", reason: "index_unavailable" },
+);
+const sealReceipt = z.object({
+  ok: z.boolean(),
+  problems: z.array(z.string()),
+  warnings: z.array(z.string()),
+  rows: z.number(),
+  missing: z.number(),
+  marked: z.number(),
+  erasures: z.number(),
+  setting: z.string().optional(),
+  daily: z.string().optional(),
+});
+/** The operator's check, run as they run it: read-only, and without the load's approval. */
+function checkSeal(args: readonly string[], env: Record<string, string> = {}) {
+  const run = runLoader([...args, "--confirm-target", target], {
+    ...keys,
+    DATABASE_URL: schemaUrl.href,
+    EGGHEAD_DB_READ_ONLY: "true",
+    ...env,
+  });
+  logs.push(run.stdout, run.stderr);
+  assert.equal(run.stderr, "");
+  const receipt = sealReceipt.parse(JSON.parse(run.stdout));
+  assert.equal(run.status, receipt.ok ? 0 : 1);
+  return receipt;
+}
+/** What the deletion pass does to one person: rows by Rails id and address, then a mark. */
+async function erase(railsUserId: number, email: string) {
+  const key = await legacyIdentityKey(keys);
+  await db.query("DELETE FROM egghead_LegacyIdentityIndex WHERE railsUserId = ? OR emailHmac = ?", [
+    railsUserId,
+    await legacyIdentityHmac(email, key),
+  ]);
+  await db.query(
+    "INSERT INTO egghead_LegacyIdentityErasure (railsIdHmac, keyFingerprint) VALUES (?, ?)",
+    [await legacyRailsIdMarker(String(railsUserId), key), KEY_FINGERPRINT],
+  );
+}
+
+void test("sealed: every route is the same on day 0, day 4 and day 400, and without the seal it closes after 72 hours", async () => {
+  // Every completed load the suite made before this one is older: the seal ignores them.
+  const load = await completedLoad(await plan());
+  assert.deepEqual(await sealedRoutes(undefined, 0), ALL_HEALTHY);
+  assert.deepEqual(await sealedRoutes(undefined, 4), UNAVAILABLE);
+  await mapInOrder([0, 4, 400], async (days) => {
+    assert.deepEqual(await sealedRoutes(load.runId, days), ALL_HEALTHY, `day ${days}`);
+  });
+  // The mark's plan is over by then: the person has an account here, so they use it.
+  const [over] = await sealedRoutes(load.runId, 400, false).then((routes) =>
+    routes.filter((_, index) => HEALTHY[index]?.[0] === PEOPLE.live),
+  );
+  assert.deepEqual(over, { kind: "existing_cb_account" });
+});
+
+void test("sealed: a typo, a load that never finished, an abandoned one or another key seals nothing", async () => {
+  const load = await completedLoad(await plan());
+  await sleep(1100);
+  const startedAt = Date.now();
+  await assert.rejects(
+    applyLegacyIdentityLoad(crashingAfter(1), await plan(), {
+      inputSha256: sha256,
+      startedAt,
+      exportCapturedAt: Date.now(),
+      batchSize: 2,
+    }),
+    /writer_failed/,
+  );
+  const unfinished = legacyIdentityRunId(sha256, startedAt);
+  const wrong = ["1", "", load.runId.slice(0, -1), `${load.runId.slice(0, -8)}00000000`];
+  const refused = async (names: readonly string[]) =>
+    mapInOrder(names, async (name) => {
+      assert.deepEqual(await sealedRoutes(name, 4), UNAVAILABLE, name);
+      // Sales go on while the daily load runs, whatever the setting says.
+      assert.deepEqual(await sealedRoutes(name, 0), ALL_HEALTHY, name);
+    });
+  await refused([...wrong, unfinished]);
+  assert.deepEqual(checkSeal(["--check-seal", unfinished]).problems, ["run_not_completed"]);
+  abandonViaCli(unfinished);
+  await refused([unfinished]);
+  // The right load, under a key the web app doesn't have.
+  assert.deepEqual(
+    await withEnv(
+      {
+        ...ON,
+        EGGHEAD_LEGACY_IDENTITY_HMAC_KEY: OTHER_INDEX_KEY,
+        [LEGACY_INDEX_SEAL_ENV]: load.runId,
+      },
+      () =>
+        resolveSignupRoute(
+          { emailNormalized: PEOPLE.fresh, now: Date.now() },
+          mysqlSignupRouteReaders(db),
+        ),
+    ),
+    { kind: "rails", reason: "index_unavailable" },
+  );
+  assert.deepEqual(
+    checkSeal(["--check-seal", load.runId], { EGGHEAD_LEGACY_IDENTITY_HMAC_KEY: OTHER_INDEX_KEY })
+      .problems,
+    ["key_mismatch"],
+  );
+  assert.deepEqual(checkSeal(["--check-seal", wrong[3] ?? ""]).problems, ["run_unknown"]);
+});
+
+void test("sealed: a later load from an older or shorter file hides nobody, and a moved address needs the last load named", async () => {
+  const load = await completedLoad(await plan());
+  const full = await plan();
+  // One person only: without the seal, everybody else would be a stranger.
+  const short = await completedLoad({ ...full, rows: full.rows.slice(0, 1) });
+  const strangers = await sealedRoutes(undefined, 0);
+  assert.notDeepEqual(strangers, ALL_HEALTHY);
+  assert.deepEqual(await sealedRoutes(load.runId, 400), ALL_HEALTHY);
+  const warned = checkSeal(["--check-seal", load.runId]);
+  assert.deepEqual([warned.ok, warned.warnings], [true, ["newer_completed_run"]]);
+  assert.ok(short.seq > load.seq);
+
+  // Someone changed their address on Rails, and another person took the old one. With the
+  // older load named, the old row counts beside the new one: two people, so nobody is sold
+  // to. The last load names one.
+  const taken = await planLegacyIdentityLoad(
+    parseLegacyIdentityExport(
+      exportLines({ emailChanged: true }).concat(
+        `${JSON.stringify({ railsUserId: 7900, email: PEOPLE.linkable, hasLiveRailsSubscription: false })}\n`,
+      ),
+    ),
+    await legacyIdentityKey(keys),
+    SUPPRESSION_KEY,
+  );
+  const last = await completedLoad(taken);
+  const linkable = async (runId: string) =>
+    (await sealedRoutes(runId, 400))[HEALTHY.findIndex(([email]) => email === PEOPLE.linkable)];
+  assert.deepEqual(await linkable(load.runId), { kind: "rails", reason: "ambiguous_index" });
+  assert.deepEqual(await linkable(last.runId), {
+    kind: "cb_link",
+    railsUserId: parseRailsUserId(7900),
+  });
+  assert.deepEqual(checkSeal(["--check-seal", last.runId]).warnings, []);
+});
+
+void test("sealed: a deletion takes the person out and is no alarm; rows lost any other way are", async () => {
+  await db.query("DELETE FROM egghead_LegacyIdentityErasure");
+  const load = await completedLoad(await plan());
+  const sealed = checkSeal(["--check-seal", load.runId]);
+  assert.deepEqual(sealed, {
+    ok: true,
+    problems: [],
+    warnings: [],
+    rows: EXPECTED_COUNTS.indexRows,
+    missing: 0,
+    marked: EXPECTED_COUNTS.liveSubscriptionRows,
+    erasures: 0,
+    setting: `${LEGACY_INDEX_SEAL_ENV}=${load.runId}`,
+    daily: `--check-seal ${load.runId} --expect-rows ${EXPECTED_COUNTS.indexRows} --expect-erasures 0`,
+  });
+  const daily = () => checkSeal(sealed.daily?.split(" ") ?? []);
+  assert.equal(daily().ok, true);
+  try {
+    // One row lost on its own, with nobody deleted.
+    const lost = (await indexRows()).filter(
+      (row) => row.railsUserId === String(RAILS_IDS.relinked),
+    );
+    await db.query("DELETE FROM egghead_LegacyIdentityIndex WHERE railsUserId = ?", [
+      RAILS_IDS.relinked,
+    ]);
+    const alarm = daily();
+    assert.deepEqual([alarm.ok, alarm.problems, alarm.missing], [false, ["rows_missing"], 1]);
+    assert.equal(alarm.setting, undefined);
+    await db.query("INSERT INTO egghead_LegacyIdentityIndex VALUES ?", [
+      lost.map((row) => [
+        row.emailHmac,
+        row.railsUserId,
+        row.hasLiveRailsSubscription,
+        row.refreshedAt,
+        row.sourceRunId,
+        row.sourceRunSeq,
+      ]),
+    ]);
+    assert.equal(daily().ok, true);
+
+    await erase(RAILS_IDS.linkable, PEOPLE.linkable);
+    const deleted = daily();
+    assert.deepEqual([deleted.ok, deleted.missing, deleted.erasures], [true, 1, 1]);
+    // Gone from the table, and the seal holds for everybody else.
+    assert.deepEqual(
+      await sealedRoutes(load.runId, 400),
+      HEALTHY.map(([email, expected]) =>
+        email === PEOPLE.linkable ? { kind: "cb_new" } : expected,
+      ),
+    );
+
+    // Emptied: every old member would be new. A sale can't tell, this check can.
+    await db.query("DELETE FROM egghead_LegacyIdentityIndex");
+    assert.deepEqual(daily().problems, ["rows_missing"]);
+    assert.deepEqual(checkSeal(["--check-seal", load.runId]).problems, ["rows_missing"]);
+    // So are the deletion marks, which a restore of an old copy would lose.
+    await db.query("DELETE FROM egghead_LegacyIdentityErasure");
+    const marks = checkSeal([
+      "--check-seal",
+      load.runId,
+      "--expect-rows",
+      "0",
+      "--expect-erasures",
+      "1",
+    ]);
+    assert.deepEqual(marks.problems, ["rows_missing", "erasures_missing"]);
+  } finally {
+    await db.query("DELETE FROM egghead_LegacyIdentityErasure");
   }
 });
 

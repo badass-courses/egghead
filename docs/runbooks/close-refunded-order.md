@@ -49,7 +49,9 @@ Piston: the tool could miss a payment.
 - These environment variables, from approved credential injection and never from
   shell history: `EGGHEAD_RUNTIME`, `DATABASE_URL`, `STRIPE_SECRET_TOKEN`,
   `EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY` and `EGGHEAD_LEGACY_IDENTITY_HMAC_KEY`.
-  `EGGHEAD_DB_READ_ONLY` must not be set when you apply.
+  `EGGHEAD_DB_READ_ONLY` must not be set when you apply. Add
+  `EGGHEAD_LEGACY_IDENTITY_SEALED_RUN` with web's value once web has it. Without it,
+  `address` is `index_unavailable` for everyone.
 - A new private folder for each attempt, outside the repository, with mode 0700.
   Every file in it has mode 0600. `$CUSTODY` is Lockjaw's own private folder:
 
@@ -151,14 +153,14 @@ checkout does:
 - **`address` is `ours`** when this site can sign them up. Anything else means it
   can't, whatever we closed here:
 
-| `address`                                            | What it means                                                                       |
-| ---------------------------------------------------- | ----------------------------------------------------------------------------------- |
-| `live_rails_subscription`, `rails_id_already_linked` | The old site still owns this buyer. Support has to sort out the old account first   |
-| `payment_held`                                       | They've paid for another order since this one closed. Don't send them a link to buy |
-| `former_address`                                     | A member was moved off this address. They need to use another one                   |
-| `suppressed`                                         | An erasure applies. Stop                                                            |
-| `ambiguous_index`, `index_unavailable`, `flag_off`   | We can't tell, or sign-up is off. Ask Piston                                        |
-| `unread`                                             | The read failed. The order is still closed. Run the same command again to ask again |
+| `address`                                            | What it means                                                                                                                                                                                                                 |
+| ---------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `live_rails_subscription`, `rails_id_already_linked` | The old site still owns this buyer. Support has to sort out the old account first                                                                                                                                             |
+| `payment_held`                                       | They've paid for another order since this one closed. Don't send them a link to buy                                                                                                                                           |
+| `former_address`                                     | A member was moved off this address. They need to use another one                                                                                                                                                             |
+| `suppressed`                                         | An erasure applies. Stop                                                                                                                                                                                                      |
+| `ambiguous_index`, `index_unavailable`, `flag_off`   | We can't tell, or sign-up is off. Ask Piston                                                                                                                                                                                  |
+| `unread`                                             | The read failed. The order is still closed. Run the same command again to ask again. Once the index is sealed, it stays `unread` for someone who paid on the old site when it was loaded: this tool can't ask about old plans |
 
 Don't tell the buyer that an address belongs, or belonged, to anyone.
 

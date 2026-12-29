@@ -808,6 +808,45 @@ The same transaction records an **erased-Rails-id marker** for each of the subje
 - **Export manifest (Lockjaw produces it).** The loader's `--apply` needs `--manifest <path> --expect-manifest-sha256 <sha256 of its bytes>`, or it refuses `manifest_unpinned` / `manifest_sha_mismatch`. The manifest is strict JSON with exactly `{"version":1,"exportSha256":"<sha256 of the export file>","capturedAt":"<YYYY-MM-DDTHH:MM:SS.mmmZ>","capturedBy":"Lockjaw"}`. `capturedAt` is the Rails database clock when the export's read **began**: the earliest moment the export can reflect, so an erasure at or after it may be missing from the export. Another export's SHA refuses `manifest_export_mismatch`; any other shape, extra field or non-canonical timestamp refuses `manifest_invalid`. Today's exports carry no trustworthy capture stamp, so this field is new and Lockjaw must write it at capture.
 - **No resurrection.** The loader needs `EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY` (proven as above). It refuses any export captured before the last recorded erasure, and under its lock withholds every row whose address has an unlifted tombstone or whose Rails id has a marker (`erasedWithheld` in its summary). Markers exist only for erasures made after the index DDL. A Rails user erased before it is covered by the capture-time rule, because every export the loader accepts was captured after the first stamp.
 
+### Sealing the index
+
+Once Rails is off, nothing can load the index again: addresses aren't stored in it, so it can't be made from itself either. The seal lets one load count for good. `EGGHEAD_LEGACY_IDENTITY_SEALED_RUN` on web names that load by its run id, and `CHECKOUT.md` ("The index without Rails") says what sign-up and checkout do then.
+
+`--check-seal` only reads, in a read-only transaction, and prints counts and fixed words. It needs the index key, but no approval and no suppression key, and it takes a login that can only read:
+
+```sh
+node --import tsx scripts/legacy-identity-index.ts --check-seal <run id> --confirm-target <target>
+```
+
+It exits 0 when that load may seal the index, and then also prints `setting` (the line for web) and `daily` (the arguments for the daily check, with that day's counts). It exits 1 with `problems`:
+
+| Problem                                | What it means                                                                        |
+| -------------------------------------- | ------------------------------------------------------------------------------------ |
+| `run_unknown`, `run_not_completed`     | There is no such load, or it never finished. Never name it                           |
+| `key_mismatch`, `erasure_key_mismatch` | The load, or a deletion mark, was made under another key than this one               |
+| `rows_missing`                         | More rows are gone than deletions explain, or the table is empty                     |
+| `erasures_missing`                     | There are fewer deletion marks than on the day of the seal. Nothing ever removes one |
+
+**Before the seal, count who it lets in by mistake.** Some people are marked as paying on Rails, have no account here with that Rails id, and have nothing at Stripe under their address. The questions asked after the seal find nothing for them, so they could buy a second plan. Count them read-only and settle each one before the setting goes on live, for a rehearsal too.
+
+**Order at the end:**
+
+1. Rails takes no new accounts, and nobody changes an address there any more.
+2. The last load, then `--check-seal` on it.
+3. Set the variable on web to **that last load**, and deploy.
+4. Back up the key and all four tables together (`egghead_LegacyIdentityIndex`, `…IndexRun`, `…IndexLock`, `…Erasure`). Run `--check-seal` on a restored copy.
+5. Stop the daily load and the alarm on its age. Run `--check-seal` with the `daily` arguments every day instead, and raise the alarm on any exit code but 0.
+
+**It has to name the last load.** A seal set earlier, for a rehearsal, keeps working: rows of later loads count too, so a short or an old file can hide nobody. But a row an older load wrote also still counts. If someone changed their address on Rails after that load and another person took the old one, the address then belongs to two people, and neither can buy (`ambiguous_index`). `--check-seal` warns with `newer_completed_run` while a newer completed load exists. Name that one, check it and deploy again.
+
+**The daily check is the only one that sees a damaged table.** Before the seal the next load repaired it. An empty table makes every old member look new without a single error. Deletions don't set the alarm off: with the `daily` arguments up to five rows may be missing for each deletion mark made since that day, and none otherwise. An empty table is always an alarm. After many deletions, run `--check-seal` without the counts, look at the result, and take its new `daily` arguments.
+
+**Never rotate the index key after the seal.** A new key would need a new load. `--rotate-markers` refuses `index_sealed` while the variable is in its environment, so set it there as well.
+
+**The pass works on a sealed index as before.** It needs the key and not a fresh load.
+
+**After a restore, deleted people must stay deleted.** Keep the live deletion marks, never the backup's. Then delete every restored row whose Rails id has a mark, before web reads the table. No command does that yet, so plan it before you restore.
+
 ### Rails DeleteUserService scope mapping
 
 | Rails action                                    | CourseBuilder counterpart / boundary                                                                                                                                     |
