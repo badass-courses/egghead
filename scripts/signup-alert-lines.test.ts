@@ -12,6 +12,7 @@ await test("every console.error under the signup code ends in alert=<code>", () 
     "signin-link-failed",
     "signup-checkout-failed",
     "signup-email-failed",
+    "signup-new-link-failed",
     "signup-start-failed",
     "signup-welcome-failed",
   ]);

@@ -1431,6 +1431,7 @@ For Support:
   the click. The buyer sees the check-email page only once that email went. If
   it couldn't be sent, they see `error=checkout-retry`; the team checkout is
   closed by then, so a new start from pricing stores the discount and works.
+  A new link that couldn't be made or sent also alerts `signup-new-link-failed`.
   Two clicks at once send one email; the other sees `checkout-pending`. If the
   same click arrives again after that, the buyer sees "This link has expired". The
   new email has the right link.

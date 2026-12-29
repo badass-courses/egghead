@@ -14,6 +14,10 @@ import type {
 import type { SignupRoute } from "./signup-route";
 import type { SignupQuote } from "./signup-discount";
 
+/** The click spent the link, and making or sending the new one failed. */
+export const SIGNUP_NEW_LINK_FAILURE =
+  "[signup] Native signup new link failed alert=signup-new-link-failed";
+
 /** What the buyer picked on the click page. The quote is re-checked against
  * the live tiers before any Stripe write.
  */
@@ -171,8 +175,9 @@ export async function continueSignupCheckout(
  *    `checkout-retry`: waiting would never help, and a new start from pricing
  *    asks for the address again;
  * 4. the new link, with the offer stored, is sent now. `check_email` only once
- *    it went; otherwise `checkout-retry`. The row is then an ordinary closed
- *    team attempt, so a new start from pricing stores the offer and works.
+ *    it went; otherwise `checkout-retry`, and a failure logs a fixed line with no
+ *    address and no cause. The row is then an ordinary closed team attempt, so a
+ *    new start from pricing stores the offer and works.
  */
 async function reissueLostOffer(
   input: {
@@ -197,7 +202,10 @@ async function reissueLostOffer(
       : { kind: "refused", reason: "checkout-pending" };
   const sent = await deps
     .reissue({ emailNormalized, plan, quote: offer, returnTo: input.returnTo })
-    .catch(() => "refused" as const);
+    .catch(() => {
+      console.error(SIGNUP_NEW_LINK_FAILURE);
+      return "refused" as const;
+    });
   return sent === "sent" ? { kind: "check_email" } : { kind: "refused", reason: "checkout-retry" };
 }
 

@@ -1279,13 +1279,22 @@ void test("checkout click: a lost-offer link that can't be taken and nobody spen
   assert.deepEqual(calls, ["lost:true", "team:true", "take:true", "lost:true"]);
 });
 
-void test("checkout click: a new link that wasn't sent never says check your email", async () => {
+void test("checkout click: a new link that wasn't sent never says check your email, and a failure raises the alarm", async (t) => {
+  const lines = t.mock.method(console, "error", () => {});
   await mapInOrder(["refused", "throws"] as const, async (sent) => {
+    lines.mock.resetCalls();
     const { deps } = checkoutDeps({ kind: "cb_new" }, CLAIMED, undefined, "proceed", { sent });
     assert.deepEqual(await continueSignupCheckout(lostClick(), deps), {
       kind: "refused",
       reason: "checkout-retry",
     });
+    // The whole line: no cause beside it.
+    assert.deepEqual(
+      lines.mock.calls.map((call) => call.arguments),
+      sent === "throws"
+        ? [["[signup] Native signup new link failed alert=signup-new-link-failed"]]
+        : [],
+    );
   });
 });
 

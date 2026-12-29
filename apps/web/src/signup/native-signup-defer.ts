@@ -102,8 +102,8 @@ async function deliverStart<T>(deps: SignupStartPlanDeps, deliver: () => Promise
  * email went. `sent` only for a checkout link that delivery sent, or logged
  * where delivery is switched off. Anything else is `refused` and the buyer
  * starts again from pricing, which routes them afresh: another route, an
- * erased or held address, a route that needs the account database (that runs
- * only deferred), or a failed send (which throws to the caller).
+ * erased or held address, or the limit on emails. A failure throws to the caller.
+ * `deps` must use the request's pool, inside withLoginOnlyRequestPhase.
  */
 export async function sendSignupStartNow(
   input: {
