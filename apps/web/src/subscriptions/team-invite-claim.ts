@@ -3,6 +3,7 @@ import { isErasureSentinelUser } from "@egghead/core/erasure-sentinel";
 import { eq } from "drizzle-orm";
 import { runtimeSuppressionCheck } from "../access/erasure-suppression";
 import { users } from "../db/schema";
+import { copyAtSignup } from "../marketing/copy";
 import type { SignupRoute } from "../signup/signup-route";
 import { mysqlSignupRouteReaders, resolvePaidSignupRoute } from "../signup/signup-route";
 import { getMembershipSqlClient } from "./database";
@@ -84,6 +85,7 @@ export async function claimTeamInviteSeat(
         (await deps.isSuppressed(transaction, invite.email))
       )
         return null;
+      if (!existing) await copyAtSignup(transaction, userId, invite.email);
       return userId;
     },
   });

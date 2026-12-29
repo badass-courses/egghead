@@ -621,6 +621,20 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
       return rows.map((row) => row["body"]);
     };
 
+    it("reports a version conflict and rolls back the whole device edit", async () => {
+      const id = await unversionedLesson();
+      const before = await stored(id);
+      const other = await unversionedLesson({ ...before, body: "edited" });
+      const otherPost = await getPost(other);
+      expect(otherPost?.id).toBe(other);
+      const response = await device(id);
+      expect(response.status).toBe(409);
+      expect(await response.json()).toMatchObject({ code: "post_version_collision" });
+      expect(await stored(id)).toEqual(before);
+      expect(await versions(id)).toEqual([]);
+      expect(await versions(other)).toEqual(["edited"]);
+    });
+
     it.each(["earlier", "missing"])("keeps the current text when the referenced version is %s", async (kind) => {
       const id = await unversionedLesson();
       const first = await getPost(id);

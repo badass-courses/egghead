@@ -1,0 +1,346 @@
+import { createHmac, randomUUID } from "node:crypto";
+import { normalizeSuppressionEmail, suppressionHmac } from "@egghead/core/erasure-suppression";
+import { and, asc, desc, eq, gt, inArray, isNull, lte, or, sql } from "drizzle-orm";
+import type { MySql2Database } from "drizzle-orm/mysql2";
+import { runtimeSuppressionCheck } from "../access/erasure-suppression";
+import { marketingOptOut as stops } from "../db/marketing-opt-out";
+import { memberEmailChanges, MOVED_OFF_STATES } from "../db/member-email-changes";
+import { erasureSuppression } from "../db/erasure-suppression";
+import { users } from "../db/schema";
+
+type Links = { contactGuids?: readonly string[]; cioIds?: readonly string[] };
+export type MarketingPerson = Required<Links> & { userId: string; email: string };
+type Identity = Partial<MarketingPerson>;
+type Transaction = Pick<MySql2Database, "select" | "insert" | "update" | "execute">;
+type Target = Pick<typeof stops.$inferInsert, "kind" | "identifier">;
+
+export const marketingEnabled = () => process.env["EGGHEAD_MARKETING_OPT_OUT"] === "true";
+
+export class MissingMarketingKey extends Error {}
+
+export function marketingKey() {
+  const key = process.env["EGGHEAD_MARKETING_HMAC_KEY"];
+  if (!key?.trim() || key === process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"])
+    throw new MissingMarketingKey("Marketing key unavailable");
+  return key;
+}
+
+export function blockKey() {
+  const key = process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
+  if (!key?.trim()) throw new MissingMarketingKey("Suppression key unavailable");
+  return key;
+}
+
+export function eventDigest(...parts: string[]) {
+  return createHmac("sha256", marketingKey()).update(JSON.stringify(parts)).digest("hex");
+}
+
+const validIdentifier = /^[!-?A-~]{1,255}$/;
+
+function targets(input: Identity, address?: string) {
+  const entries: Target[] = [];
+  const add = (kind: Target["kind"], value?: string) => {
+    if (!value?.trim()) return;
+    if (!validIdentifier.test(value)) throw new Error("Invalid marketing identifier");
+    entries.push({ kind, identifier: value });
+  };
+  add("address", address);
+  add("user", input.userId);
+  for (const id of input.contactGuids ?? []) add("contact", id.toLowerCase());
+  for (const id of input.cioIds ?? []) add("cio", id);
+  if (!entries.length) throw new Error("Marketing identity required");
+  return entries;
+}
+
+const matches = (entries: Target[]) =>
+  or(
+    ...entries.map(({ kind, identifier }) =>
+      and(eq(stops.kind, kind), eq(stops.identifier, identifier)),
+    ),
+  );
+const refused = (reason: string) => {
+  console.error(`marketing_refused count=1 alert=marketing-${reason}`);
+  return false;
+};
+
+/** Supply all known contact GUIDs and profile IDs. Passing these checks grants no consent. */
+export async function maySendMarketing(person: MarketingPerson) {
+  const verified = process.env["EGGHEAD_MARKETING_LIST_VERIFIED"] === "true";
+  if (!marketingEnabled()) {
+    if (verified) return refused("configuration");
+    try {
+      return !(await runtimeSuppressionCheck("send")(person.email));
+    } catch (error) {
+      throw marketingError(error);
+    }
+  }
+  try {
+    const email = normalizeSuppressionEmail(person.email);
+    if (!person.userId?.trim() || !email) return refused("identity");
+    if (!verified) return refused("unverified");
+    if (
+      [person.contactGuids, person.cioIds].some(
+        (ids) => !Array.isArray(ids) || ids.some((id) => !id.trim()),
+      )
+    )
+      return refused("identity");
+    const address = await suppressionHmac(email, marketingKey());
+    const block = await suppressionHmac(email, blockKey());
+    const ids = targets(person, address);
+    const { getEggheadDatabase } = await import("../db/adapter");
+    const db = getEggheadDatabase();
+    // One snapshot for both lists and the member's current address. A lift never permits marketing.
+    const [result] = await db
+      .select({
+        id: users.id,
+        email: users.email,
+        ready: sql<number>`exists(select 1 from ${stops}) and exists(select 1 from ${erasureSuppression})`,
+        blocked: sql<number>`exists(select 1 from ${erasureSuppression} where ${erasureSuppression.hmac}=${block})
+       or exists(select 1 from ${stops} where ${stops.endedAt} is null and ${matches(ids)})`,
+      })
+      .from(users)
+      .where(eq(users.id, person.userId));
+    if (!result || result.id !== person.userId || normalizeSuppressionEmail(result.email) !== email)
+      return refused("identity");
+    if (result.ready !== 1) return refused("empty");
+    return result.blocked === 0;
+  } catch {
+    return refused("unavailable");
+  }
+}
+
+const memberFields = { id: users.id, email: users.email, createdAt: users.createdAt };
+
+async function lockMember(tx: Transaction, id: string) {
+  const [member] = await tx.select(memberFields).from(users).where(eq(users.id, id)).for("update");
+  return member?.id === id ? member : undefined;
+}
+
+async function erased(tx: Transaction, email: string) {
+  const hash = await suppressionHmac(email, blockKey());
+  const [row] = await tx
+    .select({ hmac: erasureSuppression.hmac })
+    .from(erasureSuppression)
+    .where(eq(erasureSuppression.hmac, hash))
+    .for("share");
+  return !!row;
+}
+
+/** A fresh eventId for each refusal, even on the same link. Reuse only on retry. */
+type Refusal = Identity & { eventId: string; source: string; refusedAt: Date };
+
+/** Only saving may omit unusable IDs. Never pass one to a query or an alarm. */
+function usableIdentifiers(input: Refusal): Refusal {
+  let omitted = false;
+  const keep = (id: string) => {
+    if (!id.trim()) return false;
+    if (validIdentifier.test(id)) return true;
+    omitted = true;
+    return false;
+  };
+  const usable = {
+    ...input,
+    userId: input.userId && keep(input.userId) ? input.userId : "",
+    contactGuids: input.contactGuids?.filter(keep) ?? [],
+    cioIds: input.cioIds?.filter(keep) ?? [],
+  };
+  if (omitted) console.error("marketing_identifier_omitted count=1 alert=marketing-identifier");
+  return usable;
+}
+
+const mismatch = () =>
+  console.error("marketing_identity_mismatch count=1 alert=marketing-identity");
+
+class MarketingAddressChanged extends Error {}
+
+async function resolveRefusal(tx: Transaction, input: Refusal) {
+  const email = normalizeSuppressionEmail(input.email ?? "");
+  let member = input.userId ? await lockMember(tx, input.userId) : undefined;
+  if (!email.includes("@") || email.length > 254) {
+    if (input.email !== undefined) mismatch();
+    return targets({ ...input, userId: member ? (input.userId ?? "") : "" });
+  }
+  const address = (await erased(tx, email))
+    ? undefined
+    : await suppressionHmac(email, marketingKey());
+  if (member && normalizeSuppressionEmail(member.email) === email) return targets(input, address);
+
+  const changes = memberEmailChanges;
+  const old = await suppressionHmac(email, blockKey());
+  const departure = async (later: boolean, lock: boolean) => {
+    const query = tx
+      .select({
+        id: changes.id,
+        userId: changes.userId,
+        state: changes.state,
+        createdAt: changes.createdAt,
+      })
+      .from(changes)
+      .where(
+        and(
+          eq(changes.oldHmac, old),
+          inArray(changes.state, [...MOVED_OFF_STATES]),
+          input.userId ? eq(changes.userId, input.userId) : undefined,
+          later ? gt(changes.createdAt, input.refusedAt) : undefined,
+        ),
+      )
+      .orderBy(later ? asc(changes.createdAt) : desc(changes.createdAt), changes.id)
+      .limit(1);
+    const [move] = await (lock ? query.for("update") : query);
+    return move;
+  };
+
+  // An older account can still have arrived at this address after the refusal.
+  const present = async (holder: typeof member, until?: Date) => {
+    if (!holder?.createdAt || holder.createdAt > input.refusedAt) return false;
+    const [arrival] = await tx
+      .select({ id: changes.id })
+      .from(changes)
+      .where(
+        and(
+          eq(changes.userId, holder.id),
+          eq(changes.newHmac, old),
+          gt(changes.createdAt, input.refusedAt),
+          until ? lte(changes.createdAt, until) : undefined,
+        ),
+      )
+      .limit(1)
+      .for("update");
+    return !arrival;
+  };
+
+  let prior;
+  if (input.userId) {
+    prior = await departure(false, true);
+    if (!prior || prior.userId !== input.userId) {
+      mismatch();
+      return address ? targets({ cioIds: input.cioIds ?? [] }, address) : [];
+    }
+  } else {
+    const [holder] = await tx
+      .select(memberFields)
+      .from(users)
+      .where(eq(users.email, email))
+      .limit(1)
+      .for("update");
+    // Take member locks before move locks. Discover the departing member
+    // first, then make sure the same move still applies under lock.
+    const next = await departure(true, false);
+    const move = next ?? (await departure(false, false));
+    if (!move || (!next && (holder || move.state === "released"))) {
+      if (holder && normalizeSuppressionEmail(holder.email) === email && (await present(holder))) {
+        if (!address) return targets({ ...input, userId: holder.id });
+      } else if (move?.state === "released") mismatch();
+      return address ? targets(input, address) : [];
+    }
+    member = await lockMember(tx, move.userId);
+    prior = await departure(!!next, true);
+    if (
+      !prior ||
+      prior.id !== move.id ||
+      prior.userId !== move.userId ||
+      prior.state !== move.state ||
+      prior.createdAt.getTime() !== move.createdAt.getTime()
+    )
+      throw new MarketingAddressChanged();
+    if (!(await present(member, prior.createdAt))) {
+      mismatch();
+      return address ? targets({}, address) : [];
+    }
+  }
+  const current = member && normalizeSuppressionEmail(member.email);
+  const mailbox = prior.state !== "released" ? address : undefined;
+  if (!current) return mailbox ? targets({ cioIds: input.cioIds ?? [] }, mailbox) : [];
+  const entries = targets({ ...input, userId: prior.userId }, mailbox);
+  if (current !== email && !(await erased(tx, current)))
+    entries.push({ kind: "address", identifier: await suppressionHmac(current, marketingKey()) });
+  return entries;
+}
+
+/** Driver errors can contain the full query. Only the number may leave here. */
+export function marketingError(error: unknown) {
+  let errno = 0;
+  for (let depth = 0; depth < 4 && typeof error === "object" && error !== null; depth++) {
+    const value: unknown = Reflect.get(error, "errno");
+    if (typeof value === "number" && Number.isSafeInteger(value)) {
+      errno = value;
+      break;
+    }
+    error = Reflect.get(error, "cause");
+  }
+  return Object.assign(new Error(String(errno)), { errno });
+}
+
+export async function saveMarketingOptOut(db: MySql2Database, input: Refusal) {
+  if (!marketingEnabled()) return;
+  const attempt = async (retries: number): Promise<void> => {
+    try {
+      await saveRefusal(db, input);
+    } catch (error) {
+      const safe = marketingError(error);
+      if (safe.errno === 1213 || error instanceof MarketingAddressChanged) {
+        if (retries > 0) return attempt(retries - 1);
+        console.error("marketing_save_failed count=1 alert=marketing-save");
+      }
+      throw safe;
+    }
+  };
+  await attempt(3);
+}
+
+async function saveRefusal(db: MySql2Database, input: Refusal) {
+  if (!input.eventId.trim() || !/^[a-zA-Z0-9_-]{1,64}$/.test(input.source))
+    throw new Error("Invalid marketing event");
+  const eventKey = eventDigest(input.source, input.eventId);
+  const usable = usableIdentifiers(input);
+  await db.transaction(async (tx) => {
+    const entries = await resolveRefusal(tx, usable);
+    if (!entries.length) {
+      console.error("marketing_not_stored count=1 alert=marketing-blocked");
+      return;
+    }
+    const prior = await tx.select().from(stops).where(eq(stops.eventKey, eventKey)).for("update");
+    // A retry can finish profile discovery, but cannot bind a different address or owner.
+    if (prior.some((row) => row.endedAt)) {
+      console.error("marketing_not_stored count=1 alert=marketing-ended-replay");
+      return;
+    }
+    const pending = prior.length ? entries.filter((e) => e.kind === "cio") : entries;
+    if (!pending.length) return;
+    await tx
+      .insert(stops)
+      .values(
+        pending.map((entry) => ({
+          kind: entry.kind,
+          identifier: entry.identifier,
+          id: randomUUID(),
+          source: input.source,
+          eventKey,
+          refusedAt: input.refusedAt,
+        })),
+      )
+      .onDuplicateKeyUpdate({ set: { id: sql`id` } });
+  });
+}
+
+type Click = { clickId: string; rowIds: readonly string[] } & (
+  | { email: string }
+  | ({ userId: string } & Links)
+);
+/** The caller verifies a signed mailbox click or a signed-in owner. Newer rows survive. */
+export async function endMarketingOptOut(db: MySql2Database, click: Click) {
+  if (!marketingEnabled() || !click.rowIds.length) return;
+  if (!click.clickId.trim()) throw new Error("Marketing click required");
+  const endingKey = eventDigest("click", click.clickId);
+  await db.transaction(async (tx) => {
+    const email = "email" in click ? click.email : (await lockMember(tx, click.userId))?.email;
+    if (!email) throw new Error("Marketing identity required");
+    if (await erased(tx, email)) return;
+    const entries =
+      "email" in click ? targets({}, await suppressionHmac(email, marketingKey())) : targets(click);
+    await tx
+      .update(stops)
+      .set({ endedAt: sql`UTC_TIMESTAMP(3)`, endReason: "click", endingKey })
+      .where(and(isNull(stops.endedAt), inArray(stops.id, [...click.rowIds]), matches(entries)));
+  });
+}
