@@ -39,12 +39,25 @@ void test("what counts as statements sent together", () => {
     "async function save(tx: Transaction) { await Promise.all([tx.insert(a), tx.insert(b)]); }",
     "const save = async (db: Pick<Transaction, 'insert'>) => Promise.all([db.insert(a), db.insert(b)]);",
     "async function burn(client: AuthSqlConnection) { await Promise.all(rows.map(async (row) => client.execute(row))); }",
+    // Started first, collected afterwards.
+    "db.transaction(async (tx) => { const writes = rows.map((row) => tx.insert(t).values(row)); await Promise.all(writes); });",
+    // Through a function of the same file, and through two.
+    "db.transaction(async (tx) => { const save = async (row) => { await tx.insert(t).values(row); }; await Promise.all(rows.map(save)); });",
+    "db.transaction(async (tx) => { function save(row) { return tx.insert(t).values(row); } const both = (row) => save(row); await Promise.all(rows.map(both)); });",
+    "db.transaction(async (tx) => { const { save } = storeOf({ tx }); await Promise.all([save(1), save(2)]); });",
+    "async function save(tx: Parameters<Parameters<Database['transaction']>[0]>[0]) { await Promise.all([tx.insert(a), tx.insert(b)]); }",
   ];
   for (const code of together) assert.deepEqual(lines(code), [1], code);
   const fine = [
     "db.transaction(async (tx) => { await mapInOrder(rows, (row) => tx.insert(t).values(row)); });",
     "db.transaction(async (tx) => { const hashes = await Promise.all(rows.map(hash)); await tx.insert(t).values(hashes); });",
     "db.transaction(async (tx) => { await Promise.all(rows.map(({ tx: id }) => load(other.tx, { tx: id.x }))); });",
+    // Awaited before: nothing is under way anymore.
+    "db.transaction(async (tx) => { const rows = await tx.select(); const ids = rows.map(idOf); await Promise.all(ids.map(hash)); });",
+    "db.transaction(async (tx) => { const saved = await mapInOrder(rows, (row) => tx.insert(t).values(row)); await Promise.all(saved.map(hash)); });",
+    // Another thing with the same name, and a function with a transaction of its own.
+    "db.transaction(async (tx) => { await Promise.all(rows.map((tx) => hash(tx))); });",
+    "const save = (row) => db.transaction(async (tx) => tx.insert(t).values(row)); db.transaction(async (tx) => { await Promise.all(rows.map(save)); });",
     "async function read(db: Database) { return Promise.all([db.select(), db.select()]); }",
     // Its `write` sends one at a time, and none after a failure.
     "progressTransaction(async ({ write }) => { await Promise.all(ids.map((id) => write('completeIfNew', [id]))); });",
