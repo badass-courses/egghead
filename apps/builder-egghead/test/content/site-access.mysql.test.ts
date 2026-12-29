@@ -362,9 +362,10 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
   ])("a save of the text or the title %s changes nothing about it", async (_, sent) => {
     const changed: object[] = [];
     for (const { type, place, marks } of cases) {
-      // A twin has the old address, so only the text there.
-      const title = PLACES[place]?.twins ? {} : { title: "Another title" };
       const id = await lesson(MARKS[marks] ?? {}, place, type);
+      // A twin has the old address, so only the text there. Otherwise each has its own title:
+      // the address is made from it, and its random end alone can come up twice.
+      const title = PLACES[place]?.twins ? {} : { title: `Another title ${id}` };
       const [before, was] = [await stored(id), await site(id)];
       mocks.rails.mockClear();
       await save(id, { body: "new", ...title, ...(sent && { access: was }) });

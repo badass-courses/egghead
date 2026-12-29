@@ -342,7 +342,7 @@ export const PostMetadataFormFields: React.FC<{
 								toast({
 									title: 'The instructor change did not finish',
 									description:
-										'egghead.io may already have it. The log says more. Posts with several teachers have to be changed by hand.',
+										'egghead.io may already have it. The log says more. Some posts with several teachers have to be changed by hand.',
 									variant: 'destructive',
 								})
 							}
