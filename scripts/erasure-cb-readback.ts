@@ -15,6 +15,7 @@ import { errorCode, refuse } from "./erasure-cb-evidence";
 import { heldChanges } from "./erasure-cb-held";
 import { sequence } from "./erasure-cb-sequence";
 import { legacyIndexMarkers, type LegacyIndexAccess } from "./erasure-cb-legacy-index";
+import { railsIdSchema } from "./erasure-cb-shared-address";
 import {
   holdLegacyIndexForReadback,
   legacyIndexMarkersPresent,
@@ -53,6 +54,8 @@ const deletedPerson = z.object({
     .object({
       railsUserIds: z.array(z.string().regex(/^[1-9][0-9]{0,19}$/)),
       emailHmacs: z.array(z.string().regex(/^[0-9a-f]{64}$/)),
+      // A plan from before the rule about shared addresses let no row stay.
+      stays: z.array(railsIdSchema).default([]),
     })
     .optional(),
 });

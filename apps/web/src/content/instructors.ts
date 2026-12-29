@@ -7,6 +7,7 @@ import {
   instructorMatchKey,
   normalizeInstructorDisplayName,
 } from "@egghead/core/instructor-encoding";
+import { sharedPicture } from "../profile/contracts";
 import { listedResourceSql } from "./publication";
 import type { LegacySearchIndexDocument } from "./search-document";
 import {
@@ -29,7 +30,7 @@ type ContentContributorRow = RowDataPacket & {
   userId: string;
 };
 
-/** Who taught something, with the picture of the same account. */
+/** Who taught something, with the picture of the same account if everybody may see it. */
 export type RecordedInstructor = {
   name: string;
   image: string | null;
@@ -244,7 +245,7 @@ export async function recordedInstructors(
       if (!key) continue;
 
       const people = byContentId.get(row.contentId) ?? new Map<string, RecordedInstructor>();
-      if (!people.has(key)) people.set(key, { name, image: row.image });
+      if (!people.has(key)) people.set(key, { name, image: sharedPicture(row.image) });
       byContentId.set(row.contentId, people);
     }
   }

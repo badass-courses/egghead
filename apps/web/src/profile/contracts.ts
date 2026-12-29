@@ -120,8 +120,9 @@ export function safePublicAvatarUrl(value: string | null): string | null {
   }
 }
 
-/** Not a Gravatar address, also inside another one: it is made from the email address. */
-function sharedPicture(image: string | null): string | null {
+/** A picture that may be shown to everybody. Not a Gravatar address, also inside another one:
+ * it is made from the email address. */
+export function sharedPicture(image: string | null): string | null {
   const url = safePublicAvatarUrl(image);
   return url && /gravatar/i.test(url) ? null : url;
 }

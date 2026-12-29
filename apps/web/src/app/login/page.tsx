@@ -14,6 +14,7 @@ import { getCurrentUserFromRequest } from "../../coursebuilder/current-user";
 import { signIn, signOut } from "../../server/auth";
 import { signInEmailAction } from "../../server/self-service-sign-in";
 import { safeCallbackPath } from "../../server/auth-callback-path";
+import { NavAccountFollows } from "../nav-account-follows";
 import { LoginErrorAlert } from "./login-error";
 import { discountCountry, plansFromSignIn } from "../../subscriptions/discount-pricing";
 import { membershipLogin } from "../../subscriptions/individual-pricing";
@@ -171,6 +172,7 @@ async function AccountState({
           <NextStep hasAccess={currentUser.user.access.granted} />
         )}
         <form action={signOutOfEgghead}>
+          <NavAccountFollows signsOut />
           <Button className="w-full" type="submit" variant="ghost">
             Sign out
           </Button>

@@ -605,10 +605,12 @@ member keeps the address they have.
 
 - **The member who left:** the erasure pass finds their rows by Rails id, so the row at the
   old address goes with them. The daily `--check-seal` stays green.
-- **The new owner of a released address: don't run the pass for them yet.** The index still
-  has the old member at that address. The pass holds the new owner, because the row says
-  that Rails knew them. If it ever deleted them by address, it would take the old member's
-  row along, and `--check-seal` would report `rows_missing`. Page Piston with the case.
+  **Don't delete them in Rails once the address is released:** Rails still has them there, and
+  would block it for its new owner. ["An old member"](erasure-cb-pass.md#an-old-member) says
+  how to file them.
+- **The new owner of a released address:** the pass deletes only their account. The old
+  member's row at that address stays, and so does everything else of theirs. ["A released
+  address"](erasure-cb-pass.md#a-released-address) says how to file them.
 
 ## Refusals
 

@@ -105,6 +105,9 @@ export const railsFactSchema = z.object({
     .regex(/^[1-9][0-9]*$/)
     .nullable()
     .optional(),
+  /** Whether the resolved account signs in with this address today. An opt-out or a
+   * contact can lead to an account as well. Absent in older evidence. */
+  loginAtAddress: z.boolean().optional(),
   /** The account and its contacts have no address left but the account's own scrambled one. */
   onlyOwnScrambledAddress: z.boolean().optional(),
   // Set together, only when a deleted account's address is on newer Rails

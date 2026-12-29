@@ -17,6 +17,7 @@ import {
   emailScopedInvite,
   teamInviteSignInAvailable,
 } from "../../../../subscriptions/team-invite-link";
+import { NavAccountFollows } from "../../../nav-account-follows";
 import { acceptTeamInvite, requestTeamInviteSignIn } from "../../actions";
 
 export const metadata: Metadata = {
@@ -268,6 +269,7 @@ async function TeamInviteContent({
           </div>
         ) : currentUser?.id ? (
           <form action={acceptTeamInvite} className="grid gap-3">
+            <NavAccountFollows />
             <input name="token" type="hidden" value={token} />
             <Button className="w-full" disabled={!writesAllowed || !emailMatches} type="submit">
               Accept team invitation

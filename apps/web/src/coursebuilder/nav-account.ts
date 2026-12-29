@@ -39,6 +39,27 @@ export function parseNavAccountState(value: unknown): NavAccountState | null {
   return { displayName, hasProSubscription };
 }
 
+/** What a form in this document did to the account the nav shows. */
+export type NavAccountChange = {
+  readonly signsOut: boolean;
+  /** Its action is through. False when the form went while it was still running: it led
+   * to another page, or somebody clicked on before the answer. */
+  readonly over: boolean;
+};
+const changeListeners = new Set<(change: NavAccountChange) => void>();
+export function onNavAccountChange(listener: (change: NavAccountChange) => void) {
+  changeListeners.add(listener);
+  return () => {
+    changeListeners.delete(listener);
+  };
+}
+export function navAccountChanged(change: NavAccountChange) {
+  for (const listener of changeListeners) listener(change);
+}
+
+/** How long after an answer that settles nothing the nav asks once more. */
+export const NAV_ACCOUNT_LATER_MS = 5_000;
+
 // The nav refreshes on navigation or window focus at most once a minute.
 export const NAV_ACCOUNT_REFRESH_MS = 60_000;
 
