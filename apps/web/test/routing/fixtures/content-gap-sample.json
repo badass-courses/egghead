@@ -91,7 +91,7 @@
   },
   {
     "source": "/lessons/tools-http-response-codes-3xx-redirection",
-    "destination": "/",
+    "destination": "/tools-http-response-codes-3xx-redirection",
     "sample": "high-traffic"
   },
   {

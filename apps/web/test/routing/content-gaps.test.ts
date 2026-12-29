@@ -11,6 +11,8 @@ import { z } from "zod";
 
 import nextConfig from "../../next.config";
 import { config, proxy } from "../../src/proxy";
+import formerNames from "../../src/routing/former-names.json";
+import { formerNameDestination } from "../../src/routing/former-names";
 import { CONTENT_GAP_REDIRECTS, contentGapDestination } from "../../src/routing/legacy-redirects";
 import { EGGHEAD_ORIGIN } from "../../src/routing/rails-host";
 import { firstMatch, redirects, resolveAppRoute } from "./route-table";
@@ -106,6 +108,15 @@ const topGapSamples = z
     ),
   );
 
+// Lessons that came in after the forwards were made. The page answers for them now.
+const imported = z
+  .array(z.string())
+  .parse(
+    JSON.parse(
+      await readFile(new URL("./fixtures/content-gap-imported.json", import.meta.url), "utf8"),
+    ),
+  );
+
 // Config redirects run before proxy. Dynamic page redirects remain real HTTP
 // work; a /[slug] route match is never treated as proof that content exists.
 function candidatePath(source: string) {
@@ -131,9 +142,9 @@ function candidatePath(source: string) {
   return assert.fail(`too many redirects for ${source}`);
 }
 
-void test("exclusive runtime categories sum exactly to the reported 2442 keys", async (t) => {
+void test("exclusive runtime categories sum exactly to the reported 2372 keys", async (t) => {
   const { counts, total } = await readContentGapAccounting();
-  assert.equal(total, 2442);
+  assert.equal(total, 2372);
   t.diagnostic(JSON.stringify({ contentGapAccounting: { ...counts, total } }));
 });
 
@@ -161,9 +172,35 @@ void test("the 50 busiest gaps reach their audited exact or nearest-page destina
     Array.from({ length: 50 }, (_, i) => i + 1),
   );
   for (const row of topGapSamples) {
-    assert.equal(candidatePath(row.source), row.destination, row.source);
+    // For a lesson that came in, the page itself takes the last step.
+    const page = imported.includes(row.destination.slice(1))
+      ? `/lessons${row.destination}`
+      : row.destination;
+    assert.equal(candidatePath(row.source), page, row.source);
     assert.ok(resolveAppRoute(row.destination), row.destination);
   }
+});
+
+void test("a lesson that came in is reached by its own address and its older names", () => {
+  assert.equal(new Set(imported).size, imported.length);
+  const olderNames = Object.entries(formerNames.lesson);
+  const leadingHere = imported.flatMap((lesson) => {
+    for (const path of [`/lessons/${lesson}`, `/${lesson}`, `/lessons/${lesson}/embed`]) {
+      assert.equal(candidatePath(path), path, path);
+      assert.ok(resolveAppRoute(path), path);
+    }
+    return olderNames.filter(([, to]) => to.split("/").at(-1) === lesson);
+  });
+  for (const [name, to] of leadingHere) {
+    // The older name is looked up by the page, in one step and for good.
+    for (const path of [`/lessons/${name}`, `/${name}`]) assert.equal(candidatePath(path), path);
+    assert.deepEqual(formerNameDestination("lesson", name), { path: to, temporary: false }, name);
+    assert.doesNotMatch(to, /^\/lessons\//, name);
+  }
+  assert.ok(leadingHere.length > 0);
+  // Nothing else is sent to the search or to home for one of them.
+  for (const { source } of CONTENT_GAP_REDIRECTS)
+    for (const part of source.split("/")) assert.ok(!imported.includes(part), source);
 });
 
 void test("55 old courses and lessons reach their successor in one redirect", async () => {
