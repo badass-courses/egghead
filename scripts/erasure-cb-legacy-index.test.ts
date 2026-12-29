@@ -331,6 +331,19 @@ void test("legacy index custody: rows need the key, and the key must match every
     );
   }));
 
+void test("a lost index table deletes nobody: without it there would be no mark", async () =>
+  fixture(async (f) => {
+    await addLegacyIndex(f);
+    await bindRailsId(f, "777");
+    await f.db.query("DROP TABLE egghead_LegacyIdentityIndex");
+    await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
+    await assert.rejects(dryWith(f, indexEnv(f)), /^ErasureError: LEGACY_INDEX_TABLE_MISSING$/);
+    // Any one of the others says that the index was there.
+    await f.db.query("DROP TABLE egghead_LegacyIdentityIndexRun, egghead_LegacyIdentityIndexLock");
+    await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
+    await assert.rejects(dryWith(f, indexEnv(f)), /^ErasureError: LEGACY_INDEX_TABLE_MISSING$/);
+  }));
+
 void test("legacy index markers: an erasure before any load needs the key, records the Rails id, and a stale export is then withheld", async () =>
   fixture(async (f) => {
     await addLegacyIndex(f);

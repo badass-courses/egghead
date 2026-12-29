@@ -87,7 +87,17 @@ export async function legacyIndexAccess(
   suppressionKey: string,
 ): Promise<LegacyIndexAccess> {
   const tables = new Set(columns.map((column) => column.table));
-  if (!tables.has(LEGACY_INDEX_TABLE)) return { kind: "absent" };
+  if (!tables.has(LEGACY_INDEX_TABLE)) {
+    // Lost, not "not there yet": deleting now would leave no mark, and a restored
+    // copy would bring the person back.
+    if (
+      [LEGACY_INDEX_RUN_TABLE, LEGACY_INDEX_LOCK_TABLE, LEGACY_INDEX_MARKER_TABLE].some((table) =>
+        tables.has(table),
+      )
+    )
+      refuse("LEGACY_INDEX_TABLE_MISSING");
+    return { kind: "absent" };
+  }
   if (!tables.has(LEGACY_INDEX_RUN_TABLE)) refuse("LEGACY_INDEX_RUN_TABLE_MISSING");
   if (!tables.has(LEGACY_INDEX_LOCK_TABLE)) refuse("LEGACY_INDEX_LOCK_TABLE_MISSING");
   if (!tables.has(LEGACY_INDEX_MARKER_TABLE)) refuse("LEGACY_INDEX_MARKER_TABLE_MISSING");
