@@ -297,10 +297,11 @@ Anything else holds that subject with `NATIVE_REQUEST_INELIGIBLE`, and other sub
 **A request that could mean someone other than who has its address now** refuses the run with `NATIVE_REQUEST_FORMER_ADDRESS`. The pass only finds people by the address they have now, and addresses are reassigned, so it won't guess. It refuses when an operator:
 
 - moved a member off the address, and nobody has it now;
+- opened the address again for somebody new, and the request names no account. See ["A released address"](#a-released-address);
 - moved a member off the address after the request was made;
 - moved anyone onto the address after the request was made. Whoever has it now got it then or later, so they can't be who asked.
 
-A change at the very moment of the request counts as after it. A request made after those changes is the new owner's and carries on.
+A change at the very moment of the request counts as after it. A request made after those changes is the new owner's and carries on, unless the address was released.
 
 It also refuses when a change to or from the address, or the one first asked about, was undone and the undo has no `moved_back` row of its own. Two undos need two. The record is incomplete, so filing again won't help: page Piston.
 
@@ -346,7 +347,7 @@ With a `userId`, the preflight, dry run and apply all refuse with `NATIVE_REQUES
 
 **A member who came from Rails can't use this path,** with or without a `userId`. Rails knows them, so they hold with `NATIVE_REQUEST_INELIGIBLE`, as above. Their request goes to the Rails erasure first. This pass then takes its time from that erasure, like every other Rails member's.
 
-**Never add the new owner's `userId` to someone else's request.** Only ever use a `userId` that the query returned. The run also refuses with `NATIVE_REQUEST_FORMER_ADDRESS` if any other member left the address, or was moved onto it, after `requestedAt`. If the new owner wants to be erased too, they make their own request, with its own date.
+**Never add the new owner's `userId` to someone else's request.** Only ever use a `userId` that the query returned, or the new owner's own for [a released address](#a-released-address). The run also refuses with `NATIVE_REQUEST_FORMER_ADDRESS` if any other member left the address, or was moved onto it, after `requestedAt`. If the new owner wants to be erased too, they make their own request, with its own date.
 
 **A refiled request can refuse again.** If another member left the asking member's _new_ address, or was moved onto it, after the original `requestedAt`, the run refuses for good, however often it is filed. Don't run the query again on the new address. Go back to Support for a fresh request from the member, and file that with its own date.
 
@@ -371,6 +372,15 @@ With a `userId`, the preflight, dry run and apply all refuse with `NATIVE_REQUES
 - their earlier purchases and charges stay as de-linked money rows under the policy below.
 
 Activity or payment after the request still holds, as `returned` or `charged after erasure`. A `cb_native_request` row with no reviewed request has no erasure time, so it waits as `erasure-time-unknown` and is never deleted.
+
+### A released address
+
+An operator can [open a former address again](member-email-change.md#when-someone-else-needs-the-old-address) for somebody new. Two people have had it then, and a request that names it can come from either. So it always refuses with `NATIVE_REQUEST_FORMER_ADDRESS` until it names an account. Support finds out which of the two is asking, with a mail that we send and they answer. **If Support can't tell, stop.**
+
+- **The member who left:** file it as under "One row" above, with their account's `userId` and the hash of the address they have now.
+- **The new owner:** find the account that has the address now. File the request with that account's `userId`. `hmac` and `askedHmac` are both the hash of this address, and `requestedAt` is the exact time their own message arrived.
+
+The run then checks that nobody was moved off or onto the address since the request, that the named account is the only one that has it, and that the account is older than the request. Withdraw the refused file, as above.
 
 ## Optional pinned subject set
 

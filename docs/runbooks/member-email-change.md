@@ -432,13 +432,36 @@ account, their new address and everything in it. The new person gets nothing of
 theirs. **A release has no undo,** and after it the original change can't be undone
 either.
 
-Before you start, both of these must be true:
+**First, Support confirms both of these:**
 
-- **The new person wrote to Support from the address,** or opened a link we sent to
-  it. Someone else asking for them isn't enough.
-- **The member who left doesn't need it back.** The case of their change says why
-  they moved. If it doesn't show that they lost the address for good, ask them
-  whether they still use it. Don't tell them who asks.
+- **The new person has the mailbox.** They opened a link or answered a mail that
+  **we sent** to the address in this case. A mail that only appears to come from it
+  isn't enough, and neither is someone else asking for them.
+- **The member who left said that they no longer use the address.** If they still use
+  it, or don't answer, there is no release.
+
+Support asks the member once, in one short mail to the address they have now: "Do you
+still use the old address you had with us?" It has that one question, and there is no
+reminder. Name the old address only if they changed it with us themselves. Never say
+that somebody else wants it.
+
+Until it's done, tell the new person that we can't open an account under this address
+right now, and that another address works at once. Give no time and no reason.
+
+**Then Support looks for these, and any of them stops the release.** Look even where
+the dry run checks the same thing:
+
+- an open request to erase someone that names this address, from either person. Finish
+  it first: after a release, nobody can tell from the address alone who asked;
+- somebody we must never contact, on either side;
+- a plan or a seat still running under the old address, in Stripe or in Rails.
+
+**Team invitations sent to the address stay good** for whoever has it. If the member
+who left was ever invited to a team with it, ask the team's owner whether the new
+person should have a seat.
+
+**Run this, and every Rails access import after it, from the newest `main`.** An older
+copy doesn't know a released address.
 
 1. Make a new private folder, as in ["Before you start"](#before-you-start), and write
    `release.json` in it:
@@ -466,11 +489,14 @@ Before you start, both of these must be true:
    - **Open `release.json` again** and compare the address with the case, character by
      character.
    - `changes` is how many members were moved off this address and still count as its
-     former owners. It is nearly always 1. If it's more, make sure the second point
-     above is true for each of them.
+     former owners. It is nearly always 1. If it's more, each of them must have said
+     that they no longer use the address.
    - `customersAtAddress` counts Stripe customers with this address that belong to no
-     account here and have nothing running. They stay as they are. If it isn't 0, look
-     at them first: an old plan there can stop the new person from buying.
+     account here and have nothing running. They stay as they are, and the new person
+     gets a customer of their own. If it isn't 0, look at them first. **If one could be
+     the member's who left, stop:** a person has to sort that out. An old plan there can
+     also stop the new person from buying. If the number changes before the apply, the
+     apply refuses with `PLAN_MISMATCH`.
 
 4. Apply that plan, starting within 24 hours:
 
@@ -493,8 +519,12 @@ Before you start, both of these must be true:
    `release` in Lockjaw's list where the id would go. If the member who left or the new
    person is erased before then, delete the folder with theirs.
 
-These still know that the member left the address: a request to erase someone at it, and
-the Rails import, which never puts it back on them.
+These still know that the member left the address:
+
+- The Rails import never puts it back on them.
+- **A request to erase someone at it always stops,** until Support knows which of the two
+  is asking. ["A released address"](erasure-cb-pass.md#a-released-address) says how to
+  file it then.
 
 ## On import day
 
@@ -520,7 +550,7 @@ stops partway" before you treat the change as not made.
 
 | Code                                                                                                       | What to do                                                                                                                                                                                                                                                                                 |
 | ---------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `CHANGE_RAILS_FIRST`                                                                                       | Rails still owns this member's email. Change it in Rails, wait for the next identity index load, then dry run again. On a release: Rails still has the address on the member who left.                                                                                                     |
+| `CHANGE_RAILS_FIRST`                                                                                       | Rails still owns this member's email. Change it in Rails, wait for the next identity index load, then dry run again. On a release: Rails still has the address, on the member who left or on somebody else. Whoever has it there changes it first.                                         |
 | `RAILS_BILLING_NOT_MOVED`                                                                                  | Rails bills them and its Stripe customer still has the old address. Rails updates it soon after its own change. If it stays, Rails has to be fixed.                                                                                                                                        |
 | `RAILS_INDEX_UNAVAILABLE`                                                                                  | The identity index is stale or has the wrong key. Load it first.                                                                                                                                                                                                                           |
 | `RAILS_IDENTITY_CONFLICT`                                                                                  | Rails has one of the addresses on another person, or on nobody. A person has to look.                                                                                                                                                                                                      |
