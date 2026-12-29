@@ -417,6 +417,29 @@ describe.skipIf(!mysqlUrl)("the old index in the mode without Rails", () => {
       expect(ids()).toEqual([]);
     });
 
+    it("goes with a withdrawn post although the database is down by then", async () => {
+      const id = await insert("post_abcde", { eggheadLessonId: 10 });
+      const down = async () => {
+        throw new Error("the database is down");
+      };
+      slowWrite(async () => {
+        await change(id, { state: "draft" });
+        wires.beforeQuery = down;
+      });
+      await expect(refreshPostInTypeSense(id)).rejects.toThrow("the database is down");
+      expect(old.upsert).toHaveBeenCalledTimes(1);
+      expect(ids()).toEqual([]);
+
+      // Nothing says what this one was, so nobody may think it's done.
+      const removals = old.remove.mock.calls.length;
+      let reads = 0;
+      wires.beforeQuery = async () => {
+        if (++reads > 1) await down();
+      };
+      await expect(refreshPostInTypeSense("post_fghij")).rejects.toThrow("the database is down");
+      expect(old.remove).toHaveBeenCalledTimes(removals);
+    });
+
     it("goes with a post that is deleted, and with one whose row is gone", async () => {
       await insert("post_abcde", { eggheadLessonId: 10 });
       await insert("post_fghij", {});
@@ -784,6 +807,12 @@ describe.skipIf(!mysqlUrl)("the old index in the mode without Rails", () => {
     });
     const courses = () =>
       ["abcde", "fghij", "klmno"].map((id) => old.entries.get(id)?.["belongs_to_resource_title"]);
+
+    it("follow it also when one doesn't say that it is a lesson", async () => {
+      await change("post_klmno", { postType: null });
+      await upsertPostToTypeSense(await postOf("post_cours"), "save");
+      expect(courses()).toEqual(["The course", "The course", "The course"]);
+    });
 
     it("follow it in this index while the new collection is down", async () => {
       vi.stubEnv("BUILDER_TYPESENSE_STAGED_COLLECTION", "staged_test");

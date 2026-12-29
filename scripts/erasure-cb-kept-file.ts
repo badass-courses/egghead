@@ -12,7 +12,7 @@ import { readFile, rm, stat, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { suppressionHmac } from "@egghead/core/erasure-suppression";
+import { normalizeSuppressionEmail, suppressionHmac } from "@egghead/core/erasure-suppression";
 import { z } from "zod";
 import { isRailsScrubbedEmailOf } from "../apps/web/src/access/blocked-people";
 import {
@@ -95,6 +95,10 @@ async function readDeleted(
 const accountRows = z.array(
   z.object({ id: z.string(), email: z.string(), railsUserId: z.string() }),
 );
+/** The address Rails left behind for this very account when it deleted it. */
+const isScrambledFor = (email: string, railsUserId: string) =>
+  isRailsScrubbedEmail(email) &&
+  normalizeSuppressionEmail(email).startsWith(`user_${railsUserId}_`);
 /**
  * The accounts here whose Rails account Rails deleted. `cameBack`: their address was
  * blocked, and they took the block off themselves by signing in. They stay.

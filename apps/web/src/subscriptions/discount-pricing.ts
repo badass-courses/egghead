@@ -1,4 +1,6 @@
 import { discountKey, resolveDiscount, type DiscountTerms } from "@egghead/discounts/catalog";
+import { isLocalMembershipEnabled } from "../local-membership/catalog";
+import { isReadOnlyBeta } from "../runtime";
 import { contentReturnPath } from "@egghead/core/content-return";
 import { discountQuery } from "@egghead/core/membership-offer";
 import { individualPlan, individualPricing } from "./individual-pricing";
@@ -15,8 +17,12 @@ export type RegionalPrice = DisplayDiscount & { country: string; percentOff: num
 
 const INTERVALS = ["monthly", "quarterly", "annual"] as const satisfies ProInterval[];
 
-/** Only Vercel's own geolocation may qualify a buyer for regional pricing. */
+/** Only Vercel's own geolocation may qualify a buyer for regional pricing.
+ * Vercel is absent in a local rehearsal, which can name a country instead.
+ */
 export function discountCountry(headers: Pick<Headers, "get">) {
+  const rehearsal = process.env["EGGHEAD_LOCAL_COUNTRY"];
+  if (rehearsal && isLocalMembershipEnabled() && !isReadOnlyBeta()) return rehearsal;
   return headers.get("x-vercel-ip-country") ?? "US";
 }
 
