@@ -105,7 +105,8 @@ function member(plans: { new?: Plan; old?: Record<string, Plan> }) {
     },
   });
   Object.assign(payments.stripe.customers, { retrieve: customers });
-  Object.assign(payments.stripe.invoices, { retrieveUpcoming: upcoming });
+  const invoices = vi.fn();
+  Object.assign(payments.stripe.invoices, { retrieveUpcoming: upcoming, list: invoices });
   const listed = vi.fn((_: { customer: string; status: string; limit: number }) => ({
     autoPagingToArray: async (_most: { limit: number }): Promise<ListedPlan[]> => [
       { id: "sub_old", metadata: {} },
@@ -133,7 +134,7 @@ function member(plans: { new?: Plan; old?: Record<string, Plan> }) {
         : { state: "none" };
     },
   );
-  return { customers, upcoming, listed };
+  return { customers, upcoming, listed, invoices };
 }
 
 async function requiredBilling() {
@@ -150,6 +151,69 @@ beforeEach(() => {
   api.builder.mockResolvedValue("https://billing.stripe.com/p/session/old");
   api.regular.mockResolvedValue("https://billing.stripe.com/p/session/new");
   api.others.mockResolvedValue(false);
+});
+
+describe("pricing payment history", () => {
+  const paid = {
+    status: "paid",
+    amount_paid: 9500,
+    currency: "usd",
+    status_transitions: { paid_at: RENEWS - 100 },
+    customer: "cus_new",
+    subscription: "sub_new",
+  };
+  it.each(["new", "old"])("reads only invoices for the verified %s plan", async (kind) => {
+    const { invoices } = member(kind === "new" ? { new: {} } : { old: { sub_old: {} } });
+    const customer = "cus_" + kind;
+    const subscription = "sub_" + kind;
+    invoices.mockReturnValue({
+      autoPagingToArray: async () => [{ ...paid, customer, subscription }],
+    });
+    await getMemberBilling("buyer");
+    expect(invoices).not.toHaveBeenCalled();
+    const billing = await getMemberBilling("buyer", { includeLastPayment: true });
+    expect(invoices).toHaveBeenCalledWith({ customer, subscription, status: "paid", limit: 100 });
+    expect(billing).toMatchObject({
+      lastPayment: { amount: "$95.00", paidAt: new Date((RENEWS - 100) * 1000) },
+    });
+  });
+  it.each([
+    { customer: "other" },
+    { subscription: "other" },
+    { status: "open" },
+    { amount_paid: 0 },
+    { paid_out_of_band: true },
+    { status_transitions: { paid_at: null } },
+  ])("omits an unverified payment %j", async (change) => {
+    const { invoices } = member({ new: {} });
+    invoices.mockReturnValue({ autoPagingToArray: async () => [{ ...paid, ...change }] });
+    const billing = await getMemberBilling("buyer", { includeLastPayment: true });
+    expect(billing).toMatchObject({ running: true });
+    expect(billing).not.toHaveProperty("lastPayment");
+  });
+  it("skips free invoices and selects the latest payment even if billed earlier", async () => {
+    const { invoices } = member({ new: {} });
+    invoices.mockReturnValue({
+      autoPagingToArray: async () => [
+        { ...paid, amount_paid: 0 },
+        paid,
+        { ...paid, amount_paid: 7500, status_transitions: { paid_at: RENEWS - 1 } },
+        { ...paid, amount_paid: 5000, status_transitions: { paid_at: RENEWS - 200 } },
+      ],
+    });
+    expect(await getMemberBilling("buyer", { includeLastPayment: true })).toMatchObject({
+      lastPayment: { amount: "$75.00", paidAt: new Date((RENEWS - 1) * 1000) },
+    });
+  });
+  it("keeps the renewal date if invoice history fails", async () => {
+    const { invoices } = member({ new: {} });
+    invoices.mockReturnValue({
+      autoPagingToArray: vi.fn().mockRejectedValue(new Error("unavailable")),
+    });
+    expect(await getMemberBilling("buyer", { includeLastPayment: true })).toMatchObject({
+      renewsAt: new Date(RENEWS * 1000),
+    });
+  });
 });
 
 describe("what the profile shows", () => {

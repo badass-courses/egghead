@@ -128,9 +128,10 @@ export function SubscriptionOptions({
         </div>
 
         {options.length > 1 ? (
-          <fieldset className="mx-auto grid w-full max-w-[24rem] gap-2">
+          <fieldset className="@container mx-auto w-full max-w-[24rem]">
             <legend className="sr-only">Choose a billing interval</legend>
-            <div className="grid grid-cols-[repeat(auto-fit,minmax(6rem,1fr))] gap-1.5 rounded-2xl bg-well p-1.5 shadow-well">
+            {/* All in one row, or all below each other. Measured in rem, so larger text counts. */}
+            <div className="grid gap-1.5 rounded-2xl bg-well p-1.5 shadow-well @[17rem]:auto-cols-fr @[17rem]:grid-flow-col">
               {options.map((option) => {
                 const label = option.label;
 
@@ -145,7 +146,7 @@ export function SubscriptionOptions({
                       type="radio"
                       value={option.priceId}
                     />
-                    <span className="press flex min-h-12 items-center justify-center rounded-xl px-4 py-2 font-extrabold text-muted-foreground transition-[background-color,color,box-shadow] peer-checked:bg-surface-grad peer-checked:text-foreground peer-checked:shadow-btn-ghost peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-ring">
+                    <span className="press flex min-h-12 items-center justify-center rounded-xl px-1 py-2 font-extrabold text-muted-foreground transition-[background-color,color,box-shadow] peer-checked:bg-surface-grad peer-checked:text-foreground peer-checked:shadow-btn-ghost peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-ring">
                       {label}
                     </span>
                   </label>
@@ -213,23 +214,21 @@ export function SubscriptionOptions({
           ) : null}
 
           {individual ? (
-            <div className="grid gap-2 text-sm">
-              {nativeSignup ? null : (
-                <p>
-                  For existing free accounts. Sign in, watch Pro lessons and manage your plan here
-                  on the new egghead site.
-                </p>
-              )}
-              {allowClassic ? (
-                <a className="underline" href={classicPricing(selectedOption.volume)}>
-                  New account, previous subscription or team? Continue on egghead.io.
-                </a>
-              ) : (
-                <Link className="underline" href="/checkout/support">
-                  Need help with a payment?
-                </Link>
-              )}
-            </div>
+            nativeSignup && !allowClassic ? null : (
+              <div className="grid gap-2 text-sm">
+                {nativeSignup ? null : (
+                  <p>
+                    For existing free accounts. Sign in, watch Pro lessons and manage your plan here
+                    on the new egghead site.
+                  </p>
+                )}
+                {allowClassic ? (
+                  <a className="underline" href={classicPricing(selectedOption.volume)}>
+                    New account, previous subscription or team? Continue on egghead.io.
+                  </a>
+                ) : null}
+              </div>
+            )
           ) : (
             <div className="mx-auto grid w-full max-w-[24rem] gap-2">
               <div className="flex items-center justify-center gap-3">
@@ -314,6 +313,12 @@ export function SubscriptionOptions({
             Sign in to subscribe
           </Link>
         )}
+
+        {individual && !allowClassic ? (
+          <Link className="text-sm underline" href="/checkout/support">
+            Need help with a payment?
+          </Link>
+        ) : null}
       </div>
 
       <div className="grid gap-4 p-6 sm:p-8">

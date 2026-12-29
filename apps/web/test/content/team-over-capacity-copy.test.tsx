@@ -47,7 +47,9 @@ vi.mock("../../src/subscriptions/write-policy", () => ({
 }));
 vi.mock("../../src/subscriptions/status", () => ({
   getCurrentSubscriptionForUser: async () => ({ id: "team-subscription" }),
-  hasLibraryAccess: async () => false,
+}));
+vi.mock("../../src/access/evaluate", () => ({
+  evaluateContentAccessForUser: async () => ({ granted: false, entitlementTypes: [] }),
 }));
 vi.mock("../../src/subscriptions/team", () => ({ getOwnedTeamSubscription: mocks.team }));
 vi.mock("../../src/subscriptions/team-invite-token", () => ({

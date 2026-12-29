@@ -168,6 +168,17 @@ void test("native bounded closure classifies binding, every activity table, impo
   ]);
   assert.equal((await evaluate()).candidates[0]?.holdReason, "cb_activity:ResourceProgress");
   await db.execute("DELETE FROM egghead_ResourceProgress");
+  // Access we wrote ourselves for a course that was merged: they did nothing for it.
+  await insert("Entitlement", {
+    id: "merged",
+    userId: "synthetic",
+    entitlementType: "synthetic",
+    sourceType: "course_copy_merge",
+    sourceId: "4242",
+    metadata: '{"railsUserId":"17","railsSellablePurchaseId":"4242"}',
+  });
+  assert.equal((await evaluate()).candidates[0]?.group, "delete");
+  await db.execute("DELETE FROM egghead_Entitlement");
   const cases: { table: string; row: Record<string, string | null>; reason: string }[] = [
     {
       table: "UserRole",
