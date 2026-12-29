@@ -24,7 +24,9 @@ let handoverGuarded: mysql.Pool | undefined;
 function primaryPool() {
   if (!primary) {
     const local = getEggheadRuntime() === "local";
-    const pool = local ? getEggheadMysqlPool() : createPool(subscriptionWriterOptions());
+    const pool = local
+      ? getEggheadMysqlPool()
+      : createPool(subscriptionWriterOptions(), "subscriptions");
     ownsPrimary = !local;
     if (!local)
       pool.pool.on("connection", (connection) => {

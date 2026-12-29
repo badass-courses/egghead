@@ -4,6 +4,7 @@ import { setTimeout as pause } from "node:timers/promises";
 import { closeNow, endForSure } from "../../src/db/close-connection";
 import { connectWithRetries } from "../../src/db/connect";
 import { createPool } from "../../src/db/create-pool";
+import { limitQueries } from "../../src/db/query-limit";
 
 const [, , name = "", port] = process.argv;
 const options = {
@@ -21,7 +22,7 @@ const options = {
 };
 const open = async (budgetMs = 5000) =>
   connectWithRetries(options, { tries: [{ limitMs: budgetMs, pauseMs: 0 }], budgetMs });
-const pool = (loginMs?: number) => createPool({ ...options, connectionLimit: 1 }, loginMs);
+const pool = (loginMs?: number) => createPool({ ...options, connectionLimit: 1 }, "child", loginMs);
 
 /** How it ended, or that it didn't. */
 const ending = async (work: Promise<unknown>) =>
@@ -84,6 +85,17 @@ const cases: Record<string, () => Promise<unknown>> = {
     const ended = await ending(connection.end());
     await pause(50);
     return `${String(await asked)}, ${String(ended)}, closed ${closed}`;
+  },
+  "a statement hangs too long in a pool of one": async () => {
+    limitQueries({ database: 200, ours: 300 });
+    const one = pool();
+    const connection = await one.getConnection();
+    const asked = ending(connection.execute("SELECT ?", [1]));
+    const next = ending(one.getConnection());
+    const cut = String(await asked);
+    const rollback = String(await ending(connection.rollback()));
+    connection.release();
+    return `${cut}, rollback ${rollback}, next ${String(await next)}, ${openSockets()} open`;
   },
   "a statement hangs in a pool of one": async () => {
     const one = pool();

@@ -1,8 +1,9 @@
 import { execFile } from "node:child_process";
+import dns from "node:dns";
 import { once } from "node:events";
 import { readdir, readFile } from "node:fs/promises";
 import { createServer, type Server, type Socket } from "node:net";
-import { setTimeout as pause } from "node:timers/promises";
+import { setImmediate as nextRound, setTimeout as pause } from "node:timers/promises";
 import { TLSSocket } from "node:tls";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -16,7 +17,10 @@ import { GOODBYE_MS, socketOf } from "../../src/db/close-connection";
 import { BUILD_PLAN, LIVE_PLAN, connectMysql, connectWithRetries } from "../../src/db/connect";
 import { POOL_LOGIN_MS, createPool } from "../../src/db/create-pool";
 import { closeEggheadMysqlPool, createEggheadMysqlConnection } from "../../src/db/local-docker";
+import { QUERY_LIMITS, limitQueries } from "../../src/db/query-limit";
 import { progressTransaction } from "../../src/progress/progress-writer";
+import { retryIdentityWrite } from "../../src/signup/native-signup-intent-store";
+import { retryLockConflicts } from "../../src/subscriptions/store";
 
 vi.mock("next/server", async (original) => ({
   ...(await original<typeof import("next/server")>()),
@@ -60,6 +64,8 @@ afterEach(async () => {
   vi.useRealTimers();
   vi.unstubAllEnvs();
   vi.restoreAllMocks();
+  limitQueries(null);
+  Reflect.set(dns, "lookup", lookup);
   await Promise.all(
     open.splice(0).map(async ({ server, sockets }) => {
       for (const socket of sockets) socket.destroy();
@@ -116,12 +122,21 @@ function greetOverTls(
   });
 }
 
+/** A number alone, or the text with it. */
+type SyntheticError = number | { code: number; message: string };
+
 /** Answers each connect as told, and the last way from then on. */
 async function database(...answers: Answer[]) {
   const sockets = new Set<Socket>();
   const statements: string[] = [];
   /** What the server does with a statement. */
-  const behaviour = { dropStatements: false, ignoreGoodbye: false, ignoreStatements: false };
+  const behaviour = {
+    dropStatements: false,
+    ignoreGoodbye: false,
+    ignoreStatements: false,
+    /** The error that answers a statement with this in it. */
+    errors: new Map<string, SyntheticError>(),
+  };
   let connects = 0;
   /** Clients that answered a greeting the server then says nothing to. */
   let unanswered = 0;
@@ -179,7 +194,10 @@ async function database(...answers: Answer[]) {
     });
     const run = (sql: string) => {
       statements.push(sql);
-      if (behaviour.dropStatements) socket.destroy();
+      const error = [...behaviour.errors].find(([part]) => sql.includes(part))?.[1];
+      if (typeof error === "number") connection.writeError({ code: error, message: "synthetic" });
+      else if (error) connection.writeError(error);
+      else if (behaviour.dropStatements) socket.destroy();
       else if (!behaviour.ignoreStatements) connection.writeOk();
     };
     // The driver's server side announces a SET as if it were a prepared statement.
@@ -226,9 +244,12 @@ async function database(...answers: Answer[]) {
     await pause(50);
     return stillThere(first, rounds - 1);
   };
+  /** Bytes to the client that connected last, and nothing else around them. */
+  const send = (...bytes: number[]) => [...sockets].at(-1)?.write(Buffer.from(bytes));
   return {
     listen,
     statements,
+    send,
     behaviour,
     connects: () => connects,
     unanswered: () => unanswered,
@@ -507,6 +528,409 @@ it("a save that hangs loses its connection for good, and the next one gets its p
   await closeEggheadMysqlPool();
 });
 
+/** The one error a caller gets, if any. */
+const failure = async (work: Promise<unknown>) =>
+  work.then(
+    () => null,
+    (error: unknown) => error,
+  );
+const cutLine = (by: string, code?: string, ms: unknown = expect.any(Number)) => {
+  const [said] = warnings.mock.lastCall ?? [];
+  const [, name, detail] = /^\[egghead-db\] warning=(\S+) (.+)$/.exec(String(said)) ?? [];
+  expect([name, JSON.parse(detail ?? "null")]).toEqual([
+    "query-cut",
+    { by, pool: "test", ms, ...(code ? { code } : {}) },
+  ]);
+};
+/** Word for word what PlanetScale answers with, but for the name of the database. */
+const planetScaleSays = (words: string) => ({
+  code: 1105,
+  message: `target: synthetic.-.primary: vttablet: rpc error: ${words}`,
+});
+const RAN_OUT = planetScaleSays("code = DeadlineExceeded desc = context deadline exceeded");
+const NO_ROOM = planetScaleSays(
+  "code = ResourceExhausted desc = transaction pool connection limit exceeded",
+);
+const TRANSACTION_ENDED = planetScaleSays(
+  "code = Aborted desc = transaction 1700000000000000001: ended at 2026-01-01 00:00:00.000 UTC (exceeded timeout: 20s)",
+);
+const lookup = dns.lookup.bind(dns);
+const toThisMachine = (
+  _: string,
+  { all }: { all?: boolean },
+  done: (...answer: unknown[]) => void,
+) => (all ? done(null, [{ address: "127.0.0.1", family: 4 }]) : done(null, "127.0.0.1", 4));
+/** A pool of one, at PlanetScale's address as far as it can tell. */
+const planetScale = async (db: { listen: () => Promise<number> }) => {
+  const port = await db.listen();
+  Reflect.set(dns, "lookup", toThisMachine);
+  const host = "synthetic.connect.psdb.cloud";
+  return createPool({ ...options(port), host, connectionLimit: 1 }, "test");
+};
+const SET_LIMIT = "SET query_timeout = 15000";
+
+it("asks PlanetScale for its limit first on each connection, and nobody else", async () => {
+  limitQueries();
+  const db = await database("greet");
+  const pool = await planetScale(db);
+  pool.pool.on("connection", (connection) => connection.query("SET time_zone = '+00:00'"));
+  await pool.query("SELECT 1");
+  await pool.query("SELECT 2");
+  expect(db.statements).toEqual([SET_LIMIT, "SET time_zone = '+00:00'", "SELECT 1", "SELECT 2"]);
+  await pool.end();
+  const plain = await database("greet");
+  const other = createPool(options(await plain.listen()), "test");
+  await other.query("SELECT 1");
+  expect(plain.statements).toEqual(["SELECT 1"]);
+  await other.end();
+  expect(warnings).not.toHaveBeenCalled();
+});
+
+it("does nothing until the website turns it on", async () => {
+  const db = await database("greet");
+  const pool = await planetScale(db);
+  holdClocks();
+  await pool.query("SELECT 1");
+  db.behaviour.ignoreStatements = true;
+  let ended = false;
+  const asked = failure(pool.query("SELECT 2")).finally(() => (ended = true));
+  await until(() => db.statements.length === 2);
+  await vi.advanceTimersByTimeAsync(600_000);
+  await pause(50);
+  expect([ended, db.statements]).toEqual([false, ["SELECT 1", "SELECT 2"]]);
+  vi.useRealTimers();
+  db.dropOldest();
+  await asked;
+  await pool.end();
+});
+
+it.each([
+  ["on", undefined, [SET_LIMIT, "SELECT 1"]],
+  ["on for a value nobody knows", "", [SET_LIMIT, "SELECT 1"]],
+  ["off when it's told so", "off", ["SELECT 1"]],
+])("the website turns it %s at its start, before anything can stop that", async (_, told, sent) => {
+  vi.stubEnv("EGGHEAD_QUERY_LIMIT", told);
+  vi.stubEnv("EGGHEAD_RUNTIME", "no such runtime");
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  const { register } = await import("../../src/instrumentation");
+  expect(register).toThrow();
+  const db = await database("greet");
+  const pool = await planetScale(db);
+  await pool.query("SELECT 1");
+  expect(db.statements).toEqual(sent);
+  await pool.end();
+});
+
+it("goes on without the limit when it's refused, and says so once", async () => {
+  limitQueries();
+  const db = await database("greet");
+  db.behaviour.errors.set("SET query_timeout", 1193);
+  const pool = await planetScale(db);
+  const first = await pool.getConnection();
+  await first.query("SELECT 1");
+  first.destroy();
+  await pool.query("SELECT 2");
+  expect(db.statements).toEqual([SET_LIMIT, "SELECT 1", SET_LIMIT, "SELECT 2"]);
+  expect(warnings.mock.calls).toEqual([
+    ['[egghead-db] warning=query-limit-refused {"pool":"test","errno":1193}'],
+  ]);
+  await pool.end();
+});
+
+/** Two connections, one after the other. */
+const twice = async (pool: ReturnType<typeof createPool>) => {
+  const first = await pool.getConnection();
+  await first.query("SELECT 1");
+  first.destroy();
+  await pool.query("SELECT 2");
+  await pool.end();
+};
+
+it("says once for each pool when the live site's database isn't where it should be", async () => {
+  limitQueries();
+  const db = await database("greet");
+  const port = await db.listen();
+  await twice(createPool(options(port), "local"));
+  vi.stubEnv("EGGHEAD_RUNTIME", "production");
+  await twice(createPool(options(port), "one"));
+  await twice(createPool(options(port), "two"));
+  Reflect.set(dns, "lookup", toThisMachine);
+  await twice(createPool({ ...options(port), host: "synthetic.connect.psdb.cloud" }, "right"));
+  // No host and no address.
+  expect(warnings.mock.calls).toEqual([
+    ['[egghead-db] warning=query-limit-unknown-host {"pool":"one"}'],
+    ['[egghead-db] warning=query-limit-unknown-host {"pool":"two"}'],
+  ]);
+});
+
+it.each([
+  ["PlanetScale's limit for a statement", "query", RAN_OUT, "DeadlineExceeded"],
+  ["PlanetScale's limit for a statement", "execute", RAN_OUT, "DeadlineExceeded"],
+  ["PlanetScale's limit for a transaction", "query", TRANSACTION_ENDED, "Aborted"],
+  ["PlanetScale's limit for a transaction", "execute", TRANSACTION_ENDED, "Aborted"],
+  [
+    "a call PlanetScale gave up",
+    "query",
+    planetScaleSays("code = Canceled desc = context canceled"),
+    "Canceled",
+  ],
+  ["no room at PlanetScale", "query", NO_ROOM, "ResourceExhausted"],
+  ["no room, with a number of its own", "execute", { ...NO_ROOM, code: 1203 }, "ResourceExhausted"],
+  ["MySQL's own number for it", "query", { code: 3024, message: "synthetic" }, "3024"],
+  ["Vitess' own number for it", "execute", { code: 1317, message: "synthetic" }, "1317"],
+] as const)(
+  "a statement the database ended is the last on its connection: %s, %s",
+  async (_, way, says, word) => {
+    limitQueries();
+    const db = await database("greet");
+    db.behaviour.errors.set("slow", says);
+    const pool = await planetScale(db);
+    const connection = await pool.getConnection();
+    await connection.beginTransaction();
+    const slow = failure(
+      way === "query" ? connection.query("UPDATE slow") : connection.execute("UPDATE slow"),
+    );
+    // Sent without waiting for the one before, as code can do.
+    const behind = failure(connection.query("UPDATE behind"));
+    const next = pool.query("SELECT 'next'");
+    expect(await slow).toMatchObject({ errno: says.code, message: says.message });
+    expect(await failure(connection.rollback())).toBeInstanceOf(Error);
+    expect(await failure(connection.query("COMMIT"))).toBeInstanceOf(Error);
+    expect(await behind).toBeInstanceOf(Error);
+    connection.release();
+    // The pool has one place, and it is free again.
+    await next;
+    expect(db.connects()).toBe(2);
+    expect(await db.stillThere(1)).toBe(0);
+    expect(db.statements).toEqual([
+      SET_LIMIT,
+      "START TRANSACTION",
+      "UPDATE slow",
+      SET_LIMIT,
+      "SELECT 'next'",
+    ]);
+    cutLine("database", word);
+    expect(warnings).toHaveBeenCalledTimes(1);
+    expect(String(warnings.mock.lastCall)).not.toMatch(/target|vttablet|synthetic/);
+    await pool.end();
+  },
+);
+
+// A write that was cut may have been slow for a reason, and one we cut ourselves may be kept.
+it.each([
+  ["checkout and sign-up", "the database", retryIdentityWrite],
+  ["checkout and sign-up", "us", retryIdentityWrite],
+  ["delivery", "the database", retryLockConflicts],
+  ["delivery", "us", retryLockConflicts],
+])("%s doesn't write again after a cut by %s", async (_, by, retry) => {
+  limitQueries({ database: QUERY_LIMITS.database, ours: 300 });
+  const db = await database("greet");
+  if (by === "the database") db.behaviour.errors.set("slow", RAN_OUT);
+  const pool = await planetScale(db);
+  await pool.query("SELECT 1");
+  if (by === "us") db.behaviour.ignoreStatements = true;
+  expect(await failure(retry(async () => pool.query("UPDATE slow")))).toMatchObject(
+    retry === retryIdentityWrite
+      ? { name: "NativeSignupStoreError" }
+      : by === "us"
+        ? { code: "CONNECTION_CLOSED_HERE" }
+        : { errno: 1105 },
+  );
+  expect(db.statements).toEqual([SET_LIMIT, "SELECT 1", "UPDATE slow"]);
+  if (by === "us") cutLine("us");
+  else cutLine("database", "DeadlineExceeded");
+  db.behaviour.ignoreStatements = false;
+  await pool.end();
+});
+
+it.each([
+  // PlanetScale names it like a transaction it ended, but the number is the deadlock's.
+  [
+    "a deadlock",
+    { ...planetScaleSays("code = Aborted desc = Deadlock found (errno 1213)"), code: 1213 },
+  ],
+  ["a statement it refuses", planetScaleSays("code = PermissionDenied desc = DDL denied")],
+  ["a table it doesn't know", { code: 1105, message: "table wrong not found" }],
+  ["a database that is moving", planetScaleSays("code = Unavailable desc = not serving")],
+])("another error leaves the connection as it is: %s", async (_, says) => {
+  limitQueries();
+  const db = await database("greet");
+  db.behaviour.errors.set("wrong", says);
+  const pool = await planetScale(db);
+  expect(await failure(pool.query("UPDATE wrong"))).toMatchObject({ errno: says.code });
+  await pool.query("SELECT 1");
+  expect(db.connects()).toBe(1);
+  expect(warnings).not.toHaveBeenCalled();
+  await pool.end();
+});
+
+it.each(["query", "execute", "in a transaction"] as const)(
+  "without a word from the server a statement ends after 18 seconds: %s",
+  async (way) => {
+    limitQueries();
+    const db = await database("greet");
+    db.behaviour.ignoreGoodbye = true;
+    const pool = await planetScale(db);
+    // From the start, so the limit's own clock is held as well.
+    holdClocks();
+    await pool.query("SELECT 1");
+    db.behaviour.ignoreStatements = true;
+    const connection = way === "in a transaction" ? await pool.getConnection() : null;
+    let ended: unknown = null;
+    const work =
+      connection?.beginTransaction() ??
+      (way === "query" ? pool.query("SELECT 'hangs'") : pool.execute("SELECT 'hangs'"));
+    const asked = failure(work).then((error) => (ended = error));
+    const next = pool.query("SELECT 'next'");
+    await until(() => db.statements.length === 3);
+    // Only that one hangs.
+    db.behaviour.ignoreStatements = false;
+    await vi.advanceTimersByTimeAsync(QUERY_LIMITS.ours - 1);
+    await pause(50);
+    expect(ended).toBeNull();
+    await vi.advanceTimersByTimeAsync(1);
+    await asked;
+    expect(ended).toMatchObject({ code: "CONNECTION_CLOSED_HERE" });
+    cutLine("us");
+    vi.useRealTimers();
+    // The pool has one place, and the next in line has it now.
+    await next;
+    expect(db.connects()).toBe(2);
+    expect(await db.stillThere(1)).toBe(0);
+    if (connection) {
+      expect(await failure(connection.rollback())).toBeInstanceOf(Error);
+      connection.release();
+    }
+    expect(db.statements.slice(3)).toEqual([SET_LIMIT, "SELECT 'next'"]);
+    expect(warnings).toHaveBeenCalledTimes(1);
+    db.behaviour.ignoreGoodbye = false;
+    await pool.end();
+  },
+);
+
+it.each([
+  ["our own, at PlanetScale", true],
+  ["the caller's, elsewhere", false],
+])("the first statement on a new connection has the limit too: %s", async (_, atPlanetScale) => {
+  limitQueries({ database: QUERY_LIMITS.database, ours: 300 });
+  const db = await database("greet");
+  db.behaviour.ignoreStatements = true;
+  const pool = atPlanetScale
+    ? await planetScale(db)
+    : createPool({ ...options(await db.listen()), connectionLimit: 1 }, "test");
+  const asked = failure(pool.query("SELECT 'first'"));
+  await until(() => db.statements.length === 1);
+  db.behaviour.ignoreStatements = false;
+  expect(await Promise.race([asked, pause(3000, "still waiting")])).toMatchObject({
+    code: "CONNECTION_CLOSED_HERE",
+  });
+  cutLine("us");
+  expect(warnings).toHaveBeenCalledTimes(1);
+  await pool.query("SELECT 'next'");
+  expect(db.statements.at(-1)).toBe("SELECT 'next'");
+  await pool.end();
+});
+
+it.each([QUERY_LIMITS.ours - 1, QUERY_LIMITS.ours * 10])(
+  "a statement has its full 18 seconds after the connection was idle for %i ms",
+  async (idle) => {
+    limitQueries();
+    const db = await database("greet");
+    const pool = await planetScale(db);
+    holdClocks();
+    await pool.query("SELECT 1");
+    await vi.advanceTimersByTimeAsync(idle);
+    await pause(30);
+    db.behaviour.ignoreStatements = true;
+    let ended: unknown = null;
+    const asked = failure(pool.query("SELECT 'hangs'")).then((error) => (ended = error));
+    await until(() => db.statements.length === 3);
+    await vi.advanceTimersByTimeAsync(QUERY_LIMITS.ours - 1);
+    await pause(50);
+    expect(ended).toBeNull();
+    await vi.advanceTimersByTimeAsync(1);
+    // Real time: without a cut this would wait for good.
+    await Promise.race([asked, pause(3000)]);
+    expect(ended).toMatchObject({ code: "CONNECTION_CLOSED_HERE" });
+    cutLine("us");
+    await pool.end();
+  },
+);
+
+it("an instance that was frozen reads what has arrived before it cuts", async () => {
+  limitQueries({ database: QUERY_LIMITS.database, ours: 300 });
+  const db = await database("greet");
+  const pool = await planetScale(db);
+  await pool.query("SELECT 1");
+  db.behaviour.ignoreStatements = true;
+  const asked = pool.query("SELECT 'half'");
+  await until(() => db.statements.length === 3);
+  // From here Node runs its timers first, and reads the network after that.
+  await nextRound();
+  // Half of the server's "OK" is here, and then nothing in this process moves.
+  db.send(7, 0, 0, 1);
+  const until600 = performance.now() + 600;
+  while (performance.now() < until600);
+  await pause(100);
+  db.send(0, 0, 0, 2, 0, 0, 0);
+  await asked;
+  expect(warnings).not.toHaveBeenCalled();
+  db.behaviour.ignoreStatements = false;
+  await pool.end();
+});
+
+it("says nothing about a connection that somebody else has closed", async () => {
+  limitQueries();
+  const db = await database("greet");
+  const pool = await planetScale(db);
+  holdClocks();
+  const connection = await pool.getConnection();
+  await connection.query("SELECT 1");
+  db.behaviour.ignoreStatements = true;
+  void failure(connection.query("SELECT 'hangs'"));
+  await until(() => db.statements.length === 3);
+  // To mysql2 the statement still runs after this, for good.
+  connection.destroy();
+  expect(await db.stillThere()).toBe(0);
+  await vi.advanceTimersByTimeAsync(QUERY_LIMITS.ours * 2);
+  await pause(30);
+  expect(vi.getTimerCount()).toBe(0);
+  expect(warnings).not.toHaveBeenCalled();
+  db.behaviour.ignoreStatements = false;
+  await pool.end();
+});
+
+it("an answer that takes long but keeps coming isn't cut", async () => {
+  limitQueries();
+  const db = await database("greet");
+  const pool = await planetScale(db);
+  holdClocks();
+  await pool.query("SELECT 1");
+  db.behaviour.ignoreStatements = true;
+  const asked = pool.query("SELECT 'big'");
+  await until(() => db.statements.length === 3);
+  const late = async (...bytes: number[]) => {
+    await vi.advanceTimersByTimeAsync(QUERY_LIMITS.ours - 1);
+    db.send(...bytes);
+    await pause(30);
+  };
+  // The server's "OK", in pieces.
+  await late(7);
+  await late(0, 0, 1);
+  await late(0, 0, 0);
+  await late(2, 0, 0, 0);
+  await asked;
+  // Nor is a connection that has nothing to do.
+  await vi.advanceTimersByTimeAsync(QUERY_LIMITS.ours * 10);
+  await pause(30);
+  expect(vi.getTimerCount()).toBe(0);
+  db.behaviour.ignoreStatements = false;
+  await pool.query("SELECT 2");
+  expect(db.connects()).toBe(1);
+  expect(warnings).not.toHaveBeenCalled();
+  await pool.end();
+});
+
 const runFile = promisify(execFile);
 const child = fileURLToPath(new URL("database-close.child.ts", import.meta.url));
 const repo = fileURLToPath(new URL("../../../../", import.meta.url));
@@ -534,6 +958,12 @@ it.each([
   ["closed twice", "tls", "closed", 0],
   ["a statement hangs", "tls", "CONNECTION_CLOSED_HERE", 0],
   ["a statement hangs, and we say goodbye", "tls", "CONNECTION_CLOSED_HERE, done, closed 1", 0],
+  [
+    "a statement hangs too long in a pool of one",
+    "tls",
+    "CONNECTION_CLOSED_HERE, rollback other, next done, 1 open",
+    0,
+  ],
   // The next one's connection is the one that is open.
   ["a statement hangs in a pool of one", "tls", "CONNECTION_CLOSED_HERE, next done, 1 open", 0],
 ] as const)(
@@ -557,7 +987,7 @@ it.each([
 
 it("a pool's connection outlives the login's limit without TLS, too", async () => {
   const db = await database("greet");
-  const pool = createPool(options(await db.listen()));
+  const pool = createPool(options(await db.listen()), "test");
   holdClocks();
   await pool.query("SELECT 1");
   expect(vi.getTimerCount()).toBe(0);
@@ -577,7 +1007,7 @@ it.each([
   ["refuse", "ER_CON_COUNT_ERROR", true],
 ] as const)("a pool says once that it closed a login: %s", async (answer, code, atOnce) => {
   const db = await database(answer);
-  const pool = createPool(options(await db.listen()));
+  const pool = createPool(options(await db.listen()), "test");
   holdClocks();
   let heard: unknown = null;
   const asked = pool.query("SELECT 1").catch((error: unknown) => (heard = error));

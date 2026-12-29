@@ -134,7 +134,7 @@ let writer: mysql.Pool | undefined;
 function writerPool() {
   if (getEggheadRuntime() === "local") return getEggheadMysqlPool();
   if (writer) return writer;
-  const pool = createPool(writerOptions());
+  const pool = createPool(writerOptions(), "progress");
   pool.pool.on("connection", (connection) => {
     connection.query("SET time_zone = '+00:00'", (error) => {
       if (error) connection.destroy();
