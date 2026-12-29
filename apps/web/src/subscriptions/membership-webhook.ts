@@ -1,6 +1,11 @@
 import { hasTeamMark, teamEvidence } from "./team-fulfillment";
 import { membershipTopic, publishMembershipEvent } from "./membership-events";
-import { reportSubscriptionReceipt, checkoutSupportReference } from "./alerts";
+import {
+  reportSubscriptionAlert,
+  reportSubscriptionReceipt,
+  checkoutSupportReference,
+} from "./alerts";
+import { DISPUTE_WRITES_BLOCKED } from "./dispute-cancel";
 import { decideEventOwnership } from "./ownership-seam";
 import {
   STRIPE_CHECKOUT_SESSION_COMPLETED_EVENT,
@@ -164,6 +169,11 @@ export async function handleMembershipWebhook(request: Request): Promise<Respons
       .object({ egghead_checkout: z.literal("membership-v1") })
       .safeParse(obj["metadata"]).success;
     if (event.type === "checkout.session.completed" || marked) return unavailable();
+    if (event.type === "charge.dispute.funds_withdrawn")
+      reportSubscriptionAlert("dispute-cancel-writes-blocked", {
+        stripeEventId: event.id,
+        message: DISPUTE_WRITES_BLOCKED,
+      });
     return Response.json({ received: true, skipped: "writer-disabled" });
   }
   try {

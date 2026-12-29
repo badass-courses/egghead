@@ -26,6 +26,7 @@ import {
   teamCheckoutRequest,
   expireBuilderTeamCheckout,
   builderCustomers,
+  endDisputedPlan,
   expireBuilderCheckout,
   builderPortal,
 } from "../../src/subscriptions/builder-payments";
@@ -45,6 +46,7 @@ import {
   getMembershipStripeProvider,
   MembershipStripePaymentAdapter,
   retrieveTeamCheckoutSession,
+  cancelDisputedStripeSubscription,
 } from "../../src/coursebuilder/stripe-provider";
 import { matchesProPurchase } from "../../src/subscriptions/pro-fulfillment";
 import { verifyNativeSignupPurchase } from "../../src/signup/native-signup-fulfillment";
@@ -926,6 +928,83 @@ describe("Payments from the production membership writer", () => {
     await expect(builderSignupCheckout(request)).rejects.toThrow(
       "Membership payments are unavailable",
     );
+  });
+
+  it("asks builder to end a disputed plan, also with sales paused, and passes on only an answer it knows", async () => {
+    const plan = {
+      disputeId: "dp_synthetic",
+      customerId: buyer.customerId,
+      subscriptionId: "sub_synthetic",
+    };
+    expect(subscriptionCheckoutReady()).toBe(false);
+    for (const status of ["cancelled", "already-canceled", "money-returned"])
+      send.mockImplementationOnce(reply({ status }));
+    const answers = [
+      await endDisputedPlan(plan),
+      await endDisputedPlan(plan),
+      await endDisputedPlan(plan),
+    ];
+    expect(answers).toEqual(["cancelled", "already-canceled", "money-returned"]);
+    const sent = await Promise.all(
+      send.mock.calls.map(([url, init]) =>
+        verifyMembershipRequest(new Request(url, init), MEMBER_PATH, key),
+      ),
+    );
+    expect(sent[0]?.input).toEqual({ action: "dispute-cancel", ...plan });
+    // An older builder answers 400, and a refusal is a 503.
+    send
+      .mockImplementationOnce(async () => new Response(null, { status: 400 }))
+      .mockImplementationOnce(async () => new Response(null, { status: 503 }))
+      .mockImplementationOnce(reply({ status: "active" }))
+      .mockImplementationOnce(reply({ status: "missing" }))
+      .mockRejectedValueOnce(new Error("synthetic-timeout"));
+    const failed = "Membership payments are unavailable";
+    await expect(endDisputedPlan(plan)).rejects.toThrow(failed);
+    await expect(endDisputedPlan(plan)).rejects.toThrow(failed);
+    await expect(endDisputedPlan(plan)).rejects.toThrow(failed);
+    await expect(endDisputedPlan(plan)).rejects.toThrow(failed);
+    await expect(endDisputedPlan(plan)).rejects.toThrow(failed);
+  });
+
+  it("reads the disputed plan with web's own Stripe key and leaves the ending to builder", async () => {
+    const provider = getMembershipStripeProvider();
+    const adapter = provider?.options.paymentsAdapter;
+    if (!provider || !(adapter instanceof MembershipStripePaymentAdapter))
+      throw new Error("Expected MembershipStripePaymentAdapter");
+    const seen: string[] = [];
+    let status = "active";
+    adapter.stripe = new Stripe("rk_live_synthetic", {
+      maxNetworkRetries: 0,
+      httpClient: Stripe.createFetchHttpClient(
+        async (input: RequestInfo | URL, init?: RequestInit) => {
+          const asked = new Request(input, init);
+          seen.push(`${asked.method} ${new URL(asked.url).pathname}`);
+          return Response.json({ id: "sub_synthetic", status });
+        },
+      ),
+    });
+    const end = () =>
+      cancelDisputedStripeSubscription(provider, {
+        disputeId: "dp_synthetic",
+        stripeCustomerId: buyer.customerId,
+        stripeSubscriptionId: "sub_synthetic",
+      });
+    send.mockImplementationOnce(reply({ status: "cancelled" }));
+    expect(await end()).toBe("cancelled");
+    const [url, init] = send.mock.calls[0] ?? [];
+    if (!url) throw new Error("Builder wasn't asked");
+    const asked = await verifyMembershipRequest(new Request(url, init), MEMBER_PATH, key);
+    expect(asked?.input).toEqual({
+      action: "dispute-cancel",
+      disputeId: "dp_synthetic",
+      customerId: buyer.customerId,
+      subscriptionId: "sub_synthetic",
+    });
+    status = "canceled";
+    expect(await end()).toBe("already-canceled");
+    expect(send).toHaveBeenCalledOnce();
+    // Only reads. Web's key may not cancel.
+    expect(seen).toEqual(Array(2).fill("GET /v1/subscriptions/sub_synthetic"));
   });
 
   it("posts only the four signed operations to the production builder without forwarding cookies or following redirects", async () => {
