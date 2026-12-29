@@ -164,6 +164,9 @@ const muxVideoFields: Fields = {
   hlsUrl: `https://stream.mux.com/${PLAYBACK_ID}.m3u8`,
 };
 
+/** Who is recorded as having taught the lesson. */
+let teachers: { contentId: string; userId: string; name: string; image: string | null }[] = [];
+
 /* Answers each lesson query by shape, so old and new readers both work. */
 function serveDatabase(fields: Fields, parentCourse: boolean, videoFields = muxVideoFields) {
   const lesson = {
@@ -175,6 +178,7 @@ function serveDatabase(fields: Fields, parentCourse: boolean, videoFields = muxV
   };
   h.execute.mockImplementation(async (sql: string) => {
     if (sql.includes("AS videoFields")) return [[{ fields, videoFields }]];
+    if (sql.includes("FROM egghead_ContentContribution")) return [teachers];
     if (sql.includes("AS freeRows")) return [[{ freeRows: 0, proRows: 0 }]];
     if (sql.includes("directLink.resourceOfId")) {
       return [
@@ -368,6 +372,83 @@ beforeEach(() => {
   h.ready.mockReturnValue(false);
   h.headers.mockResolvedValue(new Headers());
   h.course.value = null;
+  teachers = [];
+});
+
+/** The names a page shows as its teachers, in order. */
+const teachersOn = (page: string) =>
+  [...page.matchAll(/aria-label="Instructor: ([^"]+)"/g)].map(([, name]) => name);
+
+describe("a lesson page names who teaches it", () => {
+  const ada = { contentId: "synthetic-lesson-id", userId: "ada", name: "Ada Teacher", image: null };
+  const zoe = { ...ada, userId: "zoe", name: "Zoe Teacher" };
+
+  it.each([
+    ["nobody when nobody is recorded", "signed-out", true, []],
+    ["one person", "signed-out", true, [ada]],
+    ["one person", "signed-out", false, [ada]],
+    ["one person", "signed-in-without-access", true, [ada]],
+    ["one person", "member", true, [ada]],
+    ["everybody, in the order they were read", "member", false, [ada, zoe]],
+  ] as const)("%s: %s, paid %s", async (_, viewer, isProContent, recorded) => {
+    asViewer(viewer);
+    teachers = [...recorded];
+    const shown = recorded.map(({ name }) => name);
+    serveDatabase(lessonFields({ isProContent }), false);
+    const { page } = await renderStandalone();
+    expect(teachersOn(page)).toEqual(shown);
+    // One column as wide as the page: a long word in the title breaks instead of widening it.
+    expect(page).toMatch(/<div class="grid grid-cols-1 gap-3"><header/);
+    // Right under the title and the text, before the player.
+    const underText = page.split("A synthetic lesson</p>")[1]?.split("data-video-state")[0] ?? "";
+    expect(teachersOn(underText)).toEqual(shown);
+
+    h.course.value = syntheticCourse(!isProContent);
+    serveDatabase(lessonFields({ isProContent }), true);
+    const course = await renderCourseLesson();
+    // Twice in what is sent: while the progress loads, and in what takes its place.
+    expect(teachersOn(course.page)).toEqual([...shown, ...shown]);
+    expect(course.page.match(/<div class="order-2 grid grid-cols-1 gap-3 /g)).toHaveLength(2);
+  });
+
+  it("nobody when only its course has a teacher", async () => {
+    asViewer("signed-out");
+    h.course.value = {
+      ...syntheticCourse(false),
+      instructors: [{ name: "Cy Course", image: null }],
+    };
+    serveDatabase(lessonFields({ isProContent: true }), true);
+    const { page } = await renderCourseLesson();
+    expect(page).toContain("Synthetic lesson");
+    expect(teachersOn(page)).toEqual([]);
+  });
+
+  const gravatar = "https://www.gravatar.com/avatar/made-from-an-address";
+  // How a picture that may be shown looks is in course-instructors.test.tsx.
+  it.each([
+    ["made from the email address", gravatar],
+    [
+      "the same inside another address",
+      `https://res.cloudinary.com/x/image/fetch/${encodeURIComponent(gravatar)}`,
+    ],
+    ["from elsewhere", "https://elsewhere.example.invalid/ada.png"],
+  ])("a picture's address stays out of the page and the embed: %s", async (_, image) => {
+    teachers = [{ ...ada, image }];
+    const told = /gravatar|elsewhere/i;
+    // Paid, for a member: what the player gets of the lesson is in here as well.
+    asViewer("member");
+    serveDatabase(lessonFields({ isProContent: true }), false);
+    const { page } = await renderStandalone();
+    expect(teachersOn(page)).toEqual(["Ada Teacher"]);
+    expect(page).not.toMatch(told);
+    const paid = await renderEmbed();
+    asViewer("signed-out");
+    serveDatabase(lessonFields({ isProContent: false }), false);
+    const free = await renderEmbed();
+    expect(paid.page).toContain("LessonMuxPlayer");
+    expect(free.page).toContain("LessonMuxPlayer");
+    expect(paid.page + free.page).not.toMatch(/Ada|githubusercontent|gravatar|elsewhere/i);
+  });
 });
 
 describe("a pro lesson refuses a denied viewer without naming its Mux stream", () => {

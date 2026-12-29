@@ -118,10 +118,12 @@ async function playback(fields: JsonFields, courseLinked = false) {
           ]
         : [],
     ])
+    .mockResolvedValueOnce([[]])
+    // Who teaches it: nobody recorded.
     .mockResolvedValueOnce([[]]);
   const lesson = await getLessonById("synthetic-lesson");
   if (!lesson) throw new Error("Expected synthetic lesson");
-  const lessonReads = mocks.execute.mock.calls.length;
+  const lessonReads = mocks.execute.mock.calls.map(([sql]) => String(sql));
   // The player reads sources only after access is granted.
   mocks.execute.mockResolvedValueOnce([[{ fields: lessonRow.fields, videoFields: null }]]);
   const html = renderToStaticMarkup(await LessonPlayerExperience({ lesson }));
@@ -285,7 +287,9 @@ it("preserves author-free CB course posts without consulting duplicate Rails row
   expect(lesson.freeForever).toBe(true);
   expect(html).toContain("lesson-video");
   expect(mocks.currentUserFromRequest).not.toHaveBeenCalled();
-  expect(lessonReads).toBe(3);
+  // The lesson, its course, its video and who teaches it.
+  expect(lessonReads).toHaveLength(4);
+  expect(lessonReads.filter((sql) => sql.includes("freeRows"))).toEqual([]);
 });
 
 it("keeps a free-forever course lesson on the free path even with older pro intent", async () => {

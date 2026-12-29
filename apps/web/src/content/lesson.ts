@@ -23,6 +23,7 @@ import {
   lessonHasRailsProContentSignal,
 } from "./lesson-access";
 import { canonicalLessonOrderSql } from "./canonical-order";
+import { recordedInstructors, type RecordedInstructor } from "./instructors";
 import { contentResourceSlugSql } from "./resource-slug";
 import { HOT_LESSON_STATIC_PARAMS } from "./hot-lesson-static-params";
 import { collectionEntryPath, legacyLessonPath, standaloneContentPath } from "./routes";
@@ -53,6 +54,8 @@ export type LessonForPage = {
   title: string;
   slug: string;
   description: string;
+  /** Everybody recorded as having taught it, or nobody. Never who made the row. */
+  instructors: RecordedInstructor[];
   body: string | null;
   duration: number | null;
   freeForever: boolean;
@@ -310,6 +313,7 @@ async function sameSlugRailsTruthFreeForever(
 
 function lessonFromRows(input: {
   freeForeverOverride?: boolean | null;
+  instructors: RecordedInstructor[];
   lesson: ContentResourceRow;
   parentCourse: ParentCourseRow | null;
   requestedSlug: string;
@@ -330,6 +334,7 @@ function lessonFromRows(input: {
     title: stringField(fields, "title") ?? "Untitled lesson",
     slug,
     description: excerptField(fields),
+    instructors: input.instructors,
     body: markdownField(fields),
     duration: numberField(fields, "duration") ?? numberField(videoFields, "duration"),
     freeForever: input.freeForeverOverride ?? lessonFreeForeverFromFields(fields),
@@ -399,9 +404,11 @@ async function getLessonByWhereClause(input: {
         ? await sameSlugRailsTruthFreeForever(connection, { lessonId: lesson.id, slug })
         : null;
     const videoResource = await videoResourceForLesson(connection, lesson.id);
+    const recorded = await recordedInstructors(connection, [lesson.id]);
 
     return lessonFromRows({
       freeForeverOverride,
+      instructors: recorded.get(lesson.id) ?? [],
       lesson,
       parentCourse,
       requestedSlug: input.requestedSlug,

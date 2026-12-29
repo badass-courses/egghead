@@ -21,6 +21,7 @@ import {
 import { courseAccessFromFields, type CourseAccess } from "./course-access";
 import { collapseCourseCurriculumRows } from "./course-curriculum";
 import { recordedInstructors, type RecordedInstructor } from "./instructors";
+import { sharedPicture } from "../profile/contracts";
 import { lessonFreeForeverFromFields } from "./lesson-access";
 import { contentResourceSlugSql } from "./resource-slug";
 import { HOT_LESSON_STATIC_PARAMS } from "./hot-lesson-static-params";
@@ -111,10 +112,10 @@ function instructorImage(fields: Record<string, unknown>): string | null {
   const instructor = objectField(fields, "instructor");
   if (!instructor) return null;
 
-  return (
+  return sharedPicture(
     stringField(instructor, "image") ??
-    stringField(instructor, "avatarUrl") ??
-    stringField(instructor, "avatar_url")
+      stringField(instructor, "avatarUrl") ??
+      stringField(instructor, "avatar_url"),
   );
 }
 
