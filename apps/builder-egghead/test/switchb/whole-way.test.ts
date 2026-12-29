@@ -1065,13 +1065,24 @@ it.skipIf(!mysqlUrl)(
 		const originalLesson = await stored(lesson.id)
 		const added = [{ id: lesson.id }, { id }]
 		const link = { id: another.id, lastKnown: [], order: added }
+		vi.stubEnv('BUILDER_STRUCTURE_PAUSED', 'true')
+		try {
+			const beforePause = await stored(another.id)
+			expect(await refusal('set_course_lessons', link)).toMatchObject({
+				code: 'StructurePaused',
+			})
+			expect((await outline(another.id)).order).toEqual([])
+			expect(await stored(another.id)).toEqual(beforePause)
+		} finally {
+			vi.unstubAllEnvs()
+		}
 		expect(await refusal('set_course_lessons', link, other)).toMatchObject({ code: 'NotFound' })
 		expect(
 			await refusal('set_course_lessons', {
 				...link,
 				order: [{ id }, { id: separate.id }, { id: lesson.id }],
 			}),
-		).toMatchObject({ code: 'NotFound' })
+		).toMatchObject({ code: 'NotFound', id: separate.id })
 		expect((await outline(another.id)).order).toEqual([])
 		expect(await refusal('set_course_lessons', { ...link, order: [{ id }, { id }] })).toMatchObject(
 			{ code: 'Conflict' },
@@ -1103,6 +1114,22 @@ it.skipIf(!mysqlUrl)(
 		})
 		const nested = [{ id: 'section', lessonIds: [id, lesson.id] }]
 		await pool.query(
+			"INSERT INTO egghead_ContentResourceResource (resourceOfId,resourceId) VALUES ('section', ?)",
+			[VIDEO],
+		)
+		const withVideo = await stored(course.id)
+		expect((await outline(course.id, admin)).order).toEqual(order)
+		expect(await refusal('set_course_lessons', editOrder(order, nested), admin)).toMatchObject({
+			code: 'UnsupportedCourse',
+			id: VIDEO,
+		})
+		expect(await stored(course.id)).toEqual(withVideo)
+		expect((await outline(course.id, admin)).order).toEqual(order)
+		await pool.query(
+			"DELETE FROM egghead_ContentResourceResource WHERE resourceOfId='section' AND resourceId=?",
+			[VIDEO],
+		)
+		await pool.query(
 			"INSERT INTO egghead_ContentResourceResource (resourceOfId,resourceId) VALUES (?, 'section')",
 			[another.id],
 		)
@@ -1117,7 +1144,19 @@ it.skipIf(!mysqlUrl)(
 		expect((await outline(course.id, admin)).order).toEqual(nested)
 		expect((await mcp('get_post', { id: lesson.id })).courses).toHaveLength(2)
 		const moved = [{ id: lesson.id }, { id: 'section', lessonIds: [id] }]
+		await pool.query(
+			'INSERT INTO egghead_ContentResourceResource (resourceOfId,resourceId,deletedAt) VALUES (?,?,NOW())',
+			[course.id, lesson.id],
+		)
+		expect((await outline(course.id, admin)).order).toEqual(nested)
 		await mcp('set_course_lessons', editOrder(nested, moved), admin)
+		expect((await outline(course.id, admin)).order).toEqual(moved)
+		expect(
+			await rows(
+				"SELECT resourceOfId,deletedAt FROM egghead_ContentResourceResource WHERE resourceId=? AND resourceOfId IN (?, 'section')",
+				[lesson.id, course.id],
+			),
+		).toEqual([{ resourceOfId: course.id, deletedAt: null }])
 		expect(await refusal('set_course_lessons', editOrder(nested, order), admin)).toMatchObject({
 			code: 'Conflict',
 		})
@@ -1127,22 +1166,52 @@ it.skipIf(!mysqlUrl)(
 		})
 		expect((await mcp('get_post', { id: lesson.id })).courses).toHaveLength(1)
 		expect(await stored(lesson.id)).toEqual(originalLesson)
-		// A change of lesson owner also changes who may move it in the editor.
+		// The course owner can shift a colleague's lesson without reading or moving it elsewhere.
 		const reversed = [...added].reverse()
 		await pool.query("UPDATE egghead_ContentResource SET createdById='other' WHERE id=?", [
 			lesson.id,
 		])
+		const linkedOnly = { id: lesson.id, kind: 'lesson' }
+		const mixed = await outline(another.id)
+		expect(mixed.order).toEqual(added)
+		expect(mixed.items).toEqual([linkedOnly, expect.objectContaining({ id, title: create.title })])
+		const shifted = await mcp('set_course_lessons', {
+			id: another.id,
+			lastKnown: mixed.order,
+			order: reversed,
+		})
+		expect(shifted.order).toEqual(reversed)
+		expect(shifted.items).toEqual([expect.objectContaining({ id, title: create.title }), linkedOnly])
+		expect(await refusal('get_post', { id: lesson.id })).toMatchObject({ code: 'NotFound' })
 		expect(
-			await refusal('set_course_lessons', { id: another.id, lastKnown: added, order: reversed }),
-		).toMatchObject({ code: 'NotFound' })
+			await refusal('set_course_lessons', { id: another.id, lastKnown: reversed, order: [{ id }] }),
+		).toMatchObject({ code: 'NotFound', id: lesson.id })
+		await pool.query(
+			"INSERT INTO egghead_ContentResource (id,type,createdById) VALUES ('part','section',?)",
+			[author.id],
+		)
+		await pool.query(
+			"INSERT INTO egghead_ContentResourceResource (resourceOfId,resourceId,position) VALUES (?, 'part', 2)",
+			[another.id],
+		)
+		const withSection = [...reversed, { id: 'part', lessonIds: [] }]
+		expect(
+			await refusal('set_course_lessons', {
+				id: another.id,
+				lastKnown: withSection,
+				order: [{ id }, { id: 'part', lessonIds: [lesson.id] }],
+			}),
+		).toMatchObject({ code: 'NotFound', id: lesson.id })
+		expect((await outline(another.id)).order).toEqual(withSection)
+		await pool.query(
+			"DELETE FROM egghead_ContentResourceResource WHERE resourceOfId=? AND resourceId='part'",
+			[another.id],
+		)
 		await pool.query('UPDATE egghead_ContentResource SET createdById=? WHERE id=?', [
 			author.id,
 			lesson.id,
 		])
-		expect((await outline(another.id)).order).toEqual(added)
-		expect(
-			await mcp('set_course_lessons', { id: another.id, lastKnown: added, order: reversed }),
-		).toMatchObject({ order: reversed })
+		expect((await outline(another.id)).order).toEqual(reversed)
 		expect(
 			await mcp('set_course_lessons', { id: another.id, lastKnown: reversed, order: [] }),
 		).toMatchObject({ removedLessonIds: [id, lesson.id] })

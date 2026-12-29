@@ -29,12 +29,13 @@ import { refreshPostInTypeSense } from "@/lib/typesense/post";
 type Row = typeof contentResource.$inferSelect;
 type Edge = typeof links.$inferSelect;
 type Change = typeof setCourseLessonsContract.input.Type;
-const missing = () =>
-  new ContentFailure({ code: "NotFound", message: "Course or lesson unavailable." });
+const missing = (id?: string) =>
+  new ContentFailure({ code: "NotFound", id, message: "Course or lesson unavailable." });
 const conflict = (message: string) => new ContentFailure({ code: "Conflict", message });
-const unsupported = () =>
+const unsupported = (id?: string) =>
   new ContentFailure({
     code: "UnsupportedCourse",
+    id,
     message:
       "This kind of course can't be edited here. Use a course post with lesson posts and existing sections.",
   });
@@ -47,27 +48,25 @@ function editable(ability: AppAbility, row: Row | undefined) {
   try {
     assertManagedStructureRow(ability, row && { ...row, resources: null });
   } catch (error) {
-    if (error instanceof StructureWriteError) throw missing();
+    if (error instanceof StructureWriteError) throw missing(row?.id);
     throw error;
   }
 }
-function readable(ability: AppAbility, row: Row | undefined): asserts row is Row {
-  if (!row || !live(row) || ability.cannot("read", subject("Content", { ...row, resources: null })))
-    throw missing();
-}
+const readable = (ability: AppAbility, row: Row) =>
+  live(row) && ability.can("read", subject("Content", { ...row, resources: null }));
 
 // Lock the course before reading its links. A second writer compares against
 // the first writer's committed order, including the contents of every section.
 async function load(tx: CourseTransaction, ability: AppAbility, id: string, writing: boolean) {
   const byId = tx.select().from(contentResource).where(eq(contentResource.id, id));
   const [course] = await (writing ? byId.for("update") : byId);
-  readable(ability, course);
-  if (course.id !== id) throw missing();
+  if (!course || course.id !== id || !readable(ability, course)) throw missing();
   if (writing) editable(ability, course);
   if (course.type !== "post" || course.fields?.postType !== "course") throw unsupported();
   const parsed = PostSchema.safeParse(course);
   if (!parsed.success) throw unsupported();
   const rows = new Map<string, Row>();
+  const hidden = new Set<string>();
   const edges: Edge[] = [];
   async function children(parents: string[]) {
     const query = tx
@@ -81,10 +80,16 @@ async function load(tx: CourseTransaction, ability: AppAbility, id: string, writ
     for (const { edge, row } of result) {
       edges.push(edge);
       if (edge.deletedAt || !live(row)) continue;
-      if (section(row) && edge.resourceOfId !== id) throw unsupported();
-      if (!lesson(row) && !section(row)) continue;
-      readable(ability, row);
-      if (rows.has(row.id)) throw unsupported();
+      if (section(row) && edge.resourceOfId !== id) throw unsupported(row.id);
+      if (!lesson(row) && !section(row)) {
+        if (writing) throw unsupported(row.id);
+        continue;
+      }
+      if (!readable(ability, row)) {
+        if (!lesson(row)) throw missing(row.id);
+        hidden.add(row.id);
+      }
+      if (rows.has(row.id)) throw unsupported(row.id);
       rows.set(row.id, row);
       const siblings = byParent.get(edge.resourceOfId) ?? [];
       siblings.push(row.id);
@@ -98,12 +103,12 @@ async function load(tx: CourseTransaction, ability: AppAbility, id: string, writ
   const order = top.map((child) =>
     sections.includes(child) ? { id: child, lessonIds: nested.get(child) ?? [] } : { id: child },
   );
-  return { course, version: postVersion(parsed.data), order, rows, edges, sections };
+  return { course, version: postVersion(parsed.data), order, rows, edges, sections, hidden };
 }
 
 type Outline = Awaited<ReturnType<typeof load>>;
 function describe(
-  { course, version, rows }: Outline,
+  { course, version, rows, hidden }: Outline,
   order: CourseOrder,
   access: Awaited<ReturnType<typeof siteAccess>>,
 ) {
@@ -118,7 +123,10 @@ function describe(
       access: access.get(row.id) ?? null,
     };
   }
-  const item = (id: string) => ({ ...details(rows.get(id)), kind: "lesson" as const });
+  const item = (id: string) =>
+    hidden.has(id)
+      ? { id, kind: "lesson" as const }
+      : { ...details(rows.get(id)), kind: "lesson" as const };
   return {
     ...details(course),
     version,
@@ -189,18 +197,19 @@ async function saveCourseOrder(
       .where(inArray(contentResource.id, added))
       .for("update");
     for (const row of found) {
-      readable(ability, row);
-      if (!lesson(row)) throw unsupported();
+      if (!readable(ability, row)) throw missing(row.id);
+      if (!lesson(row)) throw unsupported(row.id);
       rows.set(row.id, row);
     }
-    for (const key of added) if (!rows.has(key)) throw missing();
+    for (const key of added) if (!rows.has(key)) throw missing(key);
   }
   const removedLessonIds = [...before.keys()].filter((key) => !after.has(key));
   const parents = new Map(rows).set(id, course);
   for (const key of new Set([...before.keys(), ...after.keys()])) {
     const previous = before.get(key);
     const next = after.get(key);
-    if (isDeepStrictEqual(previous, next)) continue;
+    // Shifting a position within the same parent only changes the course order.
+    if (previous?.parent === next?.parent) continue;
     editable(ability, rows.get(key));
     if (previous) editable(ability, parents.get(previous.parent));
     if (next) editable(ability, parents.get(next.parent));
@@ -217,8 +226,7 @@ async function saveCourseOrder(
     const edge = edges.find((link) => link.resourceOfId === parent && link.resourceId === key);
     if (!previous) await addLink(tx, parent, key, position, !!edge?.deletedAt);
     else if (previous.parent !== parent || edge?.position !== position) {
-      if (edge?.deletedAt)
-        throw conflict("This lesson has a previous link here. Read the course again.");
+      if (edge?.deletedAt) await removeLink(tx, parent, key);
       await moveLink(tx, {
         resourceId: key,
         currentParentResourceId: previous.parent,
@@ -235,6 +243,7 @@ async function saveCourseOrder(
     const beforeAccess = access.get(row.id);
     const afterAccess = proposed.get(row.id);
     if (!beforeAccess || !afterAccess || beforeAccess === afterAccess) continue;
+    if (outline.hidden.has(row.id)) throw missing(row.id);
     changes.push({
       id: row.id,
       before: beforeAccess,

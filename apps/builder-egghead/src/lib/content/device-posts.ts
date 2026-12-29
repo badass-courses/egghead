@@ -86,6 +86,7 @@ export async function devicePostRequest(
         Conflict: [409, failure.currentState ? "post_state_conflict" : "Conflict"],
         UnsupportedPost: [422, "unsupported_post"],
         UnsupportedCourse: [422, "unsupported_course"],
+        StructurePaused: [503, "structure_paused"],
         LessonAccessChange: [409, "lesson_access_change"],
         VersionCollision: [409, "post_version_collision"],
         StoreUnavailable: [503, "StoreUnavailable"],

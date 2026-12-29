@@ -9,8 +9,11 @@ import type { positionInputItem } from './position-input'
 
 export type CourseTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0]
 
+export class StructurePaused extends Error {}
+
 export function courseBuilderStructure() {
-	if (process.env.BUILDER_STRUCTURE_PAUSED === 'true') throw new Error('Structure writes paused')
+	if (process.env.BUILDER_STRUCTURE_PAUSED === 'true')
+		throw new StructurePaused('Structure writes paused')
 	const local = usesCourseBuilderPosts()
 	if (local) requireStagedIndex()
 	return local

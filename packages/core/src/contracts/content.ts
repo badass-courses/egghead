@@ -13,6 +13,7 @@ export class ContentFailure extends Schema.TaggedError<ContentFailure>()("Conten
     "Conflict",
     "UnsupportedPost",
     "UnsupportedCourse",
+    "StructurePaused",
     "LessonAccessChange",
     "VersionCollision",
     "SavedIncomplete",
@@ -233,7 +234,10 @@ const detail = {
   state: Schema.String,
   access: Schema.NullOr(Schema.Literal("free", "pro")),
 };
-const lesson = Schema.Struct({ ...detail, kind: Schema.Literal("lesson") });
+const lesson = Schema.Union(
+  Schema.Struct({ ...detail, kind: Schema.Literal("lesson") }),
+  Schema.Struct({ id, kind: Schema.Literal("lesson") }),
+);
 const outline = {
   ...detail,
   version: id,
@@ -248,7 +252,7 @@ const outline = {
 export const getCourseContract = defineContract("get_course", {
   ...common,
   description:
-    "Read the course and its ordered sections and lessons. Keep order for the next change.",
+    "Read the course and its ordered sections and lessons. A linked lesson you cannot read shows only its ID and kind. Keep order for the next change.",
   input: Schema.Struct({ id }),
   output: Schema.Struct(outline),
   annotations: read,

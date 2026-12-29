@@ -40,6 +40,7 @@ import {
   writePostUpdateToDatabase,
 } from "@/lib/posts/write-internal";
 import { siteAccess } from "@/lib/posts/site-access";
+import { StructurePaused } from "@/lib/posts/course-links";
 import { LessonVideoRequired, videoStatus } from "@/lib/posts/post-video";
 import { canAttachVideo } from "@/server/video-parent-access";
 import { publishWarnings } from "@/lib/posts/publish-checklist";
@@ -81,6 +82,8 @@ async function savedIncomplete({ id, operation }: PostUpdateIncomplete) {
 
 export async function publicationError(error: unknown) {
   if (error instanceof ContentFailure) return error;
+  if (error instanceof StructurePaused)
+    return new ContentFailure({ code: "StructurePaused", message: "Course editing is paused." });
   if (error instanceof UnknownTag)
     return new ContentFailure({
       code: "Conflict",
