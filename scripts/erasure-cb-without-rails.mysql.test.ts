@@ -145,37 +145,43 @@ void test("deleted in Rails before: only the scrambled address of their own acco
     });
   }));
 
-void test("deleted in Rails before, and somebody uses the account here: they hold", () =>
+void test("deleted in Rails before, and somebody uses the account here: they hold, and nobody else does", () =>
   inWorld(async (w) => {
+    const another = "user_102_0a1b2c3d@example.com";
     await w.person("old", SCRAMBLED, "101");
-    await w.person("other", "other@example.invalid", "102");
-    const requests = [await w.request(SCRAMBLED, deletedBefore)];
-    const group = async () => {
-      await w.given({ requests }, [[SCRAMBLED, scrambledAccount()]]);
-      return (await w.dry({}, ["--native-preflight"])).targets.map((target) => target.group);
+    await w.person("other", another, "102");
+    const requests = [
+      await w.request(SCRAMBLED, deletedBefore),
+      await w.request(another, deletedBefore),
+    ];
+    const prefix = requests[0]?.hmac.slice(0, 16);
+    /** What becomes of the first, and of the other. */
+    const groups = async () => {
+      await w.given({ requests }, [
+        [SCRAMBLED, scrambledAccount()],
+        [another, scrambledAccount("102")],
+      ]);
+      const { targets } = await w.dry({}, ["--native-preflight"]);
+      return targets
+        .toSorted((one, two) => Number(two.prefix === prefix) - Number(one.prefix === prefix))
+        .map((target) => target.group);
     };
-    assert.deepEqual(await group(), ["delete"]);
-    // Somebody else's sign-in says nothing.
-    const session = (userId: string) =>
-      w.db.query(
-        "INSERT INTO egghead_Session (sessionToken,userId,expires) VALUES (?,?,'2026-01-01')",
-        [`session-${userId}`, userId],
-      );
-    await session("other");
-    assert.deepEqual(await group(), ["delete"]);
-    await session("old");
-    assert.deepEqual(await group(), ["returned"]);
-    await w.db.query("DELETE FROM egghead_Session WHERE userId = 'old'");
+    assert.deepEqual(await groups(), ["delete", "delete"]);
+    await w.db.query(
+      "INSERT INTO egghead_Session (sessionToken,userId,expires) VALUES ('session','old','2026-01-01')",
+    );
+    assert.deepEqual(await groups(), ["returned", "delete"]);
+    await w.db.query("DELETE FROM egghead_Session");
     await w.db.query(
       "INSERT INTO egghead_Account (userId,type,provider,providerAccountId) VALUES ('old','oauth','github','4242')",
     );
-    assert.deepEqual(await group(), ["returned"]);
+    assert.deepEqual(await groups(), ["returned", "delete"]);
     await w.db.query("DELETE FROM egghead_Account");
     // Something they did here after the file was written.
     await w.db.query(
       "INSERT INTO egghead_ResourceProgress (userId,resourceId,completedAt,createdAt,updatedAt,fields) VALUES ('old','lesson','2026-06-02','2026-06-02','2026-06-02','{}')",
     );
-    assert.deepEqual(await group(), ["returned"]);
+    assert.deepEqual(await groups(), ["returned", "delete"]);
   }));
 
 void test("deleted in Rails before, with a plan Rails still calls running: Stripe says it, or its own date", () =>
