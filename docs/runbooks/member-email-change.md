@@ -43,6 +43,7 @@ address, a name or a Stripe id.
 - These environment variables, from approved credential injection and never from
   shell history: `EGGHEAD_RUNTIME`, `DATABASE_URL`, `STRIPE_SECRET_TOKEN`,
   `EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY` and `EGGHEAD_LEGACY_IDENTITY_HMAC_KEY`.
+  Add `EGGHEAD_LEGACY_IDENTITY_SEALED_RUN` with web's value once web has it.
   `EGGHEAD_DB_READ_ONLY` must be unset or empty for an apply, or it refuses with
   `APPROVAL_REQUIRED`.
 - A new private folder for each attempt, on durable storage outside the

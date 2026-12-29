@@ -37,6 +37,7 @@ vi.mock("../../src/signup/signup-route", async (original) => ({
 }));
 import { parseRailsUserId } from "../../src/signup/legacy-identity-index";
 import { membershipBuyerRefusal } from "../../src/subscriptions/checkout";
+import { EndedPlanUnreadError } from "../../src/subscriptions/pilot";
 
 const email = "buyer@example.invalid";
 const user = { id: "user-synthetic", email };
@@ -55,9 +56,18 @@ type Known = {
   heldByOther?: boolean;
   completedAt?: number;
   failing?: boolean;
+  /** The index is sealed. Asked about a marked address: does the old plan run? */
+  sealed?: () => Promise<boolean>;
 };
 function readers(known: Known = {}): SignupRouteReaders {
+  const { sealed } = known;
   return {
+    ...(sealed && {
+      seal: {
+        run: async () => ({ seq: 1, completedAt: 0, keyFingerprint: "fixture" }),
+        hasRunningOldPlan: sealed,
+      },
+    }),
     isSuppressed: async () => {
       if (known.failing) throw new Error("lost buyer@example.invalid");
       return known.suppressed ?? false;
@@ -155,6 +165,22 @@ it("asks to try again when the address can't be checked, and never sells", async
   f.readers.mockReturnValue(readers({ failing: true }));
   await expectRefused("checkout-retry", "old-site-unread");
   expect(errors.mock.calls).toEqual([["[billing] Old-site plan was not read", "other"]]);
+});
+
+it("a year after the seal, sells on the old index, and asks about a marked address first", async () => {
+  const sealed = vi.fn<() => Promise<boolean>>();
+  const known = { completedAt: 0, ids: ["105"], live: true, sealed };
+  f.readers.mockReturnValue(readers({ ...known, ids: [] }));
+  expect(await membershipBuyerRefusal(user)).toBeNull();
+  expect(sealed).not.toHaveBeenCalled();
+  f.readers.mockReturnValue(readers(known));
+  sealed.mockResolvedValueOnce(false);
+  expect(await membershipBuyerRefusal(user)).toBeNull();
+  sealed.mockResolvedValueOnce(true);
+  await expectRefused("billing-elsewhere", "live_rails_subscription");
+  warnings.mockClear();
+  sealed.mockRejectedValueOnce(new EndedPlanUnreadError("plans", null));
+  await expectRefused("checkout-retry", "old-site-unread");
 });
 
 // The other rules hold for every account, with a Rails id or without.

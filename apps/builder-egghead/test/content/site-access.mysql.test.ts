@@ -38,6 +38,7 @@ const mocks = vi.hoisted(() => ({
   /** Runs once, right before a save writes our row. */
   meanwhile: vi.fn(),
   afterRead: vi.fn(),
+  afterVersionInsert: vi.fn(),
   afterCommit: vi.fn(),
 }));
 vi.mock("server-only", () => ({}));
@@ -98,7 +99,9 @@ vi.mock("@planetscale/database", () => {
     async execute(sql: string, params: unknown[], options: { as: string }) {
       const query = { sql, values: params, rowsAsArray: options.as === "array" };
       const [result] = await (this.held ?? pool).query(query);
-      if (this.held && Array.isArray(result)) await mocks.afterRead();
+      if (this.held && Array.isArray(result)) await mocks.afterRead(this.held);
+      if (this.held && /^insert into `egghead_ContentResourceVersion`/i.test(sql))
+        await mocks.afterVersionInsert(this.held);
       return Array.isArray(result)
         ? { rows: result }
         : { rowsAffected: result.affectedRows, insertId: String(result.insertId) };
@@ -328,6 +331,7 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
     mocks.rails.mockResolvedValue({ rows: [{ id: 1 }] });
     mocks.meanwhile.mockReset();
     mocks.afterRead.mockReset();
+    mocks.afterVersionInsert.mockReset();
     mocks.afterCommit.mockReset();
     const user = {
       id: "owner",
@@ -601,6 +605,11 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
       }
     });
 
+    const unversionedLesson = async (marks: Fields = {}) => {
+      const id = await lesson(marks);
+      await pool.query("UPDATE egghead_ContentResource SET currentVersionId = NULL WHERE id = ?", [id]);
+      return id;
+    };
     const versions = async (id: string) => {
       const [rows] = await pool.query<mysql.RowDataPacket[]>(
         "SELECT fields->>'$.body' AS body FROM egghead_ContentResourceVersion WHERE resourceId = ? ORDER BY versionNumber",
@@ -609,16 +618,211 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
       return rows.map((row) => row["body"]);
     };
 
-    it("keeps the original text as the first version on a device save", async () => {
-      const id = await lesson({});
+    it.each(["earlier", "missing"])("keeps the current text when the referenced version is %s", async (kind) => {
+      const id = await unversionedLesson();
+      const first = await getPost(id);
+      if (!first?.currentVersionId) throw new Error("Missing first version");
+      if (kind === "missing")
+        await pool.query("DELETE FROM egghead_ContentResourceVersion WHERE id = ?", [first.currentVersionId]);
+      await pool.query(
+        "UPDATE egghead_ContentResource SET fields = JSON_SET(fields, '$.body', 'middle') WHERE id = ?",
+        [id],
+      );
+      expect((await device(id)).status).toBe(200);
+      const [history] = await pool.query<mysql.RowDataPacket[]>(
+        `SELECT child.fields->>'$.body' AS body, parent.fields->>'$.body' AS previous
+         FROM egghead_ContentResourceVersion child
+         LEFT JOIN egghead_ContentResourceVersion parent ON parent.id = child.parentVersionId
+         WHERE child.resourceId = ? ORDER BY child.versionNumber`,
+        [id],
+      );
+      expect(history).toEqual([
+        ...(kind === "earlier" ? [{ body: "old", previous: null }] : []),
+        { body: "middle", previous: kind === "earlier" ? "old" : null },
+        { body: "edited", previous: "middle" },
+      ]);
+    });
+
+    it("recreates a missing version with a matching ID without making it its own parent", async () => {
+      const id = await unversionedLesson();
+      const original = await getPost(id);
+      if (!original?.currentVersionId) throw new Error("Missing first version");
+      await pool.query("DELETE FROM egghead_ContentResourceVersion WHERE id = ?", [original.currentVersionId]);
+      expect((await device(id)).status).toBe(200);
+      const [history] = await pool.query<mysql.RowDataPacket[]>(
+        "SELECT fields->>'$.body' AS body, parentVersionId FROM egghead_ContentResourceVersion WHERE resourceId = ? ORDER BY versionNumber",
+        [id],
+      );
+      expect(history).toEqual([
+        { body: "old", parentVersionId: null },
+        { body: "edited", parentVersionId: original.currentVersionId },
+      ]);
+    });
+
+    it("moves the pointer back to the first version when its text returns", async () => {
+      const id = await unversionedLesson();
+      const first = await getPost(id);
+      if (!first?.currentVersionId) throw new Error("Missing first version");
+      expect((await device(id)).status).toBe(200);
+      expect((await getPost(id))?.currentVersionId).not.toBe(first.currentVersionId);
+      await updatePost({ id, fields: { title: id, body: "old" } });
+      expect((await getPost(id))?.currentVersionId).toBe(first.currentVersionId);
+      expect(await versions(id)).toEqual(["old", "edited"]);
+    });
+
+    it("versions both edits when both commit before either writer reads back", async () => {
+      const { writePostUpdateToDatabase } = await import("@/lib/posts/write-internal");
+      const id = await unversionedLesson();
+      const currentPost = await getPost(id);
+      if (!currentPost) throw new Error("Missing lesson");
+      const write = (body: string, updatedById: string, action: "save" | "archive") =>
+        writePostUpdateToDatabase({
+          currentPost,
+          postUpdate: { id, fields: { title: id, body } },
+          action,
+          updatedById,
+        });
+      // Both started from the same post. Hold the first response until the second edit commits.
+      mocks.afterCommit.mockImplementationOnce(() => write("second edit", "second", "archive"));
+      await write("first edit", "first", "save");
+      const [history] = await pool.query<mysql.RowDataPacket[]>(
+        `SELECT child.fields->>'$.body' AS body, child.fields->>'$.state' AS state,
+                child.createdById, parent.fields->>'$.body' AS previous
+         FROM egghead_ContentResourceVersion child
+         LEFT JOIN egghead_ContentResourceVersion parent ON parent.id = child.parentVersionId
+         WHERE child.resourceId = ? ORDER BY child.versionNumber`,
+        [id],
+      );
+      expect(history).toEqual([
+        { body: "old", state: "published", createdById: "owner", previous: null },
+        { body: "first edit", state: "published", createdById: "first", previous: "old" },
+        { body: "second edit", state: "archived", createdById: "second", previous: "first edit" },
+      ]);
+      expect(await stored(id)).toMatchObject({ body: "second edit" });
+    });
+
+    it("reads the latest version number through the save transaction", async () => {
+      const id = await unversionedLesson();
+      await getPost(id);
+      expect((await device(id)).status).toBe(200);
+      expect(await versions(id)).toEqual(["old", "edited"]);
+      // Only a lookup on the locked connection can see this uncommitted change.
+      mocks.afterRead.mockImplementationOnce((connection: PoolConnection) =>
+        connection.query(
+          "UPDATE egghead_ContentResourceVersion SET versionNumber = 3 WHERE resourceId = ? AND versionNumber = 2",
+          [id],
+        ),
+      );
+      await updatePost({ id, fields: { title: id, body: "next edit" } });
+      const [numbers] = await pool.query<mysql.RowDataPacket[]>(
+        "SELECT versionNumber FROM egghead_ContentResourceVersion WHERE resourceId = ? ORDER BY versionNumber",
+        [id],
+      );
+      expect(numbers.map((row) => row["versionNumber"])).toEqual([1, 3, 4]);
+    });
+
+    it("uses the stored original as parent even when its pointer was missing", async () => {
+      const id = await unversionedLesson();
+      const original = await getPost(id);
       await pool.query("UPDATE egghead_ContentResource SET currentVersionId = NULL WHERE id = ?", [id]);
+      expect((await device(id)).status).toBe(200);
+      const [children] = await pool.query<mysql.RowDataPacket[]>(
+        "SELECT parentVersionId FROM egghead_ContentResourceVersion WHERE resourceId = ? AND versionNumber = 2",
+        [id],
+      );
+      expect(children).toEqual([{ parentVersionId: original?.currentVersionId }]);
+    });
+
+    it("rolls back both texts if the edited version cannot be written", async () => {
+      const id = await unversionedLesson();
+      mocks.afterVersionInsert.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("insert failed"));
+      const response = await device(id, "archive");
+      expect(response.status).toBe(500);
+      expect(await response.json()).toEqual({ error: "Failed to update post" });
+      expect(await stored(id)).toMatchObject({ state: "published", body: "old" });
+      expect(await versions(id)).toEqual([]);
+      expect(refreshPostInTypeSense).not.toHaveBeenCalled();
+    });
+
+    it("keeps the original text when writing its first version fails", async () => {
+      const id = await unversionedLesson();
+      const before = await stored(id);
+      mocks.afterVersionInsert.mockRejectedValueOnce(new Error("version write failed"));
+      expect((await device(id, "archive")).status).toBe(500);
+      expect(await stored(id)).toEqual(before);
+      expect(await versions(id)).toEqual([]);
+      expect(upsertPostToTypeSense).not.toHaveBeenCalled();
+    });
+
+    it("reads the original again when it retries a deadlocked first save", async () => {
+      const id = await unversionedLesson();
+      mocks.afterVersionInsert.mockImplementationOnce((connection: PoolConnection) =>
+        connection.query("SIGNAL SQLSTATE '40001' SET MYSQL_ERRNO = 1213"),
+      );
+      mocks.meanwhile.mockResolvedValueOnce(undefined).mockImplementationOnce(() =>
+        pool.query(
+          "UPDATE egghead_ContentResource SET fields = JSON_SET(fields, '$.body', 'new original') WHERE id = ?",
+          [id],
+        ),
+      );
+      expect((await device(id)).status).toBe(200);
+      expect(await versions(id)).toEqual(["new original", "edited"]);
+      expect(upsertPostToTypeSense).toHaveBeenCalledTimes(1);
+    });
+
+    it("refuses a publish archived between attempts and leaves no versions", async () => {
+      const id = await unversionedLesson({ state: "draft" });
+      mocks.afterVersionInsert.mockImplementationOnce((connection: PoolConnection) =>
+        connection.query("SIGNAL SQLSTATE '40001' SET MYSQL_ERRNO = 1213"),
+      );
+      mocks.meanwhile.mockResolvedValueOnce(undefined).mockImplementationOnce(() =>
+        pool.query(
+          "UPDATE egghead_ContentResource SET fields = JSON_SET(fields, '$.state', 'archived') WHERE id = ?",
+          [id],
+        ),
+      );
+      const response = await device(id, "publish");
+      expect(response.status).toBe(409);
+      expect(await response.json()).toMatchObject({ code: "post_state_conflict", currentState: "archived" });
+      expect(await stored(id)).toMatchObject({ state: "archived", body: "old" });
+      expect(await versions(id)).toEqual([]);
+      expect(upsertPostToTypeSense).not.toHaveBeenCalled();
+    });
+
+    it("stops after a second deadlock and leaves the post untouched", async () => {
+      const id = await unversionedLesson();
+      const error = new Error("Deadlock found (errno 1213) (sqlstate 40001)");
+      mocks.afterVersionInsert.mockRejectedValueOnce(error).mockRejectedValueOnce(error);
+      expect((await device(id)).status).toBe(500);
+      expect(mocks.afterVersionInsert).toHaveBeenCalledTimes(2);
+      expect(await stored(id)).toMatchObject({ body: "old" });
+      expect(await versions(id)).toEqual([]);
+    });
+
+    it("keeps the version another save added before the first edit got the lock", async () => {
+      const id = await unversionedLesson();
+      mocks.meanwhile.mockImplementationOnce(() =>
+        updatePost({ id, fields: { title: id, body: "earlier edit" } }),
+      );
+      expect((await device(id)).status).toBe(200);
+      expect(await versions(id)).toEqual(["old", "earlier edit", "edited"]);
+      const [parents] = await pool.query<mysql.RowDataPacket[]>(
+        `SELECT parent.fields->>'$.body' AS body FROM egghead_ContentResourceVersion child
+         JOIN egghead_ContentResourceVersion parent ON parent.id = child.parentVersionId
+         WHERE child.resourceId = ? AND child.versionNumber = 3`,
+        [id],
+      );
+      expect(parents).toEqual([{ body: "earlier edit" }]);
+    });
+
+    it("keeps the original text as the first version on a device save", async () => {
+      const id = await unversionedLesson();
       expect((await device(id)).status).toBe(200);
       expect(await versions(id)).toEqual(["old", "edited"]);
     });
 
     it("compares the device's last known state before publishing, even on a first edit", async () => {
-      const id = await lesson({ state: "archived" });
-      await pool.query("UPDATE egghead_ContentResource SET currentVersionId = NULL WHERE id = ?", [id]);
+      const id = await unversionedLesson({ state: "archived" });
       const before = await stored(id);
       expect((await device(id, "publish", "unknown")).status).toBe(400);
       const result = await device(id, "publish", "draft");
@@ -634,8 +838,7 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
 
     it.each(["editor", "writer"])("leaves no version after a refused %s publish", async (caller) => {
       const { writePostUpdateToDatabase } = await import("@/lib/posts/write-internal");
-      const id = await lesson({ state: "draft" });
-      await pool.query("UPDATE egghead_ContentResource SET currentVersionId = NULL WHERE id = ?", [id]);
+      const id = await unversionedLesson({ state: "draft" });
       mocks.meanwhile.mockImplementationOnce(() =>
         pool.query(
           "UPDATE egghead_ContentResource SET fields = JSON_SET(fields, '$.state', 'archived') WHERE id = ?",
@@ -690,6 +893,37 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
       expect((await device(id, "publish", "unknown")).status).toBe(200);
       expect(await stored(id)).toMatchObject({ state: "published", body: "edited" });
       expect(mocks.rails).toHaveBeenCalled();
+    });
+
+    const incomplete = {
+      code: "post_saved_update_incomplete",
+      error: "Your changes were saved, but finishing the update failed.",
+    };
+
+    it("reports the saved archive even if both search attempts fail", async () => {
+      const id = await lesson({});
+      vi.mocked(upsertPostToTypeSense).mockRejectedValueOnce(new Error("search offline"));
+      vi.mocked(refreshPostInTypeSense).mockRejectedValueOnce(new Error("still offline"));
+      const response = await device(id, "archive");
+      expect(response.status).toBe(500);
+      expect(await response.json()).toEqual(incomplete);
+      expect(await stored(id)).toMatchObject({ body: "edited", state: "archived" });
+      expect(refreshPostInTypeSense).toHaveBeenCalledWith(id);
+    });
+
+    it("reports the saved edit and refreshes search when the post cannot be parsed", async () => {
+      const id = await lesson({});
+      mocks.afterCommit.mockImplementationOnce(() =>
+        pool.query(
+          "UPDATE egghead_ContentResource SET fields = JSON_SET(fields, '$.title', 42) WHERE id = ?",
+          [id],
+        ),
+      );
+      const response = await device(id);
+      expect(response.status).toBe(500);
+      expect(await response.json()).toEqual(incomplete);
+      expect(await stored(id)).toMatchObject({ body: "edited" });
+      expect(refreshPostInTypeSense).toHaveBeenCalledWith(id);
     });
 
     it("reports a delete after the edit committed", async () => {

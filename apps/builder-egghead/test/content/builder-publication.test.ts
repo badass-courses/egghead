@@ -342,7 +342,8 @@ const WAYS = {
           new NextRequest("https://builder.test/api/posts?id=" + id, { method: "DELETE" }),
         ),
       ),
-    // A program isn't told the reason.
+    // A program isn't told the reason. Once its changes are saved, it hears that,
+    // in the words of the screen.
     failed: () => "500 ",
   },
 };
@@ -809,7 +810,9 @@ describe.each([
   it("tells egghead.io about a save although search failed, and nothing about a refused one", async () => {
     mocks.refreshWeb.mockReset();
     mocks.upsert.mockRejectedValueOnce(new Error("index offline"));
-    await expect(updatePost(edit(), "publish")).rejects.toThrow(failed("index offline"));
+    await expect(updatePost(edit(), "publish")).rejects.toThrow(
+      "Your changes were saved, but finishing the update failed.",
+    );
     expect(mocks.refreshWeb).toHaveBeenCalledTimes(1);
     mocks.refreshWeb.mockReset();
     signIn("other");
@@ -926,10 +929,16 @@ describe.each([
 
   it("reports staged save, device and removal failures even after the CB write commits", async () => {
     mocks.upsert.mockRejectedValueOnce(new Error("index offline"));
-    await expect(updatePost(edit(), "publish")).rejects.toThrow(failed("index offline"));
+    await expect(updatePost(edit(), "publish")).rejects.toThrow(
+      "Your changes were saved, but finishing the update failed.",
+    );
     expect(fields("lesson").state).toBe("published");
+    expect(documents.has("lesson")).toBe(true);
     mocks.remove.mockRejectedValueOnce(new Error("index offline"));
-    expect((await api("unpublish")).status).toBe(500);
+    const result = await api("unpublish");
+    expect(result.status).toBe(500);
+    expect(await result.json()).toMatchObject({ code: "post_saved_update_incomplete" });
+    expect(documents.has("lesson")).toBe(false);
     mocks.remove.mockRejectedValueOnce(new Error("index offline"));
     await expect(deletePost("lesson")).rejects.toThrow(failed("index offline"));
     expect(resource("lesson")?.deletedAt).toBeInstanceOf(Date);

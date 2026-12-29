@@ -3,6 +3,7 @@ import { z } from "zod";
 import { DO_NOT_CONTACT_SOURCE } from "../db/erasure-suppression";
 import { isMissingTableError } from "../db/missing-table";
 import { reportSubscriptionAlert } from "../subscriptions/alerts";
+import { EndedPlanUnreadError } from "../subscriptions/pilot";
 import {
   legacyIdentityHmac,
   legacyIdentityKey,
@@ -10,6 +11,7 @@ import {
   normalizeLegacyIdentityEmail,
 } from "./legacy-identity-hmac";
 import {
+  isSourceRunId,
   legacyIdentityIndexReader,
   type CompletedRun,
   type LegacyIdentityHit,
@@ -35,12 +37,24 @@ export const LEGACY_INDEX_MAX_AGE_MS = 72 * 60 * 60 * 1000;
  */
 export const LEGACY_INDEX_MAX_SKEW_MS = 5 * 60 * 1000;
 
+/**
+ * Seals the index: names the one completed load that counts without an age limit,
+ * because Rails is off and nothing can load the index again. It seals only when the
+ * database has exactly that load, completed, under this process's key. So neither a
+ * stray row nor a typo seals anything: the 72 hours then count as before, and
+ * `signup-index-seal-unknown` is logged. Remove the variable and deploy to unseal.
+ */
+export const LEGACY_INDEX_SEAL_ENV = "EGGHEAD_LEGACY_IDENTITY_SEALED_RUN";
+
 export type RailsRouteReason =
   | "flag_off"
   | "suppressed"
   | "index_unavailable"
   | "ambiguous_index"
   | "live_rails_subscription"
+  /** The index is sealed, and whether a marked address still has an old plan could
+   * not be read. It passes: trying again asks again. */
+  | "old_plan_unread"
   /** The single Rails id already belongs to a CB user under another email. */
   | "rails_id_already_linked"
   /** An operator moved a member off this address (db/member-email-changes.ts). */
@@ -81,6 +95,17 @@ export type SignupRouteReaders = {
     /** Fingerprint of this process's index key. */
     readonly keyFingerprint: () => Promise<string>;
   };
+  /** Only there while LEGACY_INDEX_SEAL_ENV is set. */
+  readonly seal?: {
+    /** The completed load the setting names, or null when there is none. */
+    readonly run: () => Promise<CompletedRun | null>;
+    /** Whether a marked person still has an old plan (old-plan.ts). A read that
+     * fails throws EndedPlanUnreadError. */
+    readonly hasRunningOldPlan: (input: {
+      readonly emailNormalized: string;
+      readonly railsUserId: RailsUserId;
+    }) => Promise<boolean>;
+  };
 };
 
 export type SignupRouteReadCode =
@@ -119,7 +144,22 @@ type IndexResult =
       readonly kind: "unavailable";
       readonly cause: IndexReadFailure | "no_run" | "stale" | "future" | "key_mismatch";
     }
-  | { readonly kind: "hits"; readonly hits: readonly LegacyIdentityHit[] };
+  | {
+      readonly kind: "hits";
+      readonly hits: readonly LegacyIdentityHit[];
+      /** The setting names this index's load: a mark is as old as the last load. */
+      readonly sealed: boolean;
+    };
+
+/** The setting is there and seals nothing: a typo, a load that never finished, or
+ * another key. */
+function reportSealUnknown(cause: "no_completed_run" | "key_mismatch") {
+  try {
+    reportSubscriptionAlert("signup-index-seal-unknown", { cause });
+  } catch {
+    // A logging failure must not change the route.
+  }
+}
 
 export async function readIndex(
   readers: SignupRouteReaders,
@@ -128,9 +168,20 @@ export async function readIndex(
 ): Promise<IndexResult> {
   let failure: IndexReadFailure = "run_read_failed";
   try {
-    const run = await readers.legacyIndex.newestCompletedRun();
+    let sealedRun: CompletedRun | null = null;
+    if (readers.seal) {
+      const named = await readers.seal.run();
+      failure = "key_refused";
+      if (named?.keyFingerprint === (await readers.legacyIndex.keyFingerprint())) sealedRun = named;
+      else reportSealUnknown(named === null ? "no_completed_run" : "key_mismatch");
+      failure = "run_read_failed";
+    }
+    const sealed = sealedRun !== null;
+    // Sealed, every row counts that the named load or a later one wrote. A later
+    // load can then only add people, never hide one its export didn't have.
+    const run = sealedRun ?? (await readers.legacyIndex.newestCompletedRun());
     if (run === null) return { kind: "unavailable", cause: "no_run" };
-    if (now - run.completedAt > LEGACY_INDEX_MAX_AGE_MS)
+    if (!sealed && now - run.completedAt > LEGACY_INDEX_MAX_AGE_MS)
       return { kind: "unavailable", cause: "stale" };
     if (run.completedAt - now > LEGACY_INDEX_MAX_SKEW_MS)
       return { kind: "unavailable", cause: "future" };
@@ -140,13 +191,22 @@ export async function readIndex(
     if (run.keyFingerprint !== (await readers.legacyIndex.keyFingerprint()))
       return { kind: "unavailable", cause: "key_mismatch" };
     failure = "lookup_failed";
-    return { kind: "hits", hits: await readers.legacyIndex.lookup(emailNormalized, run.seq) };
+    return {
+      kind: "hits",
+      hits: await readers.legacyIndex.lookup(emailNormalized, run.seq),
+      sealed,
+    };
   } catch {
     // Only the stage is safe to report. Driver errors can include query values.
     return { kind: "unavailable", cause: failure };
   }
 }
 
+/**
+ * The route of an address, as the account and billing checks ask for it. With the index
+ * sealed, a marked address whose old plan can't be read throws EndedPlanUnreadError, as
+ * any other unread plan does.
+ */
 export async function resolveMembershipIdentity(
   input: { readonly emailNormalized: string; readonly now: number },
   readers: SignupRouteReaders,
@@ -186,11 +246,18 @@ export async function resolveMembershipIdentity(
   }
   const ids = new Set(index.hits.map((hit) => hit.railsUserId));
   if (ids.size > 1) return rails("ambiguous_index");
-  if (index.hits.some((hit) => hit.hasLiveRailsSubscription))
+  const [only] = ids;
+  if (
+    only !== undefined &&
+    index.hits.some((hit) => hit.hasLiveRailsSubscription) &&
+    // Sealed, the mark never changes again, so ask whether it still holds.
+    (!index.sealed ||
+      !readers.seal ||
+      (await readers.seal.hasRunningOldPlan({ emailNormalized, railsUserId: only })))
+  )
     return rails("live_rails_subscription");
   const isFormerAddress = () =>
     guarded("former_address_read_failed", () => readers.isFormerAddress(emailNormalized));
-  const [only] = ids;
   if (
     only !== undefined &&
     (await guarded("cb_user_read_failed", () =>
@@ -209,6 +276,17 @@ export async function resolveMembershipIdentity(
   return only === undefined ? { kind: "cb_new" } : { kind: "cb_link", railsUserId: only };
 }
 
+/** For the starts that answer by email: an old plan that couldn't be read is a route
+ * of its own, so the person hears that they can try again later. */
+export async function routeOrOldPlanUnread(route: () => Promise<SignupRoute>) {
+  try {
+    return await route();
+  } catch (error) {
+    if (error instanceof EndedPlanUnreadError) return rails("old_plan_unread");
+    throw error;
+  }
+}
+
 /**
  * Read-only start-time routing. The flag is read from `process.env` on every
  * call; there is no parameter or factory that can turn it on. Off unless the
@@ -221,7 +299,7 @@ export async function resolveSignupRoute(
   readers: SignupRouteReaders,
 ): Promise<SignupRoute> {
   if (!isNativeSignupEnabled(process.env)) return rails("flag_off");
-  return resolveMembershipIdentity(input, readers);
+  return routeOrOldPlanUnread(() => resolveMembershipIdentity(input, readers));
 }
 
 /**
@@ -260,7 +338,24 @@ export function mysqlSignupRouteReaders(client: SqlQueryClient): SignupRouteRead
     },
   });
   const index = legacyIdentityIndexReader(client);
+  const sealedRunId = process.env[LEGACY_INDEX_SEAL_ENV];
   return {
+    ...(sealedRunId === undefined
+      ? {}
+      : {
+          seal: {
+            run: () =>
+              guarded("index_read_failed", async () =>
+                isSourceRunId(sealedRunId) ? index.completedRun(sealedRunId) : null,
+              ),
+            hasRunningOldPlan: async (input) => {
+              // Imported here: it reads Stripe and the member database, which no
+              // other route needs and which import this module's neighbours.
+              const { hasRunningOldPlan } = await import("./old-plan");
+              return hasRunningOldPlan(input);
+            },
+          },
+        }),
     isSuppressed: (emailNormalized) =>
       guarded("suppression_read_failed", () => suppression(emailNormalized)),
     isLifted: (emailNormalized) =>

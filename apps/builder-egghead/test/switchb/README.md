@@ -5,8 +5,9 @@ a package it uses, with both databases. To run it yourself, start from
 the repository root with a disposable local MySQL 8.0.37 database.
 Use UTC for both MySQL and the test process so that the expiry clock matches.
 The staff race creates randomly prefixed tables and drops them on exit.
-The invite tests use temporary tables. Both URLs must use loopback and a
-database name ending in `_test`.
+The invite tests use temporary tables. `whole-way.test.ts` makes a database of its
+own beside the staff one and drops it on exit, so that user may create databases.
+Both URLs must use loopback and a database name ending in `_test`.
 
 ```sh
 TZ=UTC STAFF_MYSQL_TEST_URL="$LOCAL_TEST_URL" INVITE_MYSQL_TEST_URL="$LOCAL_TEST_URL" \
@@ -15,7 +16,7 @@ pnpm --filter @egghead/builder typecheck:workshops
 ```
 
 Check that both MySQL files ran, including the double redemption race. Without
-the two URLs, Vitest skips eight database cases and the run is only a quick
+the two URLs, Vitest skips nine database cases and the run is only a quick
 local check. The separate `pnpm --filter @egghead/builder test` gate includes
 the legacy comparisons filtered out of the outage window.
 

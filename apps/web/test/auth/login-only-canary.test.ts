@@ -3934,6 +3934,7 @@ it.each([
   ["ambiguous_index", "team_invite_help"],
   ["former_address", "team_invite_help"],
   ["index_unavailable", "team_invite_unavailable"],
+  ["old_plan_unread", "team_invite_unavailable"],
   ["flag_off", "team_invite_unavailable"],
 ] as const)(
   "team invite: an invitee held for %s is told once, with no link, and Support gets a fixed line",
