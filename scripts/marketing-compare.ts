@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
-import { count, gt, inArray } from "drizzle-orm";
+import { and, count, gt, inArray } from "drizzle-orm";
 import type { MySql2Database } from "drizzle-orm/mysql2";
 import { customerIoSources } from "../apps/web/src/coursebuilder/customer-io";
 import { marketingOptOut as stops } from "../apps/web/src/db/marketing-opt-out";
@@ -42,7 +42,7 @@ async function history(db: MySql2Database) {
     const page = await db
       .select()
       .from(changes)
-      .where(gt(changes.id, after))
+      .where(and(gt(changes.id, after), inArray(changes.state, [...MOVED_OFF_STATES])))
       .orderBy(changes.id)
       .limit(size);
     moves.push(...page);
@@ -80,7 +80,6 @@ export async function compareFile(
     },
   );
   for (const move of before.moves) {
-    if (!MOVED_OFF_STATES.some((state) => move.state === state)) continue;
     // Pages are in id order. As in the writer, the smaller id wins a time tie.
     for (const user of [move.userId, ""]) {
       const key = JSON.stringify([move.oldHmac, user]);
@@ -133,7 +132,7 @@ export async function compareFile(
   };
   await readStops();
   if (!total) throw new Error();
-  const groups = ["unexplained", "open", "blocked", "laterYes", "topicOnly"];
+  const groups = ["unexplained", "open", "blocked", "laterYes", "topicOnly", "gone"];
   const people = new Map<string, number>();
   let heldLines = 0;
   await sequence(lines, async ({ entry, line }) => {
@@ -147,28 +146,45 @@ export async function compareFile(
       if (error instanceof UnknownMarketingIdentity) return { targets: [], reasons: [] };
       throw error;
     });
-    const mailbox = member ? member.email : entry.email;
-    const ids = member ? ["user:" + member.id] : [];
-    if (mailbox) ids.push("address:" + (await suppressionHmac(mailbox, marketingKey())));
-    else if (!member) ids.push(...targets.map(identity));
-    const blocked = mailbox && snapshot.blocks.has(await suppressionHmac(mailbox, blockKey()));
+    const memberId = member && "user:" + member.id;
+    const ids = targets.map(identity);
     const newer = (id: string) => (click.get(id) ?? 0) > entry.refusedAt.getTime();
+    const covered = (id: string) => open.has(id) || newer(id);
     const hold = reviewReason(reasons);
     let reason = "unexplained";
     if (!hold) {
-      if (ids.some((id) => open.has(id))) reason = "open";
-      else if (blocked) reason = "blocked";
-      else if (ids.some(newer)) reason = "laterYes";
+      if (memberId) {
+        if (open.has(memberId)) reason = "open";
+        else if (newer(memberId)) reason = "laterYes";
+      } else if (
+        entry.railsUserId &&
+        entry.email === undefined &&
+        !entry.contactId &&
+        !entry.cioId
+      ) {
+        reason = "gone";
+      } else if (!reasons.includes("omitted") && ids.every(covered)) {
+        // The writer omits a blocked mailbox but still stores the other identifiers.
+        if (reasons.includes("blocked")) reason = "blocked";
+        else if (ids.some((id) => open.has(id))) reason = "open";
+        else if (ids.length) reason = "laterYes";
+      }
     }
     reason = choice(entry) ?? reason;
-    const group = entry.source + ":" + (ids[0] ?? entry.railsUserId ?? line);
+    const address =
+      entry.email && "address:" + (await suppressionHmac(entry.email, marketingKey()));
+    const fallback = entry.railsUserId ? "legacy:" + entry.railsUserId : "line:" + line;
+    const group = entry.source + ":" + (memberId ?? address ?? ids[0] ?? fallback);
     if (reason === "unexplained") {
       if (hold) heldLines++;
-      const other = targets.map(identity);
-      // A released mailbox is omitted by the writer. It can only explain a partial match.
-      if (!hold && member && entry.email && entry.email !== mailbox)
-        other.push("address:" + (await suppressionHmac(entry.email, marketingKey())));
-      const partial = reasons.includes("blocked") || other.some((id) => open.has(id) || newer(id));
+      // Other identifiers can help the operator investigate but cannot stand in for the member.
+      if (address) ids.push(address);
+      if (member?.email)
+        ids.push("address:" + (await suppressionHmac(member.email, marketingKey())));
+      const blocked =
+        reasons.includes("blocked") ||
+        (member?.email && snapshot.blocks.has(await suppressionHmac(member.email, blockKey())));
+      const partial = blocked || ids.some(covered);
       differences.push({ line, reason: hold ?? (partial ? "partial" : reason) });
     }
     people.set(group, Math.min(people.get(group) ?? groups.length, groups.indexOf(reason)));

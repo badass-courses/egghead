@@ -362,7 +362,7 @@ const beforeEach =
     let nth = 0;
     Object.assign(connection, {
       query: async (sql: string, values?: unknown[]) => {
-        if (sql.startsWith(start)) await act(++nth);
+        if (typeof sql === "string" && sql.startsWith(start)) await act(++nth);
         return query(sql, values);
       },
     });
@@ -2528,6 +2528,16 @@ void test("what the command prints: counts and codes, even when an error quotes 
     code: 1,
     lines: [refused("UNEXPECTED_FAILURE")],
   });
+  const dropped = Object.assign(new Error("Connection lost"), { errno: 2013 });
+  const metadata = "SELECT 1 AS present FROM information_schema.tables";
+  await assert.rejects(
+    run.apply(0, script(fake, fails(metadata, dropped))),
+    (error) => error === dropped,
+  );
+  assert.deepEqual(await print(run.argv(), fails(metadata, dropped)), {
+    code: 1,
+    lines: [refused("UNEXPECTED_FAILURE")],
+  });
   assert.deepEqual(await print(run.argv(3)), {
     code: 1,
     lines: [refused("LINKED_ACCOUNTS_UNCONFIRMED")],
@@ -2666,6 +2676,43 @@ for (const undo of [false, true]) {
   });
 }
 
+void test("a locked refusal during the address copy asks the operator to try again", async () => {
+  const fake = fakeStripe();
+  const who = await member();
+  const key = "synthetic-marketing";
+  await db.query(await file("../apps/web/src/marketing/migrations/0001-marketing-opt-out.sql"));
+  process.env["EGGHEAD_MARKETING_OPT_OUT"] = "true";
+  process.env["EGGHEAD_MARKETING_HMAC_KEY"] = key;
+  try {
+    await db.query("INSERT INTO egghead_MarketingOptOut SET ?", [markerRow(key)]);
+    await db.execute(
+      "INSERT INTO egghead_MarketingOptOut (id,eventKey,kind,identifier,source,refusedAt) VALUES ('locked','event','address',?,'test','2020-01-01')",
+      [await suppressionHmac(who.oldEmail, key)],
+    );
+    const run = await change(fake, who);
+    const impatient = script(fake, (connection) =>
+      connection.query("SET innodb_lock_wait_timeout = 1"),
+    );
+    await db.beginTransaction();
+    try {
+      await db.query("SELECT id FROM egghead_MarketingOptOut WHERE id='locked' FOR UPDATE");
+      await refuses(run.apply(0, impatient), "TRY_AGAIN");
+    } finally {
+      await db.rollback();
+    }
+    assert.deepEqual(await account(who), untouched(who));
+    assert.equal((await run.apply()).state, "done");
+    assert.deepEqual(
+      await readRows("SELECT originalId FROM egghead_MarketingOptOut WHERE kind='user'"),
+      [{ originalId: "locked" }],
+    );
+  } finally {
+    delete process.env["EGGHEAD_MARKETING_OPT_OUT"];
+    delete process.env["EGGHEAD_MARKETING_HMAC_KEY"];
+    await db.query("RENAME TABLE egghead_MarketingOptOut TO completed_lock_test");
+  }
+});
+
 void test("release moves earlier refusals with the member and keeps later ones on the mailbox", async () => {
   const fake = fakeStripe();
   const who = await member();
@@ -2724,6 +2771,21 @@ void test("release moves earlier refusals with the member and keeps later ones o
     await refuses(release.apply(), "MARKETING_LIST_UNAVAILABLE");
     assert.deepEqual(await statesAt(who.oldEmail), ["done", "done"]);
     await db.query("RENAME TABLE offline TO egghead_MarketingOptOut");
+    await mapInOrder(
+      [
+        "SELECT a.id, a.eventKey",
+        "INSERT INTO egghead_MarketingOptOut",
+        "UPDATE egghead_MarketingOptOut",
+      ],
+      async (statement) => {
+        const denied = Object.assign(new Error("Column permission required"), { errno: 1143 });
+        await refuses(
+          release.apply(script(fake, fails(statement, denied))),
+          "MARKETING_LIST_UNAVAILABLE",
+        );
+        assert.deepEqual(await statesAt(who.oldEmail), ["done", "done"]);
+      },
+    );
     await release.apply();
     await saveMarketingOptOut(drizzle(db), {
       source: "test",

@@ -1,5 +1,5 @@
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
-import { checkMarker } from "../apps/web/src/marketing/marker";
+import { checkMarker, MissingMarketingKey } from "../apps/web/src/marketing/marker";
 import { drizzle } from "drizzle-orm/mysql2";
 import { z } from "zod";
 import type { Connection } from "mysql2/promise";
@@ -13,8 +13,11 @@ import { refuseChange } from "./member-email-change-model";
 import { select } from "./member-email-change-read";
 
 export function refuseMarketing(error: unknown): never {
-  if ([1205, 1213].includes(marketingError(error).errno)) refuseChange("TRY_AGAIN");
-  refuseChange("MARKETING_LIST_UNAVAILABLE");
+  const { errno } = marketingError(error);
+  if (errno === 1205 || errno === 1213) refuseChange("TRY_AGAIN");
+  if (error instanceof MissingMarketingKey || [1054, 1142, 1143, 1146].includes(errno))
+    refuseChange("MARKETING_LIST_UNAVAILABLE");
+  throw error;
 }
 
 export async function checkMarketingList(db: Connection, lock = false) {
@@ -69,7 +72,7 @@ export async function releaseMarketing(
        FROM egghead_MarketingOptOut a LEFT JOIN egghead_MarketingOptOut u ON u.eventKey=a.eventKey AND u.kind='user'
        WHERE a.kind='address' AND a.identifier=? AND a.endedAt IS NULL ORDER BY a.id,u.identifier${lock}`,
     [address],
-  );
+  ).catch(refuseMarketing);
   const member = members[0];
   const movable =
     member && members.every((m) => m.userId === member.userId)
@@ -91,20 +94,24 @@ export async function releaseMarketing(
       // The release may follow a move made before the list was installed.
       const copy = async (kind: "user" | "address", value: string) => {
         if (!open.length) return;
-        await db.query(
-          `INSERT INTO egghead_MarketingOptOut (id,eventKey,kind,identifier,source,refusedAt,originalId)
+        await db
+          .query(
+            `INSERT INTO egghead_MarketingOptOut (id,eventKey,kind,identifier,source,refusedAt,originalId)
           SELECT UUID(),a.eventKey,?,?,a.source,a.refusedAt,a.id FROM egghead_MarketingOptOut a
           LEFT JOIN egghead_MarketingOptOut existing ON existing.eventKey=a.eventKey AND existing.kind=? AND existing.identifier=?
           WHERE a.id IN (${open.map(() => "?").join(",")}) AND existing.id IS NULL`,
-          [kind, value, kind, value, ...open],
-        );
+            [kind, value, kind, value, ...open],
+          )
+          .catch(refuseMarketing);
       };
       await copy("user", member.userId);
       await copy("address", current);
-      await db.query(
-        `UPDATE egghead_MarketingOptOut SET endedAt=UTC_TIMESTAMP(3),endReason='release',endingKey=? WHERE id IN (${marks}) AND endedAt IS NULL`,
-        [digest, ...ids],
-      );
+      await db
+        .query(
+          `UPDATE egghead_MarketingOptOut SET endedAt=UTC_TIMESTAMP(3),endReason='release',endingKey=? WHERE id IN (${marks}) AND endedAt IS NULL`,
+          [digest, ...ids],
+        )
+        .catch(refuseMarketing);
     }
   }
   const mailboxes = new Set(rows.map((row) => row.id));

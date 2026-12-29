@@ -167,6 +167,10 @@ async function resolveRefusal(tx: Transaction, input: Refusal, batch?: ImportCon
   let member = input.userId ? (batch?.member ?? (await lockMember(tx, input.userId))) : undefined;
   if (!email.includes("@") || email.length > 254) {
     if (input.email !== undefined) mismatch();
+    if (batch && !member && !input.contactGuids?.length && !input.cioIds?.length) {
+      batch.reasons.push("noIdentity");
+      return [];
+    }
     return targets({ ...input, userId: member ? (input.userId ?? "") : "" });
   }
   const address = (await erased(tx, email, batch))
@@ -321,9 +325,7 @@ async function prepareRefusal(tx: Transaction, input: Refusal, batch?: ImportCon
   if (!input.eventId.trim() || !/^[a-zA-Z0-9_-]{1,64}$/.test(input.source))
     throw new Error("Invalid marketing event");
   const eventKey = eventDigest(input.source, input.eventId);
-  const entries = batch?.reasons.includes("noIdentity")
-    ? []
-    : await resolveRefusal(tx, usableIdentifiers(input, batch), batch);
+  const entries = await resolveRefusal(tx, usableIdentifiers(input, batch), batch);
   const query = tx.select().from(stops).where(eq(stops.eventKey, eventKey)).orderBy(stops.id);
   const prior = await (batch?.lock === false ? query : query.for("update"));
   // A retry can finish profile discovery, but cannot bind a different address or owner.
@@ -410,11 +412,7 @@ export async function planImportedRefusal(
     const query = tx.select(memberFields).from(users).where(eq(users.legacyRailsUserId, legacy));
     const [member] = await (lock ? query.for("update") : query);
     batch.member = member;
-    if (!member) {
-      batch.reasons.push("missingMember");
-      if (!input.email && !input.contactGuids?.length && !input.cioIds?.length)
-        batch.reasons.push("noIdentity");
-    }
+    if (!member) batch.reasons.push("missingMember");
   }
   const action = await prepareRefusal(tx, { ...input, userId: batch.member?.id ?? "" }, batch);
   const { member, move, reasons } = batch;

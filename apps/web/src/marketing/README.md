@@ -8,11 +8,16 @@ Sign-in links, receipts and renewal notices use their own mail rules.
 Use separate marketing and erasure keys. A space or newline on either end
 of a key is an error. Never trim it. Keep verification off throughout the load.
 
-1. Pause erasure, address changes and releases. The database operator applies
+1. Pause erasure, new address changes and releases. Finish any pending
+   changes or undos before the first load. The database operator applies
    [the manual SQL](migrations/0001-marketing-opt-out.sql) after approval.
    Once the table exists, these tools require the switch and matching key.
-2. Check site reads and membership writer reads and inserts. Address changes
-   and erasure also need update permission. Only erasure deletes rows.
+2. Immediately run an address change dry run with the operator's usual
+   database login and the switch off. It must refuse with
+   `MARKETING_LIST_UNAVAILABLE`. If it proceeds, stop and check that the login
+   can see the table. Check site reads and membership writer reads and
+   inserts. Address changes and erasure also need update permission.
+   Only erasure deletes rows.
    Verify how the provider reports a missing column, table or permission.
    On MySQL 1054, 1146, 1142 and 1143 signup can continue only after reading
    back the new account in the same transaction. Other errors roll back
@@ -72,10 +77,13 @@ without a recorded move appear as `mismatch`. The address alone cannot
 prove the member is covered. Each case keeps verification off until the
 list owner checks the history and corrects the file.
 
-Give a corrected line a **new event ID**. An existing event cannot acquire
-a new owner or address. The plan lists such a correction as `incomplete`.
-`noIdentity` means the legacy member is gone and the row has no other
-identifier. Check these lines privately. The remaining lines can still load.
+Give a corrected line a **new event ID**. The plan marks it `incomplete`
+if the event lacks the member now named, or the address when no member
+is known. A move by the same member needs no correction.
+`noIdentity` means no usable member, mailbox, contact or profile remains.
+Check these lines privately. The remaining lines can still load. The loader
+counts invalid mailboxes in `omittedAddresses` and keeps other usable fields.
+A field with two addresses stops the plan.
 
 1. Run `pnpm --silent marketing:import --file "$file"`. Review the counts
    and approve the printed plan hash. Keep the private plan beside the input.
@@ -102,16 +110,19 @@ Every person in each source must fall into exactly one group. A held line
 keeps that person in `people.unexplained` even when another line matches.
 `heldLines` counts the individual lines that need an address history review.
 
-- An open refusal covers the member ID or the member's current mailbox.
-  Without a member, check the supplied address. Only a line with neither
-  uses the exact contact or profile ID.
-- The applicable mailbox is on the deletion block list. Even a lifted block prevents marketing.
-- A later request to subscribe has a recorded click and time.
-- The source records a topic choice only.
+- For an existing member, check the member's own ID. It needs an open
+  refusal or a recorded subscription click later than the refusal. A
+  mailbox alone cannot protect the member after a move.
+- Without a member, check every address, contact and profile on the line.
+  Each needs its own open refusal or later click. The deletion block list
+  also covers the address, even if the block has been lifted.
+- The source records a topic choice only or a verified later subscription.
+- `gone` means the line names only a legacy member ID with no matching
+  account. Each comparison looks up the ID again. An unusable address or
+  profile alongside that ID still needs review.
 
-A recorded later click on the list must cover one of those same identifiers.
-`partial` means only a different identifier matched. Check that every open
-refusal has a source. One unexplained difference
+`partial` means only some identifiers matched, or only a member's other
+identifiers matched. Check that every open refusal has a source. One unexplained difference
 keeps verification off. If the nightly comparison finds one later, the
 release operator turns verification off again.
 

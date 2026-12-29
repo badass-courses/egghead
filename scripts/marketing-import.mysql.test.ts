@@ -246,7 +246,7 @@ void test("a matching mailbox cannot clear a different member without a recorded
   assert.equal((await compare()).exit, 0);
 });
 
-void test("a vanished member without another identifier needs review and the next line loads", async () => {
+void test("a vanished member alone counts as gone until the legacy id returns", async () => {
   await input([{ ...basic, email: undefined, railsUserId: 999 }, member]);
   const hash = await plan();
   assert.match(
@@ -257,7 +257,77 @@ void test("a vanished member without another identifier needs review and the nex
   assert.equal(loaded.exit, 0);
   assert.equal(loaded.result["written"], 1);
   assert.match(loaded.output, /"noIdentity":1/);
+  const absent = await compare();
+  assert.equal(absent.exit, 0);
+  assert.match(absent.output, /"gone":1/);
+  await pool.query("UPDATE egghead_User SET legacyRailsUserId='999' WHERE id='second-user'");
   assert.equal((await compare()).exit, 1);
+});
+
+void test("unusable profiles and addresses need review without stopping the next refusal", async () => {
+  await input([
+    { ...basic, email: undefined, railsUserId: 999, cioId: "private@example.invalid" },
+    { ...basic, eventId: "address", email: "private", railsUserId: 999 },
+    { ...basic, eventId: "contact", email: undefined, contactId: "private value" },
+    member,
+  ]);
+  const hash = await plan();
+  const review = await readFile(file + "." + hash + ".plan", "utf8");
+  assert.doesNotMatch(review, /private|@/);
+  assert.equal(review.match(/"reason":"noIdentity"/g)?.length, 3);
+  const loaded = await apply(hash);
+  assert.equal(loaded.exit, 0);
+  assert.equal(loaded.result["written"], 1);
+  assert.match(loaded.output, /"noIdentity":3/);
+  const compared = await compare();
+  assert.equal(compared.exit, 1);
+  assert.equal(compared.result["unexplained"], 3);
+});
+
+void test("an unusable address is counted and the member or profile still counts", async () => {
+  await input([
+    { ...member, email: "private" },
+    { ...basic, email: "private", cioId: "profile" },
+  ]);
+  const loaded = await apply(await plan());
+  assert.equal(loaded.exit, 0);
+  assert.equal(loaded.result["omittedAddresses"], 2);
+  assert.equal(
+    (await rows()).some((row) => row.kind === "address"),
+    false,
+  );
+  assert.equal((await compare()).exit, 0);
+  await pool.query("DELETE FROM egghead_MarketingOptOut WHERE kind='user'");
+  assert.equal((await compare()).exit, 1);
+});
+
+void test("a member's refusal cannot be explained by a previous mailbox owner's click", async () => {
+  await input([{ ...basic, email: member.email }]);
+  assert.equal((await apply(await plan())).exit, 0);
+  await pool.query(
+    "UPDATE egghead_MarketingOptOut SET endedAt='2022-01-01',endReason='click',endingKey='recorded' WHERE kind='address'",
+  );
+  await pool.execute(
+    "INSERT INTO egghead_MemberEmailChange (id,userId,oldHmac,newHmac,state,createdAt) VALUES (UUID(),'second-user',?,?,'released','2023-01-01')",
+    [
+      await suppressionHmac(member.email, block),
+      await suppressionHmac("second@example.invalid", block),
+    ],
+  );
+  await pool.query("UPDATE egghead_User SET createdAt='2024-01-01' WHERE id='first-user'");
+  await input([member]);
+  const compared = await compare();
+  assert.equal(compared.exit, 1);
+  assert.equal(compared.result["unexplained"], 1);
+});
+
+void test("only the same stored member makes a corrected line complete", async () => {
+  await input([{ ...member, email: undefined }]);
+  assert.equal((await apply(await plan())).exit, 0);
+  await input([{ ...member, email: undefined, railsUserId: 2 }]);
+  const loaded = await apply(await plan());
+  assert.equal(loaded.exit, 3);
+  assert.equal(loaded.result["incomplete"], 1);
 });
 
 async function moveFirst() {
@@ -266,6 +336,41 @@ async function moveFirst() {
     [await suppressionHmac(basic.email, block), await suppressionHmac(member.email, block)],
   );
 }
+
+for (const state of ["existing", "ended"]) {
+  void test("reloading a member's refusal after a move keeps it " + state, async () => {
+    const setEmail = (email: string) =>
+      pool.execute("UPDATE egghead_User SET email=? WHERE id='first-user'", [email]);
+    await setEmail(basic.email);
+    await input([{ ...basic, railsUserId: 1 }]);
+    assert.equal((await apply(await plan())).exit, 0);
+    if (state === "ended")
+      await pool.query(
+        "UPDATE egghead_MarketingOptOut SET endedAt='2021-06-01',endReason='click',endingKey='recorded' WHERE kind IN ('user','address')",
+      );
+    await setEmail(member.email);
+    await moveFirst();
+    const before = await rows();
+    const hash = await plan();
+    const loaded = await apply(hash);
+    assert.equal(loaded.exit, 0, loaded.output);
+    assert.deepEqual(loaded.result["reasons"], { [state]: 1 });
+    assert.doesNotMatch(await readFile(file + "." + hash + ".plan", "utf8"), /"incomplete"/);
+    assert.deepEqual(await rows(), before);
+    assert.equal((await compare()).exit, 0);
+  });
+}
+
+void test("an address-only event still needs a new event ID for a different mailbox", async () => {
+  await input([basic]);
+  assert.equal((await apply(await plan())).exit, 0);
+  const before = await rows();
+  await input([{ ...basic, email: member.email }]);
+  const loaded = await apply(await plan());
+  assert.equal(loaded.exit, 3);
+  assert.equal(loaded.result["incomplete"], 1);
+  assert.deepEqual(await rows(), before);
+});
 
 void test("a corrected reserved address needs a fresh event to add its proven owner", async () => {
   await moveFirst();
@@ -290,51 +395,74 @@ void test("a corrected reserved address needs a fresh event to add its proven ow
 });
 
 for (const partial of ["old", "released", "blocked", "contact", "other-click"]) {
+  void test("a member needs their own id despite a partial match on " + partial, async () => {
+    await moveFirst();
+    if (partial === "released") {
+      await pool.query("UPDATE egghead_MemberEmailChange SET state='released'");
+      await input([{ ...basic, refusedAt: "2023-01-01T00:00:00.000Z" }]);
+    } else if (partial === "contact") {
+      await input([{ ...basic, email: undefined, contactId: member.contactId }]);
+    } else await input([basic]);
+    assert.equal((await apply(await plan())).exit, 0);
+    if (partial === "blocked") {
+      await pool.execute("INSERT INTO egghead_ErasureSuppression VALUES (?,NULL)", [
+        await suppressionHmac(basic.email, block),
+      ]);
+      await pool.query(
+        "UPDATE egghead_MarketingOptOut SET endedAt=NOW(), endReason='release' WHERE kind='address'",
+      );
+    }
+    if (partial === "other-click")
+      await pool.query(
+        "UPDATE egghead_MarketingOptOut SET endedAt='2023-01-01',endReason='click',endingKey='recorded' WHERE kind='address'",
+      );
+    await input([{ ...member, email: partial === "contact" ? undefined : basic.email }]);
+    const path = join(dir, randomUUID());
+    assert.equal((await compare(path)).exit, 1);
+    assert.deepEqual(JSON.parse(await readFile(path, "utf8")), { line: 1, reason: "partial" });
+  });
+}
+
+for (const state of ["open", "blocked"]) {
+  void test("a member's current address alone is a partial match when " + state, async () => {
+    if (state === "blocked")
+      await pool.execute("INSERT INTO egghead_ErasureSuppression VALUES (?,NULL)", [
+        await suppressionHmac(member.email, block),
+      ]);
+    await input([state === "open" ? { ...basic, email: member.email } : basic]);
+    assert.equal((await apply(await plan())).exit, 0);
+    await input([{ ...member, email: undefined }]);
+    const path = join(dir, randomUUID());
+    assert.equal((await compare(path)).exit, 1);
+    assert.deepEqual(JSON.parse(await readFile(path, "utf8")), { line: 1, reason: "partial" });
+    assert.equal((await apply(await plan())).exit, 0);
+    assert.equal((await compare()).exit, 0);
+  });
+
   void test(
-    "a member needs their id or current mailbox despite a partial match on " + partial,
+    "a line without a member needs every id even when the mailbox is " + state,
     async () => {
-      await moveFirst();
-      if (partial === "released") {
-        await pool.query("UPDATE egghead_MemberEmailChange SET state='released'");
-        await input([{ ...basic, refusedAt: "2023-01-01T00:00:00.000Z" }]);
-      } else if (partial === "contact") {
-        await input([{ ...basic, email: undefined, contactId: member.contactId }]);
-      } else await input([basic]);
+      const email = state === "open" ? basic.email : "blocked@example.invalid";
+      await input([basic]);
       assert.equal((await apply(await plan())).exit, 0);
-      if (partial === "blocked") {
-        await pool.execute("INSERT INTO egghead_ErasureSuppression VALUES (?,NULL)", [
-          await suppressionHmac(basic.email, block),
-        ]);
-        await pool.query(
-          "UPDATE egghead_MarketingOptOut SET endedAt=NOW(), endReason='release' WHERE kind='address'",
-        );
-      }
-      if (partial === "other-click")
-        await pool.query(
-          "UPDATE egghead_MarketingOptOut SET endedAt='2023-01-01',endReason='click',endingKey='recorded' WHERE kind='address'",
-        );
-      await input([{ ...member, email: partial === "contact" ? undefined : basic.email }]);
+      const entry = { ...member, railsUserId: undefined, email };
+      await input([entry]);
       const path = join(dir, randomUUID());
       assert.equal((await compare(path)).exit, 1);
       assert.deepEqual(JSON.parse(await readFile(path, "utf8")), { line: 1, reason: "partial" });
+      assert.equal((await apply(await plan())).exit, 0);
+      assert.equal((await compare()).exit, 0);
+      await pool.query(
+        "UPDATE egghead_MarketingOptOut SET endedAt='2022-01-01',endReason='click',endingKey='recorded' WHERE kind='contact'",
+      );
+      assert.equal((await compare()).exit, 0);
+      await pool.query("DELETE FROM egghead_MarketingOptOut WHERE kind='cio'");
+      assert.equal((await compare()).exit, 1);
+      await input([{ ...entry, email: undefined }]);
+      assert.equal((await compare()).exit, 1);
     },
   );
 }
-
-void test("a member's current address alone explains their refusal even when the export omits it", async () => {
-  await input([{ ...basic, email: member.email }]);
-  assert.equal((await apply(await plan())).exit, 0);
-  await input([{ ...member, email: undefined }]);
-  assert.equal((await compare()).exit, 0);
-  await pool.query("DELETE FROM egghead_MarketingOptOut WHERE kind='address'");
-  await pool.execute("INSERT INTO egghead_ErasureSuppression VALUES (?,NULL)", [
-    await suppressionHmac(member.email, block),
-  ]);
-  await input([basic]);
-  assert.equal((await apply(await plan())).exit, 0);
-  await input([{ ...member, email: undefined }]);
-  assert.equal((await compare()).exit, 0);
-});
 
 void test("only the exact profile or contact explains a line with neither member nor address", async () => {
   const profile = { ...basic, email: undefined, cioId: "Case" };
@@ -650,8 +778,8 @@ void test("a block removes only the mailbox of a verified account. Another live 
   assert.equal((await compare()).exit, 0);
 });
 
-for (const edit of ["move", "block"]) {
-  void test("a comparison refuses a concurrent " + edit + " between page reads", async () => {
+for (const edit of ["move", "block", "undone"]) {
+  void test("a comparison checks relevant history between page reads for " + edit, async () => {
     assert.equal((await apply(await plan())).exit, 0);
     const a = await pool.getConnection();
     try {
@@ -679,14 +807,19 @@ for (const edit of ["move", "block"]) {
             await suppressionHmac("moved@example.invalid", block),
           ],
         );
+      } else if (edit === "undone") {
+        await pool.execute(
+          "INSERT INTO egghead_MemberEmailChange (id,userId,oldHmac,newHmac,state) VALUES (UUID(),'first-user',?,?,'undone')",
+          [await suppressionHmac(basic.email, block), await suppressionHmac(member.email, block)],
+        );
       } else
         await pool.execute("INSERT INTO egghead_ErasureSuppression VALUES (?,NULL)", [
           await suppressionHmac(basic.email, block),
         ]);
       await a.query("UNLOCK TABLES");
       const result = await comparison;
-      assert.equal(result.exit, 2, result.output);
-      assert.equal(result.result["code"], "CHANGED_WHILE_READING");
+      assert.equal(result.exit, edit === "undone" ? 0 : 2, result.output);
+      if (edit !== "undone") assert.equal(result.result["code"], "CHANGED_WHILE_READING");
     } finally {
       await a.query("UNLOCK TABLES");
       a.release();
@@ -742,6 +875,7 @@ void test("a matched line cannot hide a held line for the same person in the sam
   assert.equal(result.exit, 1);
   assert.deepEqual(result.result["people"], {
     unexplained: 1,
+    gone: 0,
     open: 0,
     blocked: 0,
     laterYes: 0,

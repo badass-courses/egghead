@@ -1,7 +1,7 @@
 import { sql } from "drizzle-orm";
 import type { MySql2Database } from "drizzle-orm/mysql2";
 import { z } from "zod";
-import { normalizeBetaAuthEmail } from "../apps/web/src/coursebuilder/beta-auth-email-identity";
+import { parseBetaAuthEmail } from "../apps/web/src/coursebuilder/beta-auth-email-identity";
 import { customerIoSources } from "../apps/web/src/coursebuilder/customer-io";
 import { marketingOptOut } from "../apps/web/src/db/marketing-opt-out";
 import { checkMarker, markerRow, markerMatches, markerSql } from "../apps/web/src/marketing/marker";
@@ -40,7 +40,15 @@ const schema = z
         z.string().regex(/^[1-9][0-9]{0,254}$/),
       ])
       .optional(),
-    email: z.string().transform(normalizeBetaAuthEmail).pipe(z.string().max(254)).optional(),
+    email: z
+      .string()
+      .refine((value) => value.indexOf("@") === value.lastIndexOf("@"))
+      .transform((value) => {
+        const parsed = parseBetaAuthEmail(value);
+        // Keep an invalid address distinct from a field the export never supplied.
+        return parsed.success && parsed.data.length <= 254 ? parsed.data : null;
+      })
+      .optional(),
     contactId: id.optional(),
     cioId: id.optional(),
     topicOnly: z.boolean().optional(),
@@ -50,13 +58,14 @@ const schema = z
   })
   .strict()
   .refine((row) => !row.timeUnknown || !row.laterYesAt)
-  .refine((row) => row.railsUserId || row.email || row.contactId || row.cioId);
+  .refine((row) => row.railsUserId || row.email !== undefined || row.contactId || row.cioId);
 export type Entry = z.infer<typeof schema>;
 export type Report = Record<string, unknown>;
 
 export function readInput(bytes: string, report: Report) {
   const seen = new Map<string, string>();
   const counts: Record<string, number> = {};
+  let omittedAddresses = 0;
   const lines = bytes
     .replace(/\n$/, "")
     .split("\n")
@@ -64,6 +73,7 @@ export function readInput(bytes: string, report: Report) {
       report["line"] = index + 1;
       if (text.includes("\uFFFD")) throw new Error();
       const entry = schema.parse(JSON.parse(text));
+      if (entry.email === null) omittedAddresses++;
       const { source, eventId } = entry;
       counts[source] = (counts[source] ?? 0) + 1;
       const event = JSON.stringify([source, eventId]);
@@ -74,6 +84,7 @@ export function readInput(bytes: string, report: Report) {
     });
   delete report["line"];
   report["sources"] = counts;
+  report["omittedAddresses"] = omittedAddresses;
   return lines;
 }
 
@@ -126,7 +137,7 @@ export async function loadFile(
   let bootstrap = await empty(db);
   // Advance the version when an operator would be approving different rules.
   const scope = eventDigest(
-    "import-v4",
+    "import-v5",
     sha(bytes),
     databaseTarget(url),
     markerRow(marketingKey()).identifier,
@@ -176,13 +187,14 @@ export async function loadFile(
       );
       if (!plan) actions.push(digest);
       else if (plan.actions[line - 1] !== digest) return { status: "changed", reasons };
+      // A member's current mailbox can change between imports of the same event.
+      const owner =
+        action.entries.find(({ kind }) => kind === "user") ??
+        action.entries.find(({ kind }) => kind === "address");
       if (
         action.prior.length &&
-        action.entries.some(
-          ({ kind, identifier }) =>
-            (kind === "user" || kind === "address") &&
-            !action.prior.some((row) => row.kind === kind && row.identifier === identifier),
-        )
+        owner &&
+        !action.prior.some((row) => row.kind === owner.kind && row.identifier === owner.identifier)
       )
         return { status: "incomplete", reasons };
       if (plan && action.pending.length) {
