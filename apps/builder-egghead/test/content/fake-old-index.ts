@@ -1,0 +1,46 @@
+import { vi } from "vitest";
+
+type Entry = Record<string, unknown> & { id: string };
+
+const list = (text: string) => text.replaceAll("`", "").split(", ");
+
+/** The entries a filter names, like Typesense does. A filter it can't read is an error. */
+function reads(filter: string) {
+  const parts = filter.split(" || ").map((part) => {
+    const [, ids, kinds] = /^\(id:=\[(`[^\]]+`)\] && type:=\[([a-z, -]+)\]\)$/.exec(part) ?? [];
+    if (ids && kinds) {
+      const [wanted, types] = [list(ids), list(kinds)];
+      return (entry: Entry) => wanted.includes(entry.id) && types.includes(String(entry["type"]));
+    }
+    const [, slugs] = /^slug:=\[(`[\w~`, -]+`)\]$/.exec(part) ?? [];
+    if (!slugs) throw new Error(`can't read ${part}`);
+    const wanted = list(slugs);
+    return (entry: Entry) => wanted.includes(String(entry["slug"]));
+  });
+  return (entry: Entry) => parts.some((part) => part(entry));
+}
+
+/** The index the old site left, in memory. Its three calls can be made to fail. */
+export function fakeOldIndex() {
+  const entries = new Map<string, Entry>();
+  const upsert = vi.fn(async (entry: Entry) => {
+    // What arrives there went over the wire.
+    entries.set(entry.id, JSON.parse(JSON.stringify(entry)));
+  });
+  const search = vi.fn(async ({ q, filter_by }: { q: string; filter_by: string }) => {
+    if (q !== "*") throw new Error("only by filter");
+    return { hits: [...entries.values()].filter(reads(filter_by)).map((document) => ({ document })) };
+  });
+  const remove = vi.fn(async ({ filter_by }: { filter_by: string }) => {
+    const gone = [...entries.values()].filter(reads(filter_by));
+    for (const { id } of gone) entries.delete(id);
+    return { num_deleted: gone.length };
+  });
+  return {
+    entries,
+    upsert,
+    search,
+    remove,
+    collection: { documents: () => ({ upsert, search, delete: remove }) },
+  };
+}

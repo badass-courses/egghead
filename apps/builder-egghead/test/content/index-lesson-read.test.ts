@@ -54,6 +54,10 @@ vi.mock("@/lib/typesense/client", () => ({
 
 const { removePostFromTypeSense, upsertPostToTypeSense } = await import("@/lib/typesense/post");
 
+/** Its own id is a number too, so by that alone only kinds the old site didn't number like it. */
+const OWN =
+  "(id:=[`1`] && type:=[article, podcast]) || " +
+  "(id:=[`post_1`] && type:=[article, campaign, case-study, lesson, playlist, podcast, post, success-story, talk, tip])";
 const LESSON = 10;
 const PLAYLIST = 20;
 /** Without this, the driver reads the column as the server's local time. */
@@ -72,7 +76,7 @@ let credits: Record<string, unknown>[] = [];
 /** The entries a filter names, like Typesense does. */
 const named = (filter: string) => {
   const parts = filter.split(" || ").map((part) => {
-    const [, ids, kinds] = /^\(id:=\[(`[^\]]+`)\] && type:=\[([a-z, ]+)\]\)$/.exec(part) ?? [];
+    const [, ids, kinds] = /^\(id:=\[(`[^\]]+`)\] && type:=\[([a-z, -]+)\]\)$/.exec(part) ?? [];
     if (!ids || !kinds) throw new Error(`can't read ${part}`);
     return { ids: ids.replaceAll("`", "").split(", "), kinds: kinds.split(", ") };
   });
@@ -396,7 +400,7 @@ it.each([
   await upsertPostToTypeSense(post({ state }), action);
   expect(mocks.remove.mock.calls).toEqual([
     [
-      "(id:=[`10`, `lesson_10`, `talk_10`] && type:=[lesson, talk]) || (id:=[`1`] && type:=[article, podcast])",
+      `(id:=[\`10\`, \`lesson_10\`, \`talk_10\`, \`tip_10\`] && type:=[lesson, talk, tip]) || ${OWN}`,
     ],
   ]);
   expect(mocks.upsert).not.toHaveBeenCalled();
@@ -509,7 +513,7 @@ describe("taking a post out of search", () => {
     ["podcast", NONE],
   ])("asks only for its own id when a %s has no number: %j", async (postType, numbers) => {
     await removePostFromTypeSense(post({ postType, ...numbers }));
-    expect(mocks.remove.mock.calls).toEqual([["(id:=[`1`] && type:=[article, podcast])"]]);
+    expect(mocks.remove.mock.calls).toEqual([[OWN]]);
   });
 
   it("lives with an index that is down", async () => {

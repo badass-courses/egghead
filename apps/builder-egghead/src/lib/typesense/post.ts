@@ -1,5 +1,6 @@
 import 'server-only'
 
+import { isListedResource } from '@egghead/core/publication'
 import { EGGHEAD_TYPESENSE_COLLECTION_SCHEMA } from '@egghead/core/typesense-schema'
 import { db } from '@/db'
 import {
@@ -18,8 +19,10 @@ import { getEggheadResource, getEggheadUserProfile } from '@/lib/egghead'
 import { Post, PostAction } from '@/lib/posts'
 import { activeCredits, teacherCredits } from '@/lib/posts/credits'
 import { getCoursesForPost } from '@/lib/posts/read'
+import { siteAccess } from '@/lib/posts/site-access'
 
 import { createTypesenseClient, getTypesenseCollectionName } from './client'
+import { entriesFilter, oldEntry, removeOldEntries, writeOldEntry } from './old-entries'
 import {
 	TypesenseInstructorSchema,
 	SearchPostFields,
@@ -157,41 +160,6 @@ export async function upsertPostToTypeSense(post: Post, action: PostAction) {
 			// Still continue execution rather than failing the whole process
 		}
 	}
-}
-
-/**
- * Where a post can be in the old index: by its number from Rails, also under the
- * old site's names like `lesson_10`, or by the last part of its own id.
- *
- * Its kind can be changed, and its numbers stay. So this goes by what the post
- * has, not by what it is now.
- *
- * The old site numbered lessons (talks among them), playlists, podcasts and series
- * each from 1, so one number can stand for any of them. An id of our own can be
- * all digits too. The kinds keep to our own entries.
- */
-function searchEntries({ id, fields }: Post) {
-	const numbered = (key: unknown, kinds: string[]) =>
-		key
-			? [{ kinds, ids: [`${key}`, ...kinds.map((kind) => `${kind}_${key}`)] }]
-			: []
-	return [
-		...numbered(fields.eggheadLessonId, ['lesson', 'talk']),
-		...numbered(fields.eggheadPlaylistId, ['playlist']),
-		{ kinds: ['article', 'podcast'], ids: [`${id.split('_').pop()}`] },
-	]
-}
-
-/** The filter for a post's entries, but not `kept`. */
-function entriesFilter(post: Post, kept?: string) {
-	return searchEntries(post)
-		.map(({ kinds, ids }) => ({ kinds, ids: ids.filter((id) => id !== kept) }))
-		.filter(({ ids }) => ids.length)
-		.map(
-			({ kinds, ids }) =>
-				`(id:=[${ids.map((id) => `\`${id}\``).join(', ')}] && type:=[${kinds.join(', ')}])`,
-		)
-		.join(' || ')
 }
 
 /** What an entry says about its teacher, as it is: the import wrote more than we do. */
@@ -377,30 +345,11 @@ async function stagedCollection() {
 
 type Resource = typeof contentResource.$inferSelect
 
-const blockedVisibilityStates = new Set([
-	'private',
-	'draft',
-	'deleted',
-	'archived',
-	'unpublished',
-	'trash',
-	'trashed',
-])
-
-function blockedVisibilityState(value: unknown) {
-	return typeof value === 'string' && blockedVisibilityStates.has(value.toLowerCase())
-}
-
+/** Whether search may lead to it. The same rule as egghead.io's lists. */
 function publicResource(
 	row: Pick<Resource, 'deletedAt' | 'fields'> | null | undefined,
 ) {
-	return (
-		row &&
-		!row.deletedAt &&
-		row.fields?.state === 'published' &&
-		row.fields.visibility === 'public' &&
-		!blockedVisibilityState(row.fields.visibilityState)
-	)
+	return row && !row.deletedAt && isListedResource(row.fields ?? {})
 }
 
 async function parentCourses(id: string) {
@@ -427,13 +376,7 @@ async function parentCourses(id: string) {
 			if (!parent || parent.deletedAt) return []
 			if (parent.type !== 'section') return [edge]
 			// Sections commonly have no independent publication metadata.
-			const state = parent.fields?.state ?? 'published'
-			const visibility = parent.fields?.visibility ?? 'public'
-			return state === 'published' &&
-				visibility === 'public' &&
-				!blockedVisibilityState(parent.fields?.visibilityState)
-				? parent.resourceOf
-				: []
+			return isListedResource(parent.fields ?? {}) ? parent.resourceOf : []
 		})
 		.flatMap(({ resourceOf: parent, position }) => {
 			if (
@@ -472,10 +415,13 @@ async function parentCourses(id: string) {
 	]
 }
 
-async function searchDocument(id: string) {
-	// Avoid getPost's version initialization and its stripping of publication
-	// and access metadata. Only select the public name from the creator.
-	const row = await db.query.contentResource.findFirst({
+/**
+ * The row with what search says about it. Avoid getPost's version initialization
+ * and its stripping of publication and access metadata. Only select the public
+ * name from the creator.
+ */
+async function searchRow(id: string) {
+	return db.query.contentResource.findFirst({
 		where: eq(contentResource.id, id),
 		with: {
 			createdBy: { columns: { name: true } },
@@ -489,6 +435,10 @@ async function searchDocument(id: string) {
 			tags: { with: { tag: true }, orderBy: asc(contentResourceTag.position) },
 		},
 	})
+}
+
+async function searchDocument(id: string) {
+	const row = await searchRow(id)
 	if (!row || !publicResource(row)) return null
 	if (row.id !== id || row.type !== 'post')
 		throw new Error('Invalid post identity')
@@ -588,24 +538,108 @@ async function removePost(
 	}
 }
 
-async function refreshCurrentPost(id: string, retries = 1): Promise<void> {
+/** One of the indexes a post is in. */
+type Index = {
+	/** Reads what belongs there now and gives the write for it, or null for nothing. */
+	prepare: (id: string) => Promise<(() => Promise<unknown>) | null>
+	remove: (id: string) => Promise<unknown>
+}
+
+/** The new collection, once there is one. */
+async function stagedIndex(): Promise<Index> {
 	const collection = await stagedCollection()
+	return {
+		prepare: async (id) => {
+			const document = await searchDocument(id)
+			return document && (() => collection.documents().upsert(document))
+		},
+		remove: (id) => removePost(collection, id),
+	}
+}
+
+/** The index the old site left. egghead.io still searches it. */
+const oldIndex: Index = {
+	prepare: async (id) => {
+		const row = await searchRow(id)
+		if (!row || !publicResource(row)) return null
+		const lesson = row.fields?.postType === 'lesson'
+		const [courses, access, children] = await Promise.all([
+			lesson ? parentCourses(id) : [],
+			siteAccess([row]),
+			lesson ? childrenOf(id) : [],
+		])
+		const video = children.find(
+			({ resource }) => resource?.type === 'videoResource' && !resource.deletedAt,
+		)?.resource
+		const duration = video?.fields?.duration
+		const prepared = await oldEntry(row, {
+			access: access.get(id),
+			courses,
+			duration: typeof duration === 'number' ? duration : undefined,
+		})
+		return () => writeOldEntry(row, prepared)
+	},
+	// By its numbers, so from the row, also when that is deleted. An imported row has
+	// none, and its entry isn't ours to touch.
+	remove: async (id) => {
+		const row = await db.query.contentResource.findFirst({
+			where: eq(contentResource.id, id),
+			columns: { id: true, type: true, fields: true },
+		})
+		if (!row || row.type === 'post') await removeOldEntries(row ?? { id, fields: null })
+	},
+}
+
+/**
+ * Both, so that neither gets older when search moves from one to the other. One
+ * that fails doesn't keep the other from its turn, and the caller hears of it.
+ */
+async function refreshIndexes(id: string) {
+	requireIndexOpen()
+	const staged = process.env.BUILDER_TYPESENSE_STAGED_COLLECTION?.trim()
+	const results = await Promise.allSettled([
+		refreshCurrentPost(id, async () => oldIndex),
+		...(staged ? [refreshCurrentPost(id, stagedIndex)] : []),
+	])
+	const failed = results.flatMap((result, i) =>
+		result.status === 'rejected'
+			? [{ index: i ? 'staged' : 'old', reason: result.reason }]
+			: [],
+	)
+	const [first] = failed
+	if (!first) return
+	console.error(
+		JSON.stringify({
+			event: 'builder_index_refresh_failed',
+			resourceId: id,
+			indexes: failed.map(({ index }) => index),
+		}),
+	)
+	throw first.reason
+}
+
+async function refreshCurrentPost(
+	id: string,
+	open: () => Promise<Index>,
+	retries = 1,
+): Promise<void> {
+	const index = await open()
 	async function removeAndRecheck() {
-		await removePost(collection, id)
+		await index.remove(id)
 		// Another worker may have published while our delete was in flight.
 		// Rebuild from the latest row without queuing behind this refresh.
 		if (!(await isPublicPost(id))) return
 		if (retries === 0)
 			throw new Error('Post changed again during search refresh')
-		await refreshCurrentPost(id, retries - 1)
+		await refreshCurrentPost(id, open, retries - 1)
 	}
 
-	const document = await searchDocument(id)
+	const write = await index.prepare(id)
 	// Parent lookups can overlap an unpublish in another worker.
-	if (!document || !(await isPublicPost(id))) return removeAndRecheck()
+	if (!write || !(await isPublicPost(id))) return removeAndRecheck()
 
 	try {
-		await collection.documents().upsert(document)
+		await write()
 	} finally {
 		// A timed-out write may have landed. Verify even on failure and
 		// remove the hit if we can no longer confirm public visibility.
@@ -624,16 +658,11 @@ export async function refreshPostInTypeSense(id: string) {
 	if (!usesCourseBuilderIndex()) return
 	const previous = refreshes.get(id) ?? Promise.resolve()
 	// A failed refresh still reports to its caller without blocking a replay.
-	const run = () => refreshCurrentPost(id)
+	const run = () => refreshIndexes(id)
 	const current = previous.then(run, run)
 	refreshes.set(id, current)
 	try {
 		await current
-	} catch (error) {
-		console.error(
-			JSON.stringify({ event: 'builder_index_refresh_failed', resourceId: id }),
-		)
-		throw error
 	} finally {
 		if (refreshes.get(id) === current) refreshes.delete(id)
 	}

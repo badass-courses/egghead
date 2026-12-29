@@ -55,8 +55,8 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - name: Test databases
-        run: node -e "require('mysql2/promise').createConnection('mysql://root:root@127.0.0.1:3306/').then(async (c) => { await c.query('CREATE DATABASE staff_test'); await c.query('CREATE DATABASE invite_test'); await c.query('CREATE DATABASE post_version_test'); await c.query('CREATE DATABASE refresh_web_test'); await c.query('CREATE DATABASE site_access_test'); await c.query('CREATE DATABASE workshop_test'); await c.query('CREATE DATABASE egghead_workshop_test'); await c.query('CREATE DATABASE token_refresh_test'); await c.end(); })"
-      - name: Staff sign-in, invite identity, post version race, refresh of egghead.io and who can watch (MySQL)
+        run: node -e "require('mysql2/promise').createConnection('mysql://root:root@127.0.0.1:3306/').then(async (c) => { await c.query('CREATE DATABASE staff_test'); await c.query('CREATE DATABASE invite_test'); await c.query('CREATE DATABASE post_version_test'); await c.query('CREATE DATABASE refresh_web_test'); await c.query('CREATE DATABASE site_access_test'); await c.query('CREATE DATABASE old_index_test'); await c.query('CREATE DATABASE workshop_test'); await c.query('CREATE DATABASE egghead_workshop_test'); await c.query('CREATE DATABASE token_refresh_test'); await c.end(); })"
+      - name: Staff sign-in, invite identity, post version race, refresh of egghead.io, who can watch and its search (MySQL)
         working-directory: apps/builder-egghead
         env:
           STAFF_MYSQL_TEST_URL: mysql://root:root@127.0.0.1:3306/staff_test
@@ -64,7 +64,8 @@ jobs:
           POST_VERSION_MYSQL_TEST_URL: mysql://root:root@127.0.0.1:3306/post_version_test
           REFRESH_WEB_MYSQL_TEST_URL: mysql://root:root@127.0.0.1:3306/refresh_web_test
           SITE_ACCESS_MYSQL_TEST_URL: mysql://root:root@127.0.0.1:3306/site_access_test
-        run: pnpm exec vitest run --config vitest.workshops.config.ts test/auth/staff-sign-in.mysql.test.ts test/content/invite-identity.mysql.test.ts test/content/post-version-race.mysql.test.ts test/content/refresh-web.mysql.test.ts test/content/site-access.mysql.test.ts
+          OLD_INDEX_MYSQL_TEST_URL: mysql://root:root@127.0.0.1:3306/old_index_test
+        run: pnpm exec vitest run --config vitest.workshops.config.ts test/auth/staff-sign-in.mysql.test.ts test/content/invite-identity.mysql.test.ts test/content/post-version-race.mysql.test.ts test/content/refresh-web.mysql.test.ts test/content/site-access.mysql.test.ts test/content/old-index.mysql.test.ts
       # Rails is blocked here: one call to it from any of these cases fails the run,
       # even a caught one. The MySQL cases make their own tables.
       - name: Builder without Rails (MySQL)

@@ -49,7 +49,7 @@ Publishing needs all four settings together. The CLI never switches them on.
 
 - `EGGHEAD_BUILDER_NATIVE_STAFF_LOGIN=true` enables native staff sign-in.
 - `BUILDER_CB_POSTS=true` selects CourseBuilder post writers.
-- `BUILDER_CB_INDEX=true` selects the CourseBuilder search index.
+- `BUILDER_CB_INDEX=true` updates search from CourseBuilder records, without Rails. It keeps the index egghead.io searches (`TYPESENSE_COLLECTION_NAME`) current. With `BUILDER_TYPESENSE_STAGED_COLLECTION` set, every save also goes to that new collection. If one of the two fails, the other is still written and the save answers `SavedIncomplete`; sending `update_post` with only the ID puts it right.
 - `BUILDER_HEADLESS_PUBLISHING=true` exposes the publishing tools.
 
 If any setting is off, `create_post` below returns `UnknownTool`. Stop and check the settings. MCP lists only `list_posts`, `get_post`, `create_draft` and `update_draft`. The original draft store creates unlisted drafts without a retry key. After a lost `create_draft` reply, check `list_posts` first. The post and upload APIs keep their previous behavior. The CLI refuses upload in this mode. Existing pauses on creation, publishing, indexing and course editing still apply.
