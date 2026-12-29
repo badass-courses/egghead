@@ -116,13 +116,13 @@ const onSale = (...selections: string[]) =>
         selection,
         interval: "monthly",
         coupon: "private-id",
-        amount: { percentOff: 45 },
+        amount: { percentOff: selection === "coupon:SMALLER" ? 10 : 45 },
         duration: { kind: "forever" },
         expiresAt: null,
       })),
     ),
   );
-function choose({ selection, country }: Choice) {
+function choose({ selection, country }: Pick<Choice, "selection" | "country">) {
   onSale(selection);
   mocks.headers.mockResolvedValue(
     new Headers({
@@ -141,10 +141,11 @@ const params = (address: string) =>
   Promise.resolve(Object.fromEntries(new URLSearchParams(address.split("?")[1])));
 const pricing = (address: string) => markup(<PricingPage searchParams={params(address)} />);
 const emailed = (address: string) => markup(<SignupCheckoutPage searchParams={params(address)} />);
-/** Where the page behind the emailed link redirects to. */
+/** Where a page redirects to: the one behind the emailed link, or pricing. */
 async function leaves(address: string) {
   const thrown: string[] = [];
-  const page = <SignupCheckoutPage searchParams={params(address)} />;
+  const Page = address.startsWith("/pricing") ? PricingPage : SignupCheckoutPage;
+  const page = <Page searchParams={params(address)} />;
   const stream = await renderToReadableStream(page, {
     onError: (error) => {
       thrown.push(error instanceof Error ? error.message : "no error");
@@ -244,6 +245,65 @@ it.each(choices)("a signed-in buyer keeps $selection through a failure", async (
   const ended = await destination(startSubscriptionCheckout(data));
   expect(ended).toBe(PLAN + KEPT + "&error=checkout-pending");
   expect(fields(await pricing(ended)).get("quotedCents")).toBe("2500");
+});
+
+it.each([
+  ["a coupon that ended", choices[0], { selection: "coupon:OTHER", country: "US" }],
+  ["a regional price that ended", choices[1], { selection: "sale", country: "SK" }],
+  ["a regional price in another country", choices[1], { selection: "ppp", country: "US" }],
+])("back from sign-in with %s, the usual price has a button", async (_, choice, now) => {
+  if (!choice) throw new Error("Missing choice");
+  mocks.user.mockResolvedValue({ id: "buyer", email: "buyer@example.invalid" });
+  const back = PLAN + "&resume=1" + KEPT;
+  choose(choice);
+  expect(await leaves(back + choice.suffix)).toBe("");
+  choose(now);
+  expect(await leaves(back + choice.suffix)).toBe(back);
+  expect(await leaves(back)).toBe("");
+  const data = fields(await pricing(back));
+  expect(data.get("quotedCents")).toBe(now.selection === "sale" ? "1375" : "2500");
+  // Someone who only opens such a link still reads that it doesn't apply.
+  expect(await leaves(PLAN + KEPT + choice.suffix)).toBe("");
+  expect(fields(await pricing(PLAN + KEPT + choice.suffix)).has("quotedCents")).toBe(false);
+  // No price can be read at all: nowhere to send them, so not round in circles.
+  vi.stubEnv("EGGHEAD_PRO_DISCOUNTS", "not a list");
+  expect(await leaves(back)).toBe("");
+});
+
+it("drops the regional price in a country without one", async () => {
+  const [, choice] = choices;
+  if (!choice) throw new Error("Missing choice");
+  choose(choice);
+  const data = signedIn(choice);
+  const posted = new FormData();
+  posted.set("plan", "monthly");
+  posted.set("keptDiscount", "ppp");
+  const buyer = { id: "buyer", email: "buyer@example.invalid", access: { granted: false } };
+  const landings = async () => {
+    const guests = [
+      await destination(startNativeSignup(data)),
+      await destination(continueNativeSignupCheckout(posted)),
+    ];
+    mocks.user.mockResolvedValue(buyer);
+    const member = await destination(startSubscriptionCheckout(data));
+    mocks.user.mockResolvedValue(null);
+    return [...guests, member].map((address) => address.replace(/&error=.*/, ""));
+  };
+  data.set("quotedCents", "1");
+  expect(await landings()).toEqual([PLAN + KEPT, PLAN, PLAN + KEPT].map((to) => to + "&ppp=1"));
+  choose({ ...choice, country: "US" });
+  expect(await landings()).toEqual([PLAN + KEPT, PLAN, PLAN + KEPT]);
+});
+
+it("keeps the coupon of the emailed link, whatever its address says", async () => {
+  choose({ selection: "coupon:CODE", country: "US" });
+  onSale("coupon:CODE", "coupon:SMALLER");
+  const offer = displayDiscount({ coupon: "CODE" }, "monthly", "US");
+  if (!offer || offer === "unavailable") throw new Error("Missing offer");
+  mocks.quote.mockResolvedValue({ ...offer, interval: "monthly" });
+  const html = await emailed("/signup/checkout?t=with-offer&plan=monthly&coupon=SMALLER");
+  expect(html).toContain("$13.75");
+  expect(fields(html).get("keptDiscount")).toBe("coupon:CODE");
 });
 
 it.each(choices)("a signed-out buyer keeps $selection wherever they land", async (choice) => {
@@ -354,5 +414,7 @@ it("keeps one discount that a person chose, and nothing made up", async () => {
   // Discounts are switched off.
   onSale("coupon:CODE");
   vi.stubEnv("EGGHEAD_DISCOUNTED_CHECKOUT_ENABLED", undefined);
-  expect(await destination(startSubscriptionCheckout(data))).not.toContain("coupon");
+  expect(await destination(startSubscriptionCheckout(data))).toBe(
+    PLAN + KEPT + "&error=checkout-pending",
+  );
 });

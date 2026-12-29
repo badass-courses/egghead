@@ -243,6 +243,16 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
   );
   const hint = query["plan"] ?? query["interval"];
   const requested = team ? individualPlan(hint) : individual ? individualPlan(query["plan"]) : null;
+  // They had this price and lost their session. It ended before they were back, or it
+  // doesn't hold where they are now: the usual price has a button, this address none.
+  if (
+    query["resume"] !== undefined &&
+    (query["coupon"] ?? query["ppp"]) !== undefined &&
+    requested &&
+    country !== null &&
+    pricesFor(query, requested, country).discount === "unavailable"
+  )
+    redirect(individualPricing(requested, "resume", returnTo));
   const raw =
     query["quantity"] ?? query["seats"] ?? (query["error"] === "invalid-seats" ? "" : "2");
   const seats =
