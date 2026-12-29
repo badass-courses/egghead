@@ -1,10 +1,10 @@
-import { readFile } from "node:fs/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { emitRenewalReport, runScheduledRenewals, type RenewalBatchInput } from "./batch";
 import {
   RENEWAL_FUNCTION_OPTIONS,
   alertRenewalOnRetriesExhausted,
   RENEWAL_FUNCTION_ID,
+  yearlySubscriptionRenewal,
 } from "../../inngest/subscription-renewal";
 import { FixedMessageError } from "../alerts";
 import baseline from "./rails-baseline.json";
@@ -24,7 +24,10 @@ function fixture() {
   };
   return { input, never };
 }
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+});
 describe("scheduled function guard and report branches", () => {
   it.each([undefined, "", "tomorrow", "2026-02-30", "2026-1-01"])(
     "invalid watermark %j is alerted before reads",
@@ -122,6 +125,9 @@ describe("scheduled function guard and report branches", () => {
     ["the first day of ours", day, undefined],
     ["a later one", "2026-03-01", undefined],
     ["the last one", "2026-03-01", "2026-03-09"],
+    // Rails sends again by now, but these runs still make up for our last day.
+    ["the day after the last one", "2026-03-01", day],
+    ["two days after the last one", "2026-03-01", "2026-03-07"],
   ])("a day of ours without sending is an alarm: %s", async (_name, firstDay, untilDay) => {
     const errors = vi.spyOn(console, "error").mockImplementation(() => {});
     vi.spyOn(console, "info").mockImplementation(() => {});
@@ -137,13 +143,26 @@ describe("scheduled function guard and report branches", () => {
   });
   it.each([
     ["before the first day", "2026-03-09", undefined],
-    ["from the day Rails sends again", "2026-03-01", day],
+    ["once none of our days is left", "2026-03-01", "2026-03-06"],
   ])("switched off is quiet while Rails sends: %s", async (_name, firstDay, untilDay) => {
     const { input, never } = fixture();
     const report = vi.fn(async () => {});
     const off = { ...input, enabled: () => false, timestamp, firstDay, untilDay, report };
     expect(await runScheduledRenewals(off)).toMatchObject({ status: "disabled", alerts: [] });
     expect(report).not.toHaveBeenCalled();
+    expect(never).not.toHaveBeenCalled();
+  });
+  it("reminds to switch sending off once none of our days is left", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(console, "info").mockImplementation(() => {});
+    const { input, never } = fixture();
+    const over = { ...input, timestamp, firstDay: "2026-03-01", untilDay: "2026-03-06" };
+    expect(
+      await runScheduledRenewals({ ...over, report: async (output) => emitRenewalReport(output) }),
+    ).toMatchObject({ status: "handed-back" });
+    expect(warn.mock.calls).toEqual([
+      [expect.stringMatching(/^\[egghead-subscriptions\] warning=renewal-handed-back /)],
+    ]);
     expect(never).not.toHaveBeenCalled();
   });
   it.each([
@@ -173,13 +192,19 @@ describe("scheduled function guard and report branches", () => {
       expect(never).not.toHaveBeenCalled();
     },
   );
-  it("the job hands both days on from its settings", async () => {
-    const source = await readFile(
-      new URL("../../inngest/subscription-renewal.ts", import.meta.url),
-      "utf8",
-    );
-    expect(source).toContain('firstDay: process.env["EGGHEAD_RENEWAL_FIRST_DAY"]');
-    expect(source).toContain('untilDay: process.env["EGGHEAD_RENEWAL_UNTIL_DAY"]');
+  it.each([
+    ["2026-03-09", undefined, "disabled"],
+    [day, undefined, "failed"],
+    ["2026-03-01", "2026-03-06", "disabled"],
+  ])("the job itself reads both days: %j until %j", async (firstDay, untilDay, status) => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(console, "info").mockImplementation(() => {});
+    vi.stubEnv("EGGHEAD_RENEWAL_FIRST_DAY", firstDay);
+    vi.stubEnv("EGGHEAD_RENEWAL_UNTIL_DAY", untilDay);
+    const step = { run: async (_name: string, work: () => unknown) => work() };
+    const job: unknown = Reflect.get(yearlySubscriptionRenewal, "fn");
+    if (typeof job !== "function") throw new Error("Missing job");
+    expect(await job({ event: { ts: timestamp }, step })).toMatchObject({ status, day });
   });
   it("installs the shared retries-exhausted hook and does not leak exception text", () => {
     const errors = vi.spyOn(console, "error").mockImplementation(() => {});

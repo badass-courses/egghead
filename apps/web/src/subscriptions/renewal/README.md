@@ -66,12 +66,25 @@ never means that nobody sends: Rails sends as before, we don't, and
 Rails is silent on our days whether we send or not. So if one of our days comes and
 `EGGHEAD_RENEWAL_SEND_ENABLED` or anything else that allows sending is off, that's
 `alert=renewal-day-not-sent`. Fix it within two days, and the run catches up by itself.
-From the second day on, `warning=renewal-handed-back` reminds you to switch sending off.
+That goes for our last days too: on the until day and the day after it, our run still
+makes up for them, and only for them. Rails never looks back, so nobody else would.
+From the second day after the until day on, `warning=renewal-handed-back` reminds you to
+switch sending off.
 
 **A new day counts only once both sides have been read back with the same value,** and
 before Rails' run at 00:10 Chicago time. A setting changes nothing until that side has
-been deployed again. If only Rails has it, nobody sends and nothing here can know; if
-only web has it, both send. When time runs short, move the day, don't hurry.
+been deployed again. This is what happens when only one side has the new value:
+
+| Only this side has it | First day        | Until day        |
+| --------------------- | ---------------- | ---------------- |
+| Rails                 | **nobody sends** | both send        |
+| web                   | both send        | **nobody sends** |
+
+Nothing here can see what the other side has. When time runs short, move the day, don't
+hurry.
+
+**Set the days in production only.** Any other deployment that has them, but may not
+send, raises `renewal-day-not-sent` every night.
 
 EGGHEAD_RENEWAL_FIRST_DAY is required for sending.
 Catch-up never crosses before that watermark: earlier days belonged to Rails and
@@ -249,12 +262,24 @@ The dry run does not consult the journal and is not a definitive send list.
 6. Verify Inngest registered yearly-subscription-renewal with
    `TZ=America/Chicago 10 0 * * *`, then monitor counts and journal outcomes.
 
-Rollback: set EGGHEAD_RENEWAL_UNTIL_DAY to the same coming day here and in Rails, and
-read both back. Rails sends from that day on, and no day has two senders. Switch sending
-off once that day has come, not before: until then the days are still ours. Keep the
-tables and all rows. To come back to us, set a new, later first day and remove the
-second one, on both sides, so catch-up cannot replay the days Rails sent. Never move the
-first day backward.
+Rollback:
+
+1. Set EGGHEAD_RENEWAL_UNTIL_DAY to the same coming day here and in Rails, and read both
+   back. Rails sends from that day on, and no day has two senders.
+2. On that day, see in Rails' log that it did send.
+3. Switch sending off only after that, and after our run on the day after. Until then it
+   still makes up for our last days.
+4. Keep the tables and all rows.
+
+To come back to us:
+
+1. Set the new, later first day first, or change both settings in one deploy, on both
+   sides. **Never remove the until day first.** With the old first day alone, the days
+   that Rails has sent count as ours, and catch-up mails those members a second time.
+2. As long as the old until day still stands next to the new first day, that's a pair that
+   makes no sense: Rails sends, we don't, and `alert=renewal-cutover-day-invalid` says so.
+   Remove the until day on both sides and read both back before the new day comes.
+3. Never move the first day backward.
 
 ## Explicit recovery of provider errors
 

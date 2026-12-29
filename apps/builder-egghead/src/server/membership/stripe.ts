@@ -20,6 +20,7 @@ import { openCheckout } from './open-checkout'
 import type { Client, Environment } from './requests'
 import { teamPayment } from './team-checkout'
 import { adoptedPortal } from './adopted-portal'
+import { disputeCancel } from './dispute-cancel'
 import { railsPortal } from './rails-portal'
 import { guestPortal } from './guest-portal'
 import { checkProfile, openPortalSession, paymentFailed, profileFor, type ChooseProfile, type PortalFlow } from './portal'
@@ -207,6 +208,7 @@ export async function runPayment(
 	}
 	if (input.action === 'signup-checkout') return runSignupCheckout(stripe, input, env, destination)
 	if (input.action === 'signup-expire') return runSignupExpire(stripe, input)
+	if (input.action === 'dispute-cancel') return disputeCancel(stripe, input)
 	// An adopted Rails team's customer carries no CB membership tag: its own checks.
 	if (input.action === 'adopted-portal')
 		return adoptedPortal(stripe, input, requestId, await profiles(stripe, env, destination, input.flow), destination)

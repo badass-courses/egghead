@@ -18,7 +18,10 @@ vi.mock("@/lib/egghead", () => ({
   syncEggheadResourceInstructor: vi.fn(),
   writeLegacyTaggingsToEgghead: vi.fn(),
 }));
-vi.mock("@/lib/posts-new-query", () => ({ writeNewPostToDatabase: vi.fn() }));
+vi.mock("@/lib/posts-new-query", () => ({
+  usesCourseBuilderPosts: () => false,
+  writeNewPostToDatabase: vi.fn(),
+}));
 vi.mock("@/lib/posts/read", () => ({ getPost: mocks.getPost }));
 vi.mock("@/lib/posts/write-internal", () => ({
   deletePostFromDatabase: vi.fn(),
