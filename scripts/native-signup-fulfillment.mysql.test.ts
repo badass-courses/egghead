@@ -49,6 +49,14 @@ const suppressionDDL = readFileSync(
   "utf8",
 );
 await pool.query(suppressionDDL.replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS "));
+// So does its later change, which a database from an earlier run already has.
+const [liftColumns] = await pool.query(
+  "SHOW COLUMNS FROM egghead_ErasureSuppression LIKE 'reErasedAt'",
+);
+if (Array.isArray(liftColumns) && liftColumns.length === 0) {
+  const liftDDL = readFileSync(new URL("sql/returned-payer-lift.sql", import.meta.url), "utf8");
+  await pool.query(liftDDL.slice(0, liftDDL.indexOf("CREATE TABLE")));
+}
 await pool.query(
   "INSERT IGNORE INTO egghead_MerchantAccount (id, label, identifier, status) VALUES ('it-preview', 'stripe', 'it-preview-stripe', 1)",
 );

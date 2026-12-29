@@ -114,14 +114,17 @@ export function refundedStripe() {
     retrieve: (id: string) =>
       read("customers.retrieve", () => {
         const found = state.customers.find((row) => row.id === id);
-        if (found?.deleted) return { id, deleted: true };
+        if (!found)
+          throw Object.assign(new Error("no such customer"), {
+            type: "StripeInvalidRequestError",
+            code: "resource_missing",
+            statusCode: 404,
+          });
+        if (found.deleted) return { id, deleted: true };
         return {
-          email: null,
-          metadata: {},
           ...found,
-          id,
-          balance: found?.balance ?? 0,
-          livemode: found?.livemode ?? state.live,
+          balance: found.balance ?? 0,
+          livemode: found.livemode ?? state.live,
         };
       }),
   });
@@ -163,8 +166,9 @@ export function refundedStripe() {
       }),
     list: ({ customer, status, ...input }: Page & { customer: string; status: string }) =>
       read("subscriptions.list", () => {
-        // Without a status Stripe leaves canceled plans out.
-        assert.ok(status, "never a list that hides canceled plans");
+        // Without a status Stripe leaves canceled plans out. The only other list anyone
+        // asks for is of the canceled ones, to find whose they are.
+        assert.ok(["all", "canceled"].includes(status), "a list that hides some plans");
         return page(
           state.plans
             .filter((row) => row.customer === customer)
