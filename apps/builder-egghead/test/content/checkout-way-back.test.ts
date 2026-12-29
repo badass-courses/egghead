@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from 'node:util'
 import { CHECKOUT_SESSION_SECONDS } from '@egghead/core/checkout-session'
+import { discountQuery } from '@egghead/core/membership-offer'
 import { discountKey, resolveDiscount } from '@egghead/discounts/catalog'
 import { expect, it } from 'vitest'
 import { z } from 'zod'
@@ -559,4 +560,19 @@ it.each(choices)('hands someone signed out the page they have, with $selection, 
 	)
 	expect(f.orders()[2]).toStrictEqual(f.orders()[0])
 	expect(f.stripe.orders.size).toBe(1)
+})
+
+// Our own codes are letters, digits, _ and -. An address is still written and read so
+// that no other sign in one could end it early or add a part of its own.
+it('writes and reads a coupon with any sign in it without a change', async () => {
+	const odd = 'A&B +1%=é'
+	const kept = '&coupon=A%26B%20%2B1%25%3D%C3%A9'
+	expect(discountQuery('coupon:' + odd)).toBe(kept)
+	expect(new URLSearchParams(discountQuery('coupon:' + odd)).get('coupon')).toBe(odd)
+	const f = guestBuyer()
+	const first = { ...JSON.parse(withoutLesson), cancel_url: now + kept }
+	f.stripe.orders.set(f.key, first)
+	expect((await f.send()).status).toBe(200)
+	expect(f.orders().map((order) => order.cancel_url)).toEqual([now, now + kept])
+	expect(f.stripe.orders).toEqual(new Map([[f.key, first]]))
 })

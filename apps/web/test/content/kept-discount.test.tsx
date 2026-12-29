@@ -400,6 +400,30 @@ it.each(choices)("back from Stripe, a signed-in buyer still has $selection", asy
   expect(fields(opened).has("quotedCents")).toBe(false);
 });
 
+it.each(choices)("back from Stripe, a signed-out buyer still has $selection", async (choice) => {
+  choose(choice);
+  const address = PLAN + "&cancelled=1" + choice.suffix + KEPT;
+  const next = async () => {
+    const html = await pricing(address);
+    // They have a page open at Stripe already, so the plans are one step away.
+    expect(html).toContain("Checkout cancelled.");
+    expect(html).not.toContain("This discount is unavailable");
+    const back = link(html, "Back to pricing") ?? "";
+    return [back, await pricing(back)] as const;
+  };
+  const [back, plans] = await next();
+  expect(back).toBe(PLAN + KEPT + choice.suffix);
+  expect(plans).toContain("$13.75");
+  expect(plans).toContain('id="native-signup-email"');
+  // It ended while they were there: the usual price, and the email form.
+  onSale();
+  const [ended, usual] = await next();
+  expect(ended).toBe(PLAN + KEPT);
+  expect(usual).toContain("$25");
+  expect(usual).toContain('id="native-signup-email"');
+  expect(usual).not.toContain("This discount is unavailable");
+});
+
 it("keeps one discount that a person chose, and nothing made up", async () => {
   const [choice] = choices;
   if (!choice) throw new Error("Missing choice");
