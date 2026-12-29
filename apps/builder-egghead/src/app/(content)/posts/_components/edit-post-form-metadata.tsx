@@ -48,6 +48,7 @@ import {
 	TooltipProvider,
 	TooltipTrigger,
 } from '@coursebuilder/ui'
+import { useToast } from '@coursebuilder/ui/primitives/use-toast'
 import { MetadataFieldState } from '@coursebuilder/ui/resources-crud/metadata-fields/metadata-field-state'
 import { MetadataFieldVisibility } from '@coursebuilder/ui/resources-crud/metadata-fields/metadata-field-visibility'
 import AdvancedTagSelectorWithPrimary from '@coursebuilder/ui/resources-crud/tag-selector-with-primary'
@@ -74,6 +75,7 @@ export const PostMetadataFormFields: React.FC<{
 	isAdmin,
 }) => {
 	const router = useRouter()
+	const { toast } = useToast()
 	const tags = tagLoader ? use(tagLoader) : []
 
 	const [videoResourceId, setVideoResourceId] = React.useState<
@@ -333,7 +335,17 @@ export const PostMetadataFormFields: React.FC<{
 						instructorLoader={instructorLoader}
 						selectedInstructorId={post.createdById}
 						onInstructorSelect={async (instructor) => {
-							await updatePostInstructor(post.id, instructor.id)
+							try {
+								await updatePostInstructor(post.id, instructor.id)
+							} catch {
+								// Next hides the reason from the browser. The log has it.
+								toast({
+									title: 'The instructor change did not finish',
+									description:
+										'egghead.io may already have it. The log says more. Some posts with several teachers have to be changed by hand.',
+									variant: 'destructive',
+								})
+							}
 							router.refresh()
 						}}
 					/>
