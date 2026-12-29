@@ -20,7 +20,6 @@
     "/lessons/flutter-set-up-your-first-dart-project-on-linux",
     "/lessons/flutter-setup-your-first-dart-project-on-windows",
     "/lessons/flutter-understand-classes-and-inheritance-in-dart",
-    "/lessons/gatsby-overview-of-gatsby-site-example-project",
     "/lessons/javascript-add-a-browser-build-to-an-npm-module",
     "/lessons/javascript-build-a-functional-pipeline-with-ramda-js",
     "/lessons/javascript-change-object-properties-with-ramda-lenses",
@@ -66,12 +65,12 @@
   ],
   "expected": {
     "exactPage": 376,
-    "parentCourse": 63,
-    "topicSearch": 1299,
-    "instructorSearch": 70,
+    "parentCourse": 62,
+    "topicSearch": 1198,
+    "instructorSearch": 69,
     "nativeIndex": 2,
     "closedMembership": 1,
-    "home": 561
+    "home": 552
   },
-  "total": 2372
+  "total": 2260
 }
