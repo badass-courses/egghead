@@ -7698,6 +7698,32 @@ void test("marketing erasure holds two direct members in one operator link despi
     assert.equal((await receiptData(f.out)).unprovenMarketingProfileRows, 2);
   }));
 
+void test("marketing erasure of a released mailbox's new holder preserves the previous member and their current address", async () =>
+  fixture(async (f) => {
+    await marketingTarget(f);
+    const released = await suppressionHmac("erase@example.invalid", "synthetic-marketing");
+    const current = await suppressionHmac("moved@example.invalid", "synthetic-marketing");
+    await f.db.execute(
+      `INSERT INTO egghead_MarketingOptOut (id,eventKey,kind,identifier,source,refusedAt,originalId,endedAt,endReason) VALUES
+      ('old','prior','address',?,'test','2019-01-01',NULL,'2019-02-01','release'),
+      ('member','prior','user','previous','test','2019-01-01',NULL,NULL,NULL),
+      ('current','prior','address',?,'test','2019-01-01','old',NULL,NULL)`,
+      [released, current],
+    );
+    const before = await queryRows(
+      f.db,
+      "SELECT * FROM egghead_MarketingOptOut WHERE id <> 'old' ORDER BY id",
+    );
+    assert.equal(before.length, 2);
+    await f.dry();
+    const apply = await f.applyArgs();
+    assert.equal(await runCli(apply.argv, f.env, { http: emptyHttp, emit: f.emit }), 0);
+    assert.deepEqual(
+      await queryRows(f.db, "SELECT * FROM egghead_MarketingOptOut ORDER BY id"),
+      before,
+    );
+  }));
+
 void test("marketing erasure leaves the other member's address intact when only a profile connects them", async () =>
   fixture(async (f) => {
     await marketingTarget(f);

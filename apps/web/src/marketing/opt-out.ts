@@ -66,11 +66,15 @@ const refused = (reason: string) => {
 /** Supply all known contact GUIDs and profile IDs. Passing these checks grants no consent. */
 export async function maySendMarketing(person: MarketingPerson) {
   const verified = process.env["EGGHEAD_MARKETING_LIST_VERIFIED"] === "true";
+  if (!marketingEnabled()) {
+    if (verified) return refused("configuration");
+    try {
+      return !(await runtimeSuppressionCheck("send")(person.email));
+    } catch (error) {
+      throw marketingError(error);
+    }
+  }
   try {
-    if (!marketingEnabled())
-      return verified
-        ? refused("configuration")
-        : !(await runtimeSuppressionCheck("send")(person.email));
     const email = normalizeSuppressionEmail(person.email);
     if (!person.userId?.trim() || !email) return refused("identity");
     if (!verified) return refused("unverified");
@@ -146,6 +150,8 @@ function usableIdentifiers(input: Refusal): Refusal {
 
 const mismatch = () =>
   console.error("marketing_identity_mismatch count=1 alert=marketing-identity");
+
+class MarketingAddressChanged extends Error {}
 
 async function resolveRefusal(tx: Transaction, input: Refusal) {
   const email = normalizeSuppressionEmail(input.email ?? "");
@@ -236,7 +242,7 @@ async function resolveRefusal(tx: Transaction, input: Refusal) {
       prior.state !== move.state ||
       prior.createdAt.getTime() !== move.createdAt.getTime()
     )
-      throw new Error("Marketing address changed");
+      throw new MarketingAddressChanged();
     if (!(await present(member, prior.createdAt))) {
       mismatch();
       return address ? targets({}, address) : [];
@@ -272,7 +278,10 @@ export async function saveMarketingOptOut(db: MySql2Database, input: Refusal) {
       await saveRefusal(db, input);
     } catch (error) {
       const safe = marketingError(error);
-      if (safe.errno === 1213 && retries > 0) return attempt(retries - 1);
+      if (safe.errno === 1213 || error instanceof MarketingAddressChanged) {
+        if (retries > 0) return attempt(retries - 1);
+        console.error("marketing_save_failed count=1 alert=marketing-save");
+      }
       throw safe;
     }
   };

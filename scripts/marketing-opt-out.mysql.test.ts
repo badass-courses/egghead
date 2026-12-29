@@ -55,6 +55,17 @@ const event = {
 const ddl = (file: string) =>
   readFileSync(new URL("../apps/web/src/" + file, import.meta.url), "utf8");
 
+void test("with both switches off a failed block check still throws only its number", async () => {
+  delete process.env["EGGHEAD_MARKETING_OPT_OUT"];
+  delete process.env["EGGHEAD_MARKETING_LIST_VERIFIED"];
+  await pool.query("RENAME TABLE egghead_ErasureSuppression TO offline_blocks");
+  try {
+    await assert.rejects(maySendMarketing(person), (e) => numberOnly(e, 1146));
+  } finally {
+    await pool.query("RENAME TABLE offline_blocks TO egghead_ErasureSuppression");
+  }
+});
+
 void test("identification keeps the send check by default and refuses an unavailable marketing list when enabled", async () => {
   let calls = 0;
   const identify = async () => ++calls;
@@ -920,7 +931,53 @@ void test("a mailbox refusal waits for the moving member before reading the move
   }
 });
 
-void test("only deadlocks retry a save, three times at most, and only the error number escapes", async () => {
+void test("an address-only refusal retries when a release changes the move while it waits", async (t) => {
+  const alarms = t.mock.method(console, "error", () => {});
+  const email = "pending-release@example.invalid";
+  const moved = "after-release@example.invalid";
+  const userId = "leaving";
+  await pool.execute("INSERT INTO egghead_User (id,email,createdAt) VALUES (?,?,'2024-01-01')", [
+    userId,
+    moved,
+  ]);
+  await pool.execute(
+    "INSERT INTO egghead_MemberEmailChange (id,userId,oldHmac,newHmac,state,createdAt) VALUES (UUID(),?,?,?,'done','2025-01-02')",
+    [userId, await suppressionHmac(email, key), await suppressionHmac(moved, key)],
+  );
+  const before = new Set((await all()).map((row) => row.id));
+  const a = await pool.getConnection();
+  const b = await pool.getConnection();
+  try {
+    await a.beginTransaction();
+    await a.execute("SELECT id FROM egghead_User WHERE id=? FOR UPDATE", [userId]);
+    const saving = saveMarketingOptOut(drizzle(b), {
+      ...event,
+      email,
+      eventId: "release-during-save",
+    });
+    await waitForLock(a, b.threadId);
+    await a.execute("UPDATE egghead_MemberEmailChange SET state='released' WHERE userId=?", [
+      userId,
+    ]);
+    await a.commit();
+    await saving;
+    assert.deepEqual(
+      (await all())
+        .filter((row) => !before.has(row.id))
+        .map((row) => row.identifier)
+        .toSorted(),
+      [userId, await suppressionHmac(moved, marketingKey)].toSorted(),
+    );
+    assert.equal(alarms.mock.callCount(), 0);
+  } finally {
+    await a.rollback();
+    a.release();
+    b.release();
+  }
+});
+
+void test("a deadlock retries a save three times at most and alerts only on exhaustion", async (t) => {
+  const alarms = t.mock.method(console, "error", () => {});
   const connection = await pool.getConnection();
   try {
     const session = drizzle(connection);
@@ -949,6 +1006,11 @@ void test("only deadlocks retry a save, three times at most, and only the error 
         else await assert.rejects(save, (e) => numberOnly(e, errno));
         const [rows] = await connection.query("SELECT @tries AS attempts");
         assert.deepEqual(rows, [{ attempts }]);
+        assert.deepEqual(
+          alarms.mock.calls.map((call) => call.arguments),
+          failures === 4 ? [["marketing_save_failed count=1 alert=marketing-save"]] : [],
+        );
+        alarms.mock.resetCalls();
       },
     );
   } finally {

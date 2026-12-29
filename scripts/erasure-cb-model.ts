@@ -731,13 +731,15 @@ export async function buildPlan(input: {
       const verified = addressByBlock.get(hmac);
       // The same event ties an original to all its copies. Only the exact
       // block just read under lock can take the place of an address refusal.
-      const mine = stops.filter(
+      const matched = stops.filter(
         (r) =>
           (r["kind"] === "user" && r["identifier"] === id) ||
           (verified && r["kind"] === "address" && r["identifier"] === verified),
       );
-      const ownEvents = new Set(mine.map((r) => r["eventKey"]));
-      const events = new Set(ownEvents);
+      const ownEvents = new Set(
+        matched.filter((r) => r["kind"] === "user").map((r) => r["eventKey"]),
+      );
+      const events = new Set(matched.map((r) => r["eventKey"]));
       const otherMembers = new Set(
         stops
           .filter((r) => r["kind"] === "user" && r["identifier"] !== id)
@@ -754,7 +756,7 @@ export async function buildPlan(input: {
           if (row["kind"] === "user") return row["identifier"] === id;
           if (row["kind"] === "address") {
             if (verified && verified === row["identifier"]) return true;
-            // A profile alone gives no claim on another member's address.
+            // A shared profile or mailbox gives no claim on another member's address.
             if (
               ownEvents.has(row["eventKey"]) ||
               (events.has(row["eventKey"]) && !otherMembers.has(row["eventKey"]))
