@@ -419,24 +419,26 @@ void describe(
       return z.array(z.record(z.string(), z.unknown())).catch([]).parse(rows);
     }
 
-    /** Make the tables hold exactly these rows. */
+    /**
+     * Make the tables hold exactly these rows. One after the other within a table: MySQL
+     * is still clearing away the deleted ones, and inserts side by side can deadlock then.
+     */
     async function write(world: World) {
       await Promise.all(
         TABLES.map(async (table) => {
           await query(`DELETE FROM ${table}`);
-          await Promise.all(
-            world[table].map((row) => {
-              const columns = Object.entries(row);
-              return query(
-                `INSERT INTO ${table} (${columns.map(([name]) => name).join(", ")}, createdAt) VALUES (${columns.map(() => "?").join(", ")}, '2025-01-01 00:00:00.000')`,
-                columns.map(([, value]) =>
-                  value !== null && typeof value === "object" && !(value instanceof Date)
-                    ? JSON.stringify(value)
-                    : value,
-                ),
-              );
-            }),
-          );
+          await world[table].reduce(async (previous, row) => {
+            await previous;
+            const columns = Object.entries(row);
+            await query(
+              `INSERT INTO ${table} (${columns.map(([name]) => name).join(", ")}, createdAt) VALUES (${columns.map(() => "?").join(", ")}, '2025-01-01 00:00:00.000')`,
+              columns.map(([, value]) =>
+                value !== null && typeof value === "object" && !(value instanceof Date)
+                  ? JSON.stringify(value)
+                  : value,
+              ),
+            );
+          }, Promise.resolve());
         }),
       );
       // Not the clock: a row that nobody touched must have the same image again.
