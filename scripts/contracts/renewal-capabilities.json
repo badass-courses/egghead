@@ -39,5 +39,13 @@
       "apps/web/src/inngest/subscription-receipt.ts": "The CB-owned paid-invoice receipt job owns ownership, invoice checks, the journal and the provider dependency lifecycle."
     },
     "usage": "direct-call"
+  },
+  {
+    "module": "apps/web/src/subscriptions/receipt/runtime.ts",
+    "exports": ["receiptCheckDependencies"],
+    "callers": {
+      "apps/web/src/inngest/subscription-receipt-check.ts": "The daily check compares paid invoices with the receipt journal. It reads only, with no sender, claim or raw connection."
+    },
+    "usage": "direct-call"
   }
 ]

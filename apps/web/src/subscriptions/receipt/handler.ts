@@ -60,7 +60,7 @@ const idOf = z
   .nullable()
   .optional()
   .transform((value) => (value == null ? null : typeof value === "string" ? value : value.id));
-const invoiceSchema = z.object({
+export const invoiceSchema = z.object({
   id: z.string().min(1),
   status: z.string().nullable(),
   amount_paid: z.number().int(),
