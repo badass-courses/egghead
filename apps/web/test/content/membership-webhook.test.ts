@@ -158,6 +158,34 @@ it("safely stages the endpoint, retries native orders and skips existing billing
   expect(deps.provider).not.toHaveBeenCalled();
   expect(deps.publish).not.toHaveBeenCalled();
 });
+it("raises an alarm for a receipt nobody sends while the writer is off", async () => {
+  vi.stubEnv("EGGHEAD_SUBSCRIPTION_WRITER_ENABLED", undefined);
+  const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+  const paid = { ...invoice, type: "invoice.payment_succeeded" };
+  const post = async (event: unknown) => expect((await POST(signed(event))).status).toBe(200);
+  await post(paid);
+  // Created at 123: one second before our moment, then in it.
+  vi.stubEnv("EGGHEAD_RECEIPT_OLD_PLANS_FROM", "1970-01-01T00:02:04Z");
+  await post(paid);
+  expect(errors).not.toHaveBeenCalled();
+  vi.stubEnv("EGGHEAD_RECEIPT_OLD_PLANS_FROM", "1970-01-01T00:02:03Z");
+  await post(invoice);
+  // Rails still sends for an invoice without a plan, and nobody does for zero.
+  const about = (object: Record<string, unknown>) =>
+    post({ ...paid, data: { object: { id: "in_paid", customer: "cus_test", ...object } } });
+  await about({ parent: null, amount_paid: 2500 });
+  await about({ parent: { subscription_details: null }, amount_paid: 2500 });
+  await about({ subscription: "sub_test", amount_paid: 0 });
+  expect(errors).not.toHaveBeenCalled();
+  await post(paid);
+  const newer = { parent: { subscription_details: { subscription: "sub_test" } } };
+  await about({ ...newer, amount_paid: 2500 });
+  // An invoice nobody can read is never left out.
+  await about({ customer: 7 });
+  const alarm = [expect.stringMatching(/alert=receipt-not-sent .*"reason":"writes-blocked"/)];
+  expect(errors.mock.calls).toEqual([alarm, alarm, alarm]);
+  expect(deps.publish).not.toHaveBeenCalled();
+});
 const dispute = (type: string) => ({
   id: "evt_dispute",
   created: 125,

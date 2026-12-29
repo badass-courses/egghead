@@ -252,14 +252,19 @@ The dry run does not consult the journal and is not a definitive send list.
    and fresh suppression table/key. Resolve dry-run mismatches first.
 3. Provision RENEWAL_DATABASE_URL on the same approved CB database, Stripe restricted
    GET credential, Postmark key, suppression key and normal Inngest configuration.
-4. Prove chosen-day parity and review suppressed/unknown owners. Land PR 105 and
-   reprove generic refusal. Set EGGHEAD_RENEWAL_FIRST_DAY to the same day here and in
-   Rails, and read both back (see "Whose day it is"). The new journal cannot
+4. Compare with Rails before a first day is set. Run the dry run with Rails' list for
+   each of the 15 days before the planned first day and the 15 days after it. Repeat all of
+   them the day before it. Rails picks its plans by its own copy of the renewal day, which
+   can be older than Stripe's. A member whose day has moved could get two notices around the
+   change, or none. So for every difference, have Rails read the plan from Stripe again, or
+   write down why it's right. Review suppressed and unknown owners too.
+5. Land PR 105 and reprove generic refusal. Set EGGHEAD_RENEWAL_FIRST_DAY to the same day
+   here and in Rails, and read both back (see "Whose day it is"). The new journal cannot
    deduplicate an old Rails send; do not backdate the day.
-5. Only egghead-web production can send. With separate approval, turn off Stripe’s
+6. Only egghead-web production can send. With separate approval, turn off Stripe’s
    upcoming-renewal email and enable EGGHEAD_RENEWAL_SEND_ENABLED=true in the same
    step. Verify SEND_EMAILS=true. Checkout stays open.
-6. Verify Inngest registered yearly-subscription-renewal with
+7. Verify Inngest registered yearly-subscription-renewal with
    `TZ=America/Chicago 10 0 * * *`, then monitor counts and journal outcomes.
 
 Rollback:

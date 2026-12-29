@@ -678,7 +678,10 @@ await test("billing signals find their customer and subscription across Stripe A
 const resolvedSignal =
   (
     subscription: string | null,
-    type: "charge.refunded" | "invoice.payment_failed" = "charge.refunded",
+    type:
+      | "charge.refunded"
+      | "invoice.payment_failed"
+      | "invoice.payment_succeeded" = "charge.refunded",
   ) =>
   async () => ({
     eventId: "evt_signal",
@@ -761,6 +764,63 @@ await test("only CB-owned billing signals are published; unmatched ones leave a 
   assert.equal(infos.join("\n").includes("@"), false, "receipts carry Stripe ids only");
   assert.match(log, /skipped reason=not-owner/);
   assert.equal(log.includes("@"), false, "receipts carry Stripe ids only");
+});
+
+await test("the receipt for a plan Rails still bills goes out here from the agreed moment on", async (t) => {
+  const { dispatchBillingSignal } = await import("../apps/web/src/subscriptions/webhook");
+  const names = ["EGGHEAD_RECEIPT_OLD_PLANS_FROM", "EGGHEAD_RECEIPT_OLD_PLANS_UNTIL"] as const;
+  t.after(() => {
+    for (const name of names) delete process.env[name];
+  });
+  const errors = t.mock.method(console, "error", () => {});
+  t.mock.method(console, "warn", () => {});
+  const published: unknown[] = [];
+  // The event was created 500 seconds after 1970 began: 00:08:20.
+  const dispatch = async (
+    from: string | undefined,
+    type: "invoice.payment_succeeded" | "charge.refunded" = "invoice.payment_succeeded",
+    subscription: string | null = "sub_1",
+  ) => {
+    if (from === undefined) delete process.env[names[0]];
+    else process.env[names[0]] = from;
+    return dispatchBillingSignal(
+      {},
+      {
+        resolve: resolvedSignal(subscription, type),
+        route: routedDeletion("rails"),
+        publish: async (event) => {
+          published.push(event);
+        },
+      },
+    );
+  };
+  assert.equal(await dispatch(undefined), "not-owner");
+  assert.equal(await dispatch("1970-01-01T00:08:21Z"), "not-owner");
+  assert.equal(await dispatch("1970-01-01T00:08:20Z", "charge.refunded"), "not-owner");
+  // Rails keeps sending for an invoice without a plan.
+  assert.equal(await dispatch("1970-01-01T00:08:20Z", undefined, null), "not-owner");
+  assert.equal(errors.mock.callCount(), 0);
+  assert.equal(await dispatch("soon"), "not-owner");
+  assert.match(String(errors.mock.calls[0]?.arguments[0]), /alert=receipt-old-plans-from-invalid /);
+  assert.deepEqual(published, []);
+  assert.equal(await dispatch("1970-01-01T00:08:20Z"), "old-plan-receipt");
+  assert.equal(errors.mock.callCount(), 1);
+  // Not the billing event: the plan itself stays with Rails. The job gets the plan, the
+  // customer, the time and the owner from here and never asks again.
+  assert.deepEqual(published, [
+    {
+      name: "egghead/stripe-old-plan-receipt",
+      data: {
+        stripeEvent: {
+          id: "evt_signal",
+          created: 500,
+          data: { object: { id: "sub_1", customer: "cus_1" } },
+        },
+        routing: await routedDeletion("rails")(),
+        signal: { type: "invoice.payment_succeeded", objectId: "ch_1" },
+      },
+    },
+  ]);
 });
 
 await test("a billing-elsewhere refusal releases its reservation, so the next attempt is refused again, not pending", async () => {

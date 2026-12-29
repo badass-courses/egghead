@@ -37,6 +37,12 @@ export const customerDeletedEventSchema = z.object({
 export const BILLING_SIGNAL_EVENT = "egghead/stripe-billing-signal";
 
 /**
+ * A paid invoice of a plan Rails still bills, once its receipt is ours. Under a name of its
+ * own, so only the receipt job sees it: everything else about that plan stays with Rails.
+ */
+export const OLD_PLAN_RECEIPT_EVENT = "egghead/stripe-old-plan-receipt";
+
+/**
  * Sent after a `customer.deleted` marker is recorded, so runs waiting on that
  * customer's record (ADR-0001 §14 L2) route again at once instead of at their
  * next hourly check.
@@ -55,6 +61,7 @@ export type BillingSignalPayload = {
 
 export type EggheadSubscriptionEvents = {
   [BILLING_SIGNAL_EVENT]: { name: typeof BILLING_SIGNAL_EVENT; data: BillingSignalPayload };
+  [OLD_PLAN_RECEIPT_EVENT]: { name: typeof OLD_PLAN_RECEIPT_EVENT; data: BillingSignalPayload };
   [DELETED_CUSTOMER_RECORDED_EVENT]: {
     name: typeof DELETED_CUSTOMER_RECORDED_EVENT;
     data: DeletedCustomerRecordedPayload;

@@ -12,6 +12,10 @@ require "premailer/rails"
 
 source, output = ARGV
 abort "Expected Rails checkout and receipt output directory" unless source && output
+# The initializer asks Rails only for the checkout's path.
+module Rails
+  def self.root = @root ||= Pathname.new(ARGV.first).expand_path
+end
 load File.join(source, "config/initializers/premailer.rb")
 # The layout runs no app helpers without @include_unsubscribe, which this mailer never sets.
 $LOAD_PATH.unshift(File.join(__dir__, "../../renewal/fixtures/helpers"))
@@ -38,6 +42,7 @@ class AccountSubscription
     def find(_id) = current
   end
 end
+load File.join(source, "app/mailers/mail_markdown.rb")
 load File.join(source, "app/mailers/application_mailer.rb")
 load File.join(source, "app/mailers/stripe_mailer.rb")
 # config/application.rb: config.time_zone = "Central Time (US & Canada)".
@@ -96,7 +101,7 @@ sentinels.each do |value, slot|
   text.sub!(value, slot)
 end
 
-source_files = %w[config/initializers/premailer.rb config/application.rb app/mailers/application_mailer.rb
+source_files = %w[config/initializers/premailer.rb config/application.rb app/mailers/mail_markdown.rb app/mailers/application_mailer.rb
   app/mailers/stripe_mailer.rb app/services/stripe/account_subscription_updater.rb
   app/services/egghead_next_account_creator.rb app/views/layouts/responsive_email.html.erb
   app/views/layouts/responsive_email.text.erb app/views/stripe_mailer/stripe_customer_receipt.html.erb
