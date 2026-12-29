@@ -3,10 +3,20 @@ import { isOver } from "@egghead/core/own-plan";
 import { eq } from "drizzle-orm";
 import { getEggheadDatabase } from "../db/adapter";
 import { users } from "../db/schema";
-import { FixedMessageError, reportUnreadable } from "../subscriptions/alerts";
+import {
+  FixedMessageError,
+  reportSubscriptionAlert,
+  reportUnreadable,
+  safeErrorSummary,
+} from "../subscriptions/alerts";
 import { getMembershipServices } from "../subscriptions/catalog";
 import { paysOnOldSite } from "../subscriptions/imported-billing";
-import { customersReached, EndedPlanUnreadError, isEggheadPlan } from "../subscriptions/pilot";
+import {
+  customersReached,
+  EndedPlanUnreadError,
+  isEggheadPlan,
+  missingAtStripe,
+} from "../subscriptions/pilot";
 import { hasImportedSubscriptionAccess } from "../subscriptions/status";
 import type { RailsUserId } from "./legacy-identity-index";
 
@@ -35,12 +45,26 @@ export async function oldPlanAtStripe(stripe: StripeClient, email: string): Prom
       page.has_more ||
       page.data.some((plan) => {
         if (plan.metadata["egghead_owner"] === "cb") return false;
+        // An incomplete, expired attempt never became a plan.
+        if (plan.status === "incomplete_expired" || isOver(plan)) return false;
         // Without all of its items, nobody can say whose plan it is.
         if (plan.items.has_more || plan.items.data.length === 0) return true;
-        // An incomplete, expired attempt never became a plan.
-        return plan.status !== "incomplete_expired" && isEggheadPlan(plan) && !isOver(plan);
+        return isEggheadPlan(plan);
       }),
   );
+}
+
+/** Our rows name a plan or a customer that Stripe says it doesn't have. Asking again
+ * won't find it, so this isn't "try again": it counts as a running plan, and a person
+ * has to look. A payment that is already made then goes to Support. */
+async function paysForOldPlan(userId: string): Promise<boolean> {
+  try {
+    return await paysOnOldSite(userId);
+  } catch (error) {
+    if (!missingAtStripe(error)) throw error;
+    reportSubscriptionAlert("old-plan-missing");
+    return true;
+  }
 }
 
 /**
@@ -65,7 +89,7 @@ export async function hasRunningOldPlan(input: {
       .limit(1);
     if (
       account &&
-      ((await hasImportedSubscriptionAccess(account.id)) || (await paysOnOldSite(account.id)))
+      ((await hasImportedSubscriptionAccess(account.id)) || (await paysForOldPlan(account.id)))
     )
       return true;
     const services = getMembershipServices();
@@ -73,6 +97,8 @@ export async function hasRunningOldPlan(input: {
     return await oldPlanAtStripe(services.payments.stripe, input.emailNormalized);
   } catch (error) {
     reportUnreadable("old-plan-unreadable", error);
-    throw new EndedPlanUnreadError("plans", error);
+    // A driver error can quote the Rails id it was given, and whoever logs this error
+    // may log its cause.
+    throw new EndedPlanUnreadError("plans", safeErrorSummary(error));
   }
 }

@@ -676,12 +676,18 @@ If one of them can't be read, the answer is "try again", never no:
 
 - The sign-up form and a team invite send the email that says to try again later. The log
   has `warning=signup-held` with `old_plan_unread`.
-- Checkout asks them to try again (`checkout-retry`).
+- Checkout asks them to try again (`checkout-retry`), a team checkout too.
 - An order that is already paid isn't parked. Its delivery fails, and the event is sent again.
 
 `old-plan-unreadable` is logged each time. As a `warning=`, Stripe or the database didn't
 answer: nothing to do for one line. As an `alert=`, our own Stripe setup is wrong and nobody
 with a mark can buy: see `plans-unreadable` under "Why a buyer was refused".
+
+**`alert=old-plan-missing`** is no failed read: our import names a plan or a customer that
+Stripe says it doesn't have. Trying again would never help, so it counts as a yes. The buyer
+is refused, and an order that is already paid goes to Support. Look at once whether somebody
+has paid, then find out why the import names it. If it comes for many people, Stripe's key is
+for the wrong account.
 
 ### What fulfilment does
 
