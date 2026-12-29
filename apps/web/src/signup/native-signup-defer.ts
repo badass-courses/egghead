@@ -7,7 +7,8 @@ import {
   deferLoginOnlyToken,
   withLoginOnlyDeferredWork,
 } from "../coursebuilder/login-only-deferred-work";
-import { EmailUnansweredError, sendAccountEmail, sendEmail } from "../coursebuilder/email-delivery";
+import { sendAccountEmail, sendEmail } from "../coursebuilder/email-delivery";
+import { EmailUnansweredError, logEmailFailureCause } from "../coursebuilder/email-failure";
 import { getEnv } from "../env";
 import type { ProInterval } from "../subscriptions/public-offer";
 import {
@@ -64,7 +65,11 @@ const ACCOUNT_MAIL: ReadonlySet<SignupStartPlan["kind"]> = new Set(["sign_in", "
 export const deliverSignupStartEmail = (plan: SignupStartPlan, to: string) => {
   const from = getEnv("POSTMARK_FROM_EMAIL") ?? "egghead <no-reply@egghead.local>";
   const send = ACCOUNT_MAIL.has(plan.kind) ? sendAccountEmail : sendEmail;
-  return send(signupEmail({ ...plan, to, from }), { apiKey: getEnv("POSTMARK_API_KEY") });
+  return send(signupEmail({ ...plan, to, from }), {
+    apiKey: getEnv("POSTMARK_API_KEY"),
+    // The note without a link isn't what they asked for.
+    requested: "url" in plan,
+  });
 };
 
 export const sendSignupStartEmail: SignupStartSend = async (plan, to) => {
@@ -90,6 +95,7 @@ async function deliverStart<T>(deps: SignupStartPlanDeps, deliver: () => Promise
   try {
     return await deliver();
   } catch (error) {
+    logEmailFailureCause(error);
     // After no answer the email may have gone, so it still counts.
     if (!(error instanceof EmailUnansweredError)) await deps.giveBackEmail();
     throw error;

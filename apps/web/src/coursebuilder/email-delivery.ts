@@ -1,34 +1,40 @@
 import { setTimeout } from "node:timers/promises";
 import type { SuppressionCheck } from "@egghead/core/erasure-suppression";
+import { z } from "zod";
 import {
   accountMailSuppressionCheck,
   runtimeSuppressionCheck,
 } from "../access/erasure-suppression";
 import { getEnv } from "../env";
+import { EmailHeldError, EmailRefusedError, EmailUnansweredError } from "./email-failure";
 import { isLoginOnlyCanary } from "./login-only-canary";
 import { getEggheadRuntime, isReadOnlyBeta } from "../runtime";
 
 const POSTMARK_EMAIL_ENDPOINT = "https://api.postmarkapp.com/email";
+const POSTMARK_LIFT_ENDPOINT =
+  "https://api.postmarkapp.com/message-streams/outbound/suppressions/delete";
+/** Everything Postmark is asked for one requested email, together. The deferred work keeps
+ * 30 seconds for the token, the email and this. */
+const REQUESTED_EMAIL_MS = 20_000;
 
-/** Postmark was asked, and we can't tell whether the email went. After any other failure
- * it certainly didn't: Postmark was never asked, or it refused. */
-export class EmailUnansweredError extends Error {
-  constructor(message: string, options?: ErrorOptions) {
-    super(message, options);
-    this.name = "EmailUnansweredError";
-  }
-}
+/** What Postmark says in a 422 when it sends nothing to an address any more. */
+const HeldAnswer = z.object({ ErrorCode: z.literal(406) });
+
 /** Ask Postmark once. Nothing but this call may fail with an EmailUnansweredError, and
  * nobody may wrap one in another error: the limit would then not count an email that may
  * have gone. */
-export async function askPostmark(request: () => Promise<Pick<Response, "ok" | "status">>) {
-  const { ok, status } = await request().catch((cause: unknown) => {
+export async function askPostmark(request: () => Promise<Response>) {
+  const response = await request().catch((cause: unknown) => {
     throw new EmailUnansweredError("Postmark request failed without an answer", { cause });
   });
+  const { ok, status } = response;
   if (ok) return;
+  // It refused, whether we can read why or not.
+  if (status === 422 && HeldAnswer.safeParse(await response.json().catch(() => null)).success)
+    throw new EmailHeldError();
   const message = `Postmark request failed with status ${status}`;
   // 408 says only that something on the way stopped waiting.
-  if (status >= 400 && status < 500 && status !== 408) throw new Error(message);
+  if (status >= 400 && status < 500 && status !== 408) throw new EmailRefusedError(message);
   throw new EmailUnansweredError(message);
 }
 
@@ -41,6 +47,9 @@ export type OutboundEmail = {
 };
 
 type SendEmailOptions = {
+  /** Whoever gets this email just asked for the link in it, so a hold on their address is
+   * lifted for it. Never for a receipt, a note, an owner's invitation or marketing. */
+  requested?: boolean;
   apiKey: string | undefined;
   deliveryEnabled?: boolean;
   fetchEmail?: typeof fetch;
@@ -105,6 +114,90 @@ export async function refuseSyntheticLoginOnlyDelivery(recipient: string) {
   }
 }
 
+type PostmarkRequest = { apiKey: string; fetchEmail: typeof fetch; signal?: AbortSignal };
+
+const postmarkRequest = (body: unknown, { apiKey, signal }: PostmarkRequest) => ({
+  method: "POST",
+  headers: {
+    Accept: "application/json",
+    "Content-Type": "application/json",
+    "X-Postmark-Server-Token": apiKey,
+  },
+  body: JSON.stringify(body),
+  ...(signal ? { signal } : {}),
+});
+
+const postEmail = (email: OutboundEmail, request: PostmarkRequest) =>
+  askPostmark(() =>
+    request.fetchEmail(
+      POSTMARK_EMAIL_ENDPOINT,
+      postmarkRequest(
+        {
+          From: email.from,
+          To: email.to,
+          Subject: email.subject,
+          TextBody: email.text,
+          HtmlBody: email.html,
+          MessageStream: "outbound",
+        },
+        request,
+      ),
+    ),
+  );
+
+/** Postmark answers 200 also when it refuses, for one after a spam complaint. */
+const LiftedAnswer = z.object({
+  Suppressions: z.tuple([z.object({ Status: z.literal("Deleted") })]),
+});
+
+/** Whether Postmark took its hold off this one address. No answer isn't a yes. */
+async function liftHold(address: string, request: PostmarkRequest) {
+  try {
+    const response = await request.fetchEmail(
+      POSTMARK_LIFT_ENDPOINT,
+      postmarkRequest({ Suppressions: [{ EmailAddress: address }] }, request),
+    );
+    return response.ok && LiftedAnswer.safeParse(await response.json()).success;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A link somebody just asked for. One bounce, and Postmark sends nothing to the address
+ * any more, so without this they couldn't sign in again. If it's held, ask once to lift
+ * that and send once more. Whoever is on our own block list keeps the hold.
+ *
+ * The caller has asked `isSuppressed` right before.
+ */
+export async function sendRequestedEmail(
+  email: OutboundEmail,
+  {
+    apiKey,
+    fetchEmail = fetch,
+    isSuppressed,
+  }: { apiKey: string; fetchEmail?: typeof fetch; isSuppressed: SuppressionCheck },
+) {
+  const request = { apiKey, fetchEmail, signal: AbortSignal.timeout(REQUESTED_EMAIL_MS) };
+  try {
+    await postEmail(email, request);
+    return "sent";
+  } catch (error) {
+    if (!(error instanceof EmailHeldError)) throw error;
+  }
+  if (await isSuppressed(email.to)) return "erased";
+  if (!(await liftHold(email.to, request))) throw new EmailHeldError();
+  // They may have been put on our list since.
+  if (await isSuppressed(email.to)) return "erased";
+  // Out of time, and not asked a second time: so it certainly didn't go.
+  if (request.signal.aborted) throw new EmailHeldError(true);
+  await postEmail(email, request).catch((error: unknown) => {
+    throw error instanceof EmailHeldError ? new EmailHeldError(true) : error;
+  });
+  console.info("[email] A requested email went after Postmark lifted its hold cause=held-lifted");
+  return "sent";
+}
+
 async function deliverEmail(
   email: OutboundEmail,
   {
@@ -113,12 +206,14 @@ async function deliverEmail(
     fetchEmail = fetch,
     log = console.info,
     isSuppressed = runtimeSuppressionCheck("send"),
+    requested = false,
   }: SendEmailOptions,
 ) {
-  if (await isSuppressed(email.to)) {
+  const erased = () => {
     log("erasure_suppression: delivery refused");
     return { status: "erased" } as const;
-  }
+  };
+  if (await isSuppressed(email.to)) return erased();
 
   if (!deliveryEnabled) {
     if (isLoginOnlyCanary()) throw new Error("Login-only email delivery is disabled");
@@ -132,24 +227,8 @@ async function deliverEmail(
 
   await refuseSyntheticLoginOnlyDelivery(email.to);
 
-  const body = JSON.stringify({
-    From: email.from,
-    To: email.to,
-    Subject: email.subject,
-    TextBody: email.text,
-    HtmlBody: email.html,
-    MessageStream: "outbound",
-  });
-  await askPostmark(() =>
-    fetchEmail(POSTMARK_EMAIL_ENDPOINT, {
-      method: "POST",
-      headers: {
-        Accept: "application/json",
-        "Content-Type": "application/json",
-        "X-Postmark-Server-Token": apiKey,
-      },
-      body,
-    }),
-  );
+  if (!requested) await postEmail(email, { apiKey, fetchEmail });
+  else if ((await sendRequestedEmail(email, { apiKey, fetchEmail, isSuppressed })) === "erased")
+    return erased();
   return { status: "sent" } as const;
 }

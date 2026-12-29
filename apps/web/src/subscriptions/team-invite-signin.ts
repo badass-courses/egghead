@@ -5,6 +5,7 @@ import {
   withLoginOnlyDeferredWork,
 } from "../coursebuilder/login-only-deferred-work";
 import { sendAccountEmail, sendEmail } from "../coursebuilder/email-delivery";
+import { logEmailFailureCause } from "../coursebuilder/email-failure";
 import { getAuthMysqlPool } from "../db/auth-database";
 import { getEnv } from "../env";
 import { existingUserId, issueSignInLink } from "../signup/signin-link";
@@ -145,7 +146,11 @@ export type TeamInviteSignInSend = (plan: TeamInviteSignInPlan, to: string) => P
 export const sendTeamInviteSignInEmail: TeamInviteSignInSend = async (plan, to) => {
   const from = getEnv("POSTMARK_FROM_EMAIL") ?? "egghead <no-reply@egghead.local>";
   const send = plan.kind === "team_invite_join" ? sendEmail : sendAccountEmail;
-  await send(signupEmail({ ...plan, to, from }), { apiKey: getEnv("POSTMARK_API_KEY") });
+  await send(signupEmail({ ...plan, to, from }), {
+    apiKey: getEnv("POSTMARK_API_KEY"),
+    // They pressed the invitation's button for a link. The notes aren't one.
+    requested: "url" in plan,
+  });
 };
 
 /**
@@ -183,7 +188,8 @@ export async function deferTeamInviteSignIn(
         if (!planned) return;
         try {
           await send(planned, input.invite.email);
-        } catch {
+        } catch (error) {
+          logEmailFailureCause(error);
           console.error(TEAM_INVITE_EMAIL_FAILURE);
         }
       });

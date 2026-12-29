@@ -4,7 +4,7 @@
 // route readers and the mail transport are fakes.
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { displayDiscount } from "../../src/subscriptions/discount-pricing";
-import { EmailUnansweredError } from "../../src/coursebuilder/email-delivery";
+import { EmailUnansweredError } from "../../src/coursebuilder/email-failure";
 import { SendWindowError } from "../../src/coursebuilder/send-window";
 import type { SignupStartPlanDeps } from "../../src/signup/native-signup-start";
 import type { RailsRouteReason, SignupRoute } from "../../src/signup/signup-route";
@@ -711,7 +711,11 @@ it("a block list that can't be read stops the email and raises the alarm, a bloc
   const cases = [
     {
       list: "unreadable",
-      lines: [[["[signup] Native signup email failed alert=signup-email-failed"]], [], []],
+      lines: [
+        [["[signup] Native signup email failed alert=signup-email-failed"]],
+        [["[email] An email somebody asked for failed cause=other"]],
+        [],
+      ],
     },
     { list: "blocked", lines: [[], [], [["erasure_suppression: delivery refused"]]] },
   ] as const;

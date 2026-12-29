@@ -1236,6 +1236,45 @@ describe("checkout link, sign-in link and payment note limit", () => {
         sent.parse(JSON.parse(z.string().parse(request?.body)));
     });
 
+    it.each(Object.entries(people))(
+      "%s, while Postmark holds the address: a link lifts that, a note doesn't",
+      async (person, who) => {
+        const LIFT = "https://api.postmarkapp.com/message-streams/outbound/suppressions/delete";
+        const { email, post, failed, press } = starts(who.route);
+        const why = vi.mocked(console.warn);
+        await who.before(email);
+        const asked: string[] = [];
+        let held = true;
+        post.mockImplementation(async (url, request) => {
+          asked.push(url === LIFT ? "lift" : "send");
+          if (url === LIFT) {
+            expect(JSON.parse(z.string().parse(request?.body))).toEqual({
+              Suppressions: [{ EmailAddress: email }],
+            });
+            held = false;
+            return Response.json({ Suppressions: [{ EmailAddress: email, Status: "Deleted" }] });
+          }
+          return held
+            ? Response.json({ ErrorCode: 406 }, { status: 422 })
+            : Response.json({ ErrorCode: 0 });
+        });
+        await press("a-press-while-held");
+        const link = person !== "someone whose payment we have";
+        expect(asked).toEqual(link ? ["send", "lift", "send"] : ["send"]);
+        expect(failed.mock.calls).toEqual(
+          link ? [] : [["[signup] Native signup email failed alert=signup-email-failed"]],
+        );
+        const line = "[email] An email somebody asked for failed cause=held";
+        expect(why.mock.calls.filter(([text]) => text === line)).toHaveLength(link ? 0 : 1);
+        // It went after the lift, so the press counts, and only once.
+        asked.length = 0;
+        held = false;
+        const later = ["a-second-press-of-it", "a-third-press-of-it", "a-fourth-press-of-it"];
+        await mapInOrder(later, press);
+        expect(asked).toEqual(link ? ["send", "send"] : ["send", "send", "send"]);
+      },
+    );
+
     it("an email that fails before the mail service is asked uses up nothing", async () => {
       const { email, post, failed, press } = starts({ kind: "cb_new" });
       vi.stubEnv("POSTMARK_API_KEY", undefined);
