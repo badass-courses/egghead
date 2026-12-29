@@ -852,12 +852,17 @@ const UNREAD = "[auth] A session could not be read kind=";
 const AUTH_JS_SAYS = ["AdapterError", "SessionTokenError"].map(
   (type) => `[auth] Sign-in failed type=${type}`,
 );
-/** A signed-in member's browser, whose session ends in this many days. Then the account check. */
-async function accountCheck(days: number) {
+/** A signed-in member's browser, whose session ends in this many days. */
+async function memberFor(days: number) {
   await signIn(MEMBER);
   await request(capturedLink());
   for (const session of fixture.sessions.values())
     session["expires"] = new Date(Date.now() + days * DAY);
+  logs.length = 0;
+}
+/** That browser's account check. */
+async function accountCheck(days: number) {
+  await memberFor(days);
   fixture.headers.set(
     "cookie",
     [...fixture.cookies].map(([name, value]) => `${name}=${value}`).join("; "),
@@ -866,7 +871,6 @@ async function accountCheck(days: number) {
     evaluateContentAccessForUser: async () => ({ granted: true }),
     normalizeRequestCountry: () => null,
   }));
-  logs.length = 0;
   const { GET } = await import("../../src/app/api/nav-account/route");
   return async () => {
     const response = await GET();
@@ -887,28 +891,26 @@ const UNREAD_ANSWER = { status: 503, body: "" };
 const readsSession = (sql: string) =>
   sql.startsWith("select `egghead_Session`") && sql.includes("`egghead_User`");
 
+/** What can fail, for a session with this many days left, and the lines it leaves. */
+const FAULTS: [string, number, (sql: string) => boolean, ...string[]][] = [
+  ["reading it fails", 29.5, readsSession, `${UNREAD}database`],
+  [
+    "the erasure check fails",
+    29.5,
+    (sql) => sql.includes("from `egghead_ErasureSuppression`"),
+    `${UNREAD}database`,
+  ],
+  ["extending it fails", 10, (sql) => sql.startsWith("update `egghead_Session`"), ...AUTH_JS_SAYS],
+  [
+    "ending an old one fails",
+    -1,
+    (sql) => sql.startsWith("delete from `egghead_Session`"),
+    ...AUTH_JS_SAYS,
+  ],
+];
+
 describe("the account check when a session can't be read", () => {
-  it.each<[string, number, (sql: string) => boolean, ...string[]]>([
-    ["reading it fails", 29.5, readsSession, `${UNREAD}database`],
-    [
-      "the erasure check fails",
-      29.5,
-      (sql) => sql.includes("from `egghead_ErasureSuppression`"),
-      `${UNREAD}database`,
-    ],
-    [
-      "extending it fails",
-      10,
-      (sql) => sql.startsWith("update `egghead_Session`"),
-      ...AUTH_JS_SAYS,
-    ],
-    [
-      "ending an old one fails",
-      -1,
-      (sql) => sql.startsWith("delete from `egghead_Session`"),
-      ...AUTH_JS_SAYS,
-    ],
-  ])("%s: a 503 without a cookie, and then the same as before", async (...given) => {
+  it.each(FAULTS)("%s: a 503 without a cookie, and then the same as before", async (...given) => {
     const [, days, failOn, ...said] = given;
     const check = await accountCheck(days);
     fixture.failOn = failOn;
@@ -998,6 +1000,89 @@ describe("the account check when a session can't be read", () => {
       [...fixture.cookies].map(([name, value]) => `${name}=${value}`).join("; "),
     );
     expect((await getCurrentUser())?.id).toBe("existing");
+  });
+});
+
+/** What `/api/auth/session` answers, and what it does to the member's cookie. */
+async function sessionAnswer(options: Parameters<typeof request>[1] = {}) {
+  const response = await request("session", options);
+  const cookies = response.headers
+    .getSetCookie()
+    .filter((cookie) => cookie.includes("session-token"));
+  return { status: response.status, body: await response.text(), cookies };
+}
+const CLEARED = [
+  "__Secure-authjs.session-token=; Max-Age=0; Path=/; HttpOnly; Secure; SameSite=Lax",
+];
+const UNAVAILABLE = { status: 503, body: '{"error":"Session unavailable"}', cookies: [] };
+
+describe("/api/auth/session when the session can't be read", () => {
+  it.each(FAULTS)("%s: a 503 that keeps the cookie, then as before", async (...given) => {
+    const [, days, failOn, ...said] = given;
+    await memberFor(days);
+    const kept = new Map(fixture.cookies);
+    fixture.failOn = failOn;
+    expect(await sessionAnswer()).toEqual(UNAVAILABLE);
+    expect(fixture.cookies).toEqual(kept);
+    expect(logs).toEqual(said.map((entry) => [entry]));
+    assertPrivateLogs();
+    fixture.failOn = () => false;
+    const next = await sessionAnswer();
+    // The same cookie still works. Only a session that had ended is cleared, as before.
+    if (days > 0) expect(JSON.parse(next.body)).toMatchObject({ user: { email: MEMBER } });
+    else expect(next).toEqual({ status: 200, body: "null", cookies: CLEARED });
+  });
+
+  it.each<[string, () => Promise<unknown> | void]>([
+    ["a session nobody has", () => fixture.sessions.clear()],
+    ["an erased person's", async () => fixture.suppressed.add(await suppressionHmac(MEMBER, KEY))],
+    [
+      "an old one",
+      () => {
+        for (const session of fixture.sessions.values()) session["expires"] = new Date(0);
+      },
+    ],
+  ])("%s is still cleared", async (_whose, arrange) => {
+    await memberFor(29.5);
+    await arrange();
+    expect(await sessionAnswer()).toEqual({ status: 200, body: "null", cookies: CLEARED });
+    expect(logs).toEqual([]);
+  });
+
+  it("without a cookie there's nothing to read, also during a fault", async () => {
+    await memberFor(29.5);
+    fixture.cookies.clear();
+    fixture.failSql = true;
+    expect(await sessionAnswer()).toEqual({ status: 200, body: "null", cookies: [] });
+  });
+
+  it("a member whose session was read but not extended gets their own answer", async () => {
+    await memberFor(10);
+    let reads = 0;
+    fixture.failOn = (sql) => readsSession(sql) && ++reads > 1;
+    const answer = await sessionAnswer();
+    expect(answer.status).toBe(200);
+    expect(JSON.parse(answer.body)).toMatchObject({ user: { email: MEMBER } });
+    expect(logs).toEqual([[`${UNREAD}database`]]);
+  });
+
+  it("the same for a POST, whose refusal without the form's token stays", async () => {
+    await memberFor(29.5);
+    const csrf: unknown = await (await request("csrf")).json();
+    const post = (data: string) =>
+      sessionAnswer({
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: new ReadableStream({
+          start(stream) {
+            stream.enqueue(new TextEncoder().encode(data));
+            stream.close();
+          },
+        }),
+      });
+    fixture.failOn = readsSession;
+    expect(await post(JSON.stringify(csrf))).toEqual(UNAVAILABLE);
+    expect(await post("{}")).toEqual({ status: 400, body: "null", cookies: [] });
   });
 });
 

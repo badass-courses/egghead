@@ -265,6 +265,23 @@ describe("beta read-only boundaries", () => {
     expect(mocks.authPost.mock.calls).toEqual([[write]]);
   });
 
+  it("keeps the cookie of a session that couldn't be read in beta sign-in too", async () => {
+    vi.stubEnv("EGGHEAD_RUNTIME", "beta");
+    vi.stubEnv("EGGHEAD_AUTH_ENABLED", "1");
+    const auth = await import("./app/api/auth/[...nextauth]/route");
+    const { noteSessionReadFailed } = await import("./coursebuilder/session-read");
+    const headers = { "set-cookie": "authjs.session-token=; Max-Age=0" };
+    mocks.authGet.mockImplementationOnce(() => {
+      noteSessionReadFailed();
+      return Response.json(null, { headers });
+    });
+    const unread = await auth.GET(req("/api/auth/session"));
+    expect([unread.status, unread.headers.getSetCookie()]).toEqual([503, []]);
+    mocks.authGet.mockImplementationOnce(() => Response.json(null, { headers }));
+    const gone = await auth.GET(req("/api/auth/session"));
+    expect([gone.status, gone.headers.getSetCookie().length]).toEqual([200, 1]);
+  });
+
   it("disables GitHub and magic links with keys present without dropping session reads", async () => {
     vi.stubEnv("EGGHEAD_RUNTIME", "beta");
     vi.stubEnv("AUTH_SECRET", "fixture-secret");

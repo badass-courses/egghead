@@ -27,6 +27,7 @@ import {
   untilLoginOnlyAbort,
   LoginOnlyRequestInterrupted,
 } from "../../../../coursebuilder/login-only-request-body";
+import { keepUnreadSession } from "../../../../coursebuilder/session-read";
 import { GET as authGet, POST as authPost } from "../../../../server/auth";
 import { signInHop } from "../../../../signup/signin-hop";
 
@@ -106,6 +107,7 @@ async function dispatch(request: Parameters<typeof authGet>[0], handler: typeof 
   // These GETs only return configuration/CSRF state; route tests assert no SQL.
   const identityFree =
     request.method === "GET" && ["/api/auth/csrf", "/api/auth/providers"].includes(path);
+  const ask = path === "/api/auth/session" ? keepUnreadSession(handler) : handler;
   // Existing-member mode only. A GitHub callback has its own slots, time limit
   // and session handling; every other request keeps the email sign-in's path.
   const github = canary && isGithubCallback(path);
@@ -134,7 +136,7 @@ async function dispatch(request: Parameters<typeof authGet>[0], handler: typeof 
           (!query["token"] || !query["email"])
         )
           return loginResponse(request, "Verification");
-        if (!canary || !finish) return await handler(request);
+        if (!canary || !finish) return await ask(request);
         if (github)
           return await withGithubCallbackDeadline(async () => {
             reason = "request-body";
@@ -150,7 +152,7 @@ async function dispatch(request: Parameters<typeof authGet>[0], handler: typeof 
         reason = "request-body";
         const buffered = await readLoginOnlyRequest(request);
         reason = "auth-handler";
-        return await untilLoginOnlyAbort(handler(buffered), request.signal);
+        return await untilLoginOnlyAbort(ask(buffered), request.signal);
       }
       if (request.method === "GET" && path === "/api/auth/session")
         return Response.json({ user: null }, { headers: { "Cache-Control": "no-store" } });
