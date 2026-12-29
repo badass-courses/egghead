@@ -1,3 +1,4 @@
+import { PendingDetails } from "../../../loading-states";
 import { Suspense } from "react";
 import { connection } from "next/server";
 import Link from "next/link";
@@ -51,7 +52,14 @@ export default function ThanksPage(props: {
 }) {
   if (isEggheadFreeMode()) redirect("/courses");
   return (
-    <Suspense fallback={<output>Checking payment…</output>}>
+    <Suspense
+      fallback={
+        <main className="mx-auto max-w-prose px-6 py-20">
+          <h1 className="mb-6 text-4xl font-bold">Checking payment…</h1>
+          <PendingDetails label="Checking payment…" />
+        </main>
+      }
+    >
       <WorkshopThanks {...props} />
     </Suspense>
   );

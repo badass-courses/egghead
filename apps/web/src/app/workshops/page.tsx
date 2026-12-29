@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { connection } from "next/server";
+import { WorkshopsSkeleton } from "./workshop-loading";
 import { Suspense } from "react";
 import { Container } from "@egghead/ui/container";
 import { SectionHeader } from "@egghead/ui/structure";
@@ -56,27 +57,6 @@ async function Workshops({ searchParams }: { searchParams: Promise<{ cursor?: st
         </Link>
       ) : null}
     </>
-  );
-}
-
-function WorkshopsSkeleton() {
-  return (
-    <output className="block" aria-label="Loading workshops">
-      <span className="sr-only">Loading workshops…</span>
-      <div aria-hidden className="grid gap-3.5 motion-safe:animate-pulse">
-        {[0, 1, 2].map((item) => (
-          <div
-            key={item}
-            className="grid gap-3 rounded-2xl border border-border bg-surface-grad px-5 py-5 sm:px-6"
-          >
-            <div className="h-3 w-40 max-w-full rounded bg-border-strong" />
-            <div className="h-6 w-3/4 max-w-lg rounded bg-border-strong" />
-            <div className="h-4 w-full max-w-2xl rounded bg-well" />
-            <div className="h-4 w-2/3 max-w-xl rounded bg-well" />
-          </div>
-        ))}
-      </div>
-    </output>
   );
 }
 

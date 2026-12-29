@@ -1,3 +1,4 @@
+import { SkeletonBox } from "skullet/react";
 import { contentReturnPath, returnQuery } from "@egghead/core/content-return";
 import { checkoutConfirmation } from "../../subscriptions/confirmation-path";
 import { discountCountry, pricesFor } from "../../subscriptions/discount-pricing";
@@ -444,6 +445,7 @@ export default function PricingPage(props: PricingProps) {
         fallback={
           <section aria-busy="true" className={subscriptionPanelClassName}>
             <p className="text-center font-bold text-muted-foreground">Checking your membership…</p>
+            <SkeletonBox width="100%" height="3rem" radius="0.75rem" />
           </section>
         }
       >

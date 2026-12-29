@@ -1,3 +1,4 @@
+import { SkeletonBox } from "skullet/react";
 import { contentReturnPath } from "@egghead/core/content-return";
 import { checkoutConfirmation, checkoutSessionId } from "../../../subscriptions/confirmation-path";
 import { isMembershipApex } from "../../../membership-host";
@@ -301,6 +302,7 @@ export default function SubscriptionThanksPage(props: Props) {
         fallback={
           <section aria-busy="true" className={panel}>
             <p className="font-bold text-muted-foreground">Checking your membership…</p>
+            <SkeletonBox width="100%" height="3rem" radius="0.75rem" />
           </section>
         }
       >

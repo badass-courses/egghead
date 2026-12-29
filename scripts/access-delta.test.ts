@@ -10,7 +10,7 @@ import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -4717,6 +4717,99 @@ void describe(
         CB_NATIVE_LINK_USER,
       ]);
       assert.equal(grants[0]?.["n"], 0, "no grant landed on the wrong person");
+    });
+
+    void test("a dry run writes nothing into the folder of an import, halfway or finished", async () => {
+      await resetToJuly();
+      const dir = await mkdtemp(path.join(tmpdir(), "access-delta-folder-"));
+      try {
+        const file = await writeExportIn(dir, "export.jsonl", novemberData(), 60_000);
+        const out = path.join(dir, "out");
+        const dry = (folder: string) => cli(["--export", file, "--out", folder]);
+        // A folder with nothing but an earlier dry run can be used again.
+        assert.equal((await dry(out)).code, 0);
+        const again = await dry(out);
+        assert.equal(again.code, 0, again.stderr);
+        const sha = ["--expect-plan", await planShaIn(out)];
+        const everything = async () => {
+          const names = (await readdir(out)).toSorted();
+          const texts = await Promise.all(
+            names.map((name) => readFile(path.join(out, name), "utf8")),
+          );
+          return names.map((name, index) => [name, texts[index]]);
+        };
+        const refuses = async (state: string) => {
+          const kept = await everything();
+          const names = new Set(kept.map(([name]) => name));
+          assert.ok(names.has("plan.json") && names.has("cursor.json"));
+          const refused = await dry(out);
+          assert.equal(refused.code, 64, refused.stderr);
+          assert.ok(
+            refused.stderr.includes(
+              `${out} holds ${state} apply (cursor.json); dry-run into a NEW --out folder`,
+            ),
+            refused.stderr,
+          );
+          assert.deepEqual(await everything(), kept);
+        };
+        const stopped = await apply(file, out, [...sha, ...oneByOne("1")]);
+        assert.equal(stopped.code, 3, stopped.stderr);
+        await refuses("an unfinished");
+        const done = await resume(file, out, sha);
+        assert.equal(done.code, 0, done.stderr);
+        await refuses("a finished");
+        const other = await dry(path.join(dir, "other"));
+        assert.equal(other.code, 0, other.stderr);
+        assert.match(other.stderr, /: 0 changes;/);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    void test("a cursor.json that can't be read is never taken for no import", async () => {
+      await resetToJuly();
+      const dir = await mkdtemp(path.join(tmpdir(), "access-delta-cursor-"));
+      try {
+        const file = await writeExportIn(dir, "export.jsonl", novemberData(), 60_000);
+        const out = path.join(dir, "out");
+        const cursor = path.join(out, "cursor.json");
+        const dry = () => cli(["--export", file, "--out", out]);
+        const first = await dry();
+        assert.equal(first.code, 0, first.stderr);
+        const sha = ["--expect-plan", await planShaIn(out)];
+        const plan = await readFile(path.join(out, "plan.json"), "utf8");
+        const names = [...(await readdir(out)), "cursor.json"].toSorted();
+        const refusesAll = () =>
+          mapInOrder(
+            [dry, () => apply(file, out, sha), () => resume(file, out, sha)],
+            async (command) => {
+              const refused = await command();
+              assert.equal(refused.code, 64, refused.stderr);
+              assert.ok(
+                refused.stderr.includes(`${cursor} is there but can't be read`),
+                refused.stderr,
+              );
+              assert.ok(!refused.stderr.includes("private words"), refused.stderr);
+              assert.equal(await readFile(path.join(out, "plan.json"), "utf8"), plan);
+              assert.deepEqual((await readdir(out)).toSorted(), names);
+            },
+          );
+        // Reading a folder fails for everybody, also for root.
+        await mkdir(cursor);
+        await refusesAll();
+        assert.ok((await stat(cursor)).isDirectory());
+        await rm(cursor, { recursive: true });
+        await mapInOrder(["private words", "{}"], async (text) => {
+          await writeFile(cursor, text);
+          await refusesAll();
+          assert.equal(await readFile(cursor, "utf8"), text);
+        });
+        await rm(cursor);
+        const applied = await apply(file, out, sha);
+        assert.equal(applied.code, 0, applied.stderr);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
     });
 
     void test("#4: the CLI refuses --apply without the plan sha, on a stale export, a failing gate or a large revoke", async () => {

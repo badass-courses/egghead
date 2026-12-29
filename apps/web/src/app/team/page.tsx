@@ -1,3 +1,4 @@
+import { SkeletonBox } from "skullet/react";
 import type { Metadata } from "next";
 import { teamEntryReady } from "../../subscriptions/team-review";
 import { TEAM_PRICING } from "../../subscriptions/team-pricing";
@@ -76,9 +77,9 @@ function TeamLoadingState() {
         aria-label="Loading your team"
         className="mx-auto grid w-full max-w-[38rem] gap-5 rounded-[1.75rem] border border-border-strong bg-surface-grad p-6 shadow-card-deep sm:p-9"
       >
-        <span className="h-4 w-28 animate-pulse rounded-full bg-border-strong motion-reduce:animate-none" />
-        <span className="h-12 w-full animate-pulse rounded-xl bg-well shadow-well motion-reduce:animate-none" />
-        <span className="h-28 w-full animate-pulse rounded-2xl bg-well shadow-well motion-reduce:animate-none" />
+        <SkeletonBox width="7rem" height="1rem" />
+        <SkeletonBox width="80%" height="2.5rem" />
+        <SkeletonBox width="100%" height="7rem" radius="1rem" />
         <span className="sr-only">Loading your team</span>
       </output>
     </Container>
