@@ -174,8 +174,10 @@ void test("actual Ruby sealed binding facts use own opt-out HMAC after scramble,
     const subscription = models["AccountSubscription"]?.[0];
     assert.ok(subscription);
     subscription["created_at"] = null;
+    subscription["status"] = twin ? "trialing" : "canceled";
     // Rails has both spellings.
-    subscription["status"] = twin ? "trialing" : "cancelled";
+    const over = { ...subscription, created_at: "2021-01-01T00:00:00Z", status: "cancelled" };
+    models["AccountSubscription"]?.push(over);
     models["Mailkick::OptOut"]?.push({
       active: true,
       list: null,
@@ -271,6 +273,10 @@ void test("actual Ruby sealed binding facts use own opt-out HMAC after scramble,
     assert.equal(evidence.preAxiomReadComplete, true);
     assert.equal(evidence.coverage, "partial"); // Missing temporal date, not a partial DB read.
     assert.equal(evidence.preAxiomLiveSubscriptions, twin ? 1 : 0);
+    assert.deepEqual(
+      evidence.subscriptions.map((plan) => plan.live),
+      [false],
+    );
     const bindings = JSON.stringify(evidence.preAxiomBindings);
     assert.equal(bindings.includes("@"), false);
     const tampered = JSON.parse(sealed);
