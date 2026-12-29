@@ -413,11 +413,169 @@ function sampleRequest(path: string) {
   return `GET\t${path}\t1\t1`;
 }
 
+void test("the old host forwards podcast pages but leaves edits and other subpages alone", () => {
+  const path = "/podcasts/example-episode";
+  assert.deepEqual(railsHostRoute("/podcasts"), {
+    kind: "redirect",
+    location: "https://egghead.io/podcasts",
+    status: 307,
+  });
+  for (const method of ["GET", "HEAD"]) {
+    const response = proxy(request(`${path}/?discard=yes`, method));
+    assert.equal(response.status, 307);
+    assert.equal(response.headers.get("location"), `https://egghead.io${path}`);
+  }
+  assert.equal(proxy(request("/podcasts/new")).status, 404);
+  assert.equal(proxy(request(path, "POST")).status, 405);
+  assert.equal(proxy(request(path, "GET", currentHost)).headers.get("location"), null);
+  for (const suffix of ["/edit", "/other", "%2Fedit", ".json"]) {
+    assert.equal(proxy(request(path + suffix)).status, 404);
+  }
+});
+
+const lessonTargets = [
+  "/combine-deep-seek-r1-reasoning-with-gpt-3-5-turbo-for-the-cheapest-fastest-and-best-ai~24oy1",
+  "/configure-a-vite-react-type-script-application-on-a-basic-nitro-server~17qxf",
+  "/let-ai-watch-your-screen-build-next-js-pages-with-ai-studios-stream-realtime~5fcvt",
+  "/karabiner-rethinking-right-click-as-a-macro-command-center~targ7",
+  "/easy-mcp-server-setup-in-cursor-ide-with-bundled-executables~zrhl5",
+  "/automate-creating-a-local-react-project-git-hub-repository-and-live-hosted-demo-in-a-single-command~e9esz",
+  "/build-mcp-tools-using-project-context-for-custom-cursor-ide-automation~ites0",
+];
+
+const publicForwards = [
+  ["/courses/manage-styles-in-react-with-styled-components", "/q?q=styled+components", 307],
+  ["/playlists/manage-styles-in-react-with-styled-components", "/q?q=styled+components", 307],
+  ["/courses/build-an-elm-application-with-style-elements", "/q/elm", 307],
+  ["/playlists/build-an-elm-application-with-style-elements", "/q/elm", 307],
+  ["/courses/getting-started-with-eleventy-53c2", "/q/eleventy", 307],
+  ["/playlists/getting-started-with-eleventy-53c2", "/q/eleventy", 307],
+  ["/courses/use-webpack-2-for-production-javascript-applications", "/q/webpack", 307],
+  ["/playlists/use-webpack-2-for-production-javascript-applications", "/q/webpack", 307],
+  ["/courses/use-typescript-to-develop-react-applications", "/q/typescript", 307],
+  ["/playlists/use-typescript-to-develop-react-applications", "/q/typescript", 307],
+  [
+    "/courses/build-an-app-with-the-aws-cloud-development-kit",
+    "/full-stack-typescript-with-aws-cloud-development-kit-v2-2daa5cf1",
+    307,
+  ],
+  [
+    "/playlists/build-an-app-with-the-aws-cloud-development-kit",
+    "/full-stack-typescript-with-aws-cloud-development-kit-v2-2daa5cf1",
+    307,
+  ],
+  [
+    "/lessons/react-creating-a-d3-force-layout-in-react",
+    "/creating-a-d3-force-layout-in-react-eba76101",
+    308,
+  ],
+  ...lessonTargets.flatMap((to) => {
+    const from = to.slice(0, to.indexOf("~"));
+    return [[from, to, 308] as const, [`/lessons${from}`, to, 308] as const];
+  }),
+] as const;
+
+void describe("old content addresses on both hosts", () => {
+  for (const [from, to, status] of publicForwards) {
+    void test(`${from} goes to ${to} in one hop`, () => {
+      const query = "ref=a%2Bb&ref=two&empty=";
+      for (const path of [from, `${from}/`]) {
+        assert.equal(firstMatch(redirects, path), undefined, "Next must leave this to the proxy");
+        for (const method of ["GET", "HEAD"]) {
+          const old = proxy(request(`${path}?discard=yes`, method));
+          assert.equal(old.status, status);
+          assert.equal(old.headers.get("location"), `https://egghead.io${to}`);
+
+          const response = proxy(request(`${path}?${query}`, method, currentHost));
+          assert.equal(response.status, status);
+          const separator = to.includes("?") ? "&" : "?";
+          assert.equal(
+            response.headers.get("location"),
+            `https://egghead.io${to}${separator}${query}`,
+          );
+        }
+      }
+      assert.equal(proxy(request(from, "POST")).status, 405);
+      assert.equal(proxy(request(from, "POST", currentHost)).headers.get("location"), null);
+      assert.equal(firstMatch(redirects, to), undefined);
+      assert.equal(proxy(request(to, "GET", currentHost)).headers.get("location"), null);
+      assert.ok(resolveAppRoute(to));
+    });
+  }
+
+  void test("longer playlist names still use the course alias", () => {
+    const slug = "getting-started-with-eleventy-53c2-extra";
+    for (const suffix of ["", "/"]) {
+      assert.equal(
+        firstMatch(redirects, `/playlists/${slug}${suffix}`)?.destination,
+        `/courses/${slug}`,
+      );
+    }
+  });
+
+  void test("capitalized names go straight to the same page on both hosts", () => {
+    for (const [path, to, status] of [
+      ["/playlists/Getting-Started-With-Eleventy-53c2", "/q/eleventy", 307],
+      [
+        "/lessons/REACT-CREATING-A-D3-FORCE-LAYOUT-IN-REACT/",
+        "/creating-a-d3-force-layout-in-react-eba76101",
+        308,
+      ],
+    ] as const) {
+      assert.equal(firstMatch(redirects, path), undefined);
+      for (const host of [legacyHost, currentHost]) {
+        const response = proxy(request(path, "GET", host));
+        assert.equal(response.status, status);
+        assert.equal(response.headers.get("location"), `https://egghead.io${to}`);
+      }
+    }
+  });
+
+  void test("the query named by a search forward wins over an incoming q", () => {
+    const response = proxy(
+      request(
+        "/courses/manage-styles-in-react-with-styled-components?ref=mail&q=old&q=older",
+        "GET",
+        currentHost,
+      ),
+    );
+    const location = new URL(response.headers.get("location") ?? "");
+    assert.deepEqual(location.searchParams.getAll("q"), ["styled components"]);
+    assert.equal(location.searchParams.get("ref"), "mail");
+  });
+});
+
 function redirect(location: string, status = 302) {
   return new Response(null, { status, headers: { location } });
 }
 
 void describe("legacy address replay", () => {
+  void test("reports the final addresses offline", async () => {
+    const podcast = "/podcasts/example-episode";
+    const forwards = [...publicForwards, [podcast, podcast, 307] as const];
+    const input = forwards.map(([from]) => sampleRequest(from)).join("\n");
+    const { rows } = await replay(input);
+    const byPath = new Map(rows.map((row) => [row.path, row]));
+    for (const [from, to, status] of forwards) {
+      const row = byPath.get(from);
+      assert.equal(row?.kind, "redirect", from);
+      assert.equal(row.status, status, from);
+      assert.equal(row.target, `https://egghead.io${to}`, from);
+    }
+  });
+
+  void test("checks the search specified by the rule on the chosen origin", async (t) => {
+    const calls: string[] = [];
+    t.mock.method(globalThis, "fetch", async (url: URL) => {
+      calls.push(url.href);
+      return new Response();
+    });
+    const path = "/playlists/manage-styles-in-react-with-styled-components";
+    const result = await replay(sampleRequest(path), "https://example.test");
+    assert.equal(result.complete, true);
+    assert.deepEqual(calls, ["https://example.test/q?q=styled+components"]);
+  });
+
   for (const [path, kind] of [
     ["/gifts/sample-code", "redirect"],
     ["/Gifts/sample-code", "no rule"],

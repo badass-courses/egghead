@@ -1,3 +1,5 @@
+import { contentForward } from "./legacy-redirects";
+
 export const RAILS_HOST = "app.egghead.io";
 export const EGGHEAD_ORIGIN = "https://egghead.io";
 
@@ -29,7 +31,6 @@ const PAGE_REDIRECTS = new Map([
   ["/articles", "/blog"],
   ["/search", "/q"],
   ["/browse", "/q"],
-  ["/podcasts", "/podcasts"],
   ["/talks", "/talks"],
 ]);
 
@@ -52,6 +53,7 @@ const OLD_MAIL = /^\/(?:mailkick\/subscriptions\/|unsubscribed$|confirm\/)/;
 const PROFILE = /^\/users\/\d+$/;
 const CONTENT_PAGE =
   /^\/(?:courses|playlists|series|lessons|instructors|articles)\/[a-z0-9][a-z0-9_~-]*$/i;
+const PODCAST_PAGE = /^\/podcasts\/(?!new$)[a-z0-9][a-z0-9_~-]*$/i;
 const LESSON_EMBED = /^\/lessons\/[a-z0-9][a-z0-9_~-]*\/embed$/i;
 const BROWSE = /^\/browse\/[a-z0-9_-]+(?:\/([a-z0-9][a-z0-9_-]*(?:\.[a-z0-9_-]+)*))?$/i;
 
@@ -61,7 +63,7 @@ export function isLegacyGiftPath(path: string) {
 
 type RailsHostRoute =
   | { kind: "serve-feed"; path: string }
-  | { kind: "redirect"; location: string; status: 301 | 307 }
+  | { kind: "redirect"; location: string; status: 301 | 307 | 308 }
   | { kind: "retire"; reason: "member-feed" | "magic-link" | "legacy-api" | "saml" }
   | { kind: "retry-webhook" }
   | { kind: "unmapped" };
@@ -80,6 +82,18 @@ export function railsHostRoute(pathname: string): RailsHostRoute {
     return { kind: "redirect", location: `${EGGHEAD_ORIGIN}/gifts/claim`, status: 307 };
   }
   if (PUBLIC_FEEDS.has(path)) return { kind: "serve-feed", path };
+  if (path === "/podcasts" || PODCAST_PAGE.test(path)) {
+    return { kind: "redirect", location: EGGHEAD_ORIGIN + path, status: 307 };
+  }
+
+  const forward = contentForward(pathname);
+  if (forward) {
+    return {
+      kind: "redirect",
+      location: EGGHEAD_ORIGIN + forward.destination,
+      status: forward.status,
+    };
+  }
 
   const target = canonicalPath(path);
   // No query-string relay, wildcard origin, or fallback to an app handler.
