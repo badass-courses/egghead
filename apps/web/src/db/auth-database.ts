@@ -270,7 +270,7 @@ export function getAuthMysqlPool(purpose: AuthPoolPurpose = "request") {
     // Never include a malformed credential-bearing URL or transport error.
     throw new Error("Beta auth database is not approved for this runtime");
   }
-  const authPool = createPool({
+  const options = {
     ...mysqlConnectionOptionsFromUrl(raw),
     // PlanetScale/Vitess supported tablet target; credentials still bind the
     // approved branch. Do not inherit a replica/default target for auth.
@@ -290,7 +290,8 @@ export function getAuthMysqlPool(purpose: AuthPoolPurpose = "request") {
     // Without this, mysql2 writes in the process's zone and a link or send
     // window is shifted by the offset off UTC. Drizzle writes strings itself.
     timezone: "Z",
-  });
+  };
+  const authPool = createPool(options, purpose === "deferred-token" ? "auth-deferred" : "auth");
   // Drizzle decodes timestamps as UTC; the SQL session must agree, even when
   // MySQL's global default is non-UTC. mysql2 queues this before borrower work.
   // PromisePool's event typing incorrectly describes a promise connection;
