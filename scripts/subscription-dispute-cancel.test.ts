@@ -1221,7 +1221,7 @@ await test("8. writes not allowed: skipped, no cancel", async () => {
       .map((detail) => Reflect.get(Object(detail), "stripeSubscriptionId"));
     assert.equal(stepSkips.length, 2);
     assert.deepEqual(new Set(stepSkips), new Set([SUB, SUB_2]));
-    // One alert for each skip: at the start, at the plan, and at each of the two cancels.
+    // One alert each: at the start, at the plan, and at each of the two cancels.
     const alerts = logs.all().filter((line) => line.includes("alert="));
     assert.equal(alerts.length, 4);
     for (const line of alerts) {
