@@ -748,7 +748,13 @@ void test("the index says that it pays, and was loaded after the evidence was ta
     );
     await loaded(-1);
     await w.given({ requests }, eachAt());
-    const plan = await w.dry();
+    // The database's time is UTC, wherever the command runs.
+    const zone = process.env["TZ"];
+    process.env["TZ"] = "America/Los_Angeles";
+    const plan = await w.dry().finally(() => {
+      if (zone === undefined) delete process.env["TZ"];
+      else process.env["TZ"] = zone;
+    });
     assert.equal(plan.expectedDeleteCount, 1);
     assert.deepEqual(await theirs(plan), [{ code: null, paysInRails: false, paysInIndex: true }]);
   }));
@@ -867,16 +873,20 @@ void test("the index has Rails' account at another address of theirs: that settl
       "INSERT INTO egghead_Account (userId,type,provider,providerAccountId) VALUES ('new','email','legacy',?)",
       [FORMER],
     );
-    const requests = [await w.request(HERE)];
+    // Both are on the block list, so the pass knows both as theirs, and holds for that alone.
+    await w.blockedByRails(HERE);
+    const requests = [await w.request(FORMER)];
     await w.block(requests);
     const at = async (address: string) => {
       await w.db.query("DELETE FROM egghead_LegacyIdentityIndex WHERE railsUserId = 202");
       await w.listed(address, "202");
-      await w.given({ requests }, [[HERE, railsAccount("202")]]);
-      return (await w.dry()).targets.flatMap((target) => target.blockers);
+      await w.given({ requests }, [[FORMER, railsAccount("202")]]);
+      const blockers = new Set((await w.dry()).targets.flatMap((target) => target.blockers));
+      assert.ok(blockers.has("MULTIPLE_SUPPRESSED_IDENTITIES_FOR_USER"));
+      return blockers.has("NATIVE_REQUEST_INELIGIBLE");
     };
-    assert.equal((await at(HERE)).includes("NATIVE_REQUEST_INELIGIBLE"), false);
-    assert.equal((await at(FORMER)).includes("NATIVE_REQUEST_INELIGIBLE"), true);
+    assert.equal(await at(FORMER), false);
+    assert.equal(await at(HERE), true);
   }));
 
 void test("a no to marketing goes with whoever it is of, and the new owner's at a released address stays", () =>
