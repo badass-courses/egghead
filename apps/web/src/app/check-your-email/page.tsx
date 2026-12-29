@@ -35,7 +35,7 @@ export default function CheckYourEmailPage() {
         </p>
         <p>
           Only ever had a free account? Most of those didn’t move to the new egghead. Free lessons
-          play without signing in, and the rest comes with a membership:{" "}
+          play without signing in, and a membership opens all the others:{" "}
           <Link className="underline" href="/pricing">
             see the plans
           </Link>
