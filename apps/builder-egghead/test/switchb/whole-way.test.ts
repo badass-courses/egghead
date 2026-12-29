@@ -65,6 +65,10 @@ const wires = vi.hoisted(() => {
 		later: new Array<Promise<unknown>>(),
 		/** The search collection: what a visitor could find. */
 		found: new Map<string, unknown>(),
+		searchOffline: false,
+		afterCommit: vi.fn<() => void>(),
+		beforeLock: vi.fn<() => Promise<void>>(),
+		beforeRead: vi.fn<() => void>(),
 	}
 })
 
@@ -91,8 +95,12 @@ vi.mock('@/lib/typesense/client', () => ({
 			return {
 				retrieve: async () => ({ ...EGGHEAD_TYPESENSE_COLLECTION_SCHEMA, name }),
 				documents: (id?: string) => ({
-					upsert: async (document: { id: string }) => void wires.found.set(document.id, document),
+					upsert: async (document: { id: string }) => {
+						if (wires.searchOffline) throw new Error('Search unavailable')
+						wires.found.set(document.id, document)
+					},
 					delete: async () => {
+						if (wires.searchOffline) throw new Error('Search unavailable')
 						if (id === undefined || !wires.found.delete(id))
 							throw Object.assign(new Error('Not found'), { httpStatus: 404 })
 					},
@@ -114,6 +122,7 @@ vi.mock('@planetscale/database', () => {
 				await connection.beginTransaction()
 				const result = await work(new Client({}, connection))
 				await connection.commit()
+				wires.afterCommit()
 				return result
 			} catch (error) {
 				await connection.rollback()
@@ -123,6 +132,8 @@ vi.mock('@planetscale/database', () => {
 			}
 		}
 		async execute(sql: string, params: unknown[], options: { as: string }) {
+			if (this.held && /for update/i.test(sql)) await wires.beforeLock()
+			if (!this.held && /^select/i.test(sql)) wires.beforeRead()
 			const query = { sql, values: params, rowsAsArray: options.as === 'array' }
 			const [result] = await (this.held ?? pool).query(query)
 			return Array.isArray(result)
@@ -420,13 +431,27 @@ it.skipIf(!mysqlUrl)(
 		}
 
 		// It creates a lesson with the video: a draft in its owner's name, not in search.
+		expect((await program('POST', '/api/posts', { title: 'Missing key' })).status).toBe(400)
 		const created = await program('POST', '/api/posts', {
+			idempotencyKey: 'first lesson',
 			title: 'A lesson from a program',
 			postType: 'lesson',
 			videoResourceId: VIDEO,
 		})
 		expect(created.status).toBe(201)
-		const draft = Post.parse(await created.json())
+		const original = await created.json()
+		expect(original.created).toBe(true)
+		const draft = Post.parse(original)
+		const replay = await program('POST', '/api/posts', {
+			title: 'Different text',
+			idempotencyKey: 'first lesson',
+		})
+		expect(replay.status).toBe(200)
+		expect(await replay.json()).toMatchObject({
+			id: draft.id,
+			created: false,
+			fields: { title: 'A lesson from a program' },
+		})
 		expect(draft.fields.state).toBe('draft')
 		expect(await stored(draft.id)).toMatchObject({
 			post: {
@@ -458,8 +483,12 @@ it.skipIf(!mysqlUrl)(
 			id,
 			fields: { slug },
 		} = Post.parse(first)
-		expect(concurrent).toEqual(first)
-		expect(await mcp('create_post', create)).toEqual(first)
+		expect([first.created, concurrent.created].sort()).toEqual([false, true])
+		expect(concurrent).toEqual({ ...first, created: !first.created })
+		expect(await mcp('create_post', { ...create, body: 'Changed text' })).toEqual({
+			...first,
+			created: false,
+		})
 		expect(await stored(id)).toMatchObject({
 			credited: [{ userId: author.id, contributionTypeId: 'writes' }],
 			versions: [{ versionNumber: 1 }],
@@ -666,6 +695,48 @@ it.skipIf(!mysqlUrl)(
 		const replaced = (await stored(apiLesson.id)).post?.fields
 		for (const field of ['muxPlaybackId', 'currentVideoHlsUrl', 'currentVideoDashUrl', 'videoUrl'])
 			expect(replaced).not.toHaveProperty(field)
+		const live = await stored(apiLesson.id)
+		expect(
+			await refusal('attach_video', { id: apiLesson.id, videoResourceId: pending }),
+		).toMatchObject({
+			code: 'Conflict',
+			message: expect.stringContaining('processing'),
+		})
+		expect((await program('PUT', '/api/posts', apiInput)).status).toBe(409)
+		expect(await stored(apiLesson.id)).toEqual(live)
+
+		await pool.query(
+			"UPDATE egghead_ContentResource SET fields=JSON_SET(fields,'$.muxPlaybackId','another') WHERE id=?",
+			[apiLesson.id],
+		)
+		expect(
+			await refusal('update_post', { id: apiLesson.id, fields: { summary: 'Edit' } }),
+		).toMatchObject({
+			code: 'Conflict',
+			message: expect.stringMatching(/attach the video again/i),
+		})
+		await mcp('attach_video', { id: apiLesson.id, videoResourceId: VIDEO })
+		expect((await stored(apiLesson.id)).post?.fields).not.toHaveProperty('muxPlaybackId')
+
+		wires.searchOffline = true
+		const incomplete = await refusal('update_post', {
+			id: apiLesson.id,
+			fields: { title: 'Updated lesson' },
+		})
+		expect(incomplete).toMatchObject({
+			code: 'SavedIncomplete',
+			id: apiLesson.id,
+			currentState: 'published',
+			message: expect.stringContaining('update_post'),
+		})
+		wires.searchOffline = false
+		expect((await stored(apiLesson.id)).post?.fields.title).toBe('Updated lesson')
+		expect(wires.found.get(apiLesson.id)).not.toMatchObject({ title: 'Updated lesson' })
+		const savedVersions = (await stored(apiLesson.id)).versions
+		await mcp('update_post', { id: apiLesson.id })
+		expect(wires.found.get(apiLesson.id)).toMatchObject({ title: 'Updated lesson' })
+		expect((await stored(apiLesson.id)).versions).toEqual(savedVersions)
+
 		for (const action of ['unpublish', 'archive']) {
 			expect(
 				(await program('PUT', '/api/posts?action=' + action, { id: apiLesson.id })).status,
@@ -802,26 +873,85 @@ it.skipIf(!mysqlUrl)(
 		})
 		await Promise.all(wires.later)
 
-		expect((await program('DELETE', '/api/posts?id=' + apiLesson.id)).status).toBe(200)
+		// A read after a committed insert may fail. The caller still gets the id.
+		await Promise.all(wires.later)
+		wires.afterCommit.mockImplementationOnce(() => {
+			wires.beforeRead.mockImplementationOnce(() => {
+				throw new Error('Read interrupted')
+			})
+		})
+		const late = await refusal('create_post', { ...create, idempotencyKey: 'read after commit' })
+		expect(late).toMatchObject({
+			code: 'SavedIncomplete',
+			id: expect.any(String),
+			currentState: 'draft',
+			message: expect.stringContaining('update_post'),
+		})
+		expect(await mcp('get_post', { id: late.id })).toMatchObject({
+			fields: { title: create.title },
+		})
+
+		// A transfer after authorization must be checked against the locked row.
+		const transfer = async () => {
+			await pool.query("UPDATE egghead_ContentResource SET createdById='other' WHERE id=?", [
+				late.id,
+			])
+		}
+		wires.beforeLock.mockImplementationOnce(transfer)
+		expect(
+			await refusal('update_post', { id: late.id, fields: { title: 'New title' } }),
+		).toMatchObject({ code: 'Conflict' })
+		expect((await stored(late.id)).post?.fields.title).toBe(create.title)
+		await pool.query('UPDATE egghead_ContentResource SET createdById=? WHERE id=?', [
+			author.id,
+			late.id,
+		])
+		wires.beforeLock.mockImplementationOnce(transfer)
+		expect((await program('DELETE', '/api/posts?id=' + late.id)).status).toBe(409)
+		expect((await stored(late.id)).post?.deletedAt).toBeNull()
+
+		// A retried deletion finishes search cleanup without another change to the post.
+		wires.found.set(apiLesson.id, { id: apiLesson.id })
+		wires.searchOffline = true
+		const remove = () => program('DELETE', '/api/posts?id=' + apiLesson.id)
+		const deleted = await remove()
+		expect(deleted.status).toBe(500)
+		expect(await deleted.json()).toMatchObject({
+			code: 'post_saved_update_incomplete',
+			id: apiLesson.id,
+			currentState: 'deleted',
+			error: expect.stringContaining('DELETE'),
+		})
+		expect(wires.found.has(apiLesson.id)).toBe(true)
+		wires.searchOffline = false
+		const beforeRetry = await stored(apiLesson.id)
+		expect((await remove()).status).toBe(200)
+		expect(wires.found.has(apiLesson.id)).toBe(false)
+		expect(await stored(apiLesson.id)).toEqual(beforeRetry)
+		expect(
+			await refusal('create_post', { ...create, idempotencyKey: 'device lesson' }),
+		).toMatchObject({
+			code: 'Conflict',
+			message: expect.stringMatching(/use a new key/i),
+		})
 		const retired = (await stored(apiLesson.id)).post
 		expect(retired?.fields.state).toBe('deleted')
-		expect(retired?.fields.contentMcpAudit).toHaveLength(6)
+		expect(retired?.fields.contentMcpAudit).toHaveLength(9)
 		await Promise.all(wires.later)
-		vi.stubEnv('BUILDER_CB_POSTS', 'false')
-		try {
-			for (const [method, body] of [
-				['POST', { title: 'New post' }],
-				['DELETE', undefined],
-				['PUT', { id: draft.id, fields: { title: 'Changed title' } }],
-			] as const) {
-				const response = await program(method, '/api/posts?id=' + article.id, body)
-				expect(response.status).toBe(409)
-				expect(await response.json()).toMatchObject({
-					error: expect.stringContaining('BUILDER_CB_POSTS'),
-				})
+		for (const missing of [
+			'BUILDER_HEADLESS_PUBLISHING',
+			'BUILDER_CB_POSTS',
+			'BUILDER_CB_INDEX',
+			'EGGHEAD_BUILDER_NATIVE_STAFF_LOGIN',
+		]) {
+			vi.stubEnv(missing, undefined)
+			try {
+				const legacy = await program('GET', '/api/posts?slug=' + draft.fields.slug)
+				expect(legacy.status).toBe(200)
+				expect(await legacy.json()).not.toHaveProperty('url')
+			} finally {
+				vi.unstubAllEnvs()
 			}
-		} finally {
-			vi.unstubAllEnvs()
 		}
 		const snapshot = await rows(
 			"SELECT id,fields FROM egghead_ContentResource WHERE type='post' ORDER BY id",

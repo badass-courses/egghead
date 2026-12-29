@@ -17,6 +17,7 @@ export class ContentFailure extends Schema.TaggedError<ContentFailure>()("Conten
     "StoreUnavailable",
   ),
   message: Schema.String,
+  id: Schema.optional(id),
   currentState: Schema.optional(Schema.String),
   fields: Schema.optional(Schema.Array(Schema.String)),
 }) {}
@@ -129,7 +130,8 @@ export const readPostContract = defineContract("get_post", {
 });
 export const createPostContract = defineContract("create_post", {
   ...common,
-  description: "Create a lesson, article, podcast or course as a draft.",
+  description:
+    "Create a lesson, article, podcast or course as a draft. A repeated key returns the existing post with created=false.",
   input: Schema.Struct({
     idempotencyKey: id,
     title: text(2, 90),
@@ -138,13 +140,13 @@ export const createPostContract = defineContract("create_post", {
     fields: Schema.optionalWith(DraftFields, { exact: true }),
     videoResourceId: Schema.optional(id),
   }),
-  output: ContentPost,
+  output: Schema.Struct({ ...ContentPost.fields, created: Schema.Boolean }),
   annotations: { ...write, idempotent: true },
 });
 export const updatePostContract = defineContract("update_post", {
   ...common,
   description: "Update only the supplied post fields without changing its state.",
-  input: Schema.Struct({ id, fields: UpdateFields }),
+  input: Schema.Struct({ id, fields: Schema.optional(UpdateFields) }),
   output: ContentPost,
   annotations: write,
 });

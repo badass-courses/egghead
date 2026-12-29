@@ -17,7 +17,7 @@ import {
 	ProductForPostPropsSchema,
 	type ProductForPostProps,
 } from '@/lib/posts'
-import { createNewPostVersion } from '@/lib/posts-version-query'
+import { createNewPostVersion, PostVersionCollisionError } from '@/lib/posts-version-query'
 import { getPricingData } from '@/lib/pricing-query'
 import { EggheadTag, EggheadTagSchema } from '@/lib/tags'
 // Helper functions that need to be imported
@@ -172,7 +172,11 @@ export async function getPost(
 		withKind(withLiveChildren(postData)),
 	)
 	if (!parsedPost.success) {
-		console.error('Error parsing post', parsedPost.error.issues.map(({ path }) => path))
+		console.error(
+			'Error parsing post',
+			postData.id,
+			parsedPost.error.issues.map(({ path }) => path),
+		)
 		return null
 	}
 
@@ -182,7 +186,12 @@ export async function getPost(
 	)
 
 	if (initializeVersion && !post.currentVersionId) {
-		await createNewPostVersion(post)
+		try {
+			await createNewPostVersion(post)
+		} catch (error) {
+			if (!(error instanceof PostVersionCollisionError)) throw error
+			console.error(error.message, post.id)
+		}
 	}
 
 	return post

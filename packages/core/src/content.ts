@@ -56,7 +56,7 @@ export class ContentStore extends Context.Tag("egghead/ContentStore")<
       create: (
         input: typeof createPostContract.input.Type,
         audit: ContentAudit,
-      ) => Effect.Effect<ContentPost, ContentFailure>;
+      ) => Effect.Effect<typeof createPostContract.output.Type, ContentFailure>;
       change: (
         current: ContentPost,
         change: PostChange,
@@ -164,7 +164,7 @@ export const createPost = implement(createPostContract, (input) =>
   }),
 );
 export const updatePost = implement(updatePostContract, ({ id, fields }) =>
-  change(id, { action: "save", fields }),
+  change(id, { action: "save", fields: fields ?? {} }),
 );
 export const attachVideo = implement(attachVideoContract, ({ id, videoResourceId }) =>
   change(id, { action: "attach", videoResourceId }),

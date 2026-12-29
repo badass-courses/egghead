@@ -1,3 +1,4 @@
+import { headlessPublishingEnabled } from "@/lib/content/headless";
 import { NextRequest, NextResponse } from "next/server";
 import { courseBuilderAdapter } from "@/db";
 import { PostActionSchema, PostStateSchema } from "@/lib/posts";
@@ -37,7 +38,7 @@ const refusal = ({ message, code, status }: PostWriteRefusal) =>
 export async function OPTIONS() {
   return NextResponse.json(
     {},
-    { headers: process.env.BUILDER_HEADLESS_PUBLISHING === "true" ? deviceHeaders : corsHeaders },
+    { headers: headlessPublishingEnabled() ? deviceHeaders : corsHeaders },
   );
 }
 
@@ -46,7 +47,7 @@ export async function GET(request: NextRequest) {
   const { ability, user } = identity;
   if (
     identity.user &&
-    process.env.BUILDER_HEADLESS_PUBLISHING === "true" &&
+    headlessPublishingEnabled() &&
     (request.nextUrl.searchParams.has("id") || request.nextUrl.searchParams.has("slug"))
   ) {
     const { devicePostRequest } = await import("@/lib/content/device-posts");
@@ -79,7 +80,7 @@ export async function GET(request: NextRequest) {
 export async function POST(request: NextRequest) {
   const identity = await getUserAbilityForRequest(request);
   const { ability, user } = identity;
-  if (identity.user && process.env.BUILDER_HEADLESS_PUBLISHING === "true") {
+  if (identity.user && headlessPublishingEnabled()) {
     const { devicePostRequest } = await import("@/lib/content/device-posts");
     return devicePostRequest(request, identity, deviceHeaders);
   }
@@ -127,7 +128,7 @@ export async function POST(request: NextRequest) {
 export async function PUT(request: NextRequest) {
   const identity = await getUserAbilityForRequest(request);
   const { ability, user } = identity;
-  if (identity.user && process.env.BUILDER_HEADLESS_PUBLISHING === "true") {
+  if (identity.user && headlessPublishingEnabled()) {
     const { devicePostRequest } = await import("@/lib/content/device-posts");
     return devicePostRequest(request, identity, deviceHeaders);
   }
@@ -217,7 +218,7 @@ export async function PUT(request: NextRequest) {
 export async function DELETE(request: NextRequest) {
   const identity = await getUserAbilityForRequest(request);
   const { ability, user } = identity;
-  if (identity.user && process.env.BUILDER_HEADLESS_PUBLISHING === "true") {
+  if (identity.user && headlessPublishingEnabled()) {
     const { devicePostRequest } = await import("@/lib/content/device-posts");
     return devicePostRequest(request, identity, deviceHeaders);
   }

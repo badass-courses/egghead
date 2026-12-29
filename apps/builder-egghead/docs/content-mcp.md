@@ -15,13 +15,14 @@ Use the device code flow to authorize the program as an editor. The label record
 
 ## Settings
 
-Enable these together after the CourseBuilder search index is ready.
+Turn on all four settings together after the CourseBuilder search index is ready.
 
-- `EGGHEAD_BUILDER_NATIVE_STAFF_LOGIN=true` lets staff approve a device without signing in through Rails. Without it, the sign-in flow still depends on Rails.
-- `BUILDER_CB_POSTS=true` selects the CourseBuilder writers. With headless publishing on and this setting off, both draft tools and all new writes refuse the request. Reads stay available.
-- `BUILDER_HEADLESS_PUBLISHING=true` adds publishing to the device API and MCP. When off, the device API keeps its previous behavior and MCP offers only the four tools below.
+- `EGGHEAD_BUILDER_NATIVE_STAFF_LOGIN=true` lets staff approve a device without signing in through Rails.
+- `BUILDER_CB_POSTS=true` selects the CourseBuilder writers.
+- `BUILDER_CB_INDEX=true` selects the CourseBuilder search index.
+- `BUILDER_HEADLESS_PUBLISHING=true` enables publishing through the device API and MCP.
 
-Edits need `BUILDER_CB_INDEX=true` and indexing open. The existing creation and publishing pauses still apply.
+If any one is missing or off, the device API keeps its original behavior and MCP offers only the four tools below. The existing creation, publishing and indexing pauses still apply.
 
 ## Read and draft
 
@@ -38,22 +39,24 @@ With publishing off, the draft tools use the original unlisted draft store. With
 
 ## Publish a lesson
 
-1. Call `create_post` with a new `idempotencyKey`, a `title` and a `postType`. You may also send `body`, draft `fields` and an uploaded `videoResourceId`. If the answer gets lost, repeat the same key. Concurrent calls return the same post for that person.
+1. Call `create_post` with a new `idempotencyKey`, a `title` and a `postType`. You may also send `body`, draft `fields` and an uploaded `videoResourceId`. If the answer gets lost, repeat the same key. Concurrent calls return the same post for that person. Only the first call returns `created: true`. A repeat returns `created: false` and ignores changes to the input. Use a new key if that post was deleted.
 2. Call `update_post` with `id` and only the `fields` that changed. Along with the draft fields it accepts `title`, `body`, `access` (free or pro) and `visibility` (public, unlisted or private). It keeps the current state.
 3. Upload a video through `/api/uploads` if needed. Call `attach_video` with `id` and `videoResourceId` to replace the previous video. The caller needs permission for the video and its current parent posts.
 4. Read `get_post`. Check `video.ready` and keep `fields.state`. The answer also includes access, visibility, first publication, tags with the primary tag marked, course membership and the egghead.io address.
-5. Call `publish_post` with `id` and the state you read as `lastKnownState`. A lesson needs one ready video with a playback ID. Review the checklist in `warnings` beside the returned `post`.
+5. Call `publish_post` with `id` and the state you read as `lastKnownState`. Every save that leaves a lesson published needs exactly one ready video with a playback ID. If the lesson points to a different playback ID, attach the video again. Review the checklist in `warnings` beside the returned `post`.
 6. Call `unpublish_post` with `id` to return to draft or `archive_post` with `id` to archive. Edits refresh search and the website after the write commits. Revoke the token with `POST /oauth/revoke` when finished.
 
 ## Device API
 
-Use the same bearer token on `/api/posts`. The optional `X-Actor-Label` defaults to `device-api`. Send JSON with `POST` using the `create_post` arguments. The key is optional here for existing clients. Omit it only for a new request. Read with `GET ?id=...` or `GET ?slug=...`.
+Use the same bearer token on `/api/posts`. The optional `X-Actor-Label` defaults to `device-api`. Send JSON with `POST` using the `create_post` arguments. Supply an `idempotencyKey` on every create. A new post returns 201 and `created: true`. A repeat returns 200 and `created: false`. Reusing a deleted post's key returns 409. Read with `GET ?id=...` or `GET ?slug=...`.
 
 Send `PUT` with `id` and optional `fields` and `videoResourceId`. Set `?action=publish`, `?action=unpublish` or `?action=archive` to change the state. Publish requires `lastKnownState` in the body and returns the post with `warnings`. The video, edits and state change commit together. The existing `DELETE ?id=...` operation also records the device and requires CourseBuilder in this mode.
 
 An unavailable post returns `NotFound`. A state conflict returns `currentState`. Read again before deciding whether to publish. For an unsupported post, MCP returns `UnsupportedPost` and the API returns `unsupported_post` with the field names only.
 
-Every successful device write here appends the person, token hash, actor label and time to the private `contentMcpAudit` history. Clients cannot set it. The writers omit `post/created` because its only listener sends a Slack message to the author.
+If the post was saved but the final read or search refresh failed, MCP returns `SavedIncomplete` and the API returns `post_saved_update_incomplete`. Both include `id` and `currentState`. Read the post again, then call `update_post` or `PUT` with just the ID to refresh search and the website. For a deleted post, repeat `DELETE` with the same ID to finish cleanup. It checks permission again without recording a second deletion.
+
+Each device change appends the person, token hash, actor label and time to the private `contentMcpAudit` history. Clients cannot set it. The writers omit `post/created` because its only listener sends a Slack message to the author.
 
 ## Verification
 

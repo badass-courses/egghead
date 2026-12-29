@@ -26,6 +26,7 @@ const mocks = vi.hoisted(() => ({
   updateFields: vi.fn(),
   send: vi.fn(),
   refreshWeb: vi.fn(),
+  insertLink: vi.fn(),
 }));
 vi.mock("@/lib/posts/refresh-web", () => ({ refreshWeb: mocks.refreshWeb }));
 
@@ -86,11 +87,22 @@ vi.mock("@/db", () => {
   };
   return {
     db: {
+      async transaction(work: (tx: unknown) => Promise<unknown>) {
+        const previous = [...store.edges];
+        try {
+          return await work(this);
+        } catch (error) {
+          store.edges.splice(0, store.edges.length, ...previous);
+          throw error;
+        }
+      },
       query: { contentResource: rowsQuery, contentResourceResource: edgesQuery },
       insert: (t: unknown) => ({
         values: async (values: Row) => {
-          if (t === contentResourceResource) store.edges.push(values);
-          else if (typeof values.id === "string") store.rows.set(values.id, values);
+          if (t === contentResourceResource) {
+            mocks.insertLink();
+            store.edges.push(values);
+          } else if (typeof values.id === "string") store.rows.set(values.id, values);
           return {};
         },
       }),
@@ -257,6 +269,17 @@ describe("attaching someone else's video is refused, so its transcript stays the
     );
     expect(response.status).toBe(403);
     expect(mocks.writeNewPost).not.toHaveBeenCalled();
+  });
+
+  it("keeps the previous video and sends no events if the replacement cannot be saved", async () => {
+    signIn("alice", "contributor");
+    mocks.insertLink.mockImplementationOnce(() => {
+      throw new Error("Insert failed");
+    });
+    expect(await attachVideoResourceToPost("post_a", "video_loose_a")).toBe(false);
+    expect(linksTo("video_a")).toEqual(["post_a"]);
+    expect(linksTo("video_loose_a")).toEqual([]);
+    expect(mocks.send).not.toHaveBeenCalled();
   });
 
   it("tells egghead.io once about a replaced or removed video, and nothing about a refused one", async () => {

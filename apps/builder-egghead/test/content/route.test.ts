@@ -119,37 +119,44 @@ const writes = [
   "archive_post",
 ];
 
-function enablePublishingWithoutPosts() {
+const settings = [
+  "BUILDER_HEADLESS_PUBLISHING",
+  "BUILDER_CB_POSTS",
+  "BUILDER_CB_INDEX",
+  "EGGHEAD_BUILDER_NATIVE_STAFF_LOGIN",
+];
+
+async function toolsWithSettings(missing?: string) {
   const user = { id: "author", name: null, roles: [] };
   identityLookup.mockResolvedValue({ user, tokenId: "token-hash", ability: getAbility({ user }) });
-  vi.stubEnv("BUILDER_HEADLESS_PUBLISHING", "true");
-  vi.stubEnv("BUILDER_CB_POSTS", "false");
+  for (const name of settings) vi.stubEnv(name, missing === name ? undefined : "true");
+  const listed = await (await POST(request("test-agent"))).json();
+  return listed.result.tools.map((tool: { name: string }) => tool.name);
 }
 
-it("lists publishing tools when enabled", async () => {
-  enablePublishingWithoutPosts();
-  const listed = await (await POST(request("test-agent"))).json();
-  expect(listed.result.tools.map((tool: { name: string }) => tool.name)).toEqual([
-    "list_posts",
-    "get_post",
-    ...writes,
-  ]);
+it("lists publishing tools when all settings are enabled", async () => {
+  expect(await toolsWithSettings()).toEqual(["list_posts", "get_post", ...writes]);
 });
 
-it.each(writes)("refuses %s without CourseBuilder posts", async (name) => {
-  enablePublishingWithoutPosts();
+it.each(settings)("keeps the original tools without %s", async (missing) => {
+  expect(await toolsWithSettings(missing)).toEqual([
+    "list_posts",
+    "get_post",
+    "create_draft",
+    "update_draft",
+  ]);
   const response = await POST(
     new NextRequest(request("test-agent"), {
       body: JSON.stringify({
         jsonrpc: "2.0",
         id: 1,
         method: "tools/call",
-        params: { name, arguments: {} },
+        params: { name: "create_post", arguments: {} },
       }),
     }),
   );
   expect((await response.json()).result).toMatchObject({
     isError: true,
-    content: [{ text: expect.stringContaining("BUILDER_CB_POSTS") }],
+    content: [{ text: "Unknown content capability" }],
   });
 });

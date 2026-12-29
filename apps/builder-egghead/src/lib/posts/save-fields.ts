@@ -32,7 +32,6 @@ export async function savePostFields(
 		updatedById: string
 		audit?: ContentAudit
 		videoResourceId?: string
-		checkVideo?: boolean
 		publicationFields: (
 			row: typeof contentResource.$inferSelect,
 		) => Record<string, unknown>
@@ -48,8 +47,6 @@ export async function savePostFields(
 		// Decide what can be published while we still hold the row lock.
 		const publication = local?.publicationFields(row)
 		if (local?.videoResourceId) await replacePostVideo(tx, id, local.videoResourceId)
-		if (local?.checkVideo && (row.fields?.postType ?? 'lesson') === 'lesson')
-			await requireLessonVideo(tx, id)
 		const merged: Record<string, unknown> = {
 			...row.fields,
 			...fields,
@@ -64,6 +61,8 @@ export async function savePostFields(
 			delete merged.currentVideoDashUrl
 			delete merged.videoUrl
 		}
+		if (local?.audit && merged.state === 'published' && (merged.postType ?? 'lesson') === 'lesson')
+			await requireLessonVideo(tx, id, merged.muxPlaybackId)
 		let parentVersionId = row.currentVersionId
 		if (local) {
 			const original = PostSchema.parse(row)
@@ -83,15 +82,16 @@ export async function savePostFields(
 				currentVersionId: parentVersionId,
 			})
 			await createNewPostVersion(edit, local.updatedById, tx)
+			return edit.fields.state
 		}
 	}
 
 	try {
-		await db.transaction(save)
+		return await db.transaction(save)
 	} catch (error) {
 		// A first read can lock the version before the post. If MySQL
 		// rolls our save back, take a fresh lock and check publication again.
 		if (!local || !isDeadlock(error)) throw error
-		await db.transaction(save)
+		return await db.transaction(save)
 	}
 }

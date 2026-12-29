@@ -35,7 +35,9 @@ export async function attachVideoResourceToPost(
 	await requireAttachableVideo(ability, videoResourceId)
 
 	try {
-		const removed = await replacePostVideo(db, postId, videoResourceId)
+		const removed = await db.transaction((tx) =>
+			replacePostVideo(tx, postId, videoResourceId),
+		)
 		for (const id of removed) {
 			try {
 				await inngest.send({
@@ -70,6 +72,7 @@ export async function attachVideoResourceToPost(
 			})
 		}
 
+		refreshWeb([postId])
 		return true
 	} catch (error) {
 		console.error('post.video.attach.failed', {
@@ -79,9 +82,6 @@ export async function attachVideoResourceToPost(
 			videoResourceId,
 		})
 		return false
-	} finally {
-		// Also after a failure: the old video may be gone by then.
-		refreshWeb([postId])
 	}
 }
 

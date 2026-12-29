@@ -62,7 +62,8 @@ export async function createNewPostVersion(
 		if (existingVersion) {
 			if (existingVersion.resourceId !== post.id)
 				throw new PostVersionCollisionError()
-			if (matchesPointer) return
+			// Only the saving transaction holds the post lock across the read.
+			if (tx && matchesPointer) return
 			await trx
 				.update(contentResource)
 				.set({ currentVersionId: versionId })

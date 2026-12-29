@@ -1,3 +1,4 @@
+import { headlessPublishingEnabled } from "./headless";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { Effect, Layer, Schema } from "effect";
@@ -14,7 +15,7 @@ import type { ContentFailure } from "@egghead/core/contracts/content";
 export function buildContentMcpServer(
   services: Layer.Layer<ContentActor | ContentStore, ContentFailure>,
 ) {
-  const headless = process.env.BUILDER_HEADLESS_PUBLISHING === "true";
+  const headless = headlessPublishingEnabled();
   const capabilities: readonly ContentCapability[] = headless
     ? publishingCapabilities
     : contentCapabilities;
@@ -40,23 +41,6 @@ export function buildContentMcpServer(
     const capability = capabilities.find(({ contract }) => contract.name === params.name);
     if (!capability)
       return { isError: true, content: [{ type: "text", text: "Unknown content capability" }] };
-    if (
-      headless &&
-      !capability.contract.annotations.readOnly &&
-      process.env.BUILDER_CB_POSTS !== "true"
-    )
-      return {
-        isError: true,
-        content: [
-          {
-            type: "text",
-            text: JSON.stringify({
-              code: "Conflict",
-              message: "Headless publishing requires BUILDER_CB_POSTS",
-            }),
-          },
-        ],
-      };
     const result = await Effect.runPromise(
       runCapability(capability, params.arguments ?? {}).pipe(
         Effect.provide(

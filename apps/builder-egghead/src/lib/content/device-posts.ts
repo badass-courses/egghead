@@ -51,13 +51,13 @@ export async function devicePostRequest(
     if (request.method === "POST") {
       const input = z.record(z.string(), z.unknown()).safeParse(body);
       if (!input.success) return invalid();
-      // Existing device clients can create without a retry key.
       const decoded = Schema.decodeUnknownEither(createPostContract.input)(
-        { postType: "lesson", idempotencyKey: crypto.randomUUID(), ...input.data },
+        { postType: "lesson", ...input.data },
         { onExcessProperty: "error" },
       );
       if (Either.isLeft(decoded)) return invalid();
-      return respond(await createDevicePost(ability, decoded.right, audit), 201);
+      const post = await createDevicePost(ability, decoded.right, audit);
+      return respond(post, post.created ? 201 : 200);
     }
     const action = PostActionSchema.safeParse(params.get("action") ?? "save");
     const parsed = update.safeParse(body);
@@ -90,7 +90,13 @@ export async function devicePostRequest(
       } as const
     )[failure.code];
     return respond(
-      { error: failure.message, code, currentState: failure.currentState, fields: failure.fields },
+      {
+        error: failure.message,
+        code,
+        id: failure.id,
+        currentState: failure.currentState,
+        fields: failure.fields,
+      },
       status,
     );
   }

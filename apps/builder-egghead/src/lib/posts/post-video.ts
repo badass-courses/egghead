@@ -16,7 +16,11 @@ export function videoStatus(id: string, fields: Record<string, unknown> | null) 
 export class LessonVideoRequired extends Error {}
 
 /** The caller holds the post lock until both the video and the post are saved. */
-export async function requireLessonVideo(tx: Transaction, postId: string) {
+export async function requireLessonVideo(
+	tx: Transaction,
+	postId: string,
+	lessonPlaybackId: unknown,
+) {
 	const links = contentResourceResource
 	const videos = await tx
 		.select({ id: contentResource.id, fields: contentResource.fields })
@@ -35,6 +39,8 @@ export async function requireLessonVideo(tx: Transaction, postId: string) {
 	if (!video) throw new LessonVideoRequired('Attach a video before publishing this lesson.')
 	if (videos.length !== 1)
 		throw new LessonVideoRequired('Attach a single video before publishing this lesson.')
+	if (lessonPlaybackId && lessonPlaybackId !== video.fields?.muxPlaybackId)
+		throw new LessonVideoRequired('The lesson points to another video. Attach the video again.')
 	const { state, ready } = videoStatus(video.id, video.fields)
 	if (!ready) {
 		const reason = state === 'ready' ? 'missing playback ID' : state
@@ -43,11 +49,7 @@ export async function requireLessonVideo(tx: Transaction, postId: string) {
 }
 
 /** Keep the other resources and return the replaced ids for the editor's notifications. */
-export async function replacePostVideo(
-	tx: Transaction | typeof db,
-	postId: string,
-	videoResourceId: string,
-) {
+export async function replacePostVideo(tx: Transaction, postId: string, videoResourceId: string) {
 	const current = await tx.query.contentResourceResource.findMany({
 		where: eq(contentResourceResource.resourceOfId, postId),
 		with: { resource: { columns: { type: true } } },
