@@ -296,7 +296,6 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
       "ContentResourceTag",
       "Tag",
       "User",
-      "ContentContribution",
       "ContributionType",
     ]) {
       const statement = ddl.find((part) =>
