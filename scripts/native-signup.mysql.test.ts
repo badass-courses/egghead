@@ -6,6 +6,7 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { quoteTeam } from "@egghead/core/team-offer";
+import type { SignupStartPlan } from "../apps/web/src/signup/native-signup-start";
 import type {
   PaymentOrder,
   PaymentAttempt,
@@ -83,7 +84,7 @@ after(async () => {
 });
 const store = await import("../apps/web/src/signup/native-signup-intent-store");
 const { getMembershipSqlClient } = await import("../apps/web/src/subscriptions/database");
-const { hasHeldPayment, intentStoreReady, signupIdentityHmac } =
+const { hasHeldPayment, intentStoreReady, runtimeSignupStartDeps, signupIdentityHmac } =
   await import("../apps/web/src/signup/native-signup-runtime");
 const { mysqlSignupRouteReaders, resolvePaidSignupRoute, resolveSignupRoute } =
   await import("../apps/web/src/signup/signup-route");
@@ -654,39 +655,50 @@ void test("who the pricing page's form and an invitation's button may email when
         await legacyIdentityKeyFingerprint(await legacyIdentityKey(process.env)),
       ],
     );
-    /** One start, as the form's deferred work does it: the plan, then its delivery. */
+    /** One start, as the form's deferred work does it: the plan, then its delivery. With
+     * `paid`, there is a payment from this address that Support still has to finish. */
     const start = async (email: string, paid = false) => {
       const identityHmac = await signupIdentityHmac(email);
+      if (paid) {
+        await issue(identityHmac, new Date(), email);
+        await db.query(
+          "UPDATE egghead_NativeSignupIntent SET state = 'parked' WHERE identityHmac = ?",
+          [identityHmac],
+        );
+      }
       const made: string[] = [];
       sent.length = 0;
+      const live = runtimeSignupStartDeps();
       const plan = await planSignupStartEmail(
         { emailNormalized: email, plan: "monthly", origin: "https://egghead.example" },
         {
-          route: (emailNormalized) =>
-            resolveSignupRoute({ emailNormalized, now: Date.now() }, readers),
-          intentStoreReady: async () => true,
-          identityHmac: signupIdentityHmac,
-          hasHeldPayment: async () => paid,
+          ...live,
+          // As on egghead.io itself.
           classicSells: () => false,
+          // The limits have their own suite.
           reserveSend: async () => true,
           allowEmail: async () => true,
           firstRequest: async () => true,
           emailSent: async () => {},
           giveBackEmail: async () => {},
-          issueCheckoutLink: async () => {
+          issueCheckoutLink: (input) => {
             made.push("checkout");
-            return issue(identityHmac, new Date(), email);
+            return live.issueCheckoutLink(input);
           },
+          // Sign-in's own connection opens only behind its login. This one stands in for it.
           existingUserId: (emailNormalized) => existingUserId(db, emailNormalized),
-          issueSignInLink: async (input) => {
+          issueSignInLink: (input) => {
             made.push("sign-in");
             return issueSignInLink(db, input);
           },
           signInOrigin: async () => "https://egghead.example",
-          now: () => new Date(),
         },
       );
       const delivery = plan ? (await deliverSignupStartEmail(plan, email)).status : null;
+      if (paid)
+        await db.query("DELETE FROM egghead_NativeSignupIntent WHERE identityHmac = ?", [
+          identityHmac,
+        ]);
       return { made, delivery, subjects: sent.map((mail) => mail.subject) };
     };
     /** "Email me a link" on a team invitation to this address: what goes out. */
@@ -814,10 +826,21 @@ void test("who the pricing page's form and an invitation's button may email when
     const options = { apiKey: "synthetic", log: () => {} };
     assert.deepEqual(await sendEmail(mail, options), { status: "erased" });
     const url = "https://egghead.example/";
-    await mapInOrder(
-      ["continue_checkout", "checkout_help", "checkout_unavailable", "team_support"] as const,
-      async (kind) =>
-        assert.deepEqual(await deliverSignupStartEmail({ kind, url }, open), { status: "erased" }),
+    // Every other kind there is: a new one has to be added here before this compiles.
+    const others: {
+      [Kind in Exclude<SignupStartPlan["kind"], "sign_in" | "payment_received">]: Extract<
+        SignupStartPlan,
+        { url: string }
+      >;
+    } = {
+      continue_checkout: { kind: "continue_checkout", url },
+      rails_checkout: { kind: "rails_checkout", url },
+      team_support: { kind: "team_support", url },
+      checkout_help: { kind: "checkout_help", url },
+      checkout_unavailable: { kind: "checkout_unavailable", url },
+    };
+    await mapInOrder(Object.values(others), async (plan) =>
+      assert.deepEqual(await deliverSignupStartEmail(plan, open), { status: "erased" }, plan.kind),
     );
     await sendTeamInviteSignInEmail({ kind: "team_invite_join", url }, open);
     assert.deepEqual(sent, []);
