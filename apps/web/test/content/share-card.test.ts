@@ -129,13 +129,15 @@ it("has no card for missing pages, unlisted titles or a lesson under the wrong c
   expect((await get("workshops", "missing")).status).toBe(404);
   io.lesson.mockResolvedValue({ ...lesson, unlisted: true });
   expect((await get("lesson")).status).toBe(404);
-  io.resource.mockResolvedValueOnce({
+  io.lesson.mockResolvedValue(null);
+  io.resource.mockClear().mockResolvedValueOnce({
     ...lesson,
     family: "article",
     people: [],
     visibilityState: "unlisted",
   });
   expect((await get("lesson")).status).toBe(404);
+  expect(io.resource).toHaveBeenCalledOnce();
   io.lesson.mockResolvedValue(lesson);
   io.course.mockResolvedValueOnce({ title: "Other", lessons: [] });
   expect((await get("other", "lesson")).status).toBe(404);

@@ -5,10 +5,13 @@ import { headExcerpt } from "../../src/content/head-excerpt";
 import {
   StructuredData,
   courseHead,
+  lessonHead,
+  pageMetadata,
   podcastHead,
   publicHead,
   sitePage,
 } from "../../src/content/page-head";
+import { SHARE_PICTURE } from "../../src/content/share-picture";
 
 it.each([
   [
@@ -29,6 +32,11 @@ it.each([
     "Render </script> safely with __init__.",
   ],
   [{ body: "Use `https://stream.mux.com/example.m3u8` here." }, ""],
+  [
+    { body: '<mux-player title="a > b" playback-id="private"></mux-player>\n\nA safe paragraph.' },
+    "A safe paragraph.",
+  ],
+  [{ summary: "Use `playbackId=private` for the video.", body: "Visible copy." }, "Visible copy."],
   [
     { description: "## Intro\n\nA full sentence about TypeScript." },
     "A full sentence about TypeScript.",
@@ -94,6 +102,7 @@ const text = z.string().min(1);
 const url = z.url({ protocol: /^https$/ });
 const common = { name: text, url, description: text };
 const organization = z.strictObject({ "@type": z.literal("Organization"), name: text, url });
+const authors = z.array(z.strictObject({ "@type": z.literal("Person"), name: text })).min(1);
 const graph = z.strictObject({
   "@context": z.literal("https://schema.org"),
   "@graph": z.tuple([
@@ -117,12 +126,22 @@ const graph = z.strictObject({
         "@type": z.literal("Course"),
         ...common,
         provider: organization,
+        author: authors.optional(),
         isAccessibleForFree: z.boolean().optional(),
       }),
       z.strictObject({
+        "@type": z.literal("LearningResource"),
+        ...common,
+        author: authors.optional(),
+        isAccessibleForFree: z.boolean(),
+        timeRequired: z.iso.duration().optional(),
+        isPartOf: z.strictObject({ "@type": z.literal("Course"), name: text, url }).optional(),
+      }),
+      z.strictObject({ "@type": z.literal("CreativeWork"), ...common, author: authors.optional() }),
+      z.strictObject({
         "@type": z.literal("Article"),
         ...common,
-        author: z.array(z.strictObject({ "@type": z.literal("Person"), name: text })),
+        author: authors,
         datePublished: z.iso.datetime(),
         dateModified: z.iso.datetime(),
       }),
@@ -130,7 +149,9 @@ const graph = z.strictObject({
       z.strictObject({
         "@type": z.literal("PodcastEpisode"),
         ...common,
-        partOfSeries: z.strictObject({ "@type": z.literal("PodcastSeries"), name: text, url }),
+        partOfSeries: z
+          .strictObject({ "@type": z.literal("PodcastSeries"), name: text, url })
+          .optional(),
       }),
     ]),
   ]),
@@ -142,24 +163,39 @@ const sample = {
   unlisted: false,
 };
 const show = { ...sample, title: "A show", canonicalPath: "/show" };
+const people = [{ name: "A. Writer", image: "https://gravatar.com/hidden" }];
 const article = publicHead({
   ...sample,
   family: "article",
-  people: [{ name: "A. Writer", image: "https://gravatar.com/hidden" }],
+  people,
   datePublished: "2024-02-02T00:00:00.000Z",
   dateModified: "2024-02-03T00:00:00.000Z",
 });
 const course = courseHead({
   ...sample,
   access: "pro",
-  instructors: [],
+  instructors: people,
   lessons: [{ freeForever: true }, { freeForever: false }],
 });
+const lesson = {
+  ...sample,
+  title: "A lesson",
+  canonicalPath: "/a/lesson",
+  instructors: people,
+  courseLinked: true,
+  isProContent: true,
+  freeForever: false,
+  duration: 90,
+  state: "published",
+};
+const episode = { ...sample, title: "An episode", canonicalPath: "/show/a" };
 it.each([
   course,
+  lessonHead(lesson, course),
+  publicHead({ ...sample, family: "talk", people }),
   article,
   podcastHead(show),
-  podcastHead({ ...sample, canonicalPath: "/show/a" }, show),
+  podcastHead(episode, show),
   sitePage("FAQ", "Find answers.", "/faq"),
 ])("validates the $kind graph and breadcrumbs locally", (page) => {
   const html = renderToStaticMarkup(<StructuredData page={page} />);
@@ -175,5 +211,43 @@ it.each([
   );
   expect(crumbs.itemListElement.at(-1)?.item).toBe(resource.url);
   if (resource["@type"] === "Course") expect(resource).not.toHaveProperty("isAccessibleForFree");
-  if (resource["@type"] === "Article") expect(resource.author[0]?.name).toBe("A. Writer");
+  if (["course", "lesson", "talk", "article"].includes(page.kind))
+    expect(resource).toHaveProperty("author", [{ "@type": "Person", name: "A. Writer" }]);
+  if (page.kind === "lesson") expect(resource).toHaveProperty("isPartOf.name", course.title);
+  if (page.kind === "podcast episode")
+    expect(resource).toHaveProperty("partOfSeries.name", show.title);
 });
+
+const unlistedCourse = { ...course, title: "Unlisted course", unlisted: true };
+const unlistedShow = { ...show, title: "Unlisted show", unlistedForPicture: true };
+it.each([
+  { page: lessonHead(lesson, unlistedCourse), parent: unlistedCourse, type: "LearningResource" },
+  { page: podcastHead(episode, unlistedShow), parent: unlistedShow, type: "PodcastEpisode" },
+])(
+  "keeps the listed $type but omits its unlisted parent from the head",
+  ({ page, parent, type }) => {
+    const metadata = pageMetadata(page);
+    const html = renderToStaticMarkup(<StructuredData page={page} />);
+    const {
+      "@graph": [, crumbs, resource],
+    } = graph.parse(JSON.parse(html.slice(html.indexOf(">") + 1, -9)));
+    const address = "https://egghead.io" + page.canonicalPath;
+    expect(metadata.title).toBe(page.title + " | egghead");
+    expect(metadata.description).toBe(`A ${page.kind} on egghead.`);
+    expect(metadata.openGraph?.images).toEqual([SHARE_PICTURE]);
+    expect(metadata.alternates?.canonical).toBe(address);
+    expect(metadata.robots).toBeFalsy();
+    expect(resource["@type"]).toBe(type);
+    expect(resource.url).toBe(address);
+    expect(crumbs.itemListElement.map(({ item }) => item)).toEqual([
+      "https://egghead.io/",
+      address,
+    ]);
+    expect(resource).not.toHaveProperty("isPartOf");
+    expect(resource).not.toHaveProperty("partOfSeries");
+    const output = JSON.stringify([metadata, resource, crumbs]);
+    expect(output).not.toContain(parent.title);
+    // The child's canonical URL still starts with the parent's path.
+    expect(output).not.toContain(JSON.stringify("https://egghead.io" + parent.canonicalPath));
+  },
+);

@@ -36,15 +36,17 @@ export function sitePage(title: string, description: string, canonicalPath: stri
   return { kind: "Page", title, description, canonicalPath };
 }
 
-function content(kind: string, source: Copy, parent?: Link): Head {
+function content(kind: string, source: Copy, collection?: Link): Head {
   const label = kind.replaceAll("-", " ");
   const article = /^[aeiou]/i.test(label) ? "An" : "A";
+  const hideParent = Boolean(collection && hidePicture(collection));
+  const parent = hideParent ? undefined : collection;
   return {
     kind,
     title: source.title,
     canonicalPath: source.canonicalPath,
     parent: parent ? { title: parent.title, canonicalPath: parent.canonicalPath } : undefined,
-    hidePicture: hidePicture(source) || Boolean(parent && hidePicture(parent)),
+    hidePicture: hidePicture(source) || hideParent,
     unlisted: source.unlisted,
     description:
       (source.headDescription ?? source.description) ||
@@ -88,26 +90,29 @@ export function lessonHead(
   course?: Link,
 ): Head {
   const seconds = lesson.duration;
+  const page = content("lesson", lesson, course);
   return {
-    ...content("lesson", lesson, course),
+    ...page,
     details: {
       "@type": "LearningResource",
       isAccessibleForFree: freeModeLessonAccess(lesson.state) || !lessonRequiresAccess(lesson),
       ...(seconds && seconds > 0 && Number.isFinite(seconds)
         ? { timeRequired: `PT${Math.ceil(seconds)}S` }
         : {}),
-      ...(course ? { isPartOf: { "@type": "Course", ...link(course) } } : {}),
+      ...(page.parent ? { isPartOf: { "@type": "Course", ...link(page.parent) } } : {}),
       ...authors(lesson.instructors),
     },
   };
 }
 
 export function podcastHead(episodeOrShow: Copy, show?: Link): Head {
+  const page = content(show ? "podcast episode" : "podcast", episodeOrShow, show);
   return {
-    ...content(show ? "podcast episode" : "podcast", episodeOrShow, show),
-    details: show
-      ? { "@type": "PodcastEpisode", partOfSeries: { "@type": "PodcastSeries", ...link(show) } }
-      : { "@type": "PodcastSeries" },
+    ...page,
+    details: {
+      "@type": show ? "PodcastEpisode" : "PodcastSeries",
+      ...(page.parent ? { partOfSeries: { "@type": "PodcastSeries", ...link(page.parent) } } : {}),
+    },
   };
 }
 

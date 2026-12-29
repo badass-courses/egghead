@@ -6,9 +6,12 @@ import type { Metadata } from "next";
 import { describe, expect, it, vi } from "vitest";
 
 import { finishedTags, cardTags } from "./finished-tags";
+import { GET as getPicture } from "../../src/app/api/share/[[...path]]/route";
 
 const published = vi.hoisted(() => vi.fn());
 vi.mock("server-only", () => ({}));
+vi.mock("../../src/content/share-card", () => ({ drawCard: async () => new ArrayBuffer(1) }));
+vi.mock("../../src/content/read-page-head", () => ({ readPageHead: async () => null }));
 vi.mock("next/server", async (original) => ({
   ...(await original<typeof import("next/server")>()),
   connection: async () => undefined,
@@ -132,8 +135,17 @@ describe("a public page has a title, a description and an address of its own", a
     expect(metadata?.openGraph?.url).toBe(`https://egghead.io${route}`);
     expect(metadata?.openGraph?.siteName).toBe("egghead.io");
     expect(metadata?.twitter?.site).toBe("@eggheadio");
-    expect(JSON.stringify(metadata?.openGraph?.images)).toContain("https://egghead.io/api/share");
     expect(general.metadataBase?.toString()).toBe("https://egghead.io/");
+  });
+  it.each(pages)("serves the picture advertised by $route", async ({ route, metadata }) => {
+    const tags = await finishedTags(general, metadata ?? {});
+    const image = tags["og:image"];
+    expect(image).toBe("https://egghead.io/api/share" + (route === "/" ? "" : route));
+    expect(tags["twitter:image"]).toBe(image);
+    const request = new Request(image ?? "");
+    const parts = new URL(request.url).pathname.split("/").slice(3);
+    const response = await getPicture(request, { params: Promise.resolve({ path: parts }) });
+    expect(response.status).toBe(200);
   });
   it.each(["title", "description"] as const)("no two have the same %s", (name) => {
     expect(new Set(pages.map(({ metadata }) => metadata?.[name])).size).toBe(PUBLIC.length);
@@ -190,8 +202,15 @@ describe("a workshop", () => {
       id: "workshop~a b",
       fields: { title: "A workshop", description: "What it's about." },
     });
-    expect(await workshopMetadata("workshop~a b")).toMatchObject({
-      openGraph: { siteName: "egghead.io", title: "A workshop" },
+    const metadata = await workshopMetadata("workshop~a b");
+    expect(metadata.robots).toBeUndefined();
+    expect(metadata).toMatchObject({
+      openGraph: {
+        siteName: "egghead.io",
+        title: "A workshop",
+        url: "https://egghead.io/workshops/workshop~a%20b",
+        images: [{ url: "https://egghead.io/api/share/workshops/workshop~a%20b" }],
+      },
       twitter: { site: "@eggheadio" },
       title: "A workshop | egghead",
       description: "What it's about.",
