@@ -440,6 +440,27 @@ void test("a lift opens an address for the account it has here, and for nobody n
   ]);
 });
 
+void test("a lift that can't be read fails like a block list that can't be read", async () => {
+  const { readers } = fakeReaders({ suppressed: true, existing: true, hits: [] });
+  const down = async (): Promise<boolean> => {
+    throw new Error(LEAK);
+  };
+  const failures = [
+    { ...readers, isSuppressed: down },
+    { ...readers, isLifted: down },
+  ];
+  await on(() =>
+    Promise.all(
+      failures.map((failing) =>
+        assert.rejects(
+          resolveSignupRoute({ emailNormalized: "buyer@example.test", now: NOW }, failing),
+          (error) => assertValueFree(error, SignupRouteReadFailed, "suppression_read_failed"),
+        ),
+      ),
+    ),
+  );
+});
+
 void test("a lifted address whose account goes away during the reads starts no new one", async () => {
   const { readers } = fakeReaders({ suppressed: true, lifted: true, hits: [hit(1)] });
   let looks = 0;

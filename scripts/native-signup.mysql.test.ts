@@ -612,8 +612,8 @@ void test("readiness: the reviewed probe says ready once 0002 is applied, and no
   }
 });
 
-const minutesAgo = (minutes?: number) =>
-  minutes === undefined ? null : new Date(Date.now() - minutes * 60_000);
+const minutesBefore = (now: number, minutes?: number) =>
+  minutes === undefined ? null : new Date(now - minutes * 60_000);
 
 void test("who the pricing page's form and an invitation's button may email when an address was suppressed", async () => {
   const previous = { ...process.env };
@@ -730,13 +730,15 @@ void test("who the pricing page's form and an invitation's button may email when
       email: string,
       row: { source?: string; lifted?: number; erasedAgain?: number } = {},
     ) => {
+      // One clock for both, so the same minutes are the same moment.
+      const now = Date.now();
       await db.query(
         "INSERT INTO egghead_ErasureSuppression (hmac, source, liftedAt, reErasedAt) VALUES (?, ?, ?, ?)",
         [
           await signupIdentityHmac(email),
           row.source ?? "fixture",
-          minutesAgo(row.lifted),
-          minutesAgo(row.erasedAgain),
+          minutesBefore(now, row.lifted),
+          minutesBefore(now, row.erasedAgain),
         ],
       );
     };
@@ -778,6 +780,8 @@ void test("who the pricing page's form and an invitation's button may email when
       { why: "lifted-without-account", member: false, row: { lifted: 5 } },
       { why: "erased-after-lift", member: true, row: { lifted: 5, erasedAgain: 1 } },
       { why: "erased-with-lift", member: true, row: { lifted: 5, erasedAgain: 5 } },
+      // What a new erasure leaves: it ends the lift.
+      { why: "erased-again-lift-ended", member: true, row: { erasedAgain: 1 } },
       {
         why: "never-contact",
         member: true,
@@ -821,9 +825,15 @@ void test("who the pricing page's form and an invitation's button may email when
     await db.query("UPDATE egghead_ErasureSuppression SET liftedAt = NULL WHERE hmac = ?", [
       await signupIdentityHmac(open),
     ]);
-    assert.deepEqual(await deliverSignupStartEmail({ kind: "sign_in", url }, open), {
-      status: "erased",
-    });
+    await mapInOrder(
+      [{ kind: "sign_in", url }, { kind: "payment_received" }] as const,
+      async (plan) =>
+        assert.deepEqual(
+          await deliverSignupStartEmail(plan, open),
+          { status: "erased" },
+          plan.kind,
+        ),
+    );
     await sendTeamInviteSignInEmail({ kind: "team_invite_sign_in", url }, open);
     await sendTeamInviteSignInEmail({ kind: "team_invite_help" }, open);
     assert.deepEqual(sent, []);
