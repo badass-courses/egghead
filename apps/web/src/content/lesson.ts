@@ -38,6 +38,7 @@ type ContentResourceRow = RowDataPacket & {
 
 type ParentCourseRow = ContentResourceRow & {
   position: number;
+  removed: number;
 };
 
 type VideoResourceRow = ContentResourceRow & {
@@ -65,6 +66,8 @@ export type LessonForPage = {
   parentCourseSlug: string | null;
   parentCourseTitle: string | null;
   parentCourseLegacyRailsPlaylistId: number | null;
+  /** Of every course the lesson is in. Whoever bought one of them may watch it at any address. */
+  coursePlaylistIds: number[];
   canonicalPath: string;
   legacyPath: string;
   hasTranscript: boolean;
@@ -196,7 +199,8 @@ async function parentCoursesForLesson(
 ) {
   const [rows] = await connection.execute<ParentCourseRow[]>(
     `
-      SELECT parent.id, parent.type, parent.fields, parent.createdAt, directLink.position
+      SELECT parent.id, parent.type, parent.fields, parent.createdAt, directLink.position,
+        directLink.deletedAt IS NOT NULL AS removed
       FROM egghead_ContentResourceResource directLink
       JOIN egghead_ContentResource parent
         ON parent.id = directLink.resourceOfId
@@ -207,7 +211,8 @@ async function parentCoursesForLesson(
 
       UNION ALL
 
-      SELECT parent.id, parent.type, parent.fields, parent.createdAt, sectionLink.position
+      SELECT parent.id, parent.type, parent.fields, parent.createdAt, sectionLink.position,
+        (lessonLink.deletedAt IS NOT NULL OR sectionLink.deletedAt IS NOT NULL) AS removed
       FROM egghead_ContentResourceResource lessonLink
       JOIN egghead_ContentResource section
         ON section.id = lessonLink.resourceOfId
@@ -224,12 +229,11 @@ async function parentCoursesForLesson(
         AND ${courseResourceCondition("parent")}
 
       ORDER BY position ASC, createdAt DESC
-      LIMIT 1
     `,
     [lessonId, lessonId],
   );
 
-  return rows[0] ?? null;
+  return rows;
 }
 
 async function videoResourceForLesson(
@@ -315,12 +319,13 @@ function lessonFromRows(input: {
   freeForeverOverride?: boolean | null;
   instructors: RecordedInstructor[];
   lesson: ContentResourceRow;
-  parentCourse: ParentCourseRow | null;
+  parentCourses: readonly ParentCourseRow[];
   requestedSlug: string;
   videoResource: VideoResourceRow | null;
 }): LessonForPage {
   const fields = fieldsFromJson(input.lesson.fields);
-  const parentCourseFields = input.parentCourse ? fieldsFromJson(input.parentCourse.fields) : {};
+  const [parentCourse] = input.parentCourses;
+  const parentCourseFields = parentCourse ? fieldsFromJson(parentCourse.fields) : {};
   const videoFields = input.videoResource ? fieldsFromJson(input.videoResource.fields) : {};
   const slug = stringField(fields, "slug") ?? input.requestedSlug;
   const parentCourseSlug = stringField(parentCourseFields, "slug");
@@ -340,10 +345,17 @@ function lessonFromRows(input: {
     freeForever: input.freeForeverOverride ?? lessonFreeForeverFromFields(fields),
     isProContent: lessonExplicitlyProFromFields(fields),
     courseLinked: Boolean(parentCourseSlug),
-    parentCourseId: input.parentCourse?.id ?? null,
+    parentCourseId: parentCourse?.id ?? null,
     parentCourseSlug,
     parentCourseTitle: stringField(parentCourseFields, "title"),
-    parentCourseLegacyRailsPlaylistId: numberField(parentCourseFields, "legacyRailsPlaylistId"),
+    // A course that let the lesson go doesn't open it any more.
+    parentCourseLegacyRailsPlaylistId: parentCourse?.removed
+      ? null
+      : numberField(parentCourseFields, "legacyRailsPlaylistId"),
+    coursePlaylistIds: input.parentCourses.flatMap((course) => {
+      const id = numberField(fieldsFromJson(course.fields), "legacyRailsPlaylistId");
+      return course.removed || !id ? [] : [id];
+    }),
     canonicalPath,
     legacyPath: legacyLessonPath(slug),
     hasTranscript:
@@ -392,7 +404,7 @@ async function getLessonByWhereClause(input: {
     const lesson = lessonRows[0];
     if (!lesson) return null;
 
-    const parentCourse = await parentCoursesForLesson(connection, lesson.id);
+    const parentCourses = await parentCoursesForLesson(connection, lesson.id);
     const fields = fieldsFromJson(lesson.fields);
     const slug = stringField(fields, "slug") ?? input.requestedSlug;
     // An author-free CB post without Rails paid intent needs no duplicate-row fallback.
@@ -400,7 +412,7 @@ async function getLessonByWhereClause(input: {
       stringField(fields, "access")?.toLowerCase() === "free" &&
       !lessonExplicitlyProFromFields(fields);
     const freeForeverOverride =
-      parentCourse && !authorFree && !lessonHasRailsProContentSignal(fields)
+      parentCourses.length > 0 && !authorFree && !lessonHasRailsProContentSignal(fields)
         ? await sameSlugRailsTruthFreeForever(connection, { lessonId: lesson.id, slug })
         : null;
     const videoResource = await videoResourceForLesson(connection, lesson.id);
@@ -410,7 +422,7 @@ async function getLessonByWhereClause(input: {
       freeForeverOverride,
       instructors,
       lesson,
-      parentCourse,
+      parentCourses,
       requestedSlug: input.requestedSlug,
       videoResource,
     });

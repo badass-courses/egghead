@@ -10,6 +10,7 @@ import { sessionReadFailed } from "./session-read";
 
 type CurrentUserContext = {
   legacyRailsPlaylistId?: number | null;
+  otherPlaylistIds?: readonly number[];
 };
 
 type UserRole = "admin" | "contributor" | "user";
@@ -101,6 +102,7 @@ export async function getCurrentUserFromRequest(
         : {
             userId: sessionUser.id,
             legacyRailsPlaylistId: context.legacyRailsPlaylistId,
+            otherPlaylistIds: context.otherPlaylistIds ?? [],
             requestCountry,
           },
     );

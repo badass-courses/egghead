@@ -113,18 +113,18 @@ export function entitlementGrantsAccess(
   },
   input: {
     legacyRailsPlaylistId?: number | string | null;
+    /** The other courses the same lesson is in. Any one of them opens it. */
+    otherPlaylistIds?: readonly number[];
     requestCountry?: string | null;
   },
 ) {
   if (BROAD_GRANTING_ENTITLEMENT_TYPES.has(row.entitlementType)) return true;
 
-  const legacyRailsPlaylistId =
-    input.legacyRailsPlaylistId == null ? null : String(input.legacyRailsPlaylistId);
+  const playlistIds = [input.legacyRailsPlaylistId, ...(input.otherPlaylistIds ?? [])];
   if (
     row.entitlementType !== PLAYLIST_ENTITLEMENT_TYPE ||
     row.sellableType !== "Playlist" ||
-    legacyRailsPlaylistId === null ||
-    row.sellableId !== legacyRailsPlaylistId
+    !playlistIds.some((id) => id != null && row.sellableId === String(id))
   ) {
     return false;
   }
@@ -139,6 +139,7 @@ export function evaluateAccessEntitlementRows(
   rows: readonly AccessEntitlementRow[],
   input: {
     legacyRailsPlaylistId?: number | null;
+    otherPlaylistIds?: readonly number[];
     requestCountry?: string | null;
   },
 ): AccessEvaluation {
@@ -164,6 +165,7 @@ export function evaluateAccessEntitlementRows(
 export async function evaluateContentAccessForUser(input: {
   userId: string;
   legacyRailsPlaylistId?: number | null;
+  otherPlaylistIds?: readonly number[];
   requestCountry?: string | null;
 }): Promise<AccessEvaluation> {
   const rows = await readAccessEntitlementsForUser(input.userId);

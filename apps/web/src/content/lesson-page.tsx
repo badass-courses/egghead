@@ -145,7 +145,10 @@ const resolveLessonAccess = cache(async (lesson: LessonForPage) => {
   if (accessRequired) {
     const currentUser = await getCurrentUserFromRequest(
       new Request("http://egghead.local/lesson", { headers: await headers() }),
-      { legacyRailsPlaylistId: lesson.parentCourseLegacyRailsPlaylistId },
+      {
+        legacyRailsPlaylistId: lesson.parentCourseLegacyRailsPlaylistId,
+        otherPlaylistIds: lesson.coursePlaylistIds,
+      },
     );
     const accessGranted = currentUser.contentAccess?.granted === true;
     const canBuy = subscriptionCheckoutReady();
