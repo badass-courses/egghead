@@ -279,7 +279,9 @@ Each step waits on the one before:
    - `own-address`: they wrote from the account's address, and answered when Support wrote back to it.
    - `answered-mail`: they wrote from another address, and answered a mail that Support sent to the account's address.
 
-   **In both cases the answer from the account's address has to say that they want the account deleted.** "What is this about?" is an answer, and no yes. **A sign-in proves nothing:** the real member can sign in while somebody else asks. If the person can't answer from that address, don't file the request. Page Piston with the case.
+   - `deleted-in-rails`: nobody wrote to us. It is only for [somebody Rails had deleted before their account came here](#deleted-in-rails-before-they-came-here).
+
+   **In the first two cases the answer from the account's address has to say that they want the account deleted.** "What is this about?" is an answer, and no yes. **A sign-in proves nothing:** the real member can sign in while somebody else asks. If the person can't answer from that address, don't file the request. Page Piston with the case.
 
    **Copy `requestedAt` from the `Received` header our own mail provider added, normally the top one, and convert it to UTC.** The sender can write the others. Never estimate it, and never use the time it was filed. A date alone must be the UTC date, which can be a day off the local one. Too late a time can erase the address's new owner.
 
@@ -407,6 +409,19 @@ The account says who they are, by its own Rails id. Their request is filed like 
 **An old member who is deleted by a direct request stays in Rails.** The pass changes nothing there: their account, with their old address, is in Rails until its database goes. So the desk keeps **a private list of who is still in Rails**: them, and any other account that [went with them](#a-shared-address). For each, write down the Rails id, the case reference and the day of the deletion, never the address, and give the list to Piston. It is what is still to do when the database goes.
 
 **The list is for us, never for the person.** If they ask what we still have about them, Support answers about their own account only, never about another one on the list.
+
+### Deleted in Rails before they came here
+
+When Rails deletes somebody, it puts `user_<id>_<8 hex>@example.com` in place of their address. An account that was imported here after that has this address, and can still have a name and progress. **The pass doesn't find it by itself,** because it goes by the block list, and that has their old address. `pnpm erasure:kept-file --build` lists these accounts as `scrambledHere`.
+
+**File them as an old member, with `"provenBy":"deleted-in-rails","oldMember":true`.** `hmac` is the hash of the scrambled address, exactly as for any other address. `requestedAt` is the time you write the file, as nobody asked. `supportReference` is the desk's own reference for the list. Everything after that is as for any direct request, with its preflight, block and approvals. A file holds at most 100 people.
+
+- They only go if the address is the scrambled one of **their own** Rails account, and the Rails evidence says that exactly this account has it. If not, they hold with `NATIVE_REQUEST_INELIGIBLE`. That also happens if Rails deleted them a second time since, because the address there is another one then. Page Piston with the case.
+- **The evidence has to come from Rails itself.** The [kept file](erasure-kept-file.md) has only the ids of people Rails deleted. So this has to be done before Rails goes off.
+- A plan that still runs holds them as `paid`.
+- **If somebody signed in to such an account, it holds as `returned`.** Nobody should be able to. Page Piston.
+- No other `provenBy` goes with a scrambled address: nobody can write to us from one.
+- Rails has deleted them already, so they aren't on the private list of who is still in Rails.
 
 ### A shared address
 

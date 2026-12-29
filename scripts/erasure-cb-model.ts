@@ -32,6 +32,7 @@ import {
   identityTokenIdentifiers,
   isSendWindowRow,
 } from "../apps/web/src/signup/native-signup-identifiers";
+import { isRailsScrubbedEmail } from "../apps/web/src/access/blocked-people";
 import { date } from "./erasure-cb-date";
 import {
   earlierPaymentOnly,
@@ -820,6 +821,16 @@ export async function buildPlan(input: {
     // Session has no createdAt, so an extant session is unprovable historical
     // activity: preserve. A native subject's own sessions are deleted with it.
     let returned = !native && sessions.length > 0;
+    // Nobody asked for this one: Rails had deleted them before they came here. So nobody
+    // can have signed in, and somebody who did is using the account.
+    if (
+      native &&
+      isRailsScrubbedEmail(email) &&
+      ["Session", "Account", "PersonalAccessToken", "DeviceAccessToken"].some((table) =>
+        rows(snapshot, table).some(owns),
+      )
+    )
+      returned = true;
     const userCreated = date(user["createdAt"]);
     if (!timeUnknown && userCreated === null) candidate.blockers.push("missing user creation date");
     if (afterErasure(userCreated)) returned = true;

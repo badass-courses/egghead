@@ -60,6 +60,20 @@ void test("the one accepted form: what the runbook shows, with an old member in 
     `{"version":2,"approval":"desk-review-fixture","requests":[{"hmac":"${request.hmac}","requestedAt":"${request.requestedAt}","reviewer":"desk","supportReference":"case-1","provenBy":"answered-mail","oldMember":true}]}\n`,
   );
   assert.equal(canonicalNativeRequests(parseNativeRequests(bytes)), bytes);
+  // Somebody Rails deleted before they came here: an old member, by the address alone.
+  const cleared = { ...request, provenBy: "deleted-in-rails" as const, oldMember: true as const };
+  const text = canonicalNativeRequests(file({ requests: [cleared] }));
+  assert.ok(text.includes('"provenBy":"deleted-in-rails","oldMember":true}'));
+  assert.equal(canonicalNativeRequests(parseNativeRequests(text)), text);
+  const { oldMember: _left, ...notOld } = cleared;
+  for (const wrong of [
+    notOld,
+    { ...notOld, onlyOnOldSite: true },
+    { ...cleared, userId: "somebody", askedHmac: request.hmac },
+  ])
+    assert.throws(() => parseNativeRequests(line({ ...file({}), requests: [wrong] })), {
+      code: "NATIVE_REQUEST_FILE_INVALID",
+    });
   // Nobody files whose another account is: the evidence says it.
   for (const wrong of [{ ...file({}), sharedAddresses: [] }, file({ requests: [] })])
     assert.throws(() => parseNativeRequests(line(wrong)), { code: "NATIVE_REQUEST_FILE_INVALID" });
@@ -110,6 +124,7 @@ void test("one account's facts from two addresses: its login's, if both say the 
         [former, own({ loginAtAddress: true, lastSignInAt: request.requestedAt, ...login })],
       ]),
       candidates: new Set([here]),
+      addressesAt: () => [],
       moved: [{ former, now: here, railsUserId: "101", released: false }],
       asOf: Date.parse("2026-06-02T00:00:00.000Z"),
     });

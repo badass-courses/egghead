@@ -59,6 +59,13 @@ export function noneMatches(blocked: BlockedPeople): boolean {
 export function isRailsScrubbedEmail(email: string): boolean {
   return /^user_\d+_[0-9a-f]{8}@example\.com$/.test(normalizeSuppressionEmail(email));
 }
+/** The address Rails left behind for this very account when it deleted it. */
+export function isRailsScrubbedEmailOf(email: string, railsUserId: string): boolean {
+  return (
+    isRailsScrubbedEmail(email) &&
+    normalizeSuppressionEmail(email).startsWith(`user_${railsUserId}_`)
+  );
+}
 /** What an erasure leaves in place of an address, here or in Rails. The block list has neither. */
 export function isEmptiedAddress(email: string | null): boolean {
   return email !== null && (isErasureSentinelUser({ email }) || isRailsScrubbedEmail(email));

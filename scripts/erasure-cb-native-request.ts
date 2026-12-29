@@ -29,6 +29,10 @@ import type { RowDataPacket } from "mysql2";
 import mysql, { type Connection } from "mysql2/promise";
 import { z } from "zod";
 import {
+  isRailsScrubbedEmail,
+  isRailsScrubbedEmailOf,
+} from "../apps/web/src/access/blocked-people";
+import {
   assertDatabaseUrlForRuntime,
   getDatabaseUrl,
   mysqlConnectionOptionsFromUrl,
@@ -42,6 +46,8 @@ export const NATIVE_REQUEST_SOURCE = "cb_native_request";
 export const NATIVE_REQUEST_AUTHORITY = "cb-native-request";
 /** The single finding an ineligible request adds; the subject holds, others continue. */
 export const NATIVE_REQUEST_INELIGIBLE = "NATIVE_REQUEST_INELIGIBLE";
+
+const DELETED_IN_RAILS = "deleted-in-rails";
 
 const hmacSchema = z.string().regex(/^[a-f0-9]{64}$/);
 const nativeRequestSchema = z.strictObject({
@@ -64,8 +70,11 @@ const nativeRequestSchema = z.strictObject({
    * - `answered-mail`: they wrote from another one, and said yes to the deletion in
    *   their answer to a mail we sent to the account's address.
    * A sign-in proves nothing: the real member can sign in while somebody else asks.
+   *
+   * `deleted-in-rails`: nobody asked us. Rails deleted them, and their account came here
+   * afterwards, with the scrambled address that was left. Only that address proves it.
    */
-  provenBy: z.enum(["own-address", "answered-mail"]),
+  provenBy: z.enum(["own-address", "answered-mail", DELETED_IN_RAILS]),
   /** The account came from Rails. Its own Rails id, never its address, says who it
    * is there. Left out, the run accepts only someone Rails never knew. */
   oldMember: z.literal(true).optional(),
@@ -159,6 +168,14 @@ export function parseNativeRequests(bytes: string): NativeRequestFile {
   if (
     file.requests.some(
       ({ onlyOnOldSite, oldMember, userId }) => onlyOnOldSite && (oldMember || userId),
+    )
+  )
+    refuse("NATIVE_REQUEST_FILE_INVALID");
+  // Nobody else can have such an address, and its account came from Rails.
+  if (
+    file.requests.some(
+      ({ provenBy, oldMember, userId }) =>
+        provenBy === DELETED_IN_RAILS && (!oldMember || userId !== undefined),
     )
   )
     refuse("NATIVE_REQUEST_FILE_INVALID");
@@ -449,6 +466,23 @@ function railsFactsOf(
 }
 
 /**
+ * Whether the address can carry what the request says. The scrambled address of their own
+ * Rails account proves that Rails deleted them, and no other address does. The other way
+ * round nobody can write to us from a scrambled one, or answer a mail there.
+ */
+function provenHere(
+  { provenBy }: Pick<NativeRequest, "provenBy">,
+  { resolvedRailsUserId }: RailsFacts,
+  addresses: readonly string[],
+): boolean {
+  if (provenBy !== DELETED_IN_RAILS) return !addresses.some(isRailsScrubbedEmail);
+  return (
+    addresses.length > 0 &&
+    addresses.every((address) => isRailsScrubbedEmailOf(address, resolvedRailsUserId ?? ""))
+  );
+}
+
+/**
  * Lets each eligible request supply its subject's erasure time: the request
  * moment becomes `erasureAt`, so Stripe evidence and activity checks use it as
  * the boundary, and the authority source is `cb-native-request`.
@@ -466,6 +500,8 @@ export function applyNativeRequests(input: {
   deleted?: ReadonlySet<string>;
   /** By request: the Rails id its facts name, if the sign-up index has it there too. */
   listed?: ReadonlyMap<string, string>;
+  /** The addresses found here under this hash, as they are written. */
+  addressesAt: (hmac: string) => readonly string[];
   asOf: number;
 }): { rails: Map<string, RailsFacts>; findings: Map<string, string[]> } {
   const rails = new Map(input.rails);
@@ -480,7 +516,7 @@ export function applyNativeRequests(input: {
       deleted: input.deleted ?? new Set(),
       listed: input.listed ?? new Map(),
     });
-    if (!rail) {
+    if (!rail || !provenHere(request, rail, input.addressesAt(request.hmac))) {
       findings.set(request.hmac, [NATIVE_REQUEST_INELIGIBLE]);
       continue;
     }

@@ -59,6 +59,116 @@ void test("an old member who never moved goes by a reviewed request, with their 
     await assert.rejects(w.block(requests), { code: "NATIVE_REQUEST_ALREADY_SUPPRESSED" });
   }));
 
+/** The address Rails left behind for account 101 when it deleted it. */
+const SCRAMBLED = "User_101_0a1b2c3d@example.com";
+const deletedBefore = { oldMember: true, provenBy: "deleted-in-rails" } as const;
+/** What Rails says about that address: its account has it, and nobody can sign in there. */
+const scrambledAccount = (id = "101", more: Facts = {}) =>
+  railsAccount(id, { loginAtAddress: false, ...more });
+
+void test("somebody Rails had deleted before they came here goes by the address it left behind", () =>
+  inWorld(async (w) => {
+    await w.person("old", SCRAMBLED, "101");
+    await w.person("other", "other@example.invalid", "102");
+    await w.listed("other@example.invalid", "102");
+    await w.db.query("UPDATE egghead_User SET name = 'A Name' WHERE id = 'old'");
+    await w.db.query(
+      "INSERT INTO egghead_ResourceProgress (userId,resourceId,completedAt,createdAt,updatedAt,fields) VALUES ('old','lesson','2020-01-01','2020-01-01','2020-01-01','{}')",
+    );
+    await w.seal();
+    // The pass doesn't find them by itself: that address was never blocked.
+    await w.given({ requests: [] }, []);
+    assert.deepEqual(await w.handoff([]), []);
+    const requests = [await w.request(SCRAMBLED, deletedBefore)];
+    const rails = [[SCRAMBLED, scrambledAccount()]] as const;
+    await w.given({ requests }, rails);
+    assert.equal((await w.dry({}, ["--native-preflight"])).expectedDeleteCount, 1);
+    await w.given({ requests }, rails);
+    const plan = await erased(w, requests);
+    assert.equal(plan.legacyIndexMarkers, 1);
+    await w.left({
+      people: ["other"],
+      rows: [["102", "other@example.invalid"]],
+      marks: ["101"],
+    });
+    const progress = await queryRows(w.db, "SELECT userId FROM egghead_ResourceProgress");
+    assert.deepEqual(progress, []);
+  }));
+
+void test("deleted in Rails before: only the scrambled address of their own account says so, and nothing else can come from it", () =>
+  inWorld(async (w) => {
+    const holds = async (
+      email: string,
+      more: Parameters<World["request"]>[1],
+      facts = scrambledAccount(),
+      railsUserId = "101",
+    ) => {
+      await w.db.query("DELETE FROM egghead_User");
+      await w.person("old", email, railsUserId);
+      const requests = [await w.request(email, more)];
+      await w.given({ requests }, [[email, facts]]);
+      const { expectedDeleteCount, targets } = await w.dry({}, ["--native-preflight"]);
+      return expectedDeleteCount === 1 ? null : targets.map(({ blockers }) => blockers);
+    };
+    const ineligible = [["NATIVE_REQUEST_INELIGIBLE"]];
+    assert.equal(await holds(SCRAMBLED, deletedBefore), null);
+    // A real address, and ones that only look like it.
+    await sequence(
+      [
+        HERE,
+        "user_101_0a1b2c3d@example.org",
+        "user_101@example.com",
+        "user_1010_0a1b2c3d@example.com",
+      ],
+      async (email) => {
+        assert.deepEqual(await holds(email, deletedBefore), ineligible);
+      },
+    );
+    // Rails says that another account has the address, or nobody, or two.
+    await sequence(
+      [scrambledAccount("102"), nobody, scrambledAccount("101", { railsUserCount: 2 })],
+      async (facts) => {
+        assert.deepEqual(await holds(SCRAMBLED, deletedBefore, facts), ineligible);
+      },
+    );
+    // The account here is another one's.
+    assert.deepEqual(await holds(SCRAMBLED, deletedBefore, scrambledAccount(), "102"), ineligible);
+    // Nobody can write to us from there, or answer a mail.
+    await sequence(["own-address", "answered-mail"] as const, async (provenBy) => {
+      assert.deepEqual(await holds(SCRAMBLED, { oldMember: true, provenBy }), ineligible);
+      assert.equal(await holds(HERE, { oldMember: true, provenBy }, railsAccount("101")), null);
+    });
+  }));
+
+void test("deleted in Rails before, and somebody pays or uses the account here: they hold", () =>
+  inWorld(async (w) => {
+    await w.person("old", SCRAMBLED, "101");
+    await w.person("other", "other@example.invalid", "102");
+    const requests = [await w.request(SCRAMBLED, deletedBefore)];
+    const group = async (facts = scrambledAccount()) => {
+      await w.given({ requests }, [[SCRAMBLED, facts]]);
+      return (await w.dry({}, ["--native-preflight"])).targets.map((target) => target.group);
+    };
+    assert.deepEqual(await group(), ["delete"]);
+    const plan = { createdAt: "2020-01-01T00:00:00.000Z", live: true };
+    assert.deepEqual(await group(scrambledAccount("101", { subscriptions: [plan] })), ["paid"]);
+    // Somebody else's sign-in says nothing.
+    const session = (userId: string) =>
+      w.db.query(
+        "INSERT INTO egghead_Session (sessionToken,userId,expires) VALUES (?,?,'2026-01-01')",
+        [`session-${userId}`, userId],
+      );
+    await session("other");
+    assert.deepEqual(await group(), ["delete"]);
+    await session("old");
+    assert.deepEqual(await group(), ["returned"]);
+    await w.db.query("DELETE FROM egghead_Session WHERE userId = 'old'");
+    await w.db.query(
+      "INSERT INTO egghead_Account (userId,type,provider,providerAccountId,createdAt) VALUES ('old','oauth','github','4242','2020-01-01')",
+    );
+    assert.deepEqual(await group(), ["returned"]);
+  }));
+
 void test("a request has to say that somebody is an old member, and only then", () =>
   inWorld(async (w) => {
     await w.person("old", HERE, "101");
