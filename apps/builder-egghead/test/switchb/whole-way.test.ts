@@ -1906,6 +1906,52 @@ it.skipIf(!mysqlUrl)(
 		const winner = await mcp('get_transcript', video)
 		expect(concurrentEdits).toEqual(expect.arrayContaining([winner, expect.objectContaining({ code: 'Conflict' })]))
 		expect(winner.transcript).toMatch(/First|Second/)
+		// The page uses paragraph sentences, and both caption formats use timed words.
+		const line = (caption: string, sentence = caption, end = 1, start = 0) => ({
+			channels: [{ alternatives: [{
+				transcript: sentence,
+				words: [{ word: caption, punctuated_word: caption, start, end, confidence: 1 }],
+				paragraphs: { paragraphs: [{ sentences: [{ text: sentence, start, end }] }] },
+			}] }],
+			utterances: [],
+		})
+		const correction = (version: unknown, deepgramResults: ReturnType<typeof line>) =>
+			({ ...video, version, deepgramResults })
+		await mcp('set_transcript', correction(winner.version, line('Original')))
+		const originalLine = await mcp('get_transcript', video)
+		const beforeCorrection = await media()
+		const previousJobs = wires.job.mock.calls.length
+		for (const partial of [line('Changed', 'Original'), line('Original', 'Changed')]) {
+			expect(await refusal('set_transcript', correction(originalLine.version, partial))).toMatchObject({
+				code: 'InvalidTranscript', message: expect.stringMatching(/words.*paragraphs/i),
+			})
+			expect(await media()).toEqual(beforeCorrection)
+			expect(wires.job.mock.calls).toHaveLength(previousJobs)
+		}
+		const firstLine = await mcp('set_transcript', correction(originalLine.version, line('Changed', ' Changed  ')))
+		expect(firstLine.transcript).toContain('Changed')
+		expect((await stored(videoResourceId)).post?.fields.srt).toContain('Changed')
+		expect(await mcp('get_transcript', video)).toEqual(firstLine)
+		const nextLine = await mcp('set_transcript', correction(firstLine.version, line('Again')))
+		expect(await mcp('get_transcript', video)).toEqual(nextLine)
+		// With no video duration the final stored timestamp is the outer bound.
+		await pool.query(
+			"UPDATE egghead_ContentResource SET fields=JSON_REMOVE(fields,'$.duration') WHERE id=?",
+			[videoResourceId],
+		)
+		expect(await refusal('set_transcript', correction(nextLine.version, line('Later', 'Later', 2))))
+			.toMatchObject({ code: 'InvalidTranscript' })
+		expect(await mcp('get_transcript', video)).toEqual(nextLine)
+		// Existing times may remain untouched during a text correction.
+		await pool.query(
+			"UPDATE egghead_ContentResource SET fields=JSON_SET(fields,'$.deepgramResults',CAST(? AS JSON)) WHERE id=?",
+			[JSON.stringify(line('Earlier', 'Earlier', 1, 2)), rawId],
+		)
+		const olderTiming = await mcp('get_transcript', video)
+		const keptTimes = await mcp('set_transcript', correction(olderTiming.version, line('Fixed', 'Fixed', 1, 2)))
+		expect(keptTimes.transcript).toContain('Fixed')
+		expect(await refusal('set_transcript', correction(keptTimes.version, line('Other', 'Other', 1, 3))))
+			.toMatchObject({ code: 'InvalidTranscript' })
 		const restarts = wires.job.mock.calls.length
 		await pool.query(
 			"INSERT INTO egghead_ContentResourceResource (resourceOfId,resourceId) VALUES (?,?)",

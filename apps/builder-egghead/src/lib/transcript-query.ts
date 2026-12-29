@@ -153,33 +153,67 @@ export function readTranscript(ability: AppAbility, id: string, timestamps = fal
 	})
 }
 
-function checkTimes(results: DeepgramResults, duration: unknown) {
-	const limit = typeof duration === 'number' && duration > 0 ? duration : Infinity
-	function ordered(times: { start: number; end: number }[]) {
+// The renderer uses the first alternative for both the page and the captions.
+function captionsMatchPage(results: DeepgramResults) {
+	const alternative = results.channels[0]?.alternatives[0]
+	if (!alternative) return false
+	const normalize = (value: string) => value.trim().replace(/\s+/g, ' ')
+	const captions = alternative.words.map((word) => word.punctuated_word).join(' ')
+	const page = alternative.paragraphs?.paragraphs
+		.flatMap((paragraph) => paragraph.sentences.map((sentence) => sentence.text))
+		.join(' ') ?? alternative.transcript
+	return normalize(captions) === normalize(page)
+}
+
+type Span = { start: number; end: number }
+
+function timeGroups(results: DeepgramResults) {
+	const groups: Span[][] = []
+	for (const { alternatives } of results.channels) {
+		for (const { words, paragraphs } of alternatives) {
+			groups.push(words, paragraphs?.paragraphs.flatMap(({ sentences }) => sentences) ?? [])
+		}
+	}
+	groups.push(results.utterances)
+	for (const { words } of results.utterances) groups.push(words)
+	return groups
+}
+
+function checkTimes(results: DeepgramResults, stored: DeepgramResults, duration: unknown) {
+	const original = timeGroups(stored)
+	const proposed = timeGroups(results)
+	// An editor can correct spelling without having to repair old timing.
+	if (original.length === proposed.length && proposed.every((spans, index) => {
+		const previous = original[index]
+		return spans.length === previous?.length && spans.every(({ start, end }, i) =>
+			start === previous[i]?.start && end === previous[i]?.end)
+	})) return
+
+	const limit = typeof duration === 'number' && duration > 0
+		? duration
+		: original.reduce((last, spans) => Math.max(last, spans.at(-1)?.end ?? 0), 0)
+	for (const spans of proposed) {
 		let previous = { start: 0, end: 0 }
-		for (const item of times) {
+		for (const item of spans) {
 			const { start, end } = item
 			if (!Number.isFinite(start) || !Number.isFinite(end) || end < start || end > limit ||
 				start < previous.start || end < previous.end) throw invalidTranscript()
 			previous = item
 		}
 	}
+}
+
+function checkText(results: DeepgramResults) {
 	if (!results.channels.length) throw invalidTranscript()
 	for (const { alternatives } of results.channels) {
 		if (!alternatives.length) throw invalidTranscript()
 		for (const { words, transcript, paragraphs } of alternatives) {
 			if (!transcript.trim() || !words.some((word) => word.punctuated_word.trim()))
 				throw invalidTranscript()
-			ordered(words)
-			if (paragraphs) {
-				const lines = paragraphs.paragraphs.flatMap(({ sentences }) => sentences)
-				if (!lines.some((line) => line.text.trim())) throw invalidTranscript()
-				ordered(lines)
-			}
+			if (paragraphs && !paragraphs.paragraphs.some(({ sentences }) =>
+				sentences.some((line) => line.text.trim()))) throw invalidTranscript()
 		}
 	}
-	ordered(results.utterances)
-	for (const { words } of results.utterances) ordered(words)
 }
 
 const invalidTranscript = () => new ContentFailure({
@@ -219,12 +253,18 @@ export async function saveTranscript(
 	async function save() {
 		if (edit || headlessPublishingEnabled()) {
 			return db.transaction(async (tx) => {
-				const { video, posts, raw, current } = await currentTranscript(tx, ability, requestedId)
+				const { video, posts, raw, current, deepgramResults: stored } = await currentTranscript(tx, ability, requestedId)
 				if (edit && current.version !== edit.version)
 					throw new ContentFailure({ code: 'Conflict', message: 'Transcript changed. Read get_transcript again.' })
 				const fields = renderTranscript(deepgramResults)
 				if (!fields.transcript.trim() || !fields.srt.trim() || !fields.wordLevelSrt.trim()) throw invalidTranscript()
-				checkTimes(deepgramResults, video.fields?.duration)
+				checkText(deepgramResults)
+				checkTimes(deepgramResults, stored, video.fields?.duration)
+				if (!captionsMatchPage(deepgramResults) && captionsMatchPage(stored))
+					throw new ContentFailure({
+						code: 'InvalidTranscript',
+						message: 'The captions and page text disagree. Correct both words and paragraphs before saving.',
+					})
 				await storeFields(tx, raw, { deepgramResults })
 				await storeFields(tx, video, fields)
 				await auditPosts(tx, posts, edit?.audit)
