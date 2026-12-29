@@ -17,6 +17,7 @@ import { STANDALONE_PUBLIC_CONTENT_FAMILIES } from "../../src/content/routes";
 import { loadSearchIndexDocuments, searchContentPage } from "../../src/content/search";
 import { getEggheadSitemapEntriesUncached } from "../../src/content/sitemap";
 import { readFeedCourse, readInstructorFeed, readProFeedLessons } from "../../src/feeds/content";
+import { courseFeedChannel } from "../../src/feeds/feeds";
 import { articleCanonicalPathForLegacySlug } from "../../src/routing/article-alias";
 
 const testUrl = process.env["LISTING_MYSQL_TEST_URL"];
@@ -40,6 +41,7 @@ vi.mock("../../src/db/local-docker", () => ({
 const mine = (ids: readonly string[]) =>
   ids.flatMap((id) => id.match(/(?:open|quiet)-[a-z]+/g)?.at(-1) ?? []).toSorted();
 const open = (...names: string[]) => names.map((name) => `open-${name}`).toSorted();
+const picture = (who: string) => `https://image.example.invalid/${who}.png`;
 
 async function plan(sql: string, params: string[]) {
   const [rows] = await db.execute<RowDataPacket[]>("EXPLAIN ANALYZE " + sql, params);
@@ -401,6 +403,104 @@ describe.skipIf(!testUrl)("archive plans and public listing parity", () => {
       // The card on the home page counts the lessons right in the course.
       const card = (await getHomeContent()).courses.find(({ id }) => id === "open-class");
       expect(card?.lessonCount).toBe(2);
+    });
+  });
+
+  describe("who taught a course", () => {
+    const own = { name: "Own Teacher", image: picture("own-field") };
+
+    beforeAll(async () => {
+      const people = [
+        ["maker", "Row Creator"],
+        ["teacher", "Ada Teacher"],
+        ["second", "Zoe Teacher"],
+        // The first teacher's older account.
+        ["zz-teacher", "ada teacher"],
+      ] as const;
+      await db.query("INSERT INTO egghead_User (id, name, email, image) VALUES ?", [
+        people.map(([id, name]) => [id, name, `${id}@example.invalid`, picture(id)]),
+      ]);
+      const courses = [
+        ["taught", {}],
+        ["by-nobody", {}],
+        ["by-two", {}],
+        ["withdrawn", {}],
+        ["says-itself", { instructor: own }],
+        ["says-name", { instructor: { name: "ada  TEACHER" } }],
+        ["says-other", { instructor: { name: "Own Teacher" } }],
+        ["says-picture", { instructor: { image: picture("own-field") } }],
+      ] as const;
+      await db.query(
+        "INSERT INTO egghead_ContentResource (id, type, createdById, fields, createdAt) VALUES ?",
+        [
+          courses.map(([id, fields]) => [
+            id,
+            "course",
+            "maker",
+            JSON.stringify({ slug: id, title: id, state: "published", ...fields }),
+            "2026-03-02 00:00:00",
+          ]),
+        ],
+      );
+      const recorded = [
+        ["taught", "teacher", 1, null],
+        ["by-two", "second", 1, null],
+        ["by-two", "zz-teacher", 1, null],
+        ["by-two", "teacher", 1, null],
+        ["withdrawn", "teacher", 0, null],
+        ["withdrawn", "second", 1, new Date()],
+        ["says-itself", "teacher", 1, null],
+        ["says-name", "second", 1, null],
+        ["says-name", "teacher", 1, null],
+        ["says-other", "teacher", 1, null],
+        ["says-picture", "teacher", 1, null],
+      ] as const;
+      await db.query(
+        `INSERT INTO egghead_ContentContribution
+          (id, contentId, userId, active, deletedAt, contributionTypeId) VALUES ?`,
+        [
+          recorded.map(([contentId, userId, active, deletedAt]) => [
+            `${contentId}-${userId}`,
+            contentId,
+            userId,
+            active,
+            deletedAt,
+            // Courses have the one kind and posts the other: both say who taught it.
+            contentId === "taught" ? "instructor" : "author",
+          ]),
+        ],
+      );
+    });
+
+    const ada = { name: "Ada Teacher", image: picture("teacher") };
+    const zoe = { name: "Zoe Teacher", image: picture("second") };
+    it.each([
+      ["the one who taught it, not the one who created it", "taught", [ada]],
+      ["nobody when nobody is recorded", "by-nobody", []],
+      ["everybody who taught it, each once and in a fixed order", "by-two", [ada, zoe]],
+      ["nobody whose record was withdrawn", "withdrawn", []],
+      ["what the course says itself first", "says-itself", [own]],
+      ["its own name with that person's picture", "says-name", [{ ...ada, name: "ada  TEACHER" }]],
+      ["its own name without another's picture", "says-other", [{ ...own, image: null }]],
+      ["a person's own picture, not the course's", "says-picture", [ada]],
+    ])("shows %s", async (_, slug, people) => {
+      const course = await getCourseBySlug(slug);
+      expect(course?.instructors).toEqual(people);
+      expect(JSON.stringify(course)).not.toMatch(/Row Creator|maker/);
+    });
+
+    it.each([
+      ["the one who taught it", "taught", ada.name, ada.image],
+      ["the first of two", "by-two", ada.name, ada.image],
+      ["who the course says itself", "says-itself", own.name, own.image],
+      ["egghead when nobody is recorded", "by-nobody", "egghead.io", null],
+    ])("its feed names %s", async (_, slug, author, image) => {
+      const feed = await readFeedCourse(slug, "course");
+      if (!feed) throw new Error("Missing course feed");
+      expect(feed.imageUrl).toBe(image);
+      const channel = courseFeedChannel(feed);
+      expect(channel.itunes?.author).toBe(author);
+      expect(JSON.stringify(channel)).not.toMatch(/Row Creator|maker/);
     });
   });
 });
