@@ -32,6 +32,32 @@ bun tools/me.ts subscriptions checkout-holds --reference "$CHECKOUT_REFERENCE" -
 
 The report contains the reference, reason and time. A reference only locates a receipt. Support must verify the person, payment, ownership and current access independently before a repair. Keep erased accounts on hold for individual review. Do not restore email consent or reassign a subscription based on a matching address. Production lookup and repairs require separate authorization.
 
+## A payment the bank took back
+
+When a dispute's money is withdrawn, every running egghead plan of that customer
+ends at once: no refund, no credit, no final invoice, no email. Plans of other
+sites run on. Customers Rails still bills are left to Rails.
+
+Web finds the plans. Builder ends them, one signed request for each, after it has
+checked the dispute in Stripe itself. Its answers, its log line and the Stripe
+rights it needs are in `apps/builder-egghead/docs/membership-dispute-cancel.md`.
+Pausing sales doesn't stop this.
+
+- `receipt=dispute-cancel`: the plan ended, or was over already.
+- **`alert=dispute-money-returned`:** the dispute was won, so the plan runs on.
+  There is nothing to cancel. Have a look at the dispute.
+- **`alert=retries-exhausted` with "A plan wasn't ended after a dispute":** act now.
+  Builder refused or didn't answer, several times. Look up the event's dispute in
+  Stripe. If the money is still gone, cancel the customer's running egghead plans
+  there: at once, no credit, no final invoice. The alert names the disputed plan;
+  `warning=dispute-plan-not-ended` names each plan that didn't end.
+- `alert=dispute-cancel-disputed-unresolved`, `-siblings-skipped` or
+  `-siblings-unlisted`: we couldn't tell whose plan it is, or list the others.
+  Check the customer's plans in Stripe.
+
+The same person can't buy again on their own after a dispute ("Buying again after
+a plan bought here has ended").
+
 ## Local proof
 
 Run `pnpm check` and `pnpm subscription:mysql-test` from the app repository. The second command requires a disposable UTC MySQL database in `SUBSCRIPTION_MYSQL_URL`, applies the local schema and uses the existing erasure suppression fixture. It exercises signed deliveries, the published CourseBuilder transport, the app’s handlers and the lesson access query. Stripe network calls and Inngest delivery use fixtures. See [subscription behaviors](../../tests/behaviors/subscriptions.md) for database requirements.

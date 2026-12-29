@@ -21,6 +21,7 @@ import {
   readTriedTeamSession,
 } from "@egghead/core/team-session";
 import { membershipCheckoutOrigin, subscriptionCheckoutReady } from "./configuration";
+import { DISPUTE_CANCEL_OUTCOMES } from "./dispute-cancel";
 import type { PaymentAttempt, PaymentObservation } from "./team-attempt";
 import { FixedMessageError, reportSubscriptionAlert } from "./alerts";
 import { productionWriterRequested, subscriptionWriterOptions } from "./production";
@@ -182,6 +183,20 @@ export async function builderPortal(
     .safeParse(await submit(input));
   if (!result.success) unavailable();
   return result.data.url;
+}
+
+/** End one plan after a dispute. Builder proves everything from Stripe first. An
+ * answer we don't know counts as none. */
+export async function endDisputedPlan(input: {
+  disputeId: string;
+  customerId: string;
+  subscriptionId: string;
+}) {
+  const result = z
+    .object({ status: z.enum(DISPUTE_CANCEL_OUTCOMES) })
+    .safeParse(await submit({ action: "dispute-cancel", ...input }));
+  if (!result.success) unavailable();
+  return result.data.status;
 }
 
 type TeamStart = {

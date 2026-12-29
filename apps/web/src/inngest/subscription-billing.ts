@@ -12,11 +12,13 @@ import {
   reportDisputeCancel,
   type DisputeCancelPlan,
   type DisputeCancelOutcome,
+  type DisputeCancelRequest,
 } from "../subscriptions/dispute-cancel";
 import {
   reportSubscriptionAlert,
   reportSubscriptionSkip,
   reportSubscriptionReceipt,
+  reportSubscriptionWarning,
   safeFixedErrorMessage,
   SUBSCRIPTION_DATA_ERROR_CODES,
   SubscriptionDataError,
@@ -89,8 +91,8 @@ export type SubscriptionBillingDeps = {
   ) => Promise<ReconcileResult>;
   /** Whether CB owns the customer now, by its live timeline (not by the event's time). */
   ownsCustomerNow: LiveCustomerOwnership;
-  /** Cancel a disputed subscription at once, idempotently (subscriptions/dispute-cancel.ts). */
-  cancelDisputedSubscription: (stripeSubscriptionId: string) => Promise<DisputeCancelOutcome>;
+  /** End a disputed subscription at once, idempotently (subscriptions/dispute-cancel.ts). */
+  cancelDisputedSubscription: (request: DisputeCancelRequest) => Promise<DisputeCancelOutcome>;
   /** The dispute's id and every live egghead subscription on the customer to cancel. */
   planDisputeCancel: (input: {
     stripeEventId: string;
@@ -160,10 +162,10 @@ export const defaultSubscriptionBillingDeps: SubscriptionBillingDeps = {
   },
   ownsCustomerNow: courseBuilderOwnsCustomerNow,
   checkoutHeldSince: (stripeSubscriptionId) => heldCheckoutSince(stripeSubscriptionId),
-  cancelDisputedSubscription: (stripeSubscriptionId) => {
+  cancelDisputedSubscription: (request) => {
     const provider = getMembershipStripeProvider();
     if (!provider) throw new Error("Stripe is not configured");
-    return cancelDisputedStripeSubscription(provider, stripeSubscriptionId);
+    return cancelDisputedStripeSubscription(provider, request);
   },
   planDisputeCancel: (input) => {
     const provider = getMembershipStripeProvider();
@@ -291,14 +293,20 @@ async function disputeCancelSteps(
             stripeSubscriptionId,
           });
           if (blocked) return blocked;
-          const outcome = await deps.cancelDisputedSubscription(stripeSubscriptionId);
-          reportDisputeCancel({
-            stripeEventId: input.stripeEventId,
+          const request = {
             disputeId: plan.disputeId,
-            stripeSubscriptionId,
             stripeCustomerId: input.stripeCustomerId,
-            outcome,
+            stripeSubscriptionId,
+          };
+          const outcome = await deps.cancelDisputedSubscription(request).catch((error: unknown) => {
+            // The alert at the end names the disputed plan. This may be another one.
+            reportSubscriptionWarning("dispute-plan-not-ended", {
+              stripeEventId: input.stripeEventId,
+              ...request,
+            });
+            throw error;
           });
+          reportDisputeCancel({ stripeEventId: input.stripeEventId, ...request, outcome });
           return { status: outcome };
         }),
       ),

@@ -26,6 +26,7 @@ import {
   teamCheckoutRequest,
   expireBuilderTeamCheckout,
   builderCustomers,
+  endDisputedPlan,
   expireBuilderCheckout,
   builderPortal,
 } from "../../src/subscriptions/builder-payments";
@@ -926,6 +927,41 @@ describe("Payments from the production membership writer", () => {
     await expect(builderSignupCheckout(request)).rejects.toThrow(
       "Membership payments are unavailable",
     );
+  });
+
+  it("asks builder to end a disputed plan, also with sales paused, and passes on only an answer it knows", async () => {
+    const plan = {
+      disputeId: "dp_synthetic",
+      customerId: buyer.customerId,
+      subscriptionId: "sub_synthetic",
+    };
+    expect(subscriptionCheckoutReady()).toBe(false);
+    for (const status of ["cancelled", "already-canceled", "missing", "money-returned"])
+      send.mockImplementationOnce(reply({ status }));
+    const answers = [
+      await endDisputedPlan(plan),
+      await endDisputedPlan(plan),
+      await endDisputedPlan(plan),
+      await endDisputedPlan(plan),
+    ];
+    expect(answers).toEqual(["cancelled", "already-canceled", "missing", "money-returned"]);
+    const sent = await Promise.all(
+      send.mock.calls.map(([url, init]) =>
+        verifyMembershipRequest(new Request(url, init), MEMBER_PATH, key),
+      ),
+    );
+    expect(sent[0]?.input).toEqual({ action: "dispute-cancel", ...plan });
+    // An older builder answers 400, and a refusal is a 503.
+    send
+      .mockImplementationOnce(async () => new Response(null, { status: 400 }))
+      .mockImplementationOnce(async () => new Response(null, { status: 503 }))
+      .mockImplementationOnce(reply({ status: "active" }))
+      .mockRejectedValueOnce(new Error("synthetic-timeout"));
+    const failed = "Membership payments are unavailable";
+    await expect(endDisputedPlan(plan)).rejects.toThrow(failed);
+    await expect(endDisputedPlan(plan)).rejects.toThrow(failed);
+    await expect(endDisputedPlan(plan)).rejects.toThrow(failed);
+    await expect(endDisputedPlan(plan)).rejects.toThrow(failed);
   });
 
   it("posts only the four signed operations to the production builder without forwarding cookies or following redirects", async () => {
