@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import { Container } from "@egghead/ui/container";
+import Link from "next/link";
 import { redirect } from "next/navigation";
 import { isEggheadFreeMode } from "../../free-mode";
 import { SectionHeader } from "@egghead/ui/structure";
@@ -32,7 +33,14 @@ export default function CheckYourEmailPage() {
           </a>{" "}
           and we’ll look for your account.
         </p>
-        <p>Free lessons play without signing in.</p>
+        <p>
+          Only ever had a free account? Most of those didn’t move to the new egghead. Free lessons
+          play without signing in, and the rest comes with a membership:{" "}
+          <Link className="underline" href="/pricing">
+            see the plans
+          </Link>
+          .
+        </p>
       </div>
     </Container>
   );

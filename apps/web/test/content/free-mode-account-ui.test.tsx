@@ -121,10 +121,11 @@ it("check-your-email promises a link only to an address with an account, and say
       "If we have an account for that address, a sign-in link is on its way. It works once.",
       "It can take a minute. If nothing arrives, check your spam folder, then try any other address you’ve used with egghead, such as the one on your GitHub account.",
       "Still nothing? Email support@egghead.io and we’ll look for your account.",
-      "Free lessons play without signing in.",
+      "Only ever had a free account? Most of those didn’t move to the new egghead. Free lessons play without signing in, and the rest comes with a membership: see the plans .",
     ].join(" "),
   );
   expect(html).toContain('href="mailto:support@egghead.io"');
+  expect(html).toMatch(/<a [^>]*href="\/pricing"[^>]*>see the plans<\/a>\./);
   // No request input: the page can't tell one address from another.
   expect(CheckYourEmailPage).toHaveLength(0);
 });
