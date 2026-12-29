@@ -4,6 +4,8 @@ import type { ReceiptDelivery } from "./delivery";
 import { receiptEmail } from "./email";
 import rails from "./fixtures/rails-rendered.json";
 import type { ReceiptJournalState } from "./journal";
+import { membershipTopic } from "../membership-events";
+import { BILLING_SIGNAL_EVENT, OLD_PLAN_RECEIPT_EVENT } from "../webhook-contract";
 import {
   attemptReceipt,
   handleReceiptEvent,
@@ -47,6 +49,7 @@ function subscription(overrides: Record<string, unknown> = {}) {
 }
 function event(routedTo: "cb" | "rails" = "cb", type = "invoice.payment_succeeded"): ReceiptEvent {
   return {
+    name: membershipTopic(BILLING_SIGNAL_EVENT),
     data: {
       stripeEvent: {
         id: "evt_synthetic",
@@ -67,6 +70,12 @@ function event(routedTo: "cb" | "rails" = "cb", type = "invoice.payment_succeede
     },
   };
 }
+
+/** A plan Rails still bills, whose receipt the webhook has found to be ours. */
+const oldPlanEvent = (): ReceiptEvent => ({
+  ...event("rails"),
+  name: membershipTopic(OLD_PLAN_RECEIPT_EVENT),
+});
 
 /** Inngest-like memoization: a replayed run returns each finished step's stored result. */
 function memo() {
@@ -234,6 +243,7 @@ describe("CB payment receipt", () => {
   it.each([
     ["a zero-amount invoice", invoice({ amount_paid: 0 }), "receipt-zero-amount"],
     ["an unpaid invoice", invoice({ status: "open" }), "receipt-invoice-unpaid"],
+    ["an invoice paid by hand", invoice({ paid_out_of_band: true }), "receipt-paid-by-hand"],
     ["another currency", invoice({ currency: "eur" }), "receipt-currency-unsupported"],
     ["another subscription", invoice({ subscription: "sub_other" }), "receipt-invoice-mismatch"],
     ["another customer", invoice({ customer: "cus_other" }), "receipt-invoice-mismatch"],
@@ -464,5 +474,62 @@ describe("CB payment receipt", () => {
     expect(await handleReceiptEvent(event(), memo().run, deps)).toEqual({ status: "duplicate" });
     expect(send).not.toHaveBeenCalled();
     expect(states.get("in_synthetic")).toBe("claimed");
+  });
+});
+
+const alarm = (reason: string) =>
+  expect.stringMatching(new RegExp(`alert=receipt-not-sent .*"reason":"${reason}"`));
+describe("the receipt for a plan Rails still bills", () => {
+  it("is sent once, like any other", async () => {
+    captureLogs();
+    const { deps, send } = world({ invoice: invoice({ billing_reason: "subscription_cycle" }) });
+    expect(await handleReceiptEvent(oldPlanEvent(), memo().run, deps)).toEqual({ status: "sent" });
+    expect(await handleReceiptEvent(oldPlanEvent(), memo().run, deps)).toEqual({
+      status: "sent-replay",
+    });
+    expect(send).toHaveBeenCalledOnce();
+    expect(logs.some((line) => line.includes("alert="))).toBe(false);
+  });
+  it.each([
+    ["membership changes are off", { writesAllowed: () => false }, "writes-blocked"],
+    ["sending is off", { enabled: () => false }, "disabled"],
+  ])("raises an alarm when %s, because Rails is silent", async (_case, override, reason) => {
+    captureLogs();
+    const { deps, send } = world();
+    const result = await handleReceiptEvent(oldPlanEvent(), memo().run, { ...deps, ...override });
+    expect(result).toEqual({ status: "skipped", reason });
+    expect(send).not.toHaveBeenCalled();
+    expect(logs).toEqual([alarm(reason)]);
+  });
+  it("raises it too when sending is switched off just before the mail", async () => {
+    captureLogs();
+    const { deps, prepare } = world();
+    prepare.mockResolvedValueOnce({ status: "disabled" });
+    expect(await handleReceiptEvent(oldPlanEvent(), memo().run, deps)).toEqual({
+      status: "disabled",
+    });
+    expect(logs).toEqual([alarm("disabled")]);
+  });
+  it("raises an alarm for a plan our catalogue doesn't know, and only then", async () => {
+    captureLogs();
+    const other = { data: [{ price: { id: "price_other", recurring: { interval: "year" } } }] };
+    const { deps, send } = world({ subscription: subscription({ items: other }) });
+    await handleReceiptEvent(oldPlanEvent(), memo().run, deps);
+    await handleReceiptEvent(event(), memo().run, deps);
+    expect(send).not.toHaveBeenCalled();
+    expect(logs).toEqual([
+      expect.stringContaining("alert=receipt-not-egghead"),
+      expect.stringContaining("receipt=receipt-not-egghead"),
+    ]);
+  });
+  it.each([
+    ["no money", { amount_paid: 0 }],
+    ["money that didn't go through Stripe", { paid_out_of_band: true }],
+  ])("stays quiet about %s, like Rails", async (_case, change) => {
+    captureLogs();
+    const { deps, send } = world({ invoice: invoice(change) });
+    await handleReceiptEvent(oldPlanEvent(), memo().run, deps);
+    expect(send).not.toHaveBeenCalled();
+    expect(logs.some((line) => line.includes("alert="))).toBe(false);
   });
 });

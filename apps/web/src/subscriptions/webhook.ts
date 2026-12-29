@@ -9,6 +9,7 @@ import {
   type BillingSignalPayload,
   DELETED_CUSTOMER_RECORDED_EVENT,
   type DeletedCustomerRecordedPayload,
+  OLD_PLAN_RECEIPT_EVENT,
   SUBSCRIPTION_DELETED_EVENT,
   customerDeletedEventSchema,
   subscriptionDeletedEventSchema,
@@ -27,6 +28,7 @@ import {
 } from "./billing-signals";
 import { recordDeletedCustomer } from "./deleted-customers";
 import { decideEventOwnership, type RoutedEvent } from "./ownership-seam";
+import { oldPlanReceiptSender, RECEIPT_SIGNAL } from "./receipt/old-plans";
 import { membershipWritesAllowed } from "./write-policy";
 import { loadTenantStripeSubscription, deletedCustomerBelongsToEgghead } from "./stripe-billing";
 import { SubscriptionDataError, subscriptionTransportFailure } from "./alerts";
@@ -113,7 +115,7 @@ export async function dispatchBillingSignal(
     resolve(verified: unknown): Promise<ResolvedBillingSignal>;
     route(signal: ResolvedBillingSignal): Promise<RoutedEvent>;
     publish(event: {
-      name: typeof BILLING_SIGNAL_EVENT;
+      name: typeof BILLING_SIGNAL_EVENT | typeof OLD_PLAN_RECEIPT_EVENT;
       data: BillingSignalPayload;
     }): Promise<unknown>;
   },
@@ -130,7 +132,17 @@ export async function dispatchBillingSignal(
   };
   if (routing.stamp.owner !== "cb") {
     reportSubscriptionSkip("not-owner", { ...receipt, owner: routing.stamp.owner });
-    return "not-owner" as const;
+    // Only the receipt can be ours. The plan and everything else about it stay with Rails.
+    if (signal.type !== RECEIPT_SIGNAL || signal.stripeSubscriptionId === null)
+      return "not-owner" as const;
+    const sender = oldPlanReceiptSender(signal.created);
+    if (sender === "unreadable") reportSubscriptionAlert("receipt-old-plans-from-invalid", receipt);
+    if (sender !== "web") return "not-owner" as const;
+    await boundary.publish({
+      name: OLD_PLAN_RECEIPT_EVENT,
+      data: signalPayload(signal, signal.stripeSubscriptionId, routing),
+    });
+    return "old-plan-receipt" as const;
   }
   if (signal.stripeSubscriptionId === null) {
     reportSubscriptionAlert(
@@ -145,17 +157,25 @@ export async function dispatchBillingSignal(
     reportSubscriptionReceipt("billing-signal-receipt", receipt);
   await boundary.publish({
     name: BILLING_SIGNAL_EVENT,
-    data: {
-      stripeEvent: {
-        id: signal.eventId,
-        created: signal.created,
-        data: { object: { id: signal.stripeSubscriptionId, customer: signal.stripeCustomerId } },
-      },
-      routing,
-      signal: { type: signal.type, objectId: signal.objectId },
-    },
+    data: signalPayload(signal, signal.stripeSubscriptionId, routing),
   });
   return "dispatched" as const;
+}
+
+function signalPayload(
+  signal: ResolvedBillingSignal,
+  stripeSubscriptionId: string,
+  routing: RoutedEvent,
+): BillingSignalPayload {
+  return {
+    stripeEvent: {
+      id: signal.eventId,
+      created: signal.created,
+      data: { object: { id: stripeSubscriptionId, customer: signal.stripeCustomerId } },
+    },
+    routing,
+    signal: { type: signal.type, objectId: signal.objectId },
+  };
 }
 
 /** Before forwarding to CourseBuilder (which itself records events), classify the

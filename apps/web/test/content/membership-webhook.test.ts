@@ -157,6 +157,25 @@ it("safely stages the endpoint, retries native orders and skips existing billing
   expect(deps.provider).not.toHaveBeenCalled();
   expect(deps.publish).not.toHaveBeenCalled();
 });
+it("raises an alarm for a receipt nobody sends while the writer is off", async () => {
+  vi.stubEnv("EGGHEAD_SUBSCRIPTION_WRITER_ENABLED", undefined);
+  const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+  const paid = { ...invoice, type: "invoice.payment_succeeded" };
+  const post = async (event: unknown) => expect((await POST(signed(event))).status).toBe(200);
+  await post(paid);
+  // Created at 123: one second before our moment, then in it.
+  vi.stubEnv("EGGHEAD_RECEIPT_OLD_PLANS_FROM", "1970-01-01T00:02:04Z");
+  await post(paid);
+  expect(errors).not.toHaveBeenCalled();
+  vi.stubEnv("EGGHEAD_RECEIPT_OLD_PLANS_FROM", "1970-01-01T00:02:03Z");
+  await post(invoice);
+  expect(errors).not.toHaveBeenCalled();
+  await post(paid);
+  expect(errors.mock.calls).toEqual([
+    [expect.stringMatching(/alert=receipt-not-sent .*"reason":"writes-blocked"/)],
+  ]);
+  expect(deps.publish).not.toHaveBeenCalled();
+});
 it("refuses a damaged active configuration and never runs the generic receiver with the new credential", async () => {
   deps.check.mockImplementationOnce(() => {
     throw Error("unavailable");
