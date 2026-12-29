@@ -4,20 +4,23 @@ Start with the final video file and an editor account. Contributors manage their
 
 ## 1. Sign in
 
-Use Node 24 and pnpm from the repository root with dependencies installed. These shell examples use `jq` to pass results between commands. Keep the files in a private working directory outside the checkout.
+Use Node 24, pnpm and `jq` from the repository root with dependencies installed. Run the examples in a fresh Bash shell. Choose a new private folder for each lesson. To resume, set `work` to the existing folder and keep the files in it.
 
 ```sh
+set -e
 builder="$PWD/apps/builder-egghead"
 content() { (cd "$builder" && pnpm exec tsx scripts/content.ts "$@"); }
 umask 077
-work=$(mktemp -d)
+work="$HOME/egghead-publishing/filter-by-property"
+mkdir -p "$HOME/egghead-publishing"
+mkdir "$work"
 content --help
 content login
 ```
 
-Login shows a verification address and a short code on standard error. Open the address, sign in and approve that code within ten minutes. Wait for `ok: true`. No browser session or token argument is needed for later commands. The command writes one JSON object to standard output. A nonzero exit means stop and check `error`, `fix` and `next_actions`.
+Login shows a verification address and a short code on standard error. Open the address, sign in and approve that code within ten minutes. Wait for `ok: true`. No browser session or token argument is needed for later commands. The command writes one JSON object to standard output. If a command fails, stop. When you redirected output, open that file to read `error`, `fix` and `next_actions`.
 
-The default server is `https://builder.egghead.io`. Use `EGGHEAD_BUILDER_URL` only for another trusted HTTPS builder origin. Login stores the device token in `$XDG_CONFIG_HOME/egghead/<host>/token` (default `~/.config/egghead/<host>/token`) with mode `0600`. Keep token files and upload receipts private. Tokens expire after 30 days. Use `content logout` before switching users.
+The default server is `https://builder.egghead.io`. Use `EGGHEAD_BUILDER_URL` only for another trusted HTTPS builder origin. Login stores the device token in `$XDG_CONFIG_HOME/egghead/<host>/token` (default `~/.config/egghead/<host>/token`) with mode `0600`. Keep token files and upload receipts private. Tokens expire after 30 days. A new login saves the new token and then requests revocation of the old one. If `previousTokenRevoked` is false, the new login worked but revocation was unconfirmed. Use `content logout` before switching users.
 
 **Check the mode before creating a post.** Publishing needs all four settings together. The CLI never switches them on.
 
@@ -26,34 +29,36 @@ The default server is `https://builder.egghead.io`. Use `EGGHEAD_BUILDER_URL` on
 - `BUILDER_CB_INDEX=true` selects the CourseBuilder search index.
 - `BUILDER_HEADLESS_PUBLISHING=true` exposes the publishing tools.
 
-If any setting is off, MCP lists only `list_posts`, `get_post`, `create_draft` and `update_draft`. The original draft store creates unlisted drafts without a retry key. The post and upload APIs keep their previous behavior. The CLI refuses upload in this mode. Existing pauses on creation, publishing, indexing and course editing still apply.
+If any setting is off, `create_post` below returns `UnknownTool`. Stop and check the settings. MCP lists only `list_posts`, `get_post`, `create_draft` and `update_draft`. The original draft store creates unlisted drafts without a retry key. After a lost `create_draft` reply, check `list_posts` first. The post and upload APIs keep their previous behavior. The CLI refuses upload in this mode. Existing pauses on creation, publishing, indexing and course editing still apply.
 
 ## 2. Create and edit a draft
 
-Use a new `idempotencyKey` for each new post. Keep the same input file for retries. The following key is an example for a single lesson.
+Generate `create.json` once per new lesson. If the response is lost, repeat only the `content call create_post` line with the same file. Generating the file again makes a new key and can create a second lesson.
 
 ```sh
-cat > "$work/create.json" <<'JSON'
-{
-  "idempotencyKey": "array-filter-walkthrough-01",
+jq -n --arg key "$(node -p 'crypto.randomUUID()')" '{
+  "idempotencyKey": $key,
   "postType": "lesson",
   "title": "Filter an array by a property",
   "body": "Keep the records that match a condition.",
   "fields": { "description": "Use Array.filter to select active records." }
-}
-JSON
+}' > "$work/create.json"
 content call create_post "$work/create.json" > "$work/created.json"
-id=$(jq -er '.result.id' "$work/created.json")
 jq '{created: .result.created, post: .result.fields}' "$work/created.json"
+if ! jq -e '.ok and .result.created == true' "$work/created.json" >/dev/null; then
+  echo "Stop and check created.json before using this post." >&2
+  exit 1
+fi
+id=$(jq -er '.result.id | strings | select(length > 0 and . != "null")' "$work/created.json")
 jq -n --arg id "$id" '{id: $id}' > "$work/post.json"
 ```
 
-If the response is lost, repeat `create_post` with the same file. Both create tools share keys per person. `created: false` means nothing was written. Review the returned stored text before editing. Concurrent requests also return one post. A new draft has public visibility and defaults to Pro. It stays out of search until published.
+**If `created` is false and you aren't repeating a lost call, stop. This is an older post.** Both create tools share keys per person. For a deliberate retry, check the returned ID, text and draft state before running the final two lines above. A new draft has public visibility and defaults to Pro. It stays out of search until published.
 
-Choose access deliberately. The example below makes the lesson free when published. Use `pro` for members only.
+The example keeps the lesson members-only when published. Choose `free` only if everyone should be able to watch it.
 
 ```sh
-jq '. + {fields: {access: "free", visibility: "public"}}' "$work/post.json" > "$work/edit.json"
+jq '. + {fields: {access: "pro", visibility: "public"}}' "$work/post.json" > "$work/edit.json"
 content call update_post "$work/edit.json"
 ```
 
@@ -64,18 +69,24 @@ content call update_post "$work/edit.json"
 
 ## 3. Upload and check the video
 
-Use an absolute file path. An upload replaces the video's link on this post. Do this on the draft before publishing.
+Use an absolute path to a finished file up to 5 GB (5,000,000,000 bytes) for one PUT. Uploads replace the video link. The CLI checks for a draft first. If you intend to change a non-draft post, check `get_post` and explicitly add `--replace-published`.
 
 ```sh
 content upload "$HOME/Videos/filter.mp4" --post "$id" > "$work/upload.json"
-video=$(jq -er '.result.videoResourceId' "$work/upload.json")
+video=$(jq -er '.result.videoResourceId | strings | select(length > 0 and . != "null")' "$work/upload.json")
 content call get_post "$work/post.json" > "$work/read.json"
 jq --arg video "$video" '.result.video | {id, state, ready, matching: (.id == $video)}' "$work/read.json"
 ```
 
-The upload reply confirms the request. The worker attaches the video later. Repeat the read until the returned video ID matches and `ready` is true. If processing fails, check the source and upload a corrected file. To reuse an existing video instead, call `attach_video` with `id` and `videoResourceId`. You need access to the video and all its parent posts.
+The upload reply confirms the request. The worker attaches the video later. Repeat the read until the returned video ID matches and `ready` is true. To reuse an existing video, call `attach_video` with `id` and `videoResourceId`. You need access to the video and all its parent posts. Set the shell variable `video` to the attached ID before reviewing the transcript and publishing.
 
-If interrupted, repeat the same upload command as the same editor on the same machine. The CLI streams the file, saves the file address and retry key beside the token, then submits the upload. It reuses that receipt for identical bytes and the same post. Changing the bytes starts a new upload. A retry during processing or duplicate delivery of a job can leave an unused copy at Mux. The post ends up with one video.
+The CLI streams the file, saves the file address and retry key beside the token, then submits the upload. It reuses that receipt for identical bytes and the same post. Changing the bytes starts a new upload.
+
+- To resume an interrupted upload, repeat the command as the same editor on the same machine.
+- To start over after processing failed, or restore this file after another video replaced it, add `--new`. This uploads the bytes again and replaces the receipt before notifying the builder.
+- If a run with `--new` is interrupted, check `get_post` first. To resume, repeat **without `--new`**.
+
+A retry during processing or duplicate delivery of a job can leave an unused copy at Mux. The post ends up with one video.
 
 ## 4. Set tags, author and course
 
@@ -162,9 +173,11 @@ For direct uploads, request `GET /api/uploads/signed-url?objectName=…`, PUT th
 | `authorization_pending` | Finish approval. The CLI waits between polls. |
 | `LoginFailed`, `expired_token`, `access_denied`, `invalid_request`, `unsupported_grant_type`, `temporarily_unavailable` | Start login again. Direct clients must send the device code in form data using the device grant type. |
 | `LoginRequired`, `invalid_token`, HTTP 401 | Check editor access and sign in again. Check the actor label for direct calls. |
-| `LogoutFailed` | Revocation was unconfirmed. Keep the file and retry logout. |
+| `LogoutFailed` | Revocation was unconfirmed. The CLI kept the file. Retry logout. The token may already have expired and expires at most 30 days after sign-in. A new `login` replaces the file. |
 | `PublishingOff`, `UnknownTool` | Verify the tool name and ask the operator to check all four settings. |
-| `UploadInterrupted` | Repeat the upload with the same file, machine, editor and post. |
+| `NotDraft` | Check the post and only use `--replace-published` if you intend to replace its video. |
+| `StorageRefused` | Check the HTTP status and file size. Ask the operator about storage permissions if needed. |
+| `UploadInterrupted` | Check `get_post` and retry with the same file, machine, editor and post, without `--new`. |
 | `InvalidInput`, HTTP 400 | Correct missing, invalid or extra fields. Keep the original retry key. |
 | `Forbidden`, `Unauthorized`, `ApprovalDenied`, HTTP 403 | Check the caller's current role and permissions. Ask the owner or an admin for help. |
 | `NotFound` | Check the ID and whether the caller can read or manage that content. |
@@ -177,6 +190,6 @@ For direct uploads, request `GET /api/uploads/signed-url?objectName=…`, PUT th
 | `InvalidTranscript` | Start from timestamped results. Match caption words to sentence text and check times. |
 | `TranscriptSavedIncomplete` | Read the saved correction and resubmit with the new version to refresh captions. |
 | `SavedIncomplete`, `post_saved_update_incomplete` | The save committed. Check the post or order. Refresh with `update_post` using just the ID for each affected post or `failedIds` entry you manage. Ask other owners to refresh theirs. Repeat a delete only to finish your own confirmed deletion. |
-| `StoreUnavailable`, `RequestFailed`, `InvalidOutput`, HTTP 5xx | Check the stored result before retrying a write. For creation repeat the same call with the same key. After an uncertain restart wait a few minutes, then call `get_transcript`. Retry `redo_transcript` if the version is unchanged or there is still no transcript. |
+| `StoreUnavailable`, `RequestFailed`, `InvalidOutput`, HTTP 5xx | Check the stored result before retrying a write. For `create_draft`, look with `list_posts` first. In publishing mode repeat creation with the same key. After an uncertain restart wait a few minutes, then call `get_transcript`. Retry `redo_transcript` if the version is unchanged or there is still no transcript. |
 
 The post API also uses `unsupported_post`, `unsupported_credits`, `author_unavailable`, `invalid_transcript`, `transcript_unavailable`, `video_parent_conflict`, `transcript_saved_incomplete`, `unsupported_course`, `structure_paused`, `lesson_access_change` and `post_version_collision` for the corresponding tool errors.

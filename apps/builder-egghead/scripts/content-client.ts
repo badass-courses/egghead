@@ -1,8 +1,19 @@
 import { createHash, randomUUID } from "node:crypto";
-import { constants, openAsBlob } from "node:fs";
-import { link, mkdir, open, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import {
+  link,
+  mkdir,
+  open,
+  readFile,
+  rename,
+  rm,
+  unlink,
+  writeFile,
+  type FileHandle,
+} from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
+import { parseArgs } from "node:util";
 import { z } from "zod";
 
 const commands = {
@@ -12,8 +23,9 @@ const commands = {
     description: "Send a JSON object to a content tool.",
   },
   upload: {
-    command: "upload <file> --post <id>",
-    description: "Upload or resume a video for a post.",
+    command: "upload <file> --post <id> [--new] [--replace-published]",
+    description:
+      "Resume by default. Use --new to start over and --replace-published to allow a non-draft post.",
   },
   logout: { command: "logout", description: "Revoke and remove the saved token." },
 };
@@ -46,12 +58,23 @@ async function readPrivate(path: string) {
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const stats = await file.stat();
-    if (!stats.isFile() || stats.nlink !== 1 || stats.uid !== process.getuid?.())
+    if (!stats.isFile() || stats.uid !== process.getuid?.())
       fail("PrivateFile", "Use a regular private file owned by this user.");
     await file.chmod(0o600);
     return await file.readFile("utf8");
   } finally {
     await file.close();
+  }
+}
+
+async function writePrivate(path: string, data: string, replace: boolean) {
+  const temp = path + "." + randomUUID();
+  await writeFile(temp, data, { mode: 0o600, flag: "wx" });
+  try {
+    if (replace) await rename(temp, path);
+    else await link(temp, path);
+  } finally {
+    await rm(temp, { force: true });
   }
 }
 
@@ -61,7 +84,20 @@ async function request(url: string, init: RequestInit = {}, token?: string) {
   return fetch(url, { ...init, headers, redirect: "error", signal: AbortSignal.timeout(90_000) });
 }
 
+const tokenAdvice =
+  "The token may already have expired (30 days after sign-in at the latest), and a new login replaces the file.";
+
+async function revoke(origin: string, token: string) {
+  try {
+    const response = await request(origin + "/oauth/revoke", { method: "POST" }, token);
+    return response.status === 204;
+  } catch {
+    return false;
+  }
+}
+
 async function login(origin: string, path: string, prompt: Print) {
+  const previous = await optionalToken(path);
   const started = await request(origin + "/oauth/device/code", { method: "POST" });
   if (!started.ok)
     fail(
@@ -91,15 +127,16 @@ async function login(origin: string, path: string, prompt: Print) {
     const result = json.parse(await response.json());
     if (response.ok) {
       const token = z.string().uuid().parse(result.access_token);
-      const temp = path + "." + randomUUID();
-      await writeFile(temp, token, { mode: 0o600, flag: "wx" });
-      try {
-        await rename(temp, path);
-      } catch (error) {
-        await unlink(temp);
-        throw error;
-      }
-      return { signedIn: true, expiresIn: z.number().parse(result.expires_in) };
+      const expiresIn = z.number().parse(result.expires_in);
+      await writePrivate(path, token, true);
+      const signedIn = { signedIn: true, expiresIn };
+      if (!previous || previous === token) return signedIn;
+      const previousTokenRevoked = await revoke(origin, previous);
+      return {
+        ...signedIn,
+        previousTokenRevoked,
+        ...(!previousTokenRevoked && { message: tokenAdvice }),
+      };
     }
     if (result.error !== "authorization_pending")
       fail("LoginFailed", "Approval failed or expired. Start login again.", commands.login);
@@ -108,14 +145,21 @@ async function login(origin: string, path: string, prompt: Print) {
   return poll();
 }
 
-async function savedToken(path: string) {
+async function optionalToken(path: string) {
   try {
     const value = (await readPrivate(path)).trim();
     if (value) return value;
   } catch (error) {
     if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
   }
-  return fail("LoginRequired", "Sign in to this builder first.", commands.login);
+  return undefined;
+}
+
+async function savedToken(path: string) {
+  return (
+    (await optionalToken(path)) ??
+    fail("LoginRequired", "Sign in to this builder first.", commands.login)
+  );
 }
 
 async function inputFile(path: string) {
@@ -170,30 +214,51 @@ const progress = z.object({
   idempotencyKey: z.string().uuid(),
 });
 
-async function prepareVideo(
-  origin: string,
-  dir: string,
-  token: string,
-  path: string,
-  post: string,
-) {
-  const clip = await openAsBlob(path);
-  if (!clip.size) fail("InputFile", "Choose a nonempty video file.", commands.upload);
-  const digest = createHash("sha256").update(JSON.stringify([origin, post]));
-  await clip.stream().pipeTo(
-    new WritableStream({
-      write(chunk) {
-        digest.update(chunk);
+function uploadOptions(args: string[]) {
+  try {
+    const { values, positionals } = parseArgs({
+      args,
+      allowPositionals: true,
+      options: {
+        post: { type: "string" },
+        new: { type: "boolean" },
+        "replace-published": { type: "boolean" },
       },
-    }),
-  );
-  const receipt = join(dir, "upload-" + digest.digest("hex") + ".json");
+    });
+    const [path] = positionals;
+    if (path && positionals.length === 1 && values.post)
+      return { path, post: values.post, fresh: values.new, replace: values["replace-published"] };
+  } catch {
+    // Report usage without echoing the supplied arguments.
+  }
+  return fail("Usage", "Check the file, --post ID and upload options.", commands.upload);
+}
+type Upload = ReturnType<typeof uploadOptions>;
+
+function unreadable(): never {
+  return fail("InputFile", "Choose a readable video file.", commands.upload);
+}
+
+async function savedUpload(receipt: string) {
   try {
     return progress.parse(JSON.parse(await readPrivate(receipt)));
   } catch (error) {
-    if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined;
+    return fail(
+      "PrivateFile",
+      "Cannot read the upload receipt. Check get_post before using --new.",
+      commands.upload,
+    );
   }
+}
 
+async function putVideo(
+  origin: string,
+  token: string,
+  path: string,
+  clip: FileHandle,
+  size: number,
+) {
   const sign = await request(
     origin + "/api/uploads/signed-url?objectName=" + encodeURIComponent(basename(path)),
     {},
@@ -209,25 +274,76 @@ async function prepareVideo(
     .parse(await sign.json());
   if (signedUrl.split("?")[0] !== publicUrl) throw new Error();
   // Only the signed PUT goes to storage. The bearer token stays on the builder.
-  const put = await fetch(signedUrl, { method: "PUT", body: clip, redirect: "error" });
-  if (!put.ok) throw new Error();
+  const init = {
+    method: "PUT",
+    headers: { "Content-Length": String(size) },
+    // Node and the DOM declare different reader types for the same built-in stream.
+    body: z.instanceof(ReadableStream).parse(clip.readableWebStream()),
+    duplex: "half",
+    redirect: "error",
+  } as const;
+  const put = await fetch(signedUrl, init);
+  if (!put.ok)
+    throw new Refusal(
+      {
+        code: "StorageRefused",
+        status: put.status,
+        message: "Storage refused the file. Check the HTTP status before retrying.",
+      },
+      commands.upload,
+    );
 
-  const saved = { url: publicUrl, idempotencyKey: randomUUID() };
-  // Finish the file before making it visible. Concurrent uploads share the winning receipt.
-  const temp = receipt + "." + randomUUID();
-  await writeFile(temp, JSON.stringify(saved), { mode: 0o600, flag: "wx" });
+  return publicUrl;
+}
+
+async function prepareVideo(
+  origin: string,
+  dir: string,
+  token: string,
+  { path, post, fresh }: Upload,
+) {
+  const clip = await open(path, constants.O_RDONLY | constants.O_NONBLOCK).catch(unreadable);
   try {
-    await link(temp, receipt);
-    return saved;
-  } catch (error) {
-    if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error;
-    return progress.parse(JSON.parse(await readPrivate(receipt)));
+    const { size, mtimeMs } = await clip.stat().catch(unreadable);
+    if (!size || size > 5_000_000_000)
+      fail("InputFile", "Choose a nonempty video file up to 5 GB.", commands.upload);
+    const digest = createHash("sha256").update(JSON.stringify([origin, post]));
+    try {
+      // Positional reads leave the same file open at byte zero for the PUT.
+      for await (const chunk of clip.createReadStream({ start: 0, autoClose: false }))
+        digest.update(chunk);
+    } catch {
+      return unreadable();
+    }
+    const receipt = join(dir, "upload-" + digest.digest("hex") + ".json");
+    const existing = !fresh && (await savedUpload(receipt));
+    if (existing) return existing;
+    const url = await putVideo(origin, token, path, clip, size);
+    if ((await clip.stat()).mtimeMs !== mtimeMs)
+      fail(
+        "InputFile",
+        "The video changed during upload. Retry with the finished file.",
+        commands.upload,
+      );
+    const saved = { url, idempotencyKey: randomUUID() };
+    // A fresh upload replaces the receipt before notification. Ordinary retries share the first one.
+    try {
+      await writePrivate(receipt, JSON.stringify(saved), Boolean(fresh));
+      return saved;
+    } catch (error) {
+      if (!fresh && error instanceof Error && "code" in error && error.code === "EEXIST") {
+        const winner = await savedUpload(receipt);
+        if (winner) return winner;
+      }
+      throw error;
+    }
   } finally {
-    await unlink(temp);
+    await clip.close();
   }
 }
 
-async function upload(origin: string, dir: string, token: string, path: string, post: string) {
+async function upload(origin: string, dir: string, token: string, options: Upload) {
+  const { path, post, replace, fresh } = options;
   try {
     const listed = await mcp(origin, token);
     const tools = z.array(z.object({ name: z.string() })).parse(listed.tools);
@@ -235,7 +351,13 @@ async function upload(origin: string, dir: string, token: string, path: string, 
       fail("PublishingOff", "The builder needs all four publishing settings before upload.");
     const parent = await mcp(origin, token, "get_post", { id: post });
     if (parent.id !== post) fail("NotFound", "Check the post ID and your editor permissions.");
-    const { url, idempotencyKey } = await prepareVideo(origin, dir, token, path, post);
+    if (!replace && json.safeParse(parent.fields).data?.state !== "draft")
+      fail(
+        "NotDraft",
+        "Check get_post. To replace a video outside a draft, use --replace-published.",
+        commands.upload,
+      );
+    const { url, idempotencyKey } = await prepareVideo(origin, dir, token, options);
     const result = await request(
       origin + "/api/uploads/new",
       {
@@ -258,7 +380,9 @@ async function upload(origin: string, dir: string, token: string, path: string, 
     if (error instanceof Refusal) throw error;
     return fail(
       "UploadInterrupted",
-      "Check the file and connection. Retry with the same file and post on this machine.",
+      fresh
+        ? "Check get_post first. To resume, repeat without --new on this machine."
+        : "Check the connection. Retry with the same file and post on this machine.",
       commands.upload,
     );
   }
@@ -293,31 +417,31 @@ export async function runContent(args: string[], out: Print, prompt: Print) {
         return done(await mcp(origin, token, first, input));
       } catch (error) {
         if (error instanceof Refusal) throw error;
-        const keyed = (first === "create_post" || first === "create_draft") && input.idempotencyKey;
-        return fail(
-          "RequestFailed",
-          keyed
-            ? "No reply confirmed. Repeat the same call with the same idempotencyKey."
-            : "No reply confirmed. Read the current content before repeating a write.",
-          commands.call,
-        );
+        let advice = "Read the current content before repeating a write.";
+        if (first === "create_draft") {
+          advice = "Check list_posts first.";
+          if (input.idempotencyKey)
+            advice += " In publishing mode, retry with the same idempotencyKey.";
+        } else if (first === "create_post" && input.idempotencyKey) {
+          advice = "Repeat the same call with the same idempotencyKey.";
+        }
+        return fail("RequestFailed", "No reply confirmed. " + advice, commands.call);
       }
     }
-    const post = params[2];
-    if (verb === "upload" && first && second === "--post" && post && params.length === 3) {
+    if (verb === "upload") {
+      const options = uploadOptions(params);
       token = await savedToken(path);
-      return done(await upload(origin, dir, token, first, post));
+      return done(await upload(origin, dir, token, options));
     }
     if (verb !== "logout" || params.length) fail("Usage", "Check the command and its arguments.");
     token = await savedToken(path);
-    const response = await request(origin + "/oauth/revoke", { method: "POST" }, token);
-    if (response.status !== 204)
+    if (!(await revoke(origin, token)))
       fail(
         "LogoutFailed",
-        "Revocation was not confirmed. The local token is still saved.",
+        "Revocation was not confirmed. The local file was kept. " + tokenAdvice,
         commands.logout,
       );
-    await unlink(path);
+    if ((await optionalToken(path)) === token) await unlink(path);
     return done({ revoked: true }, [commands.login]);
   } catch (error) {
     const failure =

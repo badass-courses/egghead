@@ -1,4 +1,16 @@
-import { chmod, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  link,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  stat,
+  symlink,
+  truncate,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -25,7 +37,7 @@ const run = async (...args: string[]) => {
   expect(code).toBe(result.ok ? 0 : 1);
   return result;
 };
-const login = async () => {
+const login = async (revoke?: typeof fetch) => {
   request
     .mockResolvedValueOnce(
       Response.json({
@@ -38,15 +50,18 @@ const login = async () => {
     )
     .mockResolvedValueOnce(Response.json({ error: "authorization_pending" }, { status: 403 }))
     .mockResolvedValueOnce(Response.json({ access_token: token, expires_in: 600 }));
+  if (revoke) request.mockImplementationOnce(revoke);
   const pending = run("login");
   await vi.waitFor(() => expect(prompts).toHaveLength(1));
   expect(prompts[0]).toContain(origin + "/activate");
   expect(prompts[0]).toContain("test-code");
   expect(prompts[0]).not.toContain("private-device-code");
   await vi.advanceTimersByTimeAsync(2100);
-  expect(await pending).toMatchObject({ ok: true });
+  const result = await pending;
+  expect(result).toMatchObject({ ok: true });
   expect(String(request.mock.calls[1]?.[1]?.body)).toContain("device_code=private-device-code");
   request.mockClear();
+  return result.result;
 };
 beforeEach(async () => {
   root = await mkdtemp(join(tmpdir(), "content-cli-"));
@@ -80,6 +95,52 @@ it("exchanges a device code, keeps the file private, and revokes before removing
     "Bearer " + token,
   );
   await expect(stat(path)).rejects.toMatchObject({ code: "ENOENT" });
+});
+
+it.each([204, 401, 503, 0])(
+  "saves the new token first and reports the previous revocation (%i)",
+  async (status) => {
+    await login();
+    const path = join(root, "egghead", "builder.test", "token");
+    const previous = randomUUID();
+    await writeFile(path, previous);
+    let saved = "";
+    let bearer = "";
+    let address = "";
+    const result = await login(async (url, init) => {
+      saved = await readFile(path, "utf8");
+      bearer = new Headers(init?.headers).get("Authorization") ?? "";
+      address = String(url);
+      if (!status) throw new Error("network " + previous);
+      return new Response(null, { status });
+    });
+    expect(saved).toBe(token);
+    expect(address).toBe(origin + "/oauth/revoke");
+    expect(bearer).toBe("Bearer " + previous);
+    expect(result).toMatchObject({ signedIn: true, previousTokenRevoked: status === 204 });
+    if (status !== 204) expect(result.message).toMatch(/expired.*30 days.*login.*replaces/i);
+    expect([...output, ...prompts].join(" ")).not.toContain(previous);
+    expect(await readFile(path, "utf8")).toBe(token);
+  },
+);
+
+it("keeps the file on a 401 and preserves a more recent login on a confirmed logout", async () => {
+  await login();
+  const path = join(root, "egghead", "builder.test", "token");
+  request.mockResolvedValueOnce(Response.json({ error: "invalid_token" }, { status: 401 }));
+  expect(await run("logout")).toMatchObject({
+    error: { code: "LogoutFailed" },
+    fix: expect.stringMatching(/expired.*30 days.*login.*replaces/i),
+  });
+  expect(await readFile(path, "utf8")).toBe(token);
+  const newer = randomUUID();
+  request.mockImplementationOnce(async () => {
+    await writeFile(path, newer);
+    return new Response(null, { status: 204 });
+  });
+  expect(await run("logout")).toMatchObject({ ok: true, result: { revoked: true } });
+  expect(await readFile(path, "utf8")).toBe(newer);
+  expect(output.join("")).not.toContain(newer);
 });
 
 it("sends a labeled tool call from a file, preserving structured results and errors", async () => {
@@ -135,7 +196,8 @@ it("gives sign-in advice without a token and keeps credentials scoped to the ori
 const accepted = () => Response.json({ success: true, videoResourceId: "video" });
 const tools = () =>
   Response.json({ result: { tools: [{ name: "create_post" }, { name: "publish_post" }] } });
-const post = () => Response.json({ result: { structuredContent: { id: "draft" } } });
+const post = (state = "draft") =>
+  Response.json({ result: { structuredContent: { id: "draft", fields: { state } } } });
 const signed = (address: string) =>
   Response.json({ publicUrl: address, signedUrl: address + "?signature=private" });
 
@@ -145,11 +207,15 @@ it("resumes after a lost upload reply with the same URL and key, without putting
   const args = ["upload", video, "--post", "draft"];
   await writeFile(video, "first clip");
   const address = "https://storage.test/first.mp4";
+  let bytes = "";
   request
     .mockResolvedValueOnce(tools())
     .mockResolvedValueOnce(post())
     .mockResolvedValueOnce(signed(address))
-    .mockResolvedValueOnce(new Response())
+    .mockImplementationOnce(async (_, init) => {
+      bytes = await new Response(init?.body).text();
+      return new Response();
+    })
     .mockRejectedValueOnce(new Error("lost response " + token));
   expect(await run(...args)).toMatchObject({
     ok: false,
@@ -162,7 +228,8 @@ it("resumes after a lost upload reply with the same URL and key, without putting
   expect(put?.[1]?.method).toBe("PUT");
   expect(new Headers(put?.[1]?.headers).has("Authorization")).toBe(false);
   expect(put?.[1]?.redirect).toBe("error");
-  expect(await new Response(put?.[1]?.body).text()).toBe("first clip");
+  expect(bytes).toBe("first clip");
+  expect(new Headers(put?.[1]?.headers).get("Content-Length")).toBe(String(bytes.length));
   expect(notify?.[0]).toBe(origin + "/api/uploads/new");
   const sent = JSON.parse(String(notify?.[1]?.body));
   expect(sent).toMatchObject({
@@ -190,6 +257,114 @@ it("resumes after a lost upload reply with the same URL and key, without putting
   expect(JSON.parse(String(request.mock.lastCall?.[1]?.body)).idempotencyKey).not.toEqual(
     sent.idempotencyKey,
   );
+});
+
+const offerUpload = (address: string, state = "draft") =>
+  request
+    .mockClear()
+    .mockResolvedValueOnce(tools())
+    .mockResolvedValueOnce(post(state))
+    .mockResolvedValueOnce(signed(address))
+    .mockResolvedValueOnce(new Response());
+const sentUpload = () => JSON.parse(String(request.mock.lastCall?.[1]?.body));
+
+it("replaces a receipt before notifying the builder and resumes the replacement after a lost reply", async () => {
+  await login();
+  const video = join(root, "clip.mp4");
+  const args = ["upload", video, "--post", "draft"];
+  await writeFile(video, "unchanged clip");
+  offerUpload("https://storage.test/old").mockResolvedValueOnce(accepted());
+  expect((await run(...args)).ok).toBe(true);
+  const first = sentUpload();
+  const dir = join(root, "egghead", "builder.test");
+  const receipt = join(dir, (await readdir(dir)).find((name) => name.startsWith("upload-")) ?? "");
+  const address = "https://storage.test/replacement";
+  let atPost = "";
+  offerUpload(address).mockImplementationOnce(async () => {
+    atPost = await readFile(receipt, "utf8");
+    throw new Error("connection closed");
+  });
+  expect(await run(...args, "--new")).toMatchObject({
+    error: { code: "UploadInterrupted" },
+    fix: expect.stringMatching(/get_post.*without --new/i),
+  });
+  const replacement = sentUpload();
+  expect(replacement.idempotencyKey).not.toBe(first.idempotencyKey);
+  expect(replacement.file.url).toBe(address);
+  expect(JSON.parse(atPost)).toEqual({ url: address, idempotencyKey: replacement.idempotencyKey });
+  expect((await stat(receipt)).mode & 0o777).toBe(0o600);
+  // The temporary name can still exist when another process reads the receipt.
+  await link(receipt, receipt + ".temp");
+  request
+    .mockClear()
+    .mockResolvedValueOnce(tools())
+    .mockResolvedValueOnce(post())
+    .mockResolvedValueOnce(accepted());
+  expect((await run(...args)).ok).toBe(true);
+  expect(sentUpload()).toEqual(replacement);
+  expect(request).toHaveBeenCalledTimes(3);
+  await unlink(receipt);
+  await symlink(receipt + ".temp", receipt);
+  request.mockClear().mockResolvedValueOnce(tools()).mockResolvedValueOnce(post());
+  expect((await run(...args)).ok).toBe(false);
+  expect(request).toHaveBeenCalledTimes(2);
+  offerUpload("https://storage.test/fresh").mockResolvedValueOnce(accepted());
+  expect((await run("upload", "--new", video, "--post", "draft")).ok).toBe(true);
+  expect(sentUpload().file.url).toBe("https://storage.test/fresh");
+  expect(await readFile(receipt + ".temp", "utf8")).toBe(atPost);
+  expect(JSON.parse(await readFile(receipt, "utf8")).idempotencyKey).toBe(
+    sentUpload().idempotencyKey,
+  );
+});
+
+it.each(["published", "archived"])(
+  "requires a separate choice to replace a video on a %s post",
+  async (state) => {
+    await login();
+    const video = join(root, "clip.mp4");
+    await writeFile(video, "replacement");
+    const args = ["upload", video, "--post", "draft"];
+    request.mockClear().mockResolvedValueOnce(tools()).mockResolvedValueOnce(post(state));
+    expect(await run(...args, "--new")).toMatchObject({
+      error: { code: "NotDraft" },
+      fix: expect.stringContaining("--replace-published"),
+    });
+    expect(request).toHaveBeenCalledTimes(2);
+    offerUpload("https://storage.test/published", state).mockResolvedValueOnce(accepted());
+    expect((await run(...args, "--replace-published", "--new")).ok).toBe(true);
+    expect(request).toHaveBeenCalledTimes(5);
+  },
+);
+
+it.each(["missing", "oversized"])("refuses %s input before requesting storage", async (kind) => {
+  await login();
+  const video = join(root, "clip.mp4");
+  const args = ["upload", video, "--post", "draft"];
+  if (kind === "oversized") {
+    await writeFile(video, "");
+    await truncate(video, 5_000_000_001);
+  }
+  request.mockResolvedValueOnce(tools()).mockResolvedValueOnce(post());
+  const result = await run(...args);
+  expect(result).toMatchObject({ error: { code: "InputFile" } });
+  if (kind === "oversized") expect(result.fix).toContain("5 GB");
+  expect(request).toHaveBeenCalledTimes(2);
+});
+
+it("reports only the storage status when a PUT is refused", async () => {
+  await login();
+  const video = join(root, "clip.mp4");
+  const args = ["upload", video, "--post", "draft"];
+  await writeFile(video, "clip");
+  request
+    .mockClear()
+    .mockResolvedValueOnce(tools())
+    .mockResolvedValueOnce(post())
+    .mockResolvedValueOnce(signed("https://storage.test/refused"))
+    .mockResolvedValueOnce(new Response("storage detail", { status: 403 }));
+  expect(await run(...args)).toMatchObject({ error: { code: "StorageRefused", status: 403 } });
+  expect(output.join("")).not.toMatch(/signature|storage.test|storage detail/);
+  expect(request).toHaveBeenCalledTimes(4);
 });
 
 it("checks publishing before upload and keeps the storage URL out of errors", async () => {
@@ -223,11 +398,23 @@ it.each(["create_draft", "create_post"])(
     request.mockRejectedValueOnce(new Error("transport detail " + token));
     expect(await run("call", name, input)).toMatchObject({
       error: { code: "RequestFailed" },
-      fix: expect.stringMatching(/same.*idempotencyKey/i),
+      fix: expect.stringMatching(
+        name === "create_draft" ? /list_posts.*same.*idempotencyKey/i : /same.*idempotencyKey/i,
+      ),
     });
     expect(output.join("")).not.toContain("transport detail");
   },
 );
+
+it("checks the list before repeating an unkeyed draft creation", async () => {
+  await login();
+  const input = join(root, "draft.json");
+  await writeFile(input, "{}");
+  request.mockRejectedValueOnce(new Error());
+  const result = await run("call", "create_draft", input);
+  expect(result.fix).toContain("list_posts");
+  expect(result.fix).not.toMatch(/key/i);
+});
 
 it("does not retry an expired device code or print a failed token response", async () => {
   request
