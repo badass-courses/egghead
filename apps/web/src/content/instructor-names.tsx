@@ -1,6 +1,6 @@
 import Image from "next/image";
 
-import { safePublicAvatarUrl } from "../profile/contracts";
+import { sharedPicture } from "../profile/contracts";
 import type { RecordedInstructor } from "./instructors";
 
 function instructorInitials(name: string) {
@@ -12,7 +12,7 @@ function instructorInitials(name: string) {
 }
 
 function InstructorName({ image, name }: RecordedInstructor) {
-  const safeImage = safePublicAvatarUrl(image);
+  const safeImage = sharedPicture(image);
 
   return (
     <div

@@ -14,6 +14,7 @@ import {
 } from "../content/fields";
 import { instructorNamesByContentId, instructorUserIdsForName } from "../content/instructors";
 import { notUnlistedSql, publicVisibilitySql } from "../content/publication";
+import { sharedPicture } from "../profile/contracts";
 import { contentResourceSlugSql } from "../content/resource-slug";
 import {
   PRO_FEED_LIMIT,
@@ -846,7 +847,7 @@ export async function readInstructorFeed(
         slug,
         fullName: primary.name,
         bioShort: stringField(userFields, "bioShort") ?? stringField(userFields, "bio") ?? "",
-        avatarUrl: primary.image,
+        avatarUrl: sharedPicture(primary.image),
       },
       entries: [
         ...courses.map((course): InstructorFeedEntry => ({ kind: "course", course })),

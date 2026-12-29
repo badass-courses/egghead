@@ -48,6 +48,8 @@ it("leaves no line, no picture and no gap when nobody is recorded", async () => 
 it("shows the instructor with their picture", async () => {
   const html = await page([{ name: "Ada Teacher", image: picture("ada") }]);
   expect(names(html).map(([, name]) => name)).toEqual(["Ada Teacher"]);
+  // One column as wide as the page: a long word in the title breaks instead of widening it.
+  expect(html).toMatch(/<div class="grid grid-cols-1 gap-3"[^>]*><header/);
   expect(underTitle(html)).toContain(encodeURIComponent(picture("ada")));
 });
 
@@ -55,6 +57,7 @@ it("shows initials without a picture, or with one from elsewhere", async () => {
   const htmls = await Promise.all([
     page([{ name: "Ada Teacher", image: null }]),
     page([{ name: "Ada Teacher", image: "https://elsewhere.example.invalid/ada.png" }]),
+    page([{ name: "Ada Teacher", image: "https://www.gravatar.com/avatar/made-from-an-address" }]),
   ]);
   for (const html of htmls) {
     expect(underTitle(html)).toContain(">AT</span>");

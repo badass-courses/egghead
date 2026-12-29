@@ -165,7 +165,7 @@ const muxVideoFields: Fields = {
 };
 
 /** Who is recorded as having taught the lesson. */
-let teachers: { contentId: string; userId: string; name: string; image: null }[] = [];
+let teachers: { contentId: string; userId: string; name: string; image: string | null }[] = [];
 
 /* Answers each lesson query by shape, so old and new readers both work. */
 function serveDatabase(fields: Fields, parentCourse: boolean, videoFields = muxVideoFields) {
@@ -397,6 +397,8 @@ describe("a lesson page names who teaches it", () => {
     serveDatabase(lessonFields({ isProContent }), false);
     const { page } = await renderStandalone();
     expect(teachersOn(page)).toEqual(shown);
+    // One column as wide as the page: a long word in the title breaks instead of widening it.
+    expect(page).toMatch(/<div class="grid grid-cols-1 gap-3"><header/);
     // Right under the title and the text, before the player.
     const underText = page.split("A synthetic lesson</p>")[1]?.split("data-video-state")[0] ?? "";
     expect(teachersOn(underText)).toEqual(shown);
@@ -406,13 +408,46 @@ describe("a lesson page names who teaches it", () => {
     const course = await renderCourseLesson();
     // Twice in what is sent: while the progress loads, and in what takes its place.
     expect(teachersOn(course.page)).toEqual([...shown, ...shown]);
+    expect(course.page.match(/<div class="order-2 grid grid-cols-1 gap-3 /g)).toHaveLength(2);
   });
 
-  it("not in the player other sites embed", async () => {
-    teachers = [ada];
+  it("nobody when only its course has a teacher", async () => {
+    asViewer("signed-out");
+    h.course.value = {
+      ...syntheticCourse(false),
+      instructors: [{ name: "Cy Course", image: null }],
+    };
+    serveDatabase(lessonFields({ isProContent: true }), true);
+    const { page } = await renderCourseLesson();
+    expect(page).toContain("Synthetic lesson");
+    expect(teachersOn(page)).toEqual([]);
+  });
+
+  const gravatar = "https://www.gravatar.com/avatar/made-from-an-address";
+  // How a picture that may be shown looks is in course-instructors.test.tsx.
+  it.each([
+    ["made from the email address", gravatar],
+    [
+      "the same inside another address",
+      `https://res.cloudinary.com/x/image/fetch/${encodeURIComponent(gravatar)}`,
+    ],
+    ["from elsewhere", "https://elsewhere.example.invalid/ada.png"],
+  ])("a picture's address stays out of the page and the embed: %s", async (_, image) => {
+    teachers = [{ ...ada, image }];
+    const told = /gravatar|elsewhere/i;
+    // Paid, for a member: what the player gets of the lesson is in here as well.
+    asViewer("member");
+    serveDatabase(lessonFields({ isProContent: true }), false);
+    const { page } = await renderStandalone();
+    expect(teachersOn(page)).toEqual(["Ada Teacher"]);
+    expect(page).not.toMatch(told);
+    const paid = await renderEmbed();
     asViewer("signed-out");
     serveDatabase(lessonFields({ isProContent: false }), false);
-    expect((await renderEmbed()).page).not.toContain("Ada");
+    const free = await renderEmbed();
+    expect(paid.page).toContain("LessonMuxPlayer");
+    expect(free.page).toContain("LessonMuxPlayer");
+    expect(paid.page + free.page).not.toMatch(/Ada|githubusercontent|gravatar|elsewhere/i);
   });
 });
 

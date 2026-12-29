@@ -315,7 +315,7 @@ export function CourseLessonDetails({
   return (
     <>
       {navigation}
-      <div className="order-2 grid gap-3 min-[960px]:order-3 min-[960px]:col-span-2">
+      <div className="order-2 grid grid-cols-1 gap-3 min-[960px]:order-3 min-[960px]:col-span-2">
         {header}
         <InstructorNames instructors={instructors} />
       </div>
@@ -380,7 +380,7 @@ function LessonMain({
   return (
     <MuxPlayerProvider>
       <Stack gap="loose">
-        <div className="grid gap-3">
+        <div className="grid grid-cols-1 gap-3">
           <SectionHeader description={lesson.description} eyebrow={eyebrow} title={lesson.title} />
           <InstructorNames instructors={lesson.instructors} />
         </div>

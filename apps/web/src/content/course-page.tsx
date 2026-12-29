@@ -24,7 +24,7 @@ export async function CoursePageStatic({
         <div className="egghead-collection-lesson-main">
           <Stack gap="loose">
             <div
-              className="grid gap-3"
+              className="grid grid-cols-1 gap-3"
               data-course-access={isEggheadFreeMode() ? "free" : course.access}
             >
               <SectionHeader
