@@ -4828,6 +4828,8 @@ function lostClick(
   shown: { readonly selection: string; readonly key: string },
   country: string,
   send: (url: string) => Promise<{ readonly status: string }>,
+  /** Runs once this click has seen that the link lost its offer. */
+  seen: () => Promise<void> = async () => {},
 ) {
   const form = new FormData();
   form.set("plan", "monthly");
@@ -4837,6 +4839,11 @@ function lostClick(
   const live = runtimeSignupCheckoutDeps(MEMBERSHIP_ORIGIN);
   const deps: SignupCheckoutDeps = {
     ...live,
+    lostOffer: async (...input) => {
+      const lost = await live.lostOffer(...input);
+      await seen();
+      return lost;
+    },
     route: async () => ({ kind: "cb_new" }),
     reissue: (input) =>
       sendSignupStartNow(
@@ -4940,14 +4947,36 @@ describe("a signed-out buyer's discounted link sent while their team checkout wa
       sent.push(url);
       return { status: "sent" };
     };
+    // Neither goes on before both have looked. Started together, one can still finish
+    // before the other looks. That one comes later and finds a used link: the next test.
+    const waiting: Array<() => void> = [];
+    const together = () =>
+      new Promise<void>((resolve) => {
+        waiting.push(resolve);
+        if (waiting.length >= 2) for (const go of waiting) go();
+      });
     const results = await Promise.all([
-      lostClick(link, shownFor(link), "SK", record),
-      lostClick(link, shownFor(link), "SK", record),
+      lostClick(link, shownFor(link), "SK", record, together),
+      lostClick(link, shownFor(link), "SK", record, together),
     ]);
     expect(results.filter((result) => result.kind === "check_email")).toHaveLength(1);
     expect(results.filter((result) => result.kind !== "check_email")).toEqual([
       { kind: "refused", reason: "checkout-pending" },
     ]);
+    expect(sent).toHaveLength(1);
+  });
+
+  it("a second click after the first has sent the email finds a used link, and sends nothing", async () => {
+    offer([regional]);
+    const checkout = await start("annual", 5, true);
+    const link = await quotedLink(checkout, "ppp", "SK");
+    const sent: string[] = [];
+    const record = async (url: string) => {
+      sent.push(url);
+      return { status: "sent" };
+    };
+    expect(await lostClick(link, shownFor(link), "SK", record)).toEqual({ kind: "check_email" });
+    expect(await lostClick(link, shownFor(link), "SK", record)).toEqual({ kind: "link_invalid" });
     expect(sent).toHaveLength(1);
   });
 
