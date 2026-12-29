@@ -282,6 +282,27 @@ describe("beta read-only boundaries", () => {
     expect([gone.status, gone.headers.getSetCookie().length]).toEqual([200, 1]);
   });
 
+  it("leaves every other Auth.js answer alone after a failed session read", async () => {
+    vi.stubEnv("EGGHEAD_RUNTIME", "beta");
+    vi.stubEnv("EGGHEAD_AUTH_ENABLED", "1");
+    const auth = await import("./app/api/auth/[...nextauth]/route");
+    const { noteSessionReadFailed } = await import("./coursebuilder/session-read");
+    const headers = { "set-cookie": "authjs.session-token=; Max-Age=0" };
+    const answer = () => {
+      noteSessionReadFailed();
+      return Response.json(null, { headers });
+    };
+    mocks.authGet.mockImplementationOnce(answer);
+    mocks.authPost.mockImplementationOnce(answer).mockImplementationOnce(answer);
+    const answers = await Promise.all([
+      auth.GET(req("/api/auth/csrf")),
+      auth.POST(req("/api/auth/signout", "POST")),
+      auth.POST(req("/api/auth/callback/postmark", "POST")),
+    ]);
+    expect(answers.map(({ status }) => status)).toEqual([200, 200, 200]);
+    expect(answers.map(({ headers: sent }) => sent.getSetCookie().length)).toEqual([1, 1, 1]);
+  });
+
   it("disables GitHub and magic links with keys present without dropping session reads", async () => {
     vi.stubEnv("EGGHEAD_RUNTIME", "beta");
     vi.stubEnv("AUTH_SECRET", "fixture-secret");

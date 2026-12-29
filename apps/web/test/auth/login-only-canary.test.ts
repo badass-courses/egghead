@@ -1060,9 +1060,14 @@ describe("/api/auth/session when the session can't be read", () => {
     await memberFor(10);
     let reads = 0;
     fixture.failOn = (sql) => readsSession(sql) && ++reads > 1;
+    const [token] = fixture.sessions.keys();
     const answer = await sessionAnswer();
     expect(answer.status).toBe(200);
     expect(JSON.parse(answer.body)).toMatchObject({ user: { email: MEMBER } });
+    // Its cookie is renewed, as with every good answer.
+    expect(answer.cookies).toEqual([
+      expect.stringMatching(`^__Secure-authjs\\.session-token=${token};.* Expires=`),
+    ]);
     expect(logs).toEqual([[`${UNREAD}database`]]);
   });
 
