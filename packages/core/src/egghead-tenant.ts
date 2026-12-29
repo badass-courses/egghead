@@ -40,3 +40,46 @@ export function isEggheadSubscription(
     );
   });
 }
+
+const owned = z.union([z.string().min(1), z.object({ id: z.string().min(1) })]);
+const idOf = (value: z.infer<typeof owned>) => (typeof value === "string" ? value : value.id);
+const tagged = z.object({ metadata: z.record(z.string(), z.string()).default({}) });
+const ownedSubscription = z.object({
+  customer: owned,
+  items: z.object({
+    data: z
+      .array(
+        z.object({
+          price: z.object({ product: owned }).optional(),
+          plan: z.object({ product: owned }).optional(),
+        }),
+      )
+      .min(1),
+  }),
+});
+
+/** The catalogue match, plus the vetoes on the subscription's own customer and
+ * products. Reads only. Web and the builder both decide with this, so they can't
+ * disagree about whose plan it is. An unreadable shape throws.
+ */
+export async function belongsToEgghead(
+  raw: unknown,
+  read: (resource: "customers" | "products", id: string) => Promise<unknown>,
+  catalogue?: TenantCatalogue,
+) {
+  if (!isEggheadSubscription(raw, tagged.parse(raw).metadata, catalogue)) return false;
+  const subscription = ownedSubscription.parse(raw);
+  // A deleted customer has no metadata to veto. The catalogue and the product's
+  // metadata still establish tenancy.
+  const customer = tagged.parse(await read("customers", idOf(subscription.customer)));
+  if (!isEggheadSubscription(raw, customer.metadata, catalogue)) return false;
+  const products = await Promise.all(
+    subscription.items.data.map(async (item) => {
+      const product = item.price?.product ?? item.plan?.product;
+      if (!product) return false;
+      const { metadata } = tagged.parse(await read("products", idOf(product)));
+      return isEggheadSubscription(raw, metadata, catalogue);
+    }),
+  );
+  return products.every(Boolean);
+}
