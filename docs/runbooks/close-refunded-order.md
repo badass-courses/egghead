@@ -151,14 +151,14 @@ checkout does:
 - **`address` is `ours`** when this site can sign them up. Anything else means it
   can't, whatever we closed here:
 
-| `address`                                            | What it means                                                                       |
-| ---------------------------------------------------- | ----------------------------------------------------------------------------------- |
-| `live_rails_subscription`, `rails_id_already_linked` | The old site still owns this buyer. Support has to sort out the old account first   |
-| `payment_held`                                       | They've paid for another order since this one closed. Don't send them a link to buy |
-| `former_address`                                     | A member was moved off this address. They need to use another one                   |
-| `suppressed`                                         | An erasure applies. Stop                                                            |
-| `ambiguous_index`, `index_unavailable`, `flag_off`   | We can't tell, or sign-up is off. Ask Piston                                        |
-| `unread`                                             | The read failed. The order is still closed. Run the same command again to ask again |
+| `address`                                            | What it means                                                                                                                                                 |
+| ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `live_rails_subscription`, `rails_id_already_linked` | The old site still owns this buyer. Support has to sort out the old account first                                                                             |
+| `payment_held`                                       | They've paid for another order since this one closed. Don't send them a link to buy                                                                           |
+| `former_address`                                     | A member was moved off this address. They need to use another one, or Support [releases it](./member-email-change.md#when-someone-else-needs-the-old-address) |
+| `suppressed`                                         | An erasure applies. Stop                                                                                                                                      |
+| `ambiguous_index`, `index_unavailable`, `flag_off`   | We can't tell, or sign-up is off. Ask Piston                                                                                                                  |
+| `unread`                                             | The read failed. The order is still closed. Run the same command again to ask again                                                                           |
 
 Don't tell the buyer that an address belongs, or belonged, to anyone.
 
