@@ -23,6 +23,7 @@ import {
   lessonHasRailsProContentSignal,
 } from "./lesson-access";
 import { canonicalLessonOrderSql } from "./canonical-order";
+import { courseLinksSql, courseResourceCondition, homeCourseOrderSql } from "./home-course";
 import { instructorsForPage, type RecordedInstructor } from "./instructors";
 import { contentResourceSlugSql } from "./resource-slug";
 import { HOT_LESSON_STATIC_PARAMS } from "./hot-lesson-static-params";
@@ -114,18 +115,6 @@ export function lessonResourceCondition(alias: string) {
   `;
 }
 
-function courseResourceCondition(alias: string) {
-  return `
-    (
-      ${alias}.type = 'course'
-      OR (
-        ${alias}.type = 'post'
-        AND JSON_UNQUOTE(JSON_EXTRACT(${alias}.fields, '$.postType')) = 'course'
-      )
-    )
-  `;
-}
-
 /* mux.com as a whole label run anywhere in the text: catches schemeless
    values ("image.mux.com/<id>") and Mux URLs proxied through another host,
    without matching lookalikes such as notmux.com or mux.company. */
@@ -190,40 +179,16 @@ export function lessonVideoSources(fields: JsonFields, videoFields: JsonFields) 
   return { dashUrl, hlsUrl, muxPlaybackId, posterCandidates };
 }
 
-async function parentCoursesForLesson(
+async function homeCourseForLesson(
   connection: Awaited<ReturnType<typeof createLocalMysqlConnection>>,
   lessonId: string,
 ) {
   const [rows] = await connection.execute<ParentCourseRow[]>(
     `
-      SELECT parent.id, parent.type, parent.fields, parent.createdAt, directLink.position
-      FROM egghead_ContentResourceResource directLink
-      JOIN egghead_ContentResource parent
-        ON parent.id = directLink.resourceOfId
-       AND parent.deletedAt IS NULL
-       ${publishedResourceSql("parent")}
-      WHERE directLink.resourceId = ?
-        AND ${courseResourceCondition("parent")}
-
-      UNION ALL
-
-      SELECT parent.id, parent.type, parent.fields, parent.createdAt, sectionLink.position
-      FROM egghead_ContentResourceResource lessonLink
-      JOIN egghead_ContentResource section
-        ON section.id = lessonLink.resourceOfId
-       AND section.deletedAt IS NULL
-       ${publishedResourceSql("section")}
-      JOIN egghead_ContentResourceResource sectionLink
-        ON sectionLink.resourceId = section.id
-      JOIN egghead_ContentResource parent
-        ON parent.id = sectionLink.resourceOfId
-       AND parent.deletedAt IS NULL
-       ${publishedResourceSql("parent")}
-      WHERE lessonLink.resourceId = ?
-        AND section.type = 'section'
-        AND ${courseResourceCondition("parent")}
-
-      ORDER BY position ASC, createdAt DESC
+      SELECT parent.id, parent.type, parent.fields, parent.createdAt, link.position
+      FROM (${courseLinksSql("= ?")}) link
+      JOIN egghead_ContentResource parent ON parent.id = link.courseId
+      ORDER BY ${homeCourseOrderSql("link")}
       LIMIT 1
     `,
     [lessonId, lessonId],
@@ -392,7 +357,7 @@ async function getLessonByWhereClause(input: {
     const lesson = lessonRows[0];
     if (!lesson) return null;
 
-    const parentCourse = await parentCoursesForLesson(connection, lesson.id);
+    const parentCourse = await homeCourseForLesson(connection, lesson.id);
     const fields = fieldsFromJson(lesson.fields);
     const slug = stringField(fields, "slug") ?? input.requestedSlug;
     // An author-free CB post without Rails paid intent needs no duplicate-row fallback.

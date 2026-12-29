@@ -9,7 +9,7 @@ import {
   numberField,
   stringField,
 } from "./fields";
-import { publishedResourceSql } from "./publication";
+import { isUnlisted, publishedResourceSql } from "./publication";
 import { contentResourceSlugSql } from "./resource-slug";
 import { canonicalPodcastPath, legacyPublicContentPath } from "./routes";
 
@@ -54,6 +54,7 @@ export type PodcastEpisode = {
   podcastShowId: string | null;
   podcastShowSlug: string | null;
   podcastShowTitle: string | null;
+  unlisted: boolean;
 };
 
 export type PodcastShowForPage = {
@@ -65,6 +66,7 @@ export type PodcastShowForPage = {
   canonicalPath: string;
   episodeCount: number;
   episodes: PodcastEpisode[];
+  unlisted: boolean;
 };
 
 function podcastResourceCondition(alias: string) {
@@ -107,6 +109,7 @@ function toPodcastEpisode(
     podcastShowId: show.id,
     podcastShowSlug: show.slug,
     podcastShowTitle: show.title,
+    unlisted: isUnlisted(fields),
   };
 }
 
@@ -145,6 +148,7 @@ function podcastEpisodeFromLookup(
     podcastShowId: row.podcastShowId,
     podcastShowSlug: showSlug,
     podcastShowTitle: showTitle,
+    unlisted: isUnlisted(fields),
   };
 }
 
@@ -223,6 +227,7 @@ export async function getPodcastShowBySlug(slug: string): Promise<PodcastShowFor
       canonicalPath: canonicalPodcastPath(showSlug, null, "podcast-show"),
       episodeCount: numberField(showFields, "episodeCount") ?? episodes.length,
       episodes,
+      unlisted: isUnlisted(showFields),
     };
   } finally {
     await connection.end();

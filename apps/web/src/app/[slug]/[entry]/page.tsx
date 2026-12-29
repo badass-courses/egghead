@@ -80,18 +80,20 @@ export async function generateMetadata({ params }: CollectionEntryPageProps): Pr
 
   if (course && courseLesson) {
     const lesson = await getLessonById(courseLesson.id);
+    // A lesson in two courses has a page in each. Both name the one in its home course.
+    const original = `https://egghead.io${lesson?.canonicalPath ?? courseLesson.canonicalPath}`;
 
     return {
       title: `${lesson?.title ?? courseLesson.title} | ${course.title} | egghead`,
       description: lesson?.description ?? courseLesson.description,
       alternates: {
-        canonical: `https://egghead.io${courseLesson.canonicalPath}`,
+        canonical: original,
       },
       robots: pageRobots(lesson),
       openGraph: {
         title: lesson?.title ?? courseLesson.title,
         description: lesson?.description ?? courseLesson.description,
-        url: `https://egghead.io${courseLesson.canonicalPath}`,
+        url: original,
         type: "article",
         images: [SHARE_PICTURE],
       },
@@ -108,6 +110,7 @@ export async function generateMetadata({ params }: CollectionEntryPageProps): Pr
       alternates: {
         canonical: `https://egghead.io${podcastEpisode.canonicalPath}`,
       },
+      robots: pageRobots(podcastEpisode),
       openGraph: {
         title: podcastEpisode.title,
         description: podcastEpisode.description,

@@ -92,6 +92,7 @@ export async function generateMetadata({ params }: RootContentPageProps): Promis
       alternates: {
         canonical: `https://egghead.io${podcastShow.canonicalPath}`,
       },
+      robots: pageRobots(podcastShow),
       openGraph: {
         title: podcastShow.title,
         description: podcastShow.description,

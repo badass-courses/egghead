@@ -95,7 +95,7 @@
     "lesson-videos:import": "tsx --tsconfig apps/web/tsconfig.json scripts/rails-lesson-videos-import.ts",
     "lesson-videos:test": "node --import tsx --test scripts/rails-lesson-videos-input.test.ts",
     "lesson-videos:mysql-test": "MYSQL_SCHEMA_URL=$VIDEO_MYSQL_TEST_URL node --import tsx scripts/mysql-schema-load.ts apps/builder-egghead/test/fixtures/live-schema.sql && node --import tsx --test scripts/rails-lesson-videos-import.mysql.test.ts && pnpm --filter @egghead/web exec vitest run test/content/lesson-videos.mysql.test.ts",
-    "listing:mysql-test": "MYSQL_SCHEMA_URL=$LISTING_MYSQL_TEST_URL node --import tsx scripts/mysql-schema-load.ts apps/builder-egghead/test/fixtures/live-schema.sql && pnpm --filter @egghead/web exec vitest run test/content/listing.mysql.test.ts && pnpm --filter @egghead/web exec vitest run test/content/profile-completions.mysql.test.ts",
+    "listing:mysql-test": "MYSQL_SCHEMA_URL=$LISTING_MYSQL_TEST_URL node --import tsx scripts/mysql-schema-load.ts apps/builder-egghead/test/fixtures/live-schema.sql && pnpm --filter @egghead/web exec vitest run test/content/listing.mysql.test.ts && pnpm --filter @egghead/web exec vitest run test/content/lesson-home.mysql.test.ts && pnpm --filter @egghead/web exec vitest run test/content/profile-completions.mysql.test.ts",
     "feeds:mysql-test": "tsx --tsconfig apps/web/tsconfig.json scripts/feeds-mysql-test.ts",
     "feeds:parity": "tsx --tsconfig apps/web/tsconfig.json scripts/feeds-parity.ts",
     "feeds:backfill-rails": "tsx --tsconfig apps/web/tsconfig.json scripts/backfill-feed-rails-fields.ts",

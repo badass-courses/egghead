@@ -5,6 +5,7 @@ const io = vi.hoisted(() => ({
   content: vi.fn(),
   course: vi.fn(),
   lesson: vi.fn(),
+  show: vi.fn(),
 }));
 
 vi.mock("server-only", () => ({}));
@@ -20,9 +21,9 @@ vi.mock("../../src/content/lesson", () => ({
   getStandaloneLessonStaticParams: vi.fn(),
 }));
 vi.mock("../../src/content/podcast", () => ({
-  getPodcastEpisode: vi.fn(),
+  getPodcastEpisode: (show: { episodes?: unknown[] }) => show.episodes?.[0] ?? null,
   getPodcastEpisodeStaticParams: vi.fn(),
-  getPodcastShowBySlug: async () => null,
+  getPodcastShowBySlug: io.show,
   getPodcastShowStaticParams: vi.fn(),
 }));
 vi.mock("../../src/content/public-resource", () => ({
@@ -66,6 +67,7 @@ beforeEach(() => {
   io.content.mockReset().mockResolvedValue(null);
   io.course.mockReset().mockResolvedValue(null);
   io.lesson.mockReset().mockResolvedValue(null);
+  io.show.mockReset().mockResolvedValue(null);
 });
 
 const kinds = [
@@ -79,6 +81,13 @@ const kinds = [
       io.course.mockResolvedValue({ ...page(false), lessons: [page(false)] });
       io.lesson.mockResolvedValue(page(unlisted));
     },
+  ],
+  ["a podcast", () => root(), (unlisted: boolean) => io.show.mockResolvedValue(page(unlisted))],
+  [
+    "an episode of a public podcast",
+    () => entry(),
+    (unlisted: boolean) =>
+      io.show.mockResolvedValue({ ...page(false), episodes: [page(unlisted)] }),
   ],
   [
     "a talk or another page with its own route",
@@ -104,6 +113,17 @@ it("a public lesson in an unlisted course may be found", async () => {
   io.course.mockResolvedValue({ ...page(true), lessons: [page(false)] });
   io.lesson.mockResolvedValue(page(false));
   expect((await entry()).robots).toBeNull();
+});
+
+it("names the page in the home course as the original, whichever page is open", async () => {
+  io.course.mockResolvedValue({
+    ...page(false),
+    lessons: [{ ...page(false), canonicalPath: "/this-course/a-page" }],
+  });
+  io.lesson.mockResolvedValue({ ...page(false), canonicalPath: "/home-course/a-page" });
+  const head = await entry();
+  expect(head.alternates?.canonical).toBe("https://egghead.io/home-course/a-page");
+  expect(head.openGraph?.url).toBe("https://egghead.io/home-course/a-page");
 });
 
 it("is not unlisted without a value", () => {
