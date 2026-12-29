@@ -115,6 +115,7 @@ async function keep(
       openDeletions: z.number(),
       openDeletionsWithoutId: z.number(),
       deletedInRailsAndBack: z.number(),
+      unknownToRails: z.number(),
     })
     .parse(
       await command(
@@ -378,6 +379,11 @@ void test("Rails deleted somebody shortly before it closed: the pass finishes on
     assert.equal((await drop(w, f, file)).dropped, 1);
   }));
 
+const privateList = async (at: string) => {
+  const list: unknown = JSON.parse(await readFile(at, "utf8"));
+  return { list, mode: (await stat(at)).mode & 0o777 };
+};
+
 void test("Rails deleted somebody we still have, and the last evidence misses them: no file until that is settled", () =>
   inWorld(async (w, f) => {
     await w.person("old", HERE, "101");
@@ -392,13 +398,18 @@ void test("Rails deleted somebody we still have, and the last evidence misses th
     const build = (deletions: object[] = []) =>
       keep(w, f, [], deletions, "synthetic-approval", undefined, ["101", "999"]);
     // A list of an earlier try is there: this one replaces it.
-    const at = path.join(f.dir, `kept-${files + 2}.missing-deletions.json`);
+    const next = (name: string) => path.join(f.dir, `kept-${files + 2}.${name}.json`);
+    const old = { version: 1, accounts: [{ userId: "old", railsUserId: "101" }] };
+    const at = next("missing-deletions");
     await writeFile(at, "of an earlier try", { mode: 0o600 });
     await assert.rejects(build(), { code: "KEPT_DELETIONS_MISSING:1" });
-    assert.deepEqual(JSON.parse(await readFile(at, "utf8")), {
-      version: 1,
-      accounts: [{ userId: "old", railsUserId: "101" }],
-    });
+    assert.deepEqual(await privateList(at), { list: old, mode: 0o600 });
+    // Another person's deletion at the same address doesn't stand for theirs.
+    const another = {
+      hmac: await hash(HERE),
+      evidence: { ...evidence, resolvedRailsUserId: "55" },
+    };
+    await assert.rejects(build([another]), { code: "KEPT_DELETIONS_MISSING:1" });
     // The evidence has them, by their Rails id or by their address.
     const elsewhere = { hmac: await hash("before@example.invalid"), evidence };
     assert.equal((await build([elsewhere])).openDeletionsWithoutId, 0);
@@ -410,7 +421,15 @@ void test("Rails deleted somebody we still have, and the last evidence misses th
     assert.deepEqual([openDeletions, openDeletionsWithoutId], [1, 1]);
     // They came back and proved the address: they stay, and that's settled.
     await w.db.query("UPDATE egghead_ErasureSuppression SET liftedAt = UTC_TIMESTAMP()");
-    assert.equal((await build()).deletedInRailsAndBack, 1);
+    const lists = [next("came-back"), next("unknown-to-rails")] as const;
+    const back = await build();
+    assert.deepEqual([back.deletedInRailsAndBack, back.unknownToRails], [1, 1]);
+    // They are named for a person to look at, and so is whoever Rails doesn't have at all.
+    assert.deepEqual(await privateList(lists[0]), { list: old, mode: 0o600 });
+    assert.deepEqual(await privateList(lists[1]), {
+      list: { version: 1, accounts: [{ userId: "other", railsUserId: "102" }] },
+      mode: 0o600,
+    });
     await w.db.query("UPDATE egghead_ErasureSuppression SET liftedAt = NULL");
     await assert.rejects(build(), { code: "KEPT_DELETIONS_MISSING:1" });
     // Deleted here as well, and this is a new account of theirs.
@@ -509,8 +528,16 @@ void test("a deleted person is found wherever they stand in a large file", () =>
       person(String(1001 + index), `many-${index}@example.invalid`),
     );
     await w.mark("6001");
+    // And an account here that Rails doesn't have, behind all of theirs. One names nobody.
+    await w.db.query("INSERT INTO egghead_User (id,email,fields) VALUES ?", [
+      [...people.map((row) => row.id), "9999", null].map((id) => [
+        `here-${id}`,
+        `here-${id}@example.invalid`,
+        JSON.stringify(id === null ? {} : { legacyRailsUserId: id }),
+      ]),
+    ]);
     const file = await keep(w, f, people);
-    assert.deepEqual([file.kept, file.droppedAsDeleted], [5000, 1]);
+    assert.deepEqual([file.kept, file.droppedAsDeleted, file.unknownToRails], [5000, 1, 1]);
   }));
 
 /** One request for somebody only on the old site, their address, and a way to run it. */
@@ -560,6 +587,9 @@ async function oldSite(
     indexRowsElsewhere: z.number().optional(),
     alsoContactOf: z.number().optional(),
     newAccountHere: z.boolean().optional(),
+    accountBoundToDeleted: z.boolean().optional(),
+    refusalsLeft: z.number().optional(),
+    otherAddressesUnowned: z.array(z.string()).optional(),
   });
   const env = { ...w.env, EGGHEAD_ERASURE_OLD_SITE_ONLY_APPROVED: "true" };
   const dry = async (http = emptyHttp) =>
@@ -807,6 +837,10 @@ void test("another address of theirs is somebody else's login: only an account h
       assert.ok(otherAddresses?.includes("egghead_User.email"));
       await w.db.query("DELETE FROM egghead_User");
     });
+    // Nor does a block of it, from a deletion long ago.
+    await w.blockedByRails(contact);
+    assert.equal((await dry()).state, "ready");
+    await w.db.query("DELETE FROM egghead_ErasureSuppression");
     // The other old account's own. Nothing of theirs is touched, whatever it is.
     await w.person("here", contact, "102");
     await feedToken(w, "102", "here");
@@ -815,6 +849,39 @@ void test("another address of theirs is somebody else's login: only an account h
     assert.equal(planned.state, "ready");
     // That their login is that one's contact is said, and holds nobody.
     assert.equal(planned.alsoContactOf, 1);
+    // Rows that only name that one's account are that one's, whoever they belong to.
+    await w.person("invited", "invited@example.invalid");
+    await w.db.query(
+      "INSERT INTO egghead_Session (sessionToken,userId,expires) VALUES ('here','invited','2037-01-01')",
+    );
+    assert.equal((await dry()).state, "ready");
+    // Somebody else has the address in a row: that can be this person.
+    await w.db.execute(
+      "UPDATE egghead_User SET fields = JSON_OBJECT('note', ?) WHERE id = 'invited'",
+      [contact],
+    );
+    const theirs = await dry();
+    assert.deepEqual(theirs.holds, ["OLD_SITE_OTHER_ADDRESS_HERE"]);
+    assert.deepEqual(theirs.otherAddresses, ["egghead_User.fields"]);
+    await w.db.query("DELETE FROM egghead_Session");
+    await w.db.query("DELETE FROM egghead_User WHERE id = 'invited'");
+    // They had it here themselves, in an account that doesn't say so, and left it.
+    await w.person("unbound", "moved@example.invalid");
+    await w.moved("unbound", contact, "moved@example.invalid", "released");
+    assert.deepEqual((await dry()).holds, ["OLD_SITE_OTHER_ADDRESS_HERE"]);
+    // Also if that happens after the plan was approved.
+    assert.deepEqual((await run.apply(planned.planSha256)).holds, ["OLD_SITE_OTHER_ADDRESS_HERE"]);
+    await w.db.query("DELETE FROM egghead_MemberEmailChange WHERE userId = 'unbound'");
+    await w.db.query("DELETE FROM egghead_User WHERE id = 'unbound'");
+    // A row that says of nobody whose it is: only said.
+    await w.db.execute(
+      "INSERT INTO egghead_Tag (id,type,fields) VALUES ('note','note',JSON_OBJECT('note', ?))",
+      [contact],
+    );
+    const unowned = await dry();
+    assert.equal(unowned.state, "ready");
+    assert.deepEqual(unowned.otherAddressesUnowned, ["egghead_Tag.fields"]);
+    await w.db.query("DELETE FROM egghead_Tag WHERE id = 'note'");
     assert.equal((await run.apply(planned.planSha256)).state, "deleted");
     assert.deepEqual(await blocks(w), [[await hash(OLD_ONLY), "cb_native_request"]]);
     assert.equal((await queryRows(w.db, "SELECT id FROM egghead_LegacyFeedToken")).length, 1);
@@ -841,13 +908,14 @@ void test("an account made while it ran: they are deleted, and it says that some
     await w.db.query(
       `CREATE TRIGGER signed_up AFTER INSERT ON egghead_LegacyIdentityErasure FOR EACH ROW INSERT INTO egghead_User (id,email,name,createdAt,fields) VALUES ('again','${OLD_ONLY}','Synthetic',UTC_TIMESTAMP(),JSON_OBJECT())`,
     );
-    const { state, newAccountHere, alreadyDone } = await run.apply(planSha256);
-    assert.deepEqual([state, newAccountHere, alreadyDone], ["deleted", true, undefined]);
-    const later = await run.apply(planSha256);
-    assert.deepEqual(
-      [later.state, later.newAccountHere, later.alreadyDone],
-      ["deleted", true, true],
-    );
+    const said = async () => {
+      const { state, newAccountHere, accountBoundToDeleted, alreadyDone } =
+        await run.apply(planSha256);
+      return { state, newAccountHere, accountBoundToDeleted, alreadyDone };
+    };
+    const first = { state: "deleted", newAccountHere: true, accountBoundToDeleted: false };
+    assert.deepEqual(await said(), { ...first, alreadyDone: undefined });
+    assert.deepEqual(await said(), { ...first, alreadyDone: true });
     await w.db.query("DROP TRIGGER signed_up");
     // The block is still there, and the pass doesn't take the new account for the old one.
     await ask(w, f, [], await drop(w, f, file));
@@ -857,8 +925,17 @@ void test("an account made while it ran: they are deleted, and it says that some
       targets.map((target) => target.group),
       ["erasure-time-unknown"],
     );
+    assert.equal((await queryRows(w.db, "SELECT id FROM egghead_User")).length, 1);
     await w.db.query("DELETE FROM egghead_User");
-    assert.equal((await run.apply(planSha256)).newAccountHere, false);
+    // One that names the deleted Rails account isn't simply new, wherever it is.
+    const nobodyHere = { state: "deleted", newAccountHere: false, accountBoundToDeleted: false };
+    assert.deepEqual(await said(), { ...nobodyHere, alreadyDone: true });
+    await sequence([OLD_ONLY, "elsewhere@example.invalid"], async (email) => {
+      await w.person("bound", email, "101");
+      const bound = { ...nobodyHere, accountBoundToDeleted: true, alreadyDone: true };
+      assert.deepEqual(await said(), bound, email);
+      await w.db.query("DELETE FROM egghead_User");
+    });
   }));
 
 void test("somebody only on the old site: Stripe, their own plans and later use hold", () =>
@@ -1024,11 +1101,17 @@ void test("what changes while it runs is seen under the lock, or read back after
     await w.listed(OLD_ONLY, "101");
     await feedToken(w, "101", "nobody-any-more");
     const contact = "contact@example.invalid";
-    const file = await keep(w, f, [person("101", OLD_ONLY, { contacts: [contact] })]);
+    const shared = "shared@example.invalid";
+    await w.person("theirs", shared, "102");
+    const file = await keep(w, f, [
+      person("101", OLD_ONLY, { contacts: [contact, shared] }),
+      person("102", shared),
+    ]);
     const run = await oldSite(w, f, file);
     const { planSha256 } = await run.dry();
     // While a load holds the index: another old account at the address, theirs at another
-    // address instead, or somebody moved onto another address of theirs.
+    // address instead, somebody moved onto another address of theirs, or moved off one
+    // that somebody else has here.
     const own = "UPDATE egghead_LegacyIdentityIndex SET emailHmac = ? WHERE railsUserId = 101";
     const changes: [() => Promise<unknown>, () => Promise<unknown>][] = [
       [
@@ -1041,6 +1124,10 @@ void test("what changes while it runs is seen under the lock, or read back after
       ],
       [
         () => w.moved("gone", "a@example.invalid", contact, "done"),
+        () => w.db.query("DELETE FROM egghead_MemberEmailChange"),
+      ],
+      [
+        () => w.moved("gone", shared, "a@example.invalid", "released"),
         () => w.db.query("DELETE FROM egghead_MemberEmailChange"),
       ],
     ];
@@ -1063,7 +1150,7 @@ void test("what changes while it runs is seen under the lock, or read back after
       assert.deepEqual(await blocks(w), []);
       await undo();
     });
-    await w.left({ people: [], rows: [["101", OLD_ONLY]], marks: [] });
+    await w.left({ people: ["theirs"], rows: [["101", OLD_ONLY]], marks: [] });
     // Something of theirs is there again by the time it looks.
     await w.db.query(
       "CREATE TRIGGER came_back AFTER INSERT ON egghead_LegacyIdentityErasure FOR EACH ROW INSERT INTO egghead_LegacyFeedToken (id,userId,legacyRailsUserId,tokenSha256) VALUES ('back','nobody',101,REPEAT('e',64))",
@@ -1141,6 +1228,11 @@ void test("their refusals of marketing mail go with them, unless one is somebody
     await mark(markerRow("another-synthetic-key"));
     await assert.rejects((await again()).run([]), unavailable);
     await unmark();
+    // Not even a list that was made with the block list's key.
+    await mark(markerRow(key));
+    const blockKey = { ...list, EGGHEAD_MARKETING_HMAC_KEY: key };
+    await assert.rejects((await again()).run([], blockKey), unavailable);
+    await unmark();
     await mark(marker);
     // The list is there, and the switch or the key isn't, or the key isn't its own.
     const wrong = [
@@ -1149,7 +1241,6 @@ void test("their refusals of marketing mail go with them, unless one is somebody
       { ...list, EGGHEAD_MARKETING_HMAC_KEY: "another-synthetic-key" },
       { ...list, EGGHEAD_MARKETING_HMAC_KEY: "" },
       { ...list, EGGHEAD_MARKETING_HMAC_KEY: `${listKey}\n` },
-      { ...list, EGGHEAD_MARKETING_HMAC_KEY: key },
     ];
     await sequence(wrong, async (own) => {
       await assert.rejects((await again()).run([], own), unavailable);
@@ -1224,6 +1315,33 @@ void test("their refusals of marketing mail go with them, unless one is somebody
     assert.deepEqual(await left(), [marker.id, "zz-marker", "zz-other", "zz-third"]);
     assert.deepEqual(await others(), untouched);
     await w.left({ people: [], rows: [], marks: ["101"] });
+    // One that comes in afterwards doesn't undo the deletion. It is said.
+    const later = z.object({
+      state: z.string(),
+      alreadyDone: z.boolean(),
+      refusalsLeft: z.number(),
+    });
+    const finished = { state: "deleted", alreadyDone: true };
+    assert.deepEqual(later.parse(await apply()), { ...finished, refusalsLeft: 0 });
+    await refused("own-7", "7", "address", address);
+    assert.deepEqual(later.parse(await apply()), { ...finished, refusalsLeft: 1 });
+  }));
+
+void test("a sign-up's link that has run out holds nobody", () =>
+  inWorld(async (w, f) => {
+    const contact = "contact@example.invalid";
+    await w.listed(OLD_ONLY, "101");
+    const file = await keep(w, f, [person("101", OLD_ONLY, { contacts: [contact] })]);
+    const holds = async () => (await (await oldSite(w, f, file)).dry()).holds;
+    await sequence([OLD_ONLY, contact], async (email) => {
+      await w.db.execute(
+        "INSERT INTO egghead_VerificationToken (identifier,token,expires) VALUES (?,'t',NOW() - INTERVAL 1 MINUTE)",
+        [`signup-checkout:${await hash(email)}`],
+      );
+    });
+    assert.equal(await holds(), undefined);
+    await w.db.query("UPDATE egghead_VerificationToken SET expires = NOW() + INTERVAL 1 HOUR");
+    assert.deepEqual(await holds(), ["OLD_SITE_SIGNUP_STARTED", "OLD_SITE_OTHER_ADDRESS_HERE"]);
   }));
 
 void test("an id that very many refusals share is nobody's to delete by", () =>

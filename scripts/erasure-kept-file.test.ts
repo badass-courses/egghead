@@ -18,7 +18,7 @@ import {
   withoutPeople,
 } from "./erasure-cb-kept-file-model";
 import { onlyRailsAccount, railsNeverKnew } from "./erasure-cb-native-request";
-import { judgeOldSiteOnly, type OldSiteFacts } from "./erasure-old-site-only";
+import { accountsOfAnother, judgeOldSiteOnly, type OldSiteFacts } from "./erasure-old-site-only";
 
 const key = "synthetic-kept-file-key";
 const CLOSED = "2026-09-01T08:00:00.000Z";
@@ -476,4 +476,23 @@ void test("somebody only on the old site: every reason to hold has its own code"
   for (const [change, code] of each)
     assert.deepEqual(judgeOldSiteOnly({ ...plain, ...change }), [code]);
   assert.equal(judgeOldSiteOnly({ ...plain, moved: true, pays: true }).length, 2);
+});
+
+void test("an address is another old account's only if every account here at it is that one's", () => {
+  const others = new Set(["102", "103"]);
+  const at = (owners: string[], bound: (string | null)[]) =>
+    accountsOfAnother(
+      owners.map((owner) => ({ owner })),
+      bound.map((railsUserId) => ({ railsUserId })),
+      others,
+    );
+  assert.deepEqual(at(["a", "a"], ["102"]), new Set(["a"]));
+  assert.deepEqual(at(["a", "b"], ["102", "103"]), new Set(["a", "b"]));
+  assert.equal(at(["a", "b"], ["102", null]), null);
+  assert.equal(at(["a"], ["777"]), null);
+  // An account that was gone when we asked whose it is, and a row that names none.
+  assert.equal(at(["a", "b"], ["102"]), null);
+  assert.equal(at(["a"], []), null);
+  assert.equal(at([], []), null);
+  assert.equal(accountsOfAnother([{ owner: "a" }, {}], [{ railsUserId: "102" }], others), null);
 });

@@ -226,7 +226,8 @@ export function buildKeptFile(input: {
     refuse("KEPT_DELETIONS_BEFORE_CLOSING");
   if (!(Date.parse(input.keepUntil) > Date.parse(takenAt))) refuse("KEPT_FILE_EXPIRED");
   // The time is typed in. An account, a sign-in, a plan or a purchase from after it says
-  // that Rails still wrote, or that this is a copy that lags behind.
+  // that it is wrong, or that Rails still wrote. A copy that lags behind has nothing too
+  // new in it: the export itself refuses to run on one.
   const later = people.filter((person) =>
     [
       person.createdAt,

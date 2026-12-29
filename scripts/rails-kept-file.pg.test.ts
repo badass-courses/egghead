@@ -31,13 +31,13 @@ function localTestUrl(rawUrl: string) {
     throw new Error("KEPT_FILE_TEST_PG_URL must be a local database ending in _test");
   return url.href;
 }
-const psql = (url: string, args: string[], input = "") =>
+const psql = (url: string, args: string[], input = "", path = SCHEMA) =>
   execFileSync("psql", ["-X", url, "-v", "ON_ERROR_STOP=1", ...args], {
     input,
     env: {
       ...process.env,
       // Another time zone than Rails', to show that the times don't move.
-      PGOPTIONS: `-c search_path=${SCHEMA} -c TimeZone=America/New_York`,
+      PGOPTIONS: `-c search_path=${path} -c TimeZone=America/New_York`,
       // And another encoding, as a terminal can set it.
       ...(input ? {} : { PGCLIENTENCODING: "LATIN1" }),
     },
@@ -215,6 +215,20 @@ await test(
       url,
       ["-q"],
       "ALTER TABLE users ADD stripe_customer_id text; UPDATE users SET stripe_customer_id = 'cus_User' WHERE id = 103;",
+    );
+    // On a copy that follows the primary: nothing at all comes out.
+    psql(
+      url,
+      ["-q"],
+      `CREATE FUNCTION ${SCHEMA}.pg_is_in_recovery() RETURNS boolean LANGUAGE sql AS 'SELECT true'`,
+    );
+    assert.throws(
+      () => psql(url, ["-f", EXPORT], "", `${SCHEMA},pg_catalog`),
+      (error: Error & { stdout?: Buffer; stderr?: Buffer }) => {
+        assert.equal(error.stdout?.toString(), "");
+        assert.match(error.stderr?.toString() ?? "", /Run the export on the primary/);
+        return true;
+      },
     );
     const again = await readKeptExport(read(), key);
     assert.deepEqual(again.people[2]?.customerIds, ["cus_User"]);

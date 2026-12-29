@@ -132,6 +132,28 @@ async function readAccountsOf(db: Db, railsUserIds: readonly string[], key: stri
   return found;
 }
 
+/** The accounts here that name a Rails account the export doesn't have. */
+async function readUnknownTo(db: Db, known: ReadonlySet<string>) {
+  const size = 5000;
+  const unknown: { id: string; railsUserId: string }[] = [];
+  const after = async (cursor: string): Promise<void> => {
+    const rows = z
+      .array(z.object({ id: z.string(), railsUserId: z.string() }))
+      .parse(
+        await queryRows(
+          db,
+          `SELECT id, CAST(legacyRailsUserId AS CHAR) AS railsUserId FROM egghead_User WHERE legacyRailsUserId > ? ORDER BY legacyRailsUserId LIMIT ${size}`,
+          [cursor],
+        ),
+      );
+    unknown.push(...rows.filter((row) => !known.has(row.railsUserId)));
+    const last = rows.at(-1);
+    if (last && rows.length === size) await after(last.railsUserId);
+  };
+  await after("");
+  return unknown;
+}
+
 const candidateSchema = z.strictObject({
   version: z.literal(2),
   hmacs: z.array(z.string().regex(/^[a-f0-9]{64}$/)),
@@ -191,30 +213,38 @@ export async function runKeptFile(
       approval: given(values.approval),
     });
     assertKept(built, now);
-    const { deleted, accounts } = await reading(async (db) => ({
+    const known = new Set([...exported.people.map((person) => person.id), ...exported.deleted]);
+    const { deleted, accounts, unknown } = await reading(async (db) => ({
       deleted: await readDeleted(db, [...keptRailsIds(built), ...exported.deleted], env, key),
       accounts: await readAccountsOf(db, exported.deleted, key),
+      unknown: await readUnknownTo(db, known),
     }));
+    /** For a person to look at while Rails can still be asked. A new try replaces it. */
+    const list = async (name: string, rows: readonly { id: string; railsUserId: string }[]) => {
+      if (!rows.length) return;
+      const named = rows.map(({ id, railsUserId }) => ({ userId: id, railsUserId }));
+      await writeNew(
+        `${given(values.out)}.${name}.json`,
+        `${JSON.stringify({ version: 1, accounts: named })}\n`,
+        "w",
+      );
+    };
+    const cameBack = accounts.filter((account) => account.cameBack);
+    await list("came-back", cameBack);
+    await list("unknown-to-rails", unknown);
     // Rails deleted them, we didn't, and the last evidence doesn't have them. Once Rails is
     // off, nobody could find them any more.
     const openIds = new Set(built.deletions.map(deletedId));
-    const openHashes = new Set(built.deletions.map((row) => row.hmac));
-    const missing = accounts.filter(
-      ({ railsUserId, hmac, cameBack }) =>
-        !cameBack &&
-        !openIds.has(railsUserId) &&
-        !openHashes.has(hmac) &&
-        !deleted.has(railsUserId),
+    // The address alone stands for somebody only where the evidence can't say whose it is.
+    const openHashes = new Set(
+      built.deletions.filter((row) => deletedId(row) === null).map((row) => row.hmac),
     );
-    if (missing.length) {
-      const list = missing.map(({ id, railsUserId }) => ({ userId: id, railsUserId }));
-      await writeNew(
-        `${given(values.out)}.missing-deletions.json`,
-        `${JSON.stringify({ version: 1, accounts: list })}\n`,
-        "w",
-      );
-      refuse(`KEPT_DELETIONS_MISSING:${missing.length}`);
-    }
+    const missing = accounts.filter(
+      ({ railsUserId, hmac, cameBack: back }) =>
+        !back && !openIds.has(railsUserId) && !openHashes.has(hmac) && !deleted.has(railsUserId),
+    );
+    await list("missing-deletions", missing);
+    if (missing.length) refuse(`KEPT_DELETIONS_MISSING:${missing.length}`);
     // Rails still had everybody we deleted here ourselves.
     const file = withoutPeople(built, deleted);
     const { people, scrambled, withoutAddress, users } = exported.counts;
@@ -228,7 +258,8 @@ export async function runKeptFile(
       kept: file.people.length,
       openDeletions: file.deletions.length,
       openDeletionsWithoutId: file.deletions.filter((row) => deletedId(row) === null).length,
-      deletedInRailsAndBack: accounts.filter((account) => account.cameBack).length,
+      deletedInRailsAndBack: cameBack.length,
+      unknownToRails: unknown.length,
       droppedAsDeleted:
         built.people.length + built.deletions.length - file.people.length - file.deletions.length,
       keepUntil: file.header.keepUntil,

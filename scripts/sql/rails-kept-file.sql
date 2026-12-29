@@ -37,6 +37,15 @@
 
 BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;
 
+-- A copy can lag behind the primary, and nothing in it says so.
+DO $$
+BEGIN
+  IF pg_is_in_recovery() THEN
+    RAISE EXCEPTION 'This is a copy of the database. Run the export on the primary.';
+  END IF;
+END
+$$;
+
 SELECT json_build_object(
   'kind', 'meta',
   'format', 'egghead-rails-kept-export/v1',
