@@ -7,7 +7,8 @@ export interface ShadowStripeReader {
   ): Promise<unknown>;
   /** Every status, unless the filter names one. `expand` is a Stripe expand path. */
   subscriptions(customer?: string, filter?: { status: string; expand: string }): Promise<unknown[]>;
-  events(from: number, to: number): AsyncIterable<unknown>;
+  /** Every kind of event, unless one is named. */
+  events(from: number, to: number, type?: string): AsyncIterable<unknown>;
 }
 
 const pageSchema = z.object({
@@ -97,8 +98,12 @@ export function createShadowStripeReader(
         result.push(subscription);
       return result;
     },
-    events: (from, to) =>
-      pages("events", { "created[gte]": String(from), "created[lt]": String(to) }),
+    events: (from, to, type) =>
+      pages("events", {
+        "created[gte]": String(from),
+        "created[lt]": String(to),
+        ...(type ? { type } : {}),
+      }),
   };
 }
 

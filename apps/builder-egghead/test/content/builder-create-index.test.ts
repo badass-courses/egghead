@@ -146,7 +146,7 @@ function storage(data: Store) {
             ...row,
             createdBy: users.find((user) => user.id === row.createdById),
             contributions: table(contentContributions)
-              .filter((credit) => credit.contentId === row.id)
+              .filter((credit) => credit.contentId === row.id && credit.active && !credit.deletedAt)
               .map((credit) => ({
                 ...credit,
                 contributionType: { slug: credit.contributionTypeId },
@@ -174,7 +174,15 @@ function storage(data: Store) {
               resource: resource(edge.resourceId),
             })),
       },
-      contentContributions: find(contentContributions),
+      contentContributions: {
+        findMany: ({ where }: Query) =>
+          table(contentContributions)
+            .filter(where)
+            .map((credit) => ({
+              ...credit,
+              contributionType: { slug: credit.contributionTypeId },
+            })),
+      },
       contentResourceTag: find(contentResourceTag),
     },
     select: () => ({
@@ -301,6 +309,7 @@ beforeEach(() => {
     retrieve: mocks.retrieve,
     documents: (id?: string) => ({
       upsert: mocks.upsert,
+      search: async () => ({ hits: [] }),
       delete: () => mocks.remove(id),
     }),
   });
@@ -320,7 +329,9 @@ describe("Builder creation", () => {
       const { paymentMatrix, signedCheckout } = await import("../switchb/payments");
       const { switches } = await import("../switchb/modes");
       const { usesCourseBuilderPosts } = await import("@/lib/posts-new-query");
-      const [draft] = await Promise.all([createPost(input), signedCheckout()]);
+      const [created] = await Promise.all([api(input), signedCheckout()]);
+      expect(created.status).toBe(201);
+      const draft = PostSchema.parse(await created.json());
       await addTagToPost(draft.id, "red");
       const snapshot = tables.map((table) => structuredClone(rows(table)));
       expect(usesCourseBuilderPosts()).toBe(true);
@@ -328,12 +339,14 @@ describe("Builder creation", () => {
       expect(usesCourseBuilderPosts()).toBe(false);
       // The classic profile lookup is available again. Never let the old
       // writer touch a CB-only post, even during a rollback.
-      mocks.profile.mockResolvedValueOnce(null);
-      await Promise.all([
+      mocks.profile.mockResolvedValueOnce(null).mockResolvedValueOnce(null);
+      const [refused] = await Promise.all([
+        api(input),
         paymentMatrix(),
         expect(createPost(input)).rejects.toThrow("instructor profile"),
       ]);
-      expect(mocks.profile).toHaveBeenCalledOnce();
+      expect(refused.status).toBe(401);
+      expect(mocks.profile).toHaveBeenCalledTimes(2);
       expect(tables.map(rows)).toEqual(snapshot);
       for (const flag of switches) vi.stubEnv(flag, "true");
       expect(usesCourseBuilderPosts()).toBe(true);
@@ -407,6 +420,14 @@ describe("Builder creation", () => {
     expect(mocks.send).toHaveBeenCalledWith({ name: "post/created", data: { post } });
   });
 
+  it.each([
+    ["", 400],
+    ["    ", 403],
+  ])("refuses a blank video ID %j from a program, and stores nothing", async (videoResourceId, status) => {
+    expect((await api({ ...input, videoResourceId })).status).toBe(status);
+    for (const table of tables) expect(rows(table)).toEqual([]);
+  });
+
   it("rejects forged identity, foreign video, revoked author and missing permission", async () => {
     rows(contentResource).push({ ...defaults, type: "videoResource", id: "theirs", createdById: "next" });
     const forged = { ...input, createdById: "next" };
@@ -428,6 +449,7 @@ describe("Builder creation", () => {
   it("rolls back all rows and skips the event on version failure", async () => {
     failWrite = contentResourceVersion;
     await expect(createPost(input)).rejects.toThrow("insert failed");
+    expect((await api(input)).status).toBe(500);
     for (const table of tables) expect(rows(table)).toEqual([]);
     expect(mocks.send).not.toHaveBeenCalled();
   });
@@ -475,6 +497,47 @@ describe("Builder creation", () => {
       editor,
       coauthor,
     ]);
+  });
+
+  it("hands an imported post's one teacher record over, and refuses several", async () => {
+    signIn("staff", "admin");
+    const credit = (id: string, userId: string, contributionTypeId = "author") => ({
+      ...defaults,
+      id,
+      userId,
+      contentId: "post_stable",
+      contributionTypeId,
+    });
+    const start = (...credits: Row[]) => {
+      store = new Map(tables.map((key) => [key, []]));
+      published();
+      rows(contentContributions).push(...credits);
+    };
+    const kept = () => rows(contentContributions).map(({ userId }) => userId);
+    // "writer" made the row. The record says that somebody else taught it.
+    start(credit("a", "guest", "instructor"));
+    await updatePostInstructor("post_stable", "next");
+    expect(rows(contentContributions)).toEqual([credit("a", "next", "instructor")]);
+    // Several, and one of them imported: nobody can tell which one to replace.
+    start(credit("a", "guest"), credit("b", "next", "instructor"));
+    await expect(updatePostInstructor("post_stable", "next")).rejects.toThrow("several teachers");
+    expect(kept()).toEqual(["guest", "next"]);
+    expect(rows(contentResource)[0]?.createdById).toBe("writer");
+    // Coauthors.
+    start(credit("a", "guest"), credit("b", "revoked"));
+    await updatePostInstructor("post_stable", "next");
+    expect(kept()).toEqual(["guest", "revoked", "next"]);
+    // Someone who was a coauthor already takes over from the owner, and has one record.
+    start(credit("a", "writer"), credit("b", "next"), credit("c", "guest"));
+    await updatePostInstructor("post_stable", "next");
+    expect(kept()).toEqual(["next", "guest"]);
+    // Chosen again: nothing to hand over.
+    await updatePostInstructor("post_stable", "next");
+    expect(kept()).toEqual(["next", "guest"]);
+    start(credit("a", "guest"), credit("b", "next"));
+    await updatePostInstructor("post_stable", "next");
+    expect(kept()).toEqual(["guest", "next"]);
+    expect(rows(contentResource)[0]?.createdById).toBe("next");
   });
 
   it("keeps the primary tag attached from the first add to the last removal", async () => {
@@ -735,6 +798,24 @@ describe("staged search writes", () => {
     });
   });
 
+  it("counts a record as instructor, but none that is switched off", async () => {
+    enableIndex();
+    const lesson = published();
+    const credit = {
+      ...defaults,
+      id: "credit",
+      userId: "next",
+      contentId: lesson.id,
+      contributionTypeId: "instructor",
+    };
+    rows(contentContributions).push(credit);
+    await refreshPostInTypeSense(lesson.id);
+    expect(documents.get(lesson.id)?.instructorNames).toEqual(["Next Author"]);
+    rows(contentContributions)[0] = { ...credit, active: false };
+    await refreshPostInTypeSense(lesson.id);
+    expect(documents.get(lesson.id)?.instructorNames).toEqual(["Test Åuthor"]);
+  });
+
   it("refreshes section lessons and coauthors when a course is hidden", async () => {
     enableIndex();
     const { lesson, course } = sectionLesson();
@@ -870,7 +951,7 @@ describe("staged search writes", () => {
     vi.stubEnv("BUILDER_POST_CREATION_PAUSED", "false");
     vi.stubEnv("BUILDER_INDEX_PAUSED", "true");
     signIn();
-    await createPost(input);
+    expect((await api(input)).status).toBe(201);
     await expect(upsertPostToTypeSense(post, "save")).rejects.toThrow("paused");
     expect(mocks.collections).toHaveBeenCalledTimes(1);
     expect(mocks.upsert).toHaveBeenCalledTimes(1);

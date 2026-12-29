@@ -30,6 +30,7 @@ export const OTHER_WRITERS: Record<string, string> = {
   deleteCourseBuilderResource: "deletePostFromDatabase and removeSection",
   appendResource: "addResourceToResource",
   savePostFields: "writePostUpdateToDatabase",
+  moveTeacherCredit: "updatePostInstructor",
   // A new post is a draft.
   createCourseBuilderDraft: "a draft",
   createCorePost: "a draft",

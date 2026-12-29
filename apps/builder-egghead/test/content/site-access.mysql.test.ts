@@ -289,12 +289,14 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
       "utf8",
     ).split(";");
     for (const name of [
+      "ContentContribution",
       "ContentResource",
       "ContentResourceVersion",
       "ContentResourceResource",
       "ContentResourceTag",
       "Tag",
       "User",
+      "ContributionType",
     ]) {
       const statement = ddl.find((part) =>
         part.trimStart().startsWith("CREATE TABLE `egghead_" + name + "` ("),
@@ -360,9 +362,10 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
   ])("a save of the text or the title %s changes nothing about it", async (_, sent) => {
     const changed: object[] = [];
     for (const { type, place, marks } of cases) {
-      // A twin has the old address, so only the text there.
-      const title = PLACES[place]?.twins ? {} : { title: "Another title" };
       const id = await lesson(MARKS[marks] ?? {}, place, type);
+      // A twin has the old address, so only the text there. Otherwise each has its own title:
+      // the address is made from it, and its random end alone can come up twice.
+      const title = PLACES[place]?.twins ? {} : { title: `Another title ${id}` };
       const [before, was] = [await stored(id), await site(id)];
       mocks.rails.mockClear();
       await save(id, { body: "new", ...title, ...(sent && { access: was }) });
@@ -1042,6 +1045,38 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
       expect(await site(id), `round ${round}`).toBe("pro");
     }
   }, 60_000);
+
+  it("hands over the teacher's record, and leaves the others", async () => {
+    const { db } = await import("@/db");
+    const { moveTeacherCredit } = await import("@/lib/posts/credits");
+    await pool.query(
+      "INSERT INTO egghead_ContributionType (id, slug, name) VALUES ('a', 'author', 'Author'), ('i', 'instructor', 'Instructor'), ('e', 'editor', 'Editor')",
+    );
+    /** Who has which record after it was handed to "next". The owner is "import". */
+    const after = async (...credits: [user: string, type: string, active?: boolean][]) => {
+      const id = await lesson({});
+      for (const [index, [user, type, active = true]] of credits.entries())
+        await pool.query(
+          "INSERT INTO egghead_ContentContribution (id, userId, contentId, contributionTypeId, active) VALUES (?, ?, ?, ?, ?)",
+          [`${id}-${index}`, user, id, type, active],
+        );
+      await db.transaction((tx) =>
+        moveTeacherCredit(tx, { id, createdById: "import" }, "next", "a"),
+      );
+      const [rows] = await pool.query<mysql.RowDataPacket[]>(
+        "SELECT CONCAT(userId, ' ', contributionTypeId) AS credit FROM egghead_ContentContribution WHERE contentId = ? ORDER BY credit",
+        [id],
+      );
+      return rows.map(({ credit }) => credit);
+    };
+    expect(await after()).toEqual(["next a"]);
+    expect(await after(["import", "a"], ["import", "e"])).toEqual(["import e", "next a"]);
+    expect(await after(["old", "i"], ["else", "e"])).toEqual(["else e", "next i"]);
+    expect(await after(["old", "i", false])).toEqual(["next a", "old i"]);
+    expect(await after(["one", "a"], ["two", "a"])).toEqual(["next a", "one a", "two a"]);
+    expect(await after(["import", "a"], ["next", "a"])).toEqual(["next a"]);
+    await expect(after(["one", "a"], ["two", "i"])).rejects.toThrow("several teachers");
+  });
 
   it("a course without a kind of its own stays a course", async () => {
     await insert("imported-course", "course", { eggheadPlaylistId: 99, accessState: "pro" });

@@ -36,11 +36,23 @@ it.each([
   const row = { type: "post", createdAt: new Date(0), updatedAt: new Date(0) };
   const lesson = { slug: "a-lesson~abc", title: "A lesson", postType: "lesson" };
   const course = { slug: "a-course~abc", title: "A course", postType: "course" };
-  execute.mockImplementation(async (sql: string) => [
-    sql.includes("FROM egghead_ContentResourceResource link")
-      ? [{ ...row, id: "l", position: 0, resourceKind: "lesson", sectionId: null, fields: lesson }]
-      : [{ ...row, id: "c", fields: course }],
-  ]);
+  execute.mockImplementation(async (sql: string) => {
+    if (sql.includes("FROM egghead_ContentContribution")) return [[]];
+    return sql.includes("FROM egghead_ContentResourceResource link")
+      ? [
+          [
+            {
+              ...row,
+              id: "l",
+              position: 0,
+              resourceKind: "lesson",
+              sectionId: null,
+              fields: lesson,
+            },
+          ],
+        ]
+      : [[{ ...row, id: "c", fields: course }]];
+  });
   vi.mocked(cacheTag).mockClear();
   await render({ params: Promise.resolve({ slug: "A-Course~abc", entry: "a-lesson~abc" }) });
   // As asked for, and as stored: a save names the second one.

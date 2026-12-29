@@ -71,6 +71,8 @@ const publicContentFamilies = new Set([
   "campaigns",
   "case-studies",
   "success-stories",
+  // Old public guides. The invoices beside them stay protected by their own routes below.
+  "workshop",
   "workshops",
   "playlists",
   "collections",
@@ -189,6 +191,15 @@ void test("55 old courses and lessons reach their successor in one redirect", as
   }
 });
 
+// Only these entries also forward directly on the old host and keep the
+// public site's query. All other gaps still use the temporary fallback.
+const sharedCourses = new Set([
+  "/courses/build-an-app-with-the-aws-cloud-development-kit",
+  "/courses/getting-started-with-eleventy-53c2",
+  "/courses/use-webpack-2-for-production-javascript-applications",
+  "/courses/use-typescript-to-develop-react-applications",
+]);
+
 void test("every finite gap is safe, matched, temporary, and non-looping", () => {
   const entries = CONTENT_GAP_REDIRECTS.map(
     ({ source, destination }) => [source, destination] as const,
@@ -203,9 +214,12 @@ void test("every finite gap is safe, matched, temporary, and non-looping", () =>
     const url = `https://egghead.io${source}`;
     assert.equal(unstable_doesMiddlewareMatch({ config, nextConfig, url }), true, source);
     for (const suffix of ["", "/"]) {
-      const response = proxy(new NextRequest(`${url}${suffix}?token=discard-this`));
+      const response = proxy(new NextRequest(`${url}${suffix}?ref=mail`));
       assert.equal(response.status, 307, source);
-      assert.equal(response.headers.get("location"), `https://egghead.io${destination}`);
+      assert.equal(
+        response.headers.get("location"),
+        `https://egghead.io${destination}${sharedCourses.has(source) ? "?ref=mail" : ""}`,
+      );
       assert.equal(response.headers.get("cache-control"), "no-store");
     }
   }
@@ -226,7 +240,7 @@ void test("map redirects ignore forged request origins, Host, and X-Forwarded-Ho
   }
 });
 
-void test("only the pricing gap bypasses the generic trailing-slash redirect", () => {
+void test("the pricing slash exemption only matches the exact address", () => {
   assert.equal(firstMatch(redirects, "/forever/"), undefined);
   for (const source of ["/forever-other", "/nested/forever", "/forever/other", "/nested/path"]) {
     assert.equal(firstMatch(redirects, `${source}/`)?.destination, source);
@@ -372,7 +386,15 @@ void test("the complete map respects Next-generated routes with a public-content
         headers: { host: "app.egghead.io" },
       }),
     );
-    assert.notEqual(railsResponse.status, 307, `public fallback leaked to Rails host: ${source}`);
+    if (sharedCourses.has(source)) {
+      assert.equal(railsResponse.status, 307, source);
+      assert.equal(
+        railsResponse.headers.get("location"),
+        EGGHEAD_ORIGIN + contentGapDestination(source),
+      );
+    } else {
+      assert.notEqual(railsResponse.status, 307, `public fallback leaked to Rails host: ${source}`);
+    }
   }
 });
 

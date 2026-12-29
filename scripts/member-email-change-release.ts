@@ -33,6 +33,8 @@ const releasePlanSchema = z.strictObject({
   addressHmac: hmac,
   target: hmac,
   live: z.boolean(),
+  /** Judged with the identity index sealed. Left out when it wasn't. */
+  sealed: z.literal(true).optional(),
   /** The recorded changes this address is released from. */
   changes: z.array(z.uuid()).min(1),
   /** Stripe customers at the address, as somebody looked at them. */
@@ -90,6 +92,19 @@ async function readAddress(deps: ChangeDeps, email: string, addressHmac: string,
     [addressHmac],
   );
   const index = await readIndex(mysqlSignupRouteReaders(db), email, Date.now());
+  const hits = index.kind === "hits" ? index.hits : [];
+  const sealed = index.kind === "hits" && index.sealed;
+  // Sealed, the index keeps the members who left here for good. After the release their
+  // rows don't count any more; anybody else's still would.
+  const leaving =
+    sealed && hits.length
+      ? await select(
+          db,
+          z.object({ railsUserId: z.string() }),
+          "SELECT CAST(u.legacyRailsUserId AS CHAR) AS railsUserId FROM egghead_MemberEmailChange AS c INNER JOIN egghead_User AS u ON u.id = c.userId WHERE c.oldHmac = ? AND c.state = 'done' AND u.legacyRailsUserId IS NOT NULL",
+          [addressHmac],
+        )
+      : [];
   const inState = (state: string) =>
     changes.filter((change) => change.state === state).map((change) => change.id);
   return {
@@ -102,7 +117,11 @@ async function readAddress(deps: ChangeDeps, email: string, addressHmac: string,
     indexUnavailable: index.kind === "unavailable",
     // Rails still has it on someone. A sign-up here would be tied to that
     // person's Rails account, whoever they are.
-    railsFirst: index.kind === "hits" && index.hits.length > 0,
+    railsFirst: !sealed && hits.length > 0,
+    sealed,
+    othersInIndex:
+      sealed &&
+      hits.some((hit) => !leaving.some((member) => member.railsUserId === hit.railsUserId)),
   };
 }
 type AddressFacts = Awaited<ReturnType<typeof readAddress>>;
@@ -144,6 +163,7 @@ function judgeRelease(facts: AddressFacts, stripe: readonly RefusalCode[]): Refu
     [facts.signupOpen, "CHECKOUT_IN_PROGRESS"],
     [facts.indexUnavailable, "RAILS_INDEX_UNAVAILABLE"],
     [facts.railsFirst, "CHANGE_RAILS_FIRST"],
+    [facts.othersInIndex, "RAILS_IDENTITY_CONFLICT"],
   ];
   return [...codes.filter(([refused]) => refused).map(([, code]) => code), ...stripe];
 }
@@ -169,6 +189,7 @@ export async function planRelease(deps: ChangeDeps, request: ReleaseRequest) {
     addressHmac,
     target: deps.target,
     live: deps.live,
+    ...(facts.sealed ? { sealed: true as const } : {}),
     changes: facts.done,
     customersAtAddress: customers.count,
   };
@@ -179,6 +200,7 @@ export async function planRelease(deps: ChangeDeps, request: ReleaseRequest) {
     report: {
       mode: "dry-run",
       release: true,
+      sealed: facts.sealed,
       refusals,
       planSha256: refusals.length ? null : bridgeHash(releasePlanText(plan)),
       changes: facts.done.length,
@@ -224,7 +246,11 @@ export async function applyRelease(
     if (!(Date.now() - Date.parse(plan.createdAt) <= PLAN_MAX_AGE_MS)) refuseChange("PLAN_EXPIRED");
     const refusals = judgeRelease(facts, customers.refusals);
     if (refusals.length) refuseChange(...refusals);
-    if (!sameIds(facts.done, plan.changes) || customers.count !== plan.customersAtAddress)
+    if (
+      !sameIds(facts.done, plan.changes) ||
+      customers.count !== plan.customersAtAddress ||
+      facts.sealed !== (plan.sealed ?? false)
+    )
       refuseChange("PLAN_MISMATCH");
     await db.query(
       "UPDATE egghead_MemberEmailChange SET state = 'released' WHERE oldHmac = ? AND state = 'done'",

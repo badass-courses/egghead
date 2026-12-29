@@ -18,31 +18,36 @@ function instructorInitials(name: string) {
   return `${firstInitial}${lastInitial}`.toUpperCase();
 }
 
-function CourseInstructor({
-  instructorImage,
-  instructorName,
-}: {
-  instructorImage: string | null;
-  instructorName: string | null;
-}) {
-  if (!instructorName) return null;
-  const safeInstructorImage = safePublicAvatarUrl(instructorImage);
+function CourseInstructor({ image, name }: CourseForPage["instructors"][number]) {
+  const safeImage = safePublicAvatarUrl(image);
 
   return (
     <div
-      aria-label={`Instructor: ${instructorName}`}
+      aria-label={`Instructor: ${name}`}
       className="inline-flex min-w-0 max-w-full items-center gap-2 text-sm font-extrabold text-foreground"
     >
       <span
         aria-hidden="true"
         className="relative grid size-8 shrink-0 place-items-center overflow-hidden rounded-full border border-border-strong bg-surface text-xs font-black tracking-tight"
       >
-        {instructorInitials(instructorName)}
-        {safeInstructorImage ? (
-          <Image alt="" className="object-cover" fill sizes="32px" src={safeInstructorImage} />
+        {instructorInitials(name)}
+        {safeImage ? (
+          <Image alt="" className="object-cover" fill sizes="32px" src={safeImage} />
         ) : null}
       </span>
-      <span className="truncate">{instructorName}</span>
+      <span className="truncate">{name}</span>
+    </div>
+  );
+}
+
+function CourseInstructors({ instructors }: Pick<CourseForPage, "instructors">) {
+  if (instructors.length === 0) return null;
+
+  return (
+    <div className="flex min-w-0 flex-wrap gap-x-5 gap-y-2">
+      {instructors.map(({ image, name }) => (
+        <CourseInstructor image={image} key={name} name={name} />
+      ))}
     </div>
   );
 }
@@ -70,10 +75,7 @@ export async function CoursePageStatic({
                 eyebrow={`Course / ${isEggheadFreeMode() || course.access === "free" ? "Free" : "Pro"}`}
                 title={course.title}
               />
-              <CourseInstructor
-                instructorImage={course.instructorImage}
-                instructorName={course.instructorName}
-              />
+              <CourseInstructors instructors={course.instructors} />
             </div>
             <MarkdownContent label="Course body">{course.body}</MarkdownContent>
           </Stack>

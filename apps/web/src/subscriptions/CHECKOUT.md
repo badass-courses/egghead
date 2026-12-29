@@ -726,6 +726,17 @@ hours count as before, so a typo stops no sale while the daily load runs, and
 Fix the setting at once: with no daily load, sales stop when the newest load is 72 hours old.
 To unseal, remove the setting and deploy.
 
+**A released address starts fresh.** No load comes any more to take a member off an address
+they left. So once an operator has released it (`docs/runbooks/member-email-change.md`),
+their row there no longer counts, and neither does its mark: whoever signs up is new. It
+counts again if the member moves back. If that can't be read, sign-up is held like for any
+unread index (`signup-index-unavailable`, `lookup_failed`). The same happens at such an
+address if the account of the member who left was deleted by hand: the pass removes the row
+and the record of the move with the account, and by hand they stay. Never delete an account
+by hand. If it has happened, remove the deleted member's index row first, then the record of
+the move. Never only the record: the row would count again, and whoever has the address now
+would be taken for the old member.
+
 **The mark "still paying on the old site" becomes a question.** The mark never changes again
 after the last load, so for a marked address we ask each time:
 
@@ -749,9 +760,12 @@ with a mark can buy: see `plans-unreadable` under "Why a buyer was refused".
 
 **`alert=old-plan-missing`** is no failed read: our import names a plan or a customer that
 Stripe says it doesn't have. Trying again would never help, so it counts as a yes. The buyer
-is refused, and an order that is already paid goes to Support. Look at once whether somebody
-has paid, then find out why the import names it. If it comes for many people, Stripe's key is
-for the wrong account.
+is refused, and an order that is already paid goes to Support. A signed-in checkout asks the
+same about the buyer's own account, with the seal or without it, and sends them to Support
+(`old-plan-missing`).
+
+Look at once whether somebody has paid, then find out why the import names it. If it comes
+for many people, Stripe's key is for the wrong account.
 
 ### What fulfilment does
 
@@ -1619,6 +1633,7 @@ one sent back because their individual checkout is still pending
 | `ambiguous_index`, `rails_id_already_linked`, `former_address`, `account_not_found`, `address_unsupported` | The account has no Rails id, and its address points to more than one person, someone else, or no account.                                                                                                         |
 | `index_unavailable`                                                                                        | The account has no Rails id and the index can't be trusted now. See `alert=signup-index-unavailable`.                                                                                                             |
 | `old-site-unread`                                                                                          | The old-site check failed. They are asked to try again. See also `old-plan-unreadable`.                                                                                                                           |
+| `old-plan-missing`                                                                                         | The import names a plan or a customer for this account that Stripe doesn't have. Trying again won't help, so they are sent to Support. See `alert=old-plan-missing`.                                              |
 | `stripe-history`                                                                                           | Stripe shows a plan under the address that isn't over. Or routing didn't clear a past old-site plan. Or the address has too many customers to read, so there may be no such plan.                                 |
 | `unmatched-plan`                                                                                           | Every plan under the address is over, but one on their own customer here doesn't name them: it was someone else's, or it has no name on it. If it was theirs, we refused them by mistake. Support looks.          |
 | `owes`                                                                                                     | Every plan under the address is over, but a Stripe customer still has an open, draft or uncollectible invoice or a balance. A deleted customer counts too, so there may be nothing to settle. Support looks.      |
@@ -2194,6 +2209,9 @@ For example, this synthetic row takes $9.99 off the first monthly payment.
   coupon. With neither parameter, `sale` applies automatically when configured
   for the plan.
   Explicit choices replace the sale. Unknown or conflicting choices stop checkout.
+  After an error, on the way through sign-in and behind an emailed link, the address
+  keeps the choice (`keptDiscount`). It does so only while the choice holds for that
+  plan. Once it doesn't, the buyer sees the usual price.
 - Duration is `once`, `forever` or `{"kind":"repeating","months":3}`.
   Expiry is a UTC epoch second or null. It closes new sessions at that second.
   Keep the coupon valid for accepted orders. Use only coupons approved for
