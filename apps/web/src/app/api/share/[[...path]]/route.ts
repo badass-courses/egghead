@@ -53,10 +53,13 @@ export async function GET(_request: Request, { params }: { params: Promise<{ pat
     return new Response(bytes, {
       headers: {
         "Content-Type": "image/png",
-        "Cache-Control": "public, max-age=0, must-revalidate",
+        "Cache-Control": "public, max-age=300, s-maxage=3600",
       },
     });
   } catch {
-    return Response.redirect(SHARE_PICTURE.url, 302);
+    return new Response(null, {
+      status: 302,
+      headers: { Location: SHARE_PICTURE.url, "Cache-Control": "no-store" },
+    });
   }
 }

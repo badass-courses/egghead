@@ -88,7 +88,6 @@ export async function drawCard(title: string, kind: string, parent?: string) {
             fontSize,
             lineHeight: 1.1,
             fontWeight: 700,
-            letterSpacing: -1.8,
             wordBreak: "break-word",
             maxWidth: 1000,
             overflow: "hidden",

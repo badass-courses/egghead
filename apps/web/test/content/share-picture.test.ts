@@ -1,5 +1,7 @@
 // What Slack or X reads on a content page.
 import type { Metadata } from "next";
+import { resolveRobots } from "next/dist/build/webpack/loaders/metadata/resolve-route-data";
+import robots from "../../src/app/robots";
 import { beforeEach, expect, it, vi } from "vitest";
 
 const io = vi.hoisted(() => ({
@@ -173,6 +175,34 @@ it.each(lists)("the list at %s shows it too", async (path, metadata) => {
   expect(tags["og:url"]).toBe(`https://egghead.io${path}`);
   expect(tags["title"]).toBe(`${tags["og:title"]} | egghead`);
   expect(tags["twitter:title"]).toBe(tags["og:title"]);
+});
+
+it("the finished robots.txt allows the home and lesson pictures and keeps other APIs closed", async () => {
+  const rules = resolveRobots(robots());
+  expect(rules).toContain("User-Agent: *");
+  // Use the longest matching path. A trailing $ means an exact match.
+  function allowed(path: string) {
+    const matches = Array.from(
+      rules.matchAll(/^(Allow|Disallow): (.+)$/gm),
+      ([, rule, pattern = ""]) => ({
+        allow: rule === "Allow",
+        pattern,
+      }),
+    ).filter(({ pattern }) =>
+      pattern.endsWith("$") ? path === pattern.slice(0, -1) : path.startsWith(pattern),
+    );
+    return matches.toSorted((a, b) => b.pattern.length - a.pattern.length)[0]?.allow;
+  }
+  io.lesson.mockResolvedValue(page("example"));
+  const pictures = [await tagsOf(home), await tagsOf(await root())];
+  for (const tags of pictures) {
+    const image = new URL(tags["og:image"] ?? "");
+    expect(image.origin).toBe("https://egghead.io");
+    expect(allowed(image.pathname)).toBe(true);
+  }
+  expect(allowed("/api/share-private")).toBe(false);
+  expect(allowed("/api/content-refresh")).toBe(false);
+  expect(allowed("/login")).toBe(false);
 });
 
 it("the home page keeps its own words", async () => {
