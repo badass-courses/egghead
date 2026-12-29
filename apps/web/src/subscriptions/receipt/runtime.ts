@@ -83,14 +83,16 @@ export async function receiptCheckDependencies(
     payments: (from, to) => stripe.events(from, to, RECEIPT_SIGNAL),
     invoice: (id) => stripe.retrieve("invoices", id),
     subscription: (id) => stripe.retrieve("subscriptions", id),
-    owner: async ({ id, created, customerId }) =>
-      (
-        await decideEventOwnership({
-          eventId: id,
-          eventCreated: created,
-          stripeCustomerId: customerId,
-        })
-      ).stamp.owner,
+    owner: async ({ id, created, customerId }) => {
+      const { stamp } = await decideEventOwnership({
+        eventId: id,
+        eventCreated: created,
+        stripeCustomerId: customerId,
+      });
+      // The customer is deleted and nobody wrote down whose they were. The webhook then
+      // says Rails, but it asked before they were deleted.
+      return stamp.basis === "no_owner_marker" ? "unknown" : stamp.owner;
+    },
     state: (invoiceId) => journal.state(invoiceId),
     env,
     close: () => db.end(),

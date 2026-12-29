@@ -6,13 +6,22 @@ import {
 import { checkReceipts, reportReceiptCheck, type ReceiptCheckDeps } from "./daily-check";
 import type { ReceiptJournalState } from "./journal";
 import { receiptCheckDependencies } from "./runtime";
+import { DeletedCustomerPendingError } from "../ownership-seam";
 
 const mocks = vi.hoisted(() => ({
   execute: vi.fn<(sql: string, values?: readonly unknown[]) => Promise<unknown>>(),
   end: vi.fn(async () => undefined),
   connect: vi.fn<(options: unknown) => Promise<unknown>>(),
+  customer: vi.fn<(id: string) => Promise<unknown>>(),
+  deletedCustomer: vi.fn<(id: string) => Promise<unknown>>(),
 }));
 vi.mock("mysql2/promise", () => ({ default: { createConnection: mocks.connect } }));
+vi.mock("../../coursebuilder/stripe-provider", () => ({
+  getMembershipStripeProvider: () => ({
+    options: { paymentsAdapter: { stripe: { customers: { retrieve: mocks.customer } } } },
+  }),
+}));
+vi.mock("../deleted-customers", () => ({ readDeletedCustomerRecord: mocks.deletedCustomer }));
 beforeEach(() => {
   mocks.execute.mockReset().mockResolvedValue([[], []]);
   mocks.end.mockClear();
@@ -49,13 +58,14 @@ function world(
   events: unknown[],
   input: {
     states?: Record<string, ReceiptJournalState>;
-    owners?: Record<string, "cb" | "rails">;
+    owners?: Record<string, "cb" | "rails" | "unknown">;
     invoices?: Record<string, Record<string, unknown>>;
     from?: string;
   } = {},
 ) {
   const invoice = vi.fn(async (id: string): Promise<unknown> => {
-    if (name(id) === "down") throw new Error("never-print@example.invalid");
+    if (name(id) === "down" || (name(id) === "shaky" && invoice.mock.calls.length === 1))
+      throw new Error("never-print@example.invalid");
     return {
       ...ids(name(id)),
       status: "paid",
@@ -92,27 +102,44 @@ function world(
         ],
       },
     }),
-    state: async (id) => input.states?.[name(id)] ?? null,
+    state: async (id) => {
+      if (name(id) === "norow") throw new Error("never-print@example.invalid");
+      return input.states?.[name(id)] ?? null;
+    },
     env: { EGGHEAD_RECEIPT_OLD_PLANS_FROM: input.from },
     catalogue: { prices: ["price_pro"], products: [] },
   };
   return { deps, owner, invoice, window };
 }
+async function check(deps: ReceiptCheckDeps) {
+  const names: string[] = [];
+  const close = vi.fn(async () => undefined);
+  const steps = {
+    run: async (label: string, work: () => Promise<unknown>): Promise<unknown> => {
+      names.push(label);
+      // What Inngest keeps of a step is its result as JSON.
+      const kept: unknown = JSON.parse(JSON.stringify(await work()));
+      return kept;
+    },
+    sleep: async () => names.push("wait"),
+    open: async () => ({ ...deps, close }),
+  };
+  const result = await checkReceipts(steps, RUN);
+  expect(close).toHaveBeenCalledTimes(names.filter((label) => label !== "wait").length);
+  return { result, names };
+}
 const missing = async (deps: ReceiptCheckDeps) =>
-  (await checkReceipts(deps, RUN)).missing.map((row) => `${row.invoiceId}:${row.reason}`);
+  (await check(deps)).result.missing.map((row) => `${row.invoiceId}:${row.reason}`);
 
 it("is content with a receipt that went out, or an erased person, without asking Stripe", async () => {
   const { deps, owner, invoice, window } = world([payment("a"), payment("b")], {
     states: { a: "sent", b: "erased" },
   });
-  expect(await checkReceipts(deps, RUN)).toEqual({
-    from: RUN - 50 * HOUR,
-    to: RUN - 2 * HOUR,
-    payments: 2,
-    sent: 2,
-    missing: [],
+  expect(await check(deps)).toEqual({
+    result: { from: RUN - 52 * HOUR, to: RUN - 2 * HOUR, payments: 2, sent: 2, missing: [] },
+    names: ["list payments", "check receipts 1"],
   });
-  expect(window).toHaveBeenCalledExactlyOnceWith(RUN - 50 * HOUR, RUN - 2 * HOUR);
+  expect(window).toHaveBeenCalledExactlyOnceWith(RUN - 52 * HOUR, RUN - 2 * HOUR);
   expect(owner).not.toHaveBeenCalled();
   expect(invoice).not.toHaveBeenCalled();
 });
@@ -127,11 +154,48 @@ it.each(["claimed", "released", "ambiguous", "rejected", "disabled"] as const)(
 
 it("names an invoice of ours without a row, once", async () => {
   const { deps } = world([payment("a"), payment("a")]);
-  expect(await checkReceipts(deps, RUN)).toMatchObject({
+  expect((await check(deps)).result).toMatchObject({
     payments: 1,
     sent: 0,
     missing: [{ invoiceId: "in_a", reason: "no-row" }],
   });
+});
+
+it("looks at every event of an invoice, in whatever order they come", async () => {
+  const [before, after] = [payment("a", BEFORE), payment("a", AFTER)];
+  const input = { owners: { a: "rails" }, from: OURS_FROM } as const;
+  expect(await missing(world([before, after], input).deps)).toEqual(["in_a:no-row"]);
+  expect(await missing(world([after, before], input).deps)).toEqual(["in_a:no-row"]);
+  expect(await missing(world([before, before], input).deps)).toEqual([]);
+});
+
+it("looks at a payment on two mornings, also when one run is missed as the clocks go back", async () => {
+  // Saturday's run, 8:00 in Los Angeles, and Monday's: Sunday had 25 hours.
+  const saturday = Date.UTC(2027, 10, 6, 15) / 1000;
+  const monday = Date.UTC(2027, 10, 8, 16) / 1000;
+  const windowOf = async (run: number) => {
+    const { deps } = world([]);
+    const steps = {
+      run: (_label: string, work: () => Promise<unknown>) => work(),
+      sleep: async () => undefined,
+      open: async () => ({ ...deps, close: async () => undefined }),
+    };
+    return checkReceipts(steps, run);
+  };
+  const [last, next] = [await windowOf(saturday), await windowOf(monday)];
+  expect(next.from).toBeLessThanOrEqual(last.to);
+});
+
+it("checks 50 invoices in a step", async () => {
+  const many = Array.from({ length: 101 }, (_value, index) => payment(`n${index}`));
+  const { result, names } = await check(world([...many, payment("shaky")]).deps);
+  expect(names).toEqual([
+    "list payments",
+    "check receipts 1",
+    "check receipts 2",
+    "check receipts 3",
+  ]);
+  expect(new Set(result.missing.map((row) => row.invoiceId)).size).toBe(102);
 });
 
 it("asks whose the plan was when the payment came, and by our moment for old plans", async () => {
@@ -153,9 +217,13 @@ it("leaves out what never gets a receipt from us", async () => {
     payment("free"),
     payment("byhand"),
   ];
-  const invoices = { free: { amount_paid: 0 }, byhand: { paid_out_of_band: true } };
+  const invoices = {
+    free: { amount_paid: 0 },
+    byhand: { paid_out_of_band: true },
+    elsewhere: { currency: "eur" },
+  };
   const { deps } = world(events, { invoices, from: OURS_FROM });
-  expect(await checkReceipts(deps, RUN)).toMatchObject({ payments: 5, sent: 0, missing: [] });
+  expect((await check(deps)).result).toMatchObject({ payments: 5, sent: 0, missing: [] });
 });
 
 it("counts what it can't read or send as missing, never as fine", async () => {
@@ -163,10 +231,60 @@ it("counts what it can't read or send as missing, never as fine", async () => {
     invoices: { euro: { currency: "eur" } },
     states: { a: "sent" },
   });
-  expect(await missing(deps)).toEqual(["in_down:unread", "in_euro:no-row"]);
+  expect(await missing(deps)).toEqual(["in_euro:no-row", "in_down:unread"]);
   // The row's own state says more.
   const states = { down: "released" } as const;
   expect(await missing(world([payment("down")], { states }).deps)).toEqual(["in_down:released"]);
+});
+
+it("goes on after an event nobody can read, and names it", async () => {
+  const parent = { subscription_details: "never-print@example.invalid" };
+  const events = [
+    payment("odd", AFTER, { parent }),
+    { id: "evt_noinvoice", type: "invoice.payment_succeeded", created: AFTER },
+    { id: "never-print@example.invalid" },
+    null,
+    payment("fine", AFTER, { parent }),
+    payment("a"),
+  ];
+  const { result, names } = await check(world(events, { states: { fine: "sent" } }).deps);
+  expect(result.missing).toEqual([
+    { invoiceId: "in_a", reason: "no-row" },
+    { invoiceId: "in_odd", reason: "unread" },
+    { invoiceId: "evt_noinvoice", reason: "unread" },
+    { invoiceId: "no-id", reason: "unread" },
+  ]);
+  expect(result).toMatchObject({ payments: 5, sent: 1 });
+  expect(names).toEqual(["list payments", "check receipts 1", "wait", "look again 1"]);
+});
+
+it("reads once more, a little later, what it couldn't read", async () => {
+  const { deps, invoice } = world([payment("shaky"), payment("norow"), payment("a")], {
+    states: { a: "sent" },
+  });
+  const { result, names } = await check(deps);
+  expect(names).toEqual(["list payments", "check receipts 1", "wait", "look again 1"]);
+  expect(result).toMatchObject({
+    payments: 3,
+    sent: 1,
+    missing: [
+      { invoiceId: "in_shaky", reason: "no-row" },
+      { invoiceId: "in_norow", reason: "unread" },
+    ],
+  });
+  expect(invoice).toHaveBeenCalledTimes(2);
+  // Another site's payment behind a short fault is nobody's alarm.
+  const invoices = { shaky: { paid_out_of_band: true } };
+  expect(await missing(world([payment("shaky")], { invoices }).deps)).toEqual([]);
+});
+
+it("names one of our plans when nobody knows any more who billed it", async () => {
+  const events = [payment("gone", BEFORE), payment("elsewhere", BEFORE)];
+  const owners = { gone: "unknown", elsewhere: "unknown" } as const;
+  expect(await missing(world(events, { owners }).deps)).toEqual(["in_gone:owner-unknown"]);
+  // From our moment on it doesn't matter who billed it.
+  const later = world([payment("gone", AFTER)], { owners, from: OURS_FROM });
+  expect(await missing(later.deps)).toEqual(["in_gone:no-row"]);
 });
 
 it("reads the plan of an invoice in Stripe's newer shape", async () => {
@@ -175,26 +293,30 @@ it("reads the plan of an invoice in Stripe's newer shape", async () => {
   expect(await missing(deps)).toEqual(["in_a:no-row"]);
 });
 
-it("raises one alarm for all of them, with ids only", async () => {
+it("names every one of them, 40 in a line, with ids only", async () => {
   const errors = vi.spyOn(console, "error").mockImplementation(() => {});
   const info = vi.spyOn(console, "info").mockImplementation(() => {});
   const many = Array.from({ length: 41 }, (_value, index) => payment(`n${index}`));
-  reportReceiptCheck(await checkReceipts(world(many).deps, RUN));
+  reportReceiptCheck((await check(world(many).deps)).result);
   expect(info).not.toHaveBeenCalled();
-  expect(errors).toHaveBeenCalledOnce();
-  const line = String(errors.mock.calls[0]?.[0]);
-  expect(line).toMatch(
-    /^\[egghead-subscriptions\] alert=receipt-missing .*"payments":41,"sent":0,"missing":41,/,
-  );
-  expect(line).toContain("in_n0:no-row in_n1:no-row");
-  expect(line).toContain("in_n39:no-row");
-  expect(line).not.toContain("in_n40");
-  expect(line).not.toContain("@");
+  const lines = errors.mock.calls.map(([line]) => String(line));
+  expect(lines).toEqual([
+    expect.stringMatching(
+      /^\[egghead-subscriptions\] alert=receipt-missing .*"payments":41,"sent":0,"missing":41,"line":"1\/2",/,
+    ),
+    expect.stringMatching(
+      / alert=receipt-missing .*"missing":41,"line":"2\/2","invoices":"in_n40:no-row"/,
+    ),
+  ]);
+  expect(lines[0]).toContain("in_n0:no-row in_n1:no-row");
+  expect(lines[0]).toContain("in_n39:no-row");
+  expect(lines[0]).not.toContain("in_n40");
+  expect(lines.join("")).not.toContain("@");
   errors.mockClear();
-  reportReceiptCheck(await checkReceipts(world([]).deps, RUN));
+  reportReceiptCheck((await check(world([]).deps)).result);
   expect(errors).not.toHaveBeenCalled();
   expect(info).toHaveBeenCalledExactlyOnceWith(
-    '[egghead-subscriptions] receipt=receipt-check {"from":"2027-01-05T14:00:00.000Z","to":"2027-01-07T14:00:00.000Z","payments":0,"sent":0,"missing":0}',
+    '[egghead-subscriptions] receipt=receipt-check {"from":"2027-01-05T12:00:00.000Z","to":"2027-01-07T14:00:00.000Z","payments":0,"sent":0,"missing":0}',
   );
 });
 
@@ -222,6 +344,26 @@ it("reads only, and has no way to send or claim", async () => {
   expect(mocks.end).toHaveBeenCalledOnce();
 });
 
+it("asks whose the customer was at the time of the event", async () => {
+  const flip = { egghead_owner: "cb", egghead_owner_timeline: `rails@0;cb@${AFTER}` };
+  mocks.customer.mockResolvedValue({ id: "cus_a", metadata: flip });
+  const deps = await receiptCheckDependencies(settings);
+  const at = (created: number) => deps.owner({ id: "evt_a", created, customerId: "cus_a" });
+  expect(await at(BEFORE)).toBe("rails");
+  expect(await at(AFTER)).toBe("cb");
+  expect(mocks.customer).toHaveBeenCalledWith("cus_a");
+  mocks.customer.mockResolvedValue({ id: "cus_a", deleted: true });
+  mocks.deletedCustomer.mockResolvedValueOnce({ status: "recorded", metadata: flip });
+  expect(await at(AFTER)).toBe("cb");
+  mocks.deletedCustomer.mockResolvedValueOnce({ status: "no-local-rows" });
+  expect(await at(AFTER)).toBe("unknown");
+  // Its deletion is still on the way here: not known yet, so it's read again later.
+  mocks.deletedCustomer.mockResolvedValueOnce({ status: "pending" });
+  const now = Math.floor(Date.now() / 1000);
+  await expect(at(now)).rejects.toThrow(DeletedCustomerPendingError);
+  await deps.close();
+});
+
 const job = async () => {
   const run: unknown = Reflect.get(subscriptionReceiptCheck, "fn");
   if (typeof run !== "function") throw new Error("Missing job");
@@ -230,6 +372,9 @@ const job = async () => {
     run: async (label: string, work: () => unknown) => {
       names.push(label);
       return work();
+    },
+    sleep: async (label: string, time: string) => {
+      names.push(`${label}: ${time}`);
     },
   };
   return { result: await run({ event: { ts: RUN * 1000 }, step }), names };
@@ -249,16 +394,49 @@ it("runs as soon as Rails is silent, also while our sending is off, and closes i
   });
   expect(await job()).toEqual({
     result: { status: "checked", missing: 0 },
-    names: ["check receipts", "report"],
+    names: ["list payments", "report"],
   });
   const query = new URL(urls[0] ?? "").searchParams;
   expect(urls).toHaveLength(1);
   expect(Object.fromEntries(query)).toEqual({
     type: "invoice.payment_succeeded",
-    "created[gte]": String(RUN - 50 * HOUR),
+    "created[gte]": String(RUN - 52 * HOUR),
     "created[lt]": String(RUN - 2 * HOUR),
     limit: "100",
   });
+  expect(mocks.end).toHaveBeenCalledOnce();
+});
+it("runs while sending is on without a moment, and tries again five minutes later", async () => {
+  for (const [key, value] of Object.entries(settings)) vi.stubEnv(key, value);
+  vi.stubEnv("EGGHEAD_RECEIPT_SEND_ENABLED", "true");
+  vi.stubEnv("SEND_EMAILS", "true");
+  const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+  vi.stubGlobal("fetch", async (url: string) =>
+    url.includes("/v1/events?")
+      ? Response.json({ data: [payment("a")], has_more: false })
+      : new Response(null, { status: 429 }),
+  );
+  mocks.customer.mockResolvedValue({ id: "cus_a", metadata: { egghead_owner_timeline: "cb@0" } });
+  expect(await job()).toEqual({
+    result: { status: "checked", missing: 1 },
+    names: [
+      "list payments",
+      "check receipts 1",
+      "wait before looking again: 5m",
+      "look again 1",
+      "report",
+    ],
+  });
+  expect(String(errors.mock.calls[0]?.[0])).toContain('"invoices":"in_a:unread"');
+  // A connection of its own for each step that reads.
+  expect(mocks.connect).toHaveBeenCalledTimes(3);
+  expect(mocks.end).toHaveBeenCalledTimes(3);
+});
+it("closes its connection when a step fails, and lets Inngest try that step again", async () => {
+  for (const [key, value] of Object.entries(settings)) vi.stubEnv(key, value);
+  vi.stubEnv("EGGHEAD_RECEIPT_OLD_PLANS_FROM", OURS_FROM);
+  vi.stubGlobal("fetch", async () => new Response(null, { status: 500 }));
+  await expect(job()).rejects.toThrow("Shadow Stripe read failed");
   expect(mocks.end).toHaveBeenCalledOnce();
 });
 it("says so when it couldn't look, by its own name", () => {
