@@ -6,6 +6,8 @@ import { verifyStripeCoupon } from "./src/stripe";
 const input = z.strictObject({
   product: z.string().regex(/^[A-Za-z0-9_-]+$/),
   discounts: discountCatalog.min(1),
+  // Active coupons the loader had to leave out. Buyers don't get them.
+  ignored: z.int().nonnegative().default(0),
   coupons: z.array(z.looseObject({ id: z.string().min(1) })).optional(),
 });
 
@@ -37,7 +39,7 @@ export async function checkCatalog(
 ) {
   const parsed = input.safeParse(raw);
   if (!parsed.success) return { ok: false, reason: "invalid-input" } as const;
-  const { product, discounts, coupons } = parsed.data;
+  const { product, discounts, ignored, coupons } = parsed.data;
   // Active database rows can outlive their expiry. Offline fixtures remain strict.
   const offers = discounts
     .map((row, index) => ({ row, index }))
@@ -89,7 +91,11 @@ export async function checkCatalog(
       }
     }),
   );
-  return { ok: results.every((result) => result.ok), results };
+  return {
+    ok: ignored === 0 && results.every((result) => result.ok),
+    ...(ignored ? { ignored } : {}),
+    results,
+  };
 }
 
 export function testCouponReader(key: string | undefined, request: typeof fetch) {

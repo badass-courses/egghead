@@ -53,6 +53,10 @@ it("checks every offer and prices the next billing date", async () => {
     ],
   });
 });
+it("fails for an active coupon the loader left out, even beside good offers", async () => {
+  const report = await checkCatalog({ ...fixture, ignored: 1 });
+  expect(report).toMatchObject({ ok: false, ignored: 1, results: [{ ok: true }, { ok: true }] });
+});
 it.each([
   { valid: false },
   { livemode: true },

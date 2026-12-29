@@ -11,8 +11,12 @@ async function checkDatabase() {
   const { loadDiscounts } = await import("../apps/web/src/subscriptions/discount-catalog");
   const { closeEggheadDatabase } = await import("../apps/web/src/db/adapter");
   try {
-    const discounts = await loadDiscounts();
-    return await checkCatalog({ product: process.env["EGGHEAD_PRO_PRODUCT"], discounts }, reader);
+    let ignored = 0;
+    const discounts = await loadDiscounts(() => {
+      ignored += 1;
+    });
+    const product = process.env["EGGHEAD_PRO_PRODUCT"];
+    return await checkCatalog({ product, discounts, ignored }, reader);
   } finally {
     await closeEggheadDatabase();
   }

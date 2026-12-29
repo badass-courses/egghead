@@ -441,6 +441,7 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
             options={options}
             defaultPriceId={selection?.priceId ?? products.at(0)?.price?.id}
             regionalPicked={query["ppp"] === "1"}
+            discountsUnread={country !== null && discounts === null}
             signedIn={Boolean(user)}
           />
         </div>

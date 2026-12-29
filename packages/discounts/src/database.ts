@@ -53,10 +53,14 @@ function decode(record: CouponRecord) {
 }
 
 /** One unusable coupon must not take the other offers down with it. */
-export function decodeCoupons(records: readonly CouponRecord[]): DiscountRow[] {
+export function decodeCoupons(
+  records: readonly CouponRecord[],
+  ignored = (couponId: string) =>
+    console.warn("Pro coupon ignored: unsupported settings", { couponId }),
+): DiscountRow[] {
   return records.flatMap((record) => {
     const rows = decode(record);
-    if (!rows) console.warn("Pro coupon ignored: unsupported settings", { couponId: record.id });
+    if (!rows) ignored(record.id);
     return rows ?? [];
   });
 }

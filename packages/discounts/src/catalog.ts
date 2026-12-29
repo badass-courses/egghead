@@ -9,8 +9,9 @@ export const durationSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("forever") }),
   z.strictObject({ kind: z.literal("repeating"), months: z.int().positive() }),
 ]);
+export const discountSelection = z.string().regex(/^(?:coupon:[A-Za-z0-9_-]{1,64}|ppp|sale)$/);
 const row = z.strictObject({
-  selection: z.string().regex(/^(?:coupon:[A-Za-z0-9_-]{1,64}|ppp|sale)$/),
+  selection: discountSelection,
   interval: z.enum(proIntervals),
   coupon: z.string().regex(/^[A-Za-z0-9_-]{1,100}$/),
   expiresAt: z.int().positive().nullable(),

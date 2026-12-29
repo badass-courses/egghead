@@ -83,3 +83,11 @@ it.each<Partial<CouponRecord>>([
   expect(new Set(rows.map((row) => row.selection))).toEqual(new Set(["coupon:GOOD"]));
   expect(warn).toHaveBeenCalledOnce();
 });
+
+it("tells a caller that asks which coupon it left out", () => {
+  const warn = vi.spyOn(console, "warn");
+  const ignored = vi.fn();
+  decodeCoupons([{ ...record, id: "limited", maxUses: 10 }, record], ignored);
+  expect(ignored.mock.calls).toEqual([["limited"]]);
+  expect(warn).not.toHaveBeenCalled();
+});

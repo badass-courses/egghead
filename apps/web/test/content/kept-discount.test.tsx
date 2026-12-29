@@ -76,7 +76,7 @@ import { startNativeSignup, startSubscriptionCheckout } from "../../src/app/pric
 import PricingPage from "../../src/app/pricing/page";
 import { continueNativeSignupCheckout } from "../../src/app/signup/checkout/actions";
 import SignupCheckoutPage from "../../src/app/signup/checkout/page";
-import { displayDiscount } from "../../src/subscriptions/discount-pricing";
+import { displayDiscount, keptDiscount } from "../../src/subscriptions/discount-pricing";
 import { membershipLogin } from "../../src/subscriptions/individual-pricing";
 import { safeCallbackPath } from "../../src/server/auth-callback-path";
 
@@ -128,6 +128,9 @@ const rows = (...selections: string[]) =>
     duration: { kind: "forever" },
     expiresAt: null,
   }));
+/** What an address keeps when the coupon tables can't be read. */
+const keptUnread = (query: Record<string, string | string[]>) =>
+  keptDiscount(query, "monthly", "US", null);
 const onSale = (...selections: string[]) => mocks.offers.mockResolvedValue(rows(...selections));
 function choose({ selection, country }: Pick<Choice, "selection" | "country">) {
   onSale(selection);
@@ -506,6 +509,15 @@ it.each(choices)("a failed coupon read never breaks the way with $selection", as
     Promise.all(returns.map(async (to) => fields(await pricing(to)).get("quotedCents")));
   expect(await Promise.all(returns.map(leaves))).toEqual(["", ""]);
   expect(await prices()).toEqual([null, null]);
+  // The regular price is all it can show, and it says so.
+  const unread = await pricing(PLAN + "&resume=1" + choice.suffix);
+  expect(unread).toContain("We couldn’t check for discounts just now, so this is the regular");
+  expect(unread).not.toContain("This discount is unavailable");
+  // Only what could be a coupon goes into the next address.
+  expect(keptUnread({ coupon: "x".repeat(64) })).toBe("coupon:" + "x".repeat(64));
+  for (const query of [{ coupon: "x".repeat(65) }, { coupon: "a&b" }, { coupon: ["CODE"] }])
+    expect(keptUnread(query)).toBeUndefined();
+  expect(keptUnread({ coupon: "CODE", ppp: "1" })).toBeUndefined();
   choose(choice);
   expect(await prices()).toEqual(["1375", "1375"]);
   expect(JSON.stringify(log.mock.calls)).not.toContain("private database detail");

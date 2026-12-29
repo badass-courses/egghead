@@ -1,4 +1,9 @@
-import { discountKey, resolveDiscount, type DiscountTerms } from "@egghead/discounts/catalog";
+import {
+  discountKey,
+  discountSelection,
+  resolveDiscount,
+  type DiscountTerms,
+} from "@egghead/discounts/catalog";
 import { isLocalMembershipEnabled } from "../local-membership/catalog";
 import { isReadOnlyBeta } from "../runtime";
 import type { ProInterval } from "./public-offer";
@@ -61,8 +66,9 @@ export function keptDiscount(
 ) {
   const { coupon, ppp } = query;
   if (plan && catalog === null) {
-    if (typeof coupon === "string" && ppp === undefined) return "coupon:" + coupon;
-    return coupon === undefined && ppp === "1" ? "ppp" : undefined;
+    if (coupon === undefined) return ppp === "1" ? "ppp" : undefined;
+    const code = discountSelection.safeParse(`coupon:${String(coupon)}`);
+    return code.success && typeof coupon === "string" && ppp === undefined ? code.data : undefined;
   }
   const discount = plan ? displayDiscount(query, plan, country, catalog) : null;
   if (!discount || discount === "unavailable" || discount.selection === "sale") return undefined;
