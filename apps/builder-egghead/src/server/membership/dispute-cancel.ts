@@ -13,8 +13,11 @@ type Refusal =
 	| 'charge'
 	/** The disputed plan, or the one to end, isn't egghead's. */
 	| 'not-egghead'
-	/** The plan to end isn't this customer's, or is in test mode. */
+	/** Stripe doesn't have the plan or shows only part of it, or it isn't this
+	 * customer's, or it is in test mode. */
 	| 'plan'
+	/** The plan was bought after the bank took the money, so a person decides. */
+	| 'newer-plan'
 	/** Stripe took the cancel, and the plan still runs. */
 	| 'still-running'
 
@@ -35,7 +38,7 @@ async function readPlan(stripe: Client, id: string) {
 		if (errorField(error, 'code') === 'resource_missing') return null
 		throw error
 	})
-	if (plan && plan.id !== id) refuse('plan')
+	if (plan && (plan.id !== id || plan.items.has_more)) refuse('plan')
 	return plan
 }
 
@@ -48,7 +51,7 @@ async function assertEgghead(stripe: Client, plan: unknown) {
 }
 
 type Request = Extract<MembershipRequest, { action: 'dispute-cancel' }>
-type Answer = { status: 'cancelled' | 'already-canceled' | 'missing' | 'money-returned' }
+type Answer = { status: 'cancelled' | 'already-canceled' | 'money-returned' }
 
 /** The bank took a payment back, and web asks to end one plan of that customer.
  * Stripe says whether that is so, not web: the money is gone, the charge was this
@@ -56,7 +59,8 @@ type Answer = { status: 'cancelled' | 'already-canceled' | 'missing' | 'money-re
  * and egghead's too. It ends at once, with no credit and no final invoice.
  *
  * `money-returned` ends nothing: the dispute was won, so the member keeps the plan.
- * Asking again is safe. A plan that is over, or that Stripe doesn't have, says so.
+ * Asking again is safe: a plan that is over says so. One that Stripe doesn't have is
+ * refused, because the wrong id must not pass for a plan that ended.
  */
 export async function disputeCancel(stripe: Client, input: Request): Promise<Answer> {
 	try {
@@ -84,6 +88,9 @@ async function endPlan(stripe: Client, input: Request): Promise<Answer> {
 	// Stripe lists what was withdrawn as a negative amount, what came back as a positive one.
 	const moved = dispute.balance_transactions.map(({ amount }) => amount)
 	if (!moved.some((amount) => amount < 0)) refuse('money')
+	const takenAt = Math.max(
+		...dispute.balance_transactions.flatMap((entry) => (entry.amount < 0 ? [entry.created] : []))
+	)
 	if (dispute.status === 'won' || moved.reduce((sum, amount) => sum + amount, 0) >= 0)
 		return { status: 'money-returned' }
 
@@ -100,10 +107,10 @@ async function endPlan(stripe: Client, input: Request): Promise<Answer> {
 
 	const plan =
 		disputedId === input.subscriptionId ? disputed : await readPlan(stripe, input.subscriptionId)
-	if (!plan) return { status: 'missing' }
-	if (!plan.livemode || idOf(plan.customer) !== input.customerId) refuse('plan')
+	if (!plan || !plan.livemode || idOf(plan.customer) !== input.customerId) refuse('plan')
 	if (plan !== disputed) await assertEgghead(stripe, plan)
 	if (ENDED.has(plan.status)) return { status: 'already-canceled' }
+	if (plan.created > takenAt) refuse('newer-plan')
 
 	try {
 		const ended = await stripe.subscriptions.cancel(plan.id, { prorate: false, invoice_now: false })
@@ -111,7 +118,7 @@ async function endPlan(stripe: Client, input: Request): Promise<Answer> {
 	} catch (error) {
 		// Another request can end it between the read and the cancel.
 		const now = await readPlan(stripe, plan.id)
-		if (!now) return { status: 'missing' }
+		if (!now) refuse('plan')
 		if (ENDED.has(now.status)) return { status: 'already-canceled' }
 		throw error
 	}
