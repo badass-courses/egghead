@@ -684,6 +684,10 @@ void test("a request naming an address a member has left stops for review, whate
   await sequence(["a", "b", "d"], async (name) => {
     await assert.rejects(checkOwner(`${name}@example.invalid`), FORMER, name);
   });
+  // Open to a new person, but the one who asks can still be the one who left.
+  await plantEmailChange("opened", "o@example.invalid", "p@example.invalid", "released");
+  await assert.rejects(checkOwner("o@example.invalid"), FORMER);
+  await checkOwner("p@example.invalid");
   // The address each undo gave up has no holder, so it may be the member asking.
   await sequence(["g", "i"], async (name) => {
     await assert.rejects(checkOwner(`${name}@example.invalid`), FORMER, name);
@@ -700,7 +704,7 @@ void test("a request naming an address a member has left stops for review, whate
     UNPROVEN,
   );
   await db.execute(
-    "DELETE FROM egghead_MemberEmailChange WHERE userId IN ('moved', 'half', 'undoing', 'back')",
+    "DELETE FROM egghead_MemberEmailChange WHERE userId IN ('moved', 'half', 'undoing', 'back', 'opened')",
   );
 });
 

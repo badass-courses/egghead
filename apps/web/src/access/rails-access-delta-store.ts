@@ -8,7 +8,7 @@ import { and, asc, eq, getTableName, gt, inArray, isNull, or, sql } from "drizzl
 import { normalizeSuppressionEmail, suppressionHmac } from "@egghead/core/erasure-suppression";
 import { erasureSuppression } from "../db/erasure-suppression";
 import type { getEggheadDatabase } from "../db/adapter";
-import { FORMER_ADDRESS_STATES, memberEmailChanges } from "../db/member-email-changes";
+import { MOVED_OFF_STATES, memberEmailChanges } from "../db/member-email-changes";
 import { isMissingTableError } from "../db/missing-table";
 import {
   entitlements,
@@ -283,7 +283,7 @@ async function readMovedOffExportEmail(
   const changes = await reader
     .select({ userId: memberEmailChanges.userId, oldHmac: memberEmailChanges.oldHmac })
     .from(memberEmailChanges)
-    .where(inArray(memberEmailChanges.state, [...FORMER_ADDRESS_STATES]))
+    .where(inArray(memberEmailChanges.state, [...MOVED_OFF_STATES]))
     .catch((error: unknown) => {
       if (isMissingTableError(error)) return [];
       throw error;

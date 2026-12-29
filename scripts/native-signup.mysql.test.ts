@@ -904,6 +904,9 @@ void test("routing reads run on the writer's guarded pool: every slice 1 stateme
       await stated(state);
       assert.deepEqual(await route(former), { kind: "cb_new" }, state);
     });
+    // So does Support, once it has confirmed who has the address now.
+    await stated("released");
+    assert.deepEqual(await route(former), { kind: "cb_new" });
     await stated("done");
     await db.query(
       "INSERT INTO egghead_User (id, email, name) VALUES ('cb-user-2', ?, 'Synthetic')",

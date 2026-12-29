@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // Change one member's email on the new site, or undo a change this script made.
+// `--release` opens a former address again: member-email-change-release.ts.
 // Dry run unless `--apply`. Steps and refusal codes: docs/runbooks/member-email-change.md.
 //
 // Order of an apply, so a stop anywhere can be finished by running it again:
@@ -57,9 +58,16 @@ import {
   readSuppressed,
   type StripeClient,
 } from "./member-email-change-read";
+import {
+  applyRelease,
+  parseReleasePlan,
+  planRelease,
+  releasePlanText,
+  releaseRequestSchema,
+} from "./member-email-change-release";
 
 const HELP =
-  "usage: member:email-change (--request <file> | --undo <receipt>) --plan <file> --database <name> --branch <name> [--apply --expect-plan <sha256> --confirm-linked-accounts <n> --receipt <file>]";
+  "usage: member:email-change (--request <file> | --undo <receipt> | --release <file>) --plan <file> --database <name> --branch <name> [--apply --expect-plan <sha256> --confirm-linked-accounts <n> --receipt <file>]";
 
 export type ChangeDeps = {
   readonly db: Connection;
@@ -254,7 +262,8 @@ export async function applyChange(
     : (["stripe_pending", "done"] as const);
   const state = await readRecord(db, plan.id, move);
   const summary = { undo, id: plan.id };
-  if (state === settled) {
+  // A released change is a finished one: only its old address is open again.
+  if (state === settled || (!undo && state === "released")) {
     // Finished, but a later change can have moved the member on. Then a slow
     // write from this one may have reached Stripe last, so don't call it done.
     if ((await readDatabase(db, plan.id, move)).user?.email !== "to") refuseChange("CHANGED_SINCE");
@@ -342,6 +351,7 @@ export async function runMemberEmailChange(
     options: {
       request: { type: "string" },
       undo: { type: "string" },
+      release: { type: "string" },
       plan: { type: "string" },
       receipt: { type: "string" },
       "expect-plan": { type: "string" },
@@ -351,8 +361,31 @@ export async function runMemberEmailChange(
       apply: { type: "boolean", default: false },
     },
   });
-  if (Boolean(values.request) === Boolean(values.undo)) refuseChange("INPUT_INVALID");
+  if ([values.request, values.undo, values.release].filter(Boolean).length !== 1)
+    refuseChange("INPUT_INVALID");
   const planPath = required(values.plan);
+  const connected = () =>
+    connect({
+      database: required(values.database),
+      branch: required(values.branch),
+      apply: values.apply,
+    });
+  if (values.release) {
+    const releasing = await load(values.release, releaseRequestSchema);
+    const approved = values.apply
+      ? parseReleasePlan(await usable(readPaidPrivate(planPath)), values["expect-plan"])
+      : null;
+    const releaseDeps = await connected();
+    try {
+      if (approved) return await applyRelease(releaseDeps, { plan: approved, request: releasing });
+      const drafted = await planRelease(releaseDeps, releasing);
+      if (!drafted.refusals.length)
+        await usable(writeBridgePrivate(planPath, releasePlanText(drafted.plan)));
+      return drafted.report;
+    } finally {
+      await releaseDeps.db.end();
+    }
+  }
   const receipt = values.undo ? await load(values.undo, receiptSchema) : null;
   const request = receipt?.request ?? (await load(required(values.request), requestSchema));
   const plan = values.apply
@@ -361,11 +394,7 @@ export async function runMemberEmailChange(
   if (plan && values["confirm-linked-accounts"] !== String(plan.accounts.length))
     refuseChange("LINKED_ACCOUNTS_UNCONFIRMED");
   const receiptPath = plan && !receipt ? required(values.receipt) : null;
-  const deps = await connect({
-    database: required(values.database),
-    branch: required(values.branch),
-    apply: values.apply,
-  });
+  const deps = await connected();
   try {
     if (!plan) {
       const drafted = await planChange(deps, { request, receipt });
