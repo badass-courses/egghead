@@ -161,7 +161,9 @@ void test("every email change writer sets createdAt itself: the column's default
   const sources = files.filter(
     (file) =>
       /\.(?:m?[jt]s|tsx)$/.test(file) &&
-      !/\.test\.tsx?$|(?:^|\/)(?:node_modules|dist|\.next)\//.test(file),
+      !/\.test\.tsx?$|(?:^|\/)(?:node_modules|dist|\.next)\//.test(file) &&
+      // Helpers of the tests, on databases made for one test.
+      !file.startsWith("scripts/fixtures/"),
   );
   const found = await Promise.all(
     sources.map(async (file) => ({
