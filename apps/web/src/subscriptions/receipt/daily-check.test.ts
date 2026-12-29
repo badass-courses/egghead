@@ -530,19 +530,12 @@ const saved = (label: string, outcome: object) => {
   return [id, { id, ...outcome }] as const;
 };
 const paid = (invoiceId: string) => ({ invoiceId, payments: [null] });
-it("still reports what the first look found when the second one fails for good", async () => {
-  const errors = vi.spyOn(console, "error").mockImplementation(() => {});
-  const steps = [
-    saved("list payments", { data: { from: 1, to: 2, invoices: ["in_a", "in_b"].map(paid) } }),
-    saved("check receipts 1", {
-      data: [
-        { invoiceId: "in_a", reason: "no-row" },
-        { invoiceId: "in_b", reason: "unread" },
-      ],
-    }),
-    saved("wait before looking again", { data: null }),
-    saved("look again 1", { error: { name: "Error", message: "never-print@example.invalid" } }),
-  ];
+const listed = saved("list payments", {
+  data: { from: 1, to: 2, invoices: ["in_a", "in_b"].map(paid) },
+});
+const failed = { error: { name: "Error", message: "never-print@example.invalid" } };
+/** Inngest calls the job again with the steps it has saved. */
+function nextCall(steps: readonly ReturnType<typeof saved>[]) {
   vi.stubEnv("EGGHEAD_RECEIPT_OLD_PLANS_FROM", OURS_FROM);
   const event = { name: "inngest/scheduled.timer", data: {}, ts: RUN * 1000 };
   const execution = subscriptionReceiptCheck["createExecution"]({
@@ -559,7 +552,28 @@ it("still reports what the first look found when the second one fails for good",
       timer: new ServerTiming.ServerTiming(),
     },
   });
-  expect(await execution.start()).toMatchObject({ type: "step-ran", step: { name: "report" } });
+  return execution.start();
+}
+it("ends with the alarm that nobody looked when the first look fails for good", async () => {
+  expect(await nextCall([listed, saved("check receipts 1", failed)])).toMatchObject({
+    type: "function-rejected",
+    retriable: false,
+  });
+});
+it("still reports what the first look found when the second one fails for good", async () => {
+  const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+  const result = await nextCall([
+    listed,
+    saved("check receipts 1", {
+      data: [
+        { invoiceId: "in_a", reason: "no-row" },
+        { invoiceId: "in_b", reason: "unread" },
+      ],
+    }),
+    saved("wait before looking again", { data: null }),
+    saved("look again 1", failed),
+  ]);
+  expect(result).toMatchObject({ type: "step-ran", step: { name: "report" } });
   expect(errors).toHaveBeenCalledOnce();
   expect(String(errors.mock.calls[0]?.[0])).toContain('"invoices":"in_a:no-row in_b:unread"');
 });
