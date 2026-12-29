@@ -74,8 +74,10 @@ async function firstWayBack(
 	)
 		return null
 	const query = new URL(page.cancel_url).searchParams
+	const coupon = query.get('coupon')
 	return {
 		...(query.get('plan') === interval ? { plan: interval } : {}),
+		chosen: coupon !== null ? 'coupon:' + coupon : query.has('ppp') ? 'ppp' : undefined,
 		returnTo: contentReturnPath(query.get('returnTo')) ?? undefined,
 	}
 }
@@ -130,6 +132,7 @@ export async function runSignupCheckout(
 		)
 	const session = await openCheckout(
 		interval,
+		terms?.selection,
 		(back) => open({ returnTo: input.returnTo, ...back }),
 		() => firstWayBack(stripe, customer.id, input, interval)
 	)

@@ -609,7 +609,8 @@ nothing is charged and nothing is granted.
 Roll back the other way round: web first, then builder. With `returnTo` on
 `signup-checkout`, wait 35 minutes in between, until every page that was opened with a
 lesson has expired. Someone whose answer got lost asks for their page again, and an older
-builder can't repeat a request with a lesson in it, so they wouldn't get to it.
+builder can't repeat a request with a lesson in it, so they wouldn't get to it. The same
+goes for an order with a coupon or regional price in its cancel address, for as long.
 
 ## Native signup for signed-out buyers (default off)
 
@@ -2211,7 +2212,9 @@ For example, this synthetic row takes $9.99 off the first monthly payment.
   Explicit choices replace the sale. Unknown or conflicting choices stop checkout.
   After an error, on the way through sign-in and behind an emailed link, the address
   keeps the choice (`keptDiscount`). It does so only while the choice holds for that
-  plan. Once it doesn't, the buyer sees the usual price.
+  plan. Once it doesn't, the buyer sees the usual price. The address behind Stripe's
+  back arrow has the choice too. Builder takes it from the order's discount, and
+  pricing checks it when the buyer comes back.
 - Duration is `once`, `forever` or `{"kind":"repeating","months":3}`.
   Expiry is a UTC epoch second or null. It closes new sessions at that second.
   Keep the coupon valid for accepted orders. Use only coupons approved for

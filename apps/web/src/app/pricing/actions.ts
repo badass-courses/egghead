@@ -12,8 +12,8 @@ import { safeErrorSummary } from "../../subscriptions/alerts";
 import { createMembershipCheckout } from "../../subscriptions/checkout";
 import { subscriptionCheckoutReady } from "../../subscriptions/configuration";
 import { parseCheckoutSelection } from "../../subscriptions/checkout-selection";
+import { discountQuery } from "@egghead/core/membership-offer";
 import {
-  discountQuery,
   individualPlan,
   individualPricing,
   individualSignIn,

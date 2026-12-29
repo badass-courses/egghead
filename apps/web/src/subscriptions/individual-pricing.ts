@@ -1,4 +1,5 @@
 import { contentReturnPath, returnQuery } from "@egghead/core/content-return";
+import { discountQuery } from "@egghead/core/membership-offer";
 import type { ProInterval } from "./public-offer";
 
 // The handoff carries only a display preference. The live catalogue and
@@ -28,12 +29,6 @@ export function postedReturn(form: Pick<FormData, "getAll">) {
 
 export function classicPricing(plan?: ProInterval | null) {
   return "https://egghead.io/pricing?checkout=classic" + (plan ? `&plan=${plan}` : "");
-}
-
-export function discountQuery(selection?: string) {
-  if (selection === "ppp") return "&ppp=1";
-  if (selection?.startsWith("coupon:")) return "&coupon=" + encodeURIComponent(selection.slice(7));
-  return "";
 }
 
 export function individualSignIn(

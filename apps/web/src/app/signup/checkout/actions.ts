@@ -12,8 +12,8 @@ import {
   membershipCheckoutOrigin,
   subscriptionCheckoutReady,
 } from "../../../subscriptions/configuration";
+import { discountQuery } from "@egghead/core/membership-offer";
 import {
-  discountQuery,
   individualPlan,
   individualPricing,
   postedReturn,

@@ -1,6 +1,7 @@
 import { discountKey, resolveDiscount, type DiscountTerms } from "@egghead/discounts/catalog";
 import { contentReturnPath } from "@egghead/core/content-return";
-import { discountQuery, individualPlan, individualPricing } from "./individual-pricing";
+import { discountQuery } from "@egghead/core/membership-offer";
+import { individualPlan, individualPricing } from "./individual-pricing";
 import type { ProInterval } from "./public-offer";
 
 export type DisplayDiscount = {
