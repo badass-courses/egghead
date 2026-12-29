@@ -338,6 +338,16 @@ async function assertErasureProofs(
 }
 
 /** Locking read of one run's state, or a fixed refusal. */
+/** Under the lock: a mark of another key can't be compared with any row. */
+async function assertMarkerKey(client: SqlQueryClient, keyFingerprint: string): Promise<void> {
+  const [foreign] = await client.query(
+    "SELECT COUNT(*) AS n FROM egghead_LegacyIdentityErasure WHERE keyFingerprint <> ? FOR SHARE",
+    [keyFingerprint],
+  );
+  if (Number(countRows.parse(foreign)[0]?.n ?? 0) > 0)
+    throw new StoreRefusal("index_marker_key_mismatch");
+}
+
 async function lockedRunState(client: SqlQueryClient, runId: string) {
   const [rows] = await client.query(
     "SELECT CAST(seq AS CHAR) AS seq, CAST(completedAt AS CHAR) AS completedAt, CAST(abandonedAt AS CHAR) AS abandonedAt, keyFingerprint, CAST(exportCapturedAt AS CHAR) AS exportCapturedAt FROM egghead_LegacyIdentityIndexRun WHERE runId = ? FOR UPDATE",
@@ -471,12 +481,7 @@ export function legacyIdentityIndexWriter(client: SqlQueryClient) {
           );
           const erased = new Set(tombstoneRows.parse(tombstones).map((row) => row.hmac));
           // Erased Rails ids: markers the erasure pass recorded under this key.
-          const [foreign] = await client.query(
-            "SELECT COUNT(*) AS n FROM egghead_LegacyIdentityErasure WHERE keyFingerprint <> ? FOR SHARE",
-            [state.keyFingerprint],
-          );
-          if (Number(countRows.parse(foreign)[0]?.n ?? 0) > 0)
-            throw new StoreRefusal("index_marker_key_mismatch");
+          await assertMarkerKey(client, state.keyFingerprint);
           const [marked] = await client.query(
             "SELECT railsIdHmac FROM egghead_LegacyIdentityErasure WHERE railsIdHmac IN (?) FOR SHARE",
             [[...new Set(rows.map((row) => row.railsIdMarker))]],
@@ -561,10 +566,16 @@ export function legacyIdentityIndexWriter(client: SqlQueryClient) {
         }),
       ),
     /** After a restore only: rows of people who were deleted before it. All of them in
-     * one transaction, and none if they aren't exactly `expected`. */
-    deleteRowsOf: (railsUserIds: readonly RailsUserId[], expected: number): Promise<number> =>
+     * one transaction, and none if they aren't exactly `expected`, or if a mark is of
+     * another key: its person can't be found, and would stay without a word. */
+    deleteRowsOf: (
+      railsUserIds: readonly RailsUserId[],
+      expected: number,
+      keyFingerprint: string,
+    ): Promise<number> =>
       sanitized("index_deleted_rows_failed", () =>
         underLock(client, async () => {
+          await assertMarkerKey(client, fingerprint.parse(keyFingerprint));
           const [removed] = await client.query(
             "DELETE FROM egghead_LegacyIdentityIndex WHERE railsUserId IN (?)",
             [railsUserIds],

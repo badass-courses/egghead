@@ -262,7 +262,11 @@ async function deleteDeletedRows(values: CliArguments, typed: string) {
   try {
     const { railsUserIds, rows } = await deletedPeople(db, key);
     if (rows !== Number(typed)) throw new LegacyIdentityLoadRefused("deleted_rows_changed");
-    const deleted = await legacyIdentityIndexWriter(db).deleteRowsOf(railsUserIds, rows);
+    const deleted = await legacyIdentityIndexWriter(db).deleteRowsOf(
+      railsUserIds,
+      rows,
+      await legacyIdentityKeyFingerprint(key),
+    );
     console.info(
       JSON.stringify({ mode: "delete-deleted-rows", people: railsUserIds.length, deleted }),
     );

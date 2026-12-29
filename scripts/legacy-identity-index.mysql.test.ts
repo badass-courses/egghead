@@ -42,6 +42,7 @@ import {
 } from "../apps/web/src/signup/signup-route";
 import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
 import { databaseTarget } from "./legacy-identity-index";
+import { deletedPeople } from "./legacy-identity-seal";
 import {
   CHANGED_EMAIL,
   EXPECTED_COUNTS,
@@ -1459,6 +1460,7 @@ const sealReceipt = z.object({
   missing: z.number(),
   marked: z.number(),
   erasures: z.number(),
+  deletedPeople: z.number(),
   deletedRows: z.number(),
   setting: z.string().optional(),
   daily: z.string().optional(),
@@ -1818,6 +1820,7 @@ void test("sealed: a deletion takes the person out and is no alarm; rows lost an
     ok: true,
     exportTakenAt: new Date(Number(taken?.at)).toISOString(),
     leftOut,
+    deletedPeople: 0,
     deletedRows: 0,
     leftOutSinceLastLoad: 0,
     problems: [],
@@ -1923,7 +1926,10 @@ void test("sealed: a restored copy brings deleted people back, and only they are
       ]),
     ]);
     const back = checkSeal(day);
-    assert.deepEqual([back.problems, back.deletedRows], [["deleted_people_back"], gone]);
+    assert.deepEqual(
+      [back.problems, back.deletedPeople, back.deletedRows],
+      [["deleted_people_back"], 2, gone],
+    );
 
     const remove = (count: number) => {
       const run = runLoader(
@@ -1937,10 +1943,23 @@ void test("sealed: a restored copy brings deleted people back, and only they are
     for (const wrong of [gone - 1, gone + 1])
       assert.match(remove(wrong).stderr, /deleted_rows_changed/);
     await assert.rejects(
-      legacyIdentityIndexWriter(db).deleteRowsOf([parseRailsUserId(RAILS_IDS.linkable)], gone),
+      legacyIdentityIndexWriter(db).deleteRowsOf(
+        [parseRailsUserId(RAILS_IDS.linkable)],
+        gone,
+        KEY_FINGERPRINT,
+      ),
       /index_deleted_rows_changed/,
     );
+    // Nobody can say whose a mark of another key is, so it doesn't go on without them.
+    await db.query(
+      "INSERT INTO egghead_LegacyIdentityErasure (railsIdHmac, keyFingerprint) VALUES (?, ?)",
+      ["5".repeat(64), "6".repeat(64)],
+    );
+    assert.match(remove(gone).stderr, /index_marker_key_mismatch/);
     assert.deepEqual(await indexRows(), copy);
+    await db.query("DELETE FROM egghead_LegacyIdentityErasure WHERE keyFingerprint = ?", [
+      "6".repeat(64),
+    ]);
     const removed = remove(gone);
     assert.equal(removed.status, 0, removed.stderr);
     assert.deepEqual(JSON.parse(removed.stdout), {
@@ -1953,6 +1972,61 @@ void test("sealed: a restored copy brings deleted people back, and only they are
     assert.match(remove(gone).stderr, /deleted_rows_changed/);
   } finally {
     await db.query("DELETE FROM egghead_LegacyIdentityErasure");
+  }
+});
+
+void test("deleted people are found page by page, in the order of their numbers", async () => {
+  const load = await completedLoad(await plan());
+  const key = await legacyIdentityKey(keys);
+  // As text these stand in another order, and pages would skip some of them.
+  const ids = ["9", "10", "100"];
+  const marks = await Promise.all(ids.map((id) => legacyRailsIdMarker(id, key)));
+  await db.query("DELETE FROM egghead_LegacyIdentityErasure");
+  await db.query("INSERT INTO egghead_LegacyIdentityIndex VALUES ?", [
+    ids.map((id, index) => [`${index}`.repeat(64), id, 0, 1, load.runId, load.seq]),
+  ]);
+  await db.query(
+    "INSERT INTO egghead_LegacyIdentityErasure (railsIdHmac, keyFingerprint) VALUES ?",
+    [marks.map((mark) => [mark, KEY_FINGERPRINT])],
+  );
+  try {
+    const found = await deletedPeople(db, key, 1);
+    assert.deepEqual([found.railsUserIds.map(String), found.rows], [ids, 3]);
+    assert.deepEqual(await deletedPeople(db, key, 2), found);
+    assert.deepEqual(await deletedPeople(db, key), found);
+  } finally {
+    await db.query("DELETE FROM egghead_LegacyIdentityErasure");
+    await db.query("DELETE FROM egghead_LegacyIdentityIndex WHERE railsUserId IN (?)", [ids]);
+  }
+});
+
+void test("the delete after a restore waits for whoever has the lock", async () => {
+  const load = await completedLoad(await plan());
+  const person = "9201";
+  await db.query("INSERT INTO egghead_LegacyIdentityIndex VALUES ?", [
+    [["7".repeat(64), person, 0, 1, load.runId, load.seq]],
+  ]);
+  const holder = await mysql.createConnection({ uri: schemaUrl.href, timezone: "Z" });
+  const rowsOf = async () => (await indexRows()).filter((row) => row.railsUserId === person).length;
+  const other = await mysql.createConnection({ uri: schemaUrl.href, timezone: "Z" });
+  try {
+    await holder.beginTransaction();
+    await holder.query("SELECT id FROM egghead_LegacyIdentityIndexLock WHERE id = 1 FOR UPDATE");
+    let settled = false;
+    const deletion = legacyIdentityIndexWriter(other)
+      .deleteRowsOf([parseRailsUserId(person)], 1, KEY_FINGERPRINT)
+      .finally(() => {
+        settled = true;
+      });
+    await Promise.race([deletion.catch(() => undefined), sleep(750)]);
+    assert.deepEqual([settled, await rowsOf()], [false, 1]);
+    await holder.commit();
+    assert.equal(await deletion, 1);
+    assert.equal(await rowsOf(), 0);
+  } finally {
+    await holder.end();
+    await other.end();
+    await db.query("DELETE FROM egghead_LegacyIdentityIndex WHERE railsUserId = ?", [person]);
   }
 });
 

@@ -56,7 +56,8 @@ export type SealFacts = {
   /** Deletion marks, and those under another key. */
   readonly erasures: number;
   readonly foreignErasures: number;
-  /** Rows of people with a deletion mark, whichever load wrote them. */
+  /** People with a deletion mark who have rows, whichever load wrote them, and the rows. */
+  readonly deletedPeople: number;
   readonly deletedRows: number;
   /** People who only have rows from older loads. Sealed, they are strangers. */
   readonly leftOut: number;
@@ -178,7 +179,11 @@ const PEOPLE_PER_READ = 20_000;
  * worked out here and compared. The marks are read first: a deletion in between takes the
  * rows too, and is no finding.
  */
-export async function deletedPeople(db: SqlQueryClient, key: LegacyIdentityKey) {
+export async function deletedPeople(
+  db: SqlQueryClient,
+  key: LegacyIdentityKey,
+  perRead = PEOPLE_PER_READ,
+) {
   const fingerprint = await legacyIdentityKeyFingerprint(key);
   const marks = await readOnly(db, async () => {
     const [found] = await db.query(
@@ -192,7 +197,7 @@ export async function deletedPeople(db: SqlQueryClient, key: LegacyIdentityKey) 
   const readFrom = async (after: string): Promise<void> => {
     const page = await readOnly(db, async () => {
       const [found] = await db.query(
-        `SELECT CAST(railsUserId AS CHAR) AS railsUserId, CAST(COUNT(*) AS CHAR) AS total FROM egghead_LegacyIdentityIndex AS person WHERE person.railsUserId > CAST(? AS UNSIGNED) GROUP BY person.railsUserId ORDER BY person.railsUserId LIMIT ${PEOPLE_PER_READ}`,
+        `SELECT CAST(railsUserId AS CHAR) AS railsUserId, CAST(COUNT(*) AS CHAR) AS total FROM egghead_LegacyIdentityIndex AS person WHERE person.railsUserId > CAST(? AS UNSIGNED) GROUP BY person.railsUserId ORDER BY person.railsUserId LIMIT ${perRead}`,
         [after],
       );
       return peopleRows.parse(found);
@@ -204,7 +209,7 @@ export async function deletedPeople(db: SqlQueryClient, key: LegacyIdentityKey) 
         rows += person.total;
       }
     const last = page.at(-1);
-    if (last && page.length === PEOPLE_PER_READ) await readFrom(last.railsUserId);
+    if (last && page.length === perRead) await readFrom(last.railsUserId);
   };
   if (marks.size > 0) await readFrom("0");
   return { railsUserIds, rows };
@@ -259,6 +264,7 @@ export async function readSealFacts(
       marked: rows.part,
       erasures: erasures.total,
       foreignErasures: erasures.part,
+      deletedPeople: deleted.railsUserIds.length,
       deletedRows: deleted.rows,
       leftOut: leftOut.total,
       leftOutSinceLastLoad: leftOut.part,
@@ -285,6 +291,7 @@ export function sealReport(runId: string, facts: SealFacts, terms: SealTerms) {
     marked: facts.marked,
     erasures: facts.erasures,
     leftOut: facts.leftOut,
+    deletedPeople: facts.deletedPeople,
     deletedRows: facts.deletedRows,
     leftOutSinceLastLoad: facts.leftOutSinceLastLoad,
     ...(problems.length === 0

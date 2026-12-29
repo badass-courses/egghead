@@ -880,18 +880,18 @@ Nobody who joined Rails or started to pay there after `exportTakenAt` is in the 
 
 **The pass works on a sealed index as before.** It needs the key and not a fresh load.
 
-**After a restore, deleted people must stay deleted.** A copy still has everybody who was deleted after it was made. Do this before web reads the restored table:
+**After a restore, deleted people must stay deleted.** A copy still has everybody who was deleted after it was made. **From the moment the table is lost until step 4 has passed, don't run the pass:** without the table it takes the person out and leaves no mark, so nothing would find them in the copy. Do this before web reads the restored table:
 
-1. Restore everything but `egghead_LegacyIdentityErasure`: keep the live deletion marks, never the copy's. If the live ones are lost too, stop and page Piston: only the marks say who has to go again.
-2. Run `--check-seal` with the last `daily` arguments. It stops at `deleted_people_back` and prints `deletedRows`, the number of rows that belong to people with a mark.
-3. Compare that number with the deletions made since the copy. Then, with Piston's go, take them out:
+1. Restore only `egghead_LegacyIdentityIndex`, and `egghead_LegacyIdentityIndexRun` if that is lost too. Everything else stays as it is on live, above all these three, which are newer there than in the copy: the deletion marks (`egghead_LegacyIdentityErasure`), the block list (`egghead_ErasureSuppression`), and the date of the last deletion (`egghead_LegacyIdentityIndexLock`). If the marks are lost too, stop and page Piston: only they say who has to go again.
+2. Run `--check-seal` with the last `daily` arguments. It stops at `deleted_people_back` and prints `deletedPeople`, the people with a mark who have rows again, and `deletedRows`, how many rows those are.
+3. Compare the people: `deletedPeople` can't be more than `erasures` now minus the number of marks in the copy. Fewer is right only as far as some of those people had no row in the copy: find out who. Then, with Piston's go, take them out:
 
    ```sh
    EGGHEAD_LEGACY_IDENTITY_LOAD_APPROVED=true node --import tsx scripts/legacy-identity-index.ts \
      --delete-deleted-rows <deletedRows> --confirm-target <target>
    ```
 
-   It deletes in one transaction, under the lock that loads and deletions use, and only if there are exactly that many. Otherwise it refuses `deleted_rows_changed` or `index_deleted_rows_changed` and deletes nothing: check again.
+   It deletes in one transaction, under the lock that loads and deletions use, and only if there are exactly that many. Otherwise it refuses `deleted_rows_changed` or `index_deleted_rows_changed` and deletes nothing: check again. It also refuses `index_marker_key_mismatch` when a mark was made under another key, because it can't tell whose that is.
 
 4. Run `--check-seal` with the `daily` arguments once more. It has to exit 0.
 

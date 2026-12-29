@@ -763,6 +763,7 @@ const WHOLE: SealFacts = {
   marked: 40,
   erasures: 3,
   foreignErasures: 0,
+  deletedPeople: 0,
   deletedRows: 0,
   leftOut: 0,
   leftOutSinceLastLoad: 0,
@@ -916,8 +917,8 @@ void test("check-seal reads in transactions that can't write, and always ends th
     };
     const facts = readSealFacts(client, runId, key);
     if (failsAt === null) {
-      const { run, deletedRows } = await facts;
-      assert.deepEqual([run, deletedRows], [null, 2]);
+      const { run, deletedPeople: people, deletedRows } = await facts;
+      assert.deepEqual([run, people, deletedRows], [null, 1, 2]);
     } else
       await assert.rejects(facts, (error) =>
         assertValueFree(error, LegacyIdentityStoreFailed, "index_run_read_failed"),
@@ -964,6 +965,24 @@ void test("everybody with a deletion mark is found, on every page of a large tab
   // Without a mark there is nobody to look for.
   assert.deepEqual(await deletedPeople(client([]), key), { railsUserIds: [], rows: 0 });
   assert.equal(asked.length, 2);
+});
+
+void test("somebody deleted while the check looks is no finding", async () => {
+  const key = await legacyIdentityKey(env);
+  const mark = await legacyRailsIdMarker("7", key);
+  // The deletion lands after the first look, whichever that is: rows out, mark in.
+  let looks = 0;
+  const client: SqlQueryClient = {
+    query: async (sql) => {
+      if (!sql.startsWith("SELECT")) return [[], []];
+      const deleted = looks++ > 0;
+      if (sql.startsWith("SELECT railsIdHmac"))
+        return [[{ railsIdHmac: "0".repeat(64) }, ...(deleted ? [{ railsIdHmac: mark }] : [])], []];
+      return [deleted ? [] : [{ railsUserId: "7", total: "1" }], []];
+    },
+  };
+  assert.deepEqual(await deletedPeople(client, key), { railsUserIds: [], rows: 0 });
+  assert.equal(looks, 2);
 });
 
 void test("loader CLI: a bad seal check is refused before it connects, and a sealed index keeps its key", () => {
@@ -1145,7 +1164,7 @@ async function storeCases(client: SqlQueryClient) {
       "index_upsert_failed",
     ],
     [writer.countRun(started), "index_count_failed"],
-    [writer.deleteRowsOf([parseRailsUserId(1)], 1), "index_deleted_rows_failed"],
+    [writer.deleteRowsOf([parseRailsUserId(1)], 1, KEY_FINGERPRINT), "index_deleted_rows_failed"],
     [writer.completeRun(started, KEY_FINGERPRINT, NOW), "index_run_complete_failed"],
     [writer.abandonRun(runId, NOW), "index_run_abandon_failed"],
   ];
