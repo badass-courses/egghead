@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { mock, test } from "node:test";
 
 import {
+  alertOnRetriesExhausted,
   handleSubscriptionBillingEvent,
   type StepRun,
   type SubscriptionBillingDeps,
@@ -12,11 +13,14 @@ import { FixedMessageError, SubscriptionDataError } from "../apps/web/src/subscr
 import {
   cancelDisputedSubscription,
   classifyTenantCheck,
-  DISPUTE_CANCEL_PARAMS,
+  DISPUTE_MONEY_RETURNED,
+  DISPUTE_WRITES_BLOCKED,
   disputeCancelPlan,
   disputeIdOf,
+  type AskBuilderToEnd,
   type DisputeCancelStripe,
 } from "../apps/web/src/subscriptions/dispute-cancel";
+import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
 import type { RoutedEvent } from "../apps/web/src/subscriptions/ownership-seam";
 import { normalizeStripeBillingSnapshot } from "../apps/web/src/subscriptions/stripe-billing";
 import {
@@ -25,7 +29,8 @@ import {
 } from "../apps/web/src/subscriptions/webhook-contract";
 
 // Policy (Piston, 2026-12-18): on a CB-owned `charge.dispute.funds_withdrawn`, CB
-// cancels matching hard_cancel! (all live subscriptions on the customer).
+// cancels matching hard_cancel! (all live subscriptions on the customer). Web finds
+// the plans and builder ends them (apps/builder-egghead/test/content/dispute-cancel.test.ts).
 // Synthetic ids only.
 
 process.env["EGGHEAD_RUNTIME"] = "local";
@@ -36,6 +41,8 @@ const SUB_UNRESOLVED = "sub_synthetic_unresolved";
 const CUS = "cus_synthetic";
 const DISPUTE = "dp_synthetic";
 const EVENT = "evt_synthetic_dispute";
+const DISPUTE_NOT_ENDED =
+  "A plan wasn't ended after a dispute. Check the dispute in Stripe. If the money is still gone, follow the dispute steps in CHECKOUT.md for all the customer's egghead plans.";
 
 class FakeStripeError extends Error {
   readonly type = "StripeInvalidRequestError";
@@ -65,7 +72,8 @@ type FakeSubscription = { status: string; tenant: Tenant };
 function fakeStripe(
   subscriptions: Record<string, FakeSubscription>,
   opts: {
-    cancelError?: Error;
+    /** What builder does instead of ending the plan. */
+    builder?: AskBuilderToEnd;
     retrieveError?: Error;
     event?: () => Promise<unknown>;
     /** Raw list items Stripe returns beside the well-formed subscriptions. */
@@ -77,7 +85,7 @@ function fakeStripe(
   } = {},
 ) {
   const state = new Map(Object.entries(subscriptions));
-  const cancels: Array<{ id: string; params: unknown }> = [];
+  const cancels: Array<{ id: string; disputeId: string; customerId: string }> = [];
   const eventReads: string[] = [];
   const stripe: DisputeCancelStripe = {
     subscriptions: {
@@ -86,14 +94,6 @@ function fakeStripe(
         const found = state.get(id);
         if (!found) throw new FakeStripeError("resource_missing");
         return { id: opts.retrieveAnswersAs ?? id, status: found.status };
-      },
-      cancel: async (id, params) => {
-        cancels.push({ id, params });
-        if (opts.cancelError) throw opts.cancelError;
-        const found = state.get(id);
-        if (!found) throw new FakeStripeError("resource_missing");
-        found.status = "canceled";
-        return { id, status: "canceled" };
       },
       list: async function* (params) {
         assert.deepEqual(params, { customer: CUS, status: "all", limit: 100 });
@@ -110,6 +110,18 @@ function fakeStripe(
       },
     },
   };
+  /** Builder's half: ends a plan that runs. */
+  const askBuilder: AskBuilderToEnd = async (input) => {
+    const { subscriptionId: id, ...rest } = input;
+    cancels.push({ id, ...rest });
+    if (opts.builder) return opts.builder(input);
+    const found = state.get(id);
+    // Builder refuses a plan it can't find.
+    if (!found) throw new FixedMessageError("Membership payments are unavailable");
+    if (found.status === "canceled") return "already-canceled";
+    found.status = "canceled";
+    return "cancelled";
+  };
   // The real classifier over a fake tenant check that throws what the real one throws.
   const classify = (raw: unknown) =>
     classifyTenantCheck(async () => {
@@ -121,7 +133,7 @@ function fakeStripe(
       if (tenant === "transient") throw new FakeConnectionError();
       if (tenant === "stripe-4xx") throw new FakeStripeError("resource_missing", 404);
     });
-  return { stripe, state, cancels, eventReads, classify };
+  return { stripe, askBuilder, state, cancels, eventReads, classify };
 }
 type Fake = ReturnType<typeof fakeStripe>;
 const live = (tenant: Tenant = "egghead"): FakeSubscription => ({ status: "active", tenant });
@@ -182,7 +194,8 @@ function harness(fake: Fake, writes = () => true) {
       return { status: "applied", subscriptionId: "local-subscription", assignedSeats: 1 };
     },
     ownsCustomerNow: async () => true,
-    cancelDisputedSubscription: (id) => cancelDisputedSubscription(fake.stripe, id),
+    cancelDisputedSubscription: (request) =>
+      cancelDisputedSubscription(fake.stripe, request, fake.askBuilder),
     planDisputeCancel: async (input) => ({
       disputeId: await disputeIdOf(fake.stripe, input),
       ...(await disputeCancelPlan(fake.stripe, input, fake.classify)),
@@ -220,8 +233,7 @@ await test("1. CB-owned funds_withdrawn: one immediate cancel, one receipt, acce
   try {
     const result = await handleSubscriptionBillingEvent(withdrawn(), h.memoized, h.deps);
     assert.equal(result.status, "applied");
-    assert.deepEqual(fake.cancels, [{ id: SUB, params: { prorate: false, invoice_now: false } }]);
-    assert.deepEqual(DISPUTE_CANCEL_PARAMS, { prorate: false, invoice_now: false });
+    assert.deepEqual(fake.cancels, [{ id: SUB, disputeId: DISPUTE, customerId: CUS }]);
     assert.deepEqual(h.steps, [
       "plan dispute cancel",
       `cancel disputed subscription ${SUB}`,
@@ -364,7 +376,7 @@ await test("2d. another site's live subscription on the same customer is never t
   }
 });
 
-await test("1c. a dispute id that can't be trusted logs unresolved, and the cancel still happens", async () => {
+await test("1c. a dispute id that can't be trusted is unresolved: builder can't prove anything, so a person looks", async () => {
   const cases: Array<[string, () => Promise<unknown>, string | null]> = [
     // Stripe keeps events for 30 days; an old replay's read fails.
     ["fallback 404", async () => Promise.reject(new FakeStripeError("resource_missing")), null],
@@ -421,17 +433,12 @@ await test("1c. a dispute id that can't be trusted logs unresolved, and the canc
   const logs = captureLogs();
   try {
     const event = signalEvent("charge.dispute.funds_withdrawn", "cb", null);
-    assert.equal(
-      (await handleSubscriptionBillingEvent(event, h.memoized, h.deps)).status,
-      "applied",
-    );
-    assert.deepEqual(
-      fake.cancels.map((cancel) => cancel.id),
-      [SUB],
-    );
-    const [line] = logs.json();
-    assert.equal(line?.["dispute_id"], "unresolved");
-    assert.equal(line?.["stripe_event_id"], EVENT);
+    await assert.rejects(handleSubscriptionBillingEvent(event, h.memoized, h.deps), {
+      message: DISPUTE_NOT_ENDED,
+    });
+    assert.deepEqual(fake.cancels, []);
+    assert.deepEqual(logs.receipts(), []);
+    assert.ok(logs.all().some((line) => line.includes(`"disputeId":"unresolved"`)));
   } finally {
     logs.restore();
   }
@@ -546,7 +553,7 @@ await test("2f. a transient error on a tenant check retries the plan and cancels
   const logs = captureLogs();
   try {
     await assert.rejects(handleSubscriptionBillingEvent(withdrawn(), h.memoized, h.deps), {
-      type: "StripeConnectionError",
+      message: DISPUTE_NOT_ENDED,
     });
     assert.deepEqual(fake.cancels, []);
     assert.equal(h.memo.has("plan dispute cancel"), false);
@@ -594,21 +601,21 @@ await test("2h. an unresolved disputed subscription cancels nothing; the alert n
   }
 });
 
-await test("2i. no customer on the routed event: only the disputed subscription is considered, with a receipt", async () => {
+await test("2i. no customer on the routed event: only the disputed subscription is considered, and a person looks", async () => {
   const fake = fakeStripe({ [SUB]: live(), [SUB_2]: live() });
   const h = harness(fake);
   const logs = captureLogs();
   try {
     const event = signalEvent("charge.dispute.funds_withdrawn");
-    await handleSubscriptionBillingEvent(
-      { ...event, data: { ...event.data, routing: routed("cb", null) } },
-      h.memoized,
-      h.deps,
+    await assert.rejects(
+      handleSubscriptionBillingEvent(
+        { ...event, data: { ...event.data, routing: routed("cb", null) } },
+        h.memoized,
+        h.deps,
+      ),
+      { message: DISPUTE_NOT_ENDED },
     );
-    assert.deepEqual(
-      fake.cancels.map((cancel) => cancel.id),
-      [SUB],
-    );
+    assert.deepEqual(fake.cancels, []);
     const note = logs.lines().find((line) => line.includes("receipt=dispute-cancel-no-customer"));
     assert.ok(note?.includes("disputed subscription only"), note);
   } finally {
@@ -693,7 +700,7 @@ await test("2l. a list connection error retries the plan with nothing memoized",
   const logs = captureLogs();
   try {
     await assert.rejects(handleSubscriptionBillingEvent(withdrawn(), h.memoized, h.deps), {
-      type: "StripeConnectionError",
+      message: DISPUTE_NOT_ENDED,
     });
     assert.deepEqual(fake.cancels, []);
     assert.equal(h.memo.has("plan dispute cancel"), false);
@@ -731,7 +738,7 @@ await test("2m. a 403 on the disputed subscription's retrieve is unresolved and 
         transient.memoized,
         transient.deps,
       ),
-      { type: "StripeConnectionError" },
+      { message: DISPUTE_NOT_ENDED },
     );
     assert.equal(transient.memo.has("plan dispute cancel"), false);
   } finally {
@@ -860,33 +867,37 @@ await test("2r. siblings unlisted on a foreign dispute is a receipt, not an aler
   }
 });
 
+const endWith = (
+  fake: Fake,
+  request: Partial<Parameters<typeof cancelDisputedSubscription>[1]> = {},
+) =>
+  cancelDisputedSubscription(
+    fake.stripe,
+    { disputeId: DISPUTE, stripeCustomerId: CUS, stripeSubscriptionId: SUB, ...request },
+    fake.askBuilder,
+  );
+
 await test("3. already canceled or missing: done without throwing, and the receipt says so", async () => {
   assert.deepEqual(
     await Promise.all(
       ["canceled", "incomplete_expired"].map((status) =>
-        cancelDisputedSubscription(
-          fakeStripe({ [SUB]: { status, tenant: "egghead" } }).stripe,
-          SUB,
-        ),
+        endWith(fakeStripe({ [SUB]: { status, tenant: "egghead" } })),
       ),
     ),
     ["already-canceled", "already-canceled"],
   );
-  assert.equal(await cancelDisputedSubscription(fakeStripe({}).stripe, SUB), "missing");
-  // A cancel that races another cancel re-reads, and Stripe says it is canceled.
-  const raced = fakeStripe({ [SUB]: live() });
-  raced.stripe.subscriptions.cancel = async (id, params) => {
-    raced.cancels.push({ id, params });
-    const found = raced.state.get(id);
-    if (found) found.status = "canceled";
-    throw new FakeStripeError("invalid_request");
-  };
-  assert.equal(await cancelDisputedSubscription(raced.stripe, SUB), "already-canceled");
-  const vanished = fakeStripe(
+  assert.equal(await endWith(fakeStripe({})), "missing");
+  // Builder ended it, and its answer got lost: Stripe says it is canceled.
+  const lost = fakeStripe(
     { [SUB]: live() },
-    { cancelError: new FakeStripeError("resource_missing") },
+    {
+      builder: async ({ subscriptionId }) => {
+        lost.state.set(subscriptionId, gone());
+        throw new FixedMessageError("Membership payments are unavailable");
+      },
+    },
   );
-  assert.equal(await cancelDisputedSubscription(vanished.stripe, SUB), "missing");
+  assert.equal(await endWith(lost), "already-canceled");
 
   const logs = captureLogs();
   try {
@@ -1014,18 +1025,59 @@ await test("6b. the published signal carries the dispute id to the handler", asy
   }
 });
 
-const outage = () => new FakeStripeError("api_connection_error");
-for (const [where, options] of [
-  ["cancel", { cancelError: outage() }],
-  ["status read", { retrieveError: outage() }],
+/** What Inngest hands to `onFailure`: the last error, after its round trip. */
+function alarmFor(error: unknown) {
+  alertOnRetriesExhausted({
+    error: JSON.parse(
+      JSON.stringify({
+        name: Reflect.get(Object(error), "name"),
+        message: Reflect.get(Object(error), "message"),
+      }),
+    ),
+    event: { name: "inngest/function.failed", data: { event: withdrawn() } },
+  });
+}
+const refusal = (answer: () => Promise<never>) => ({ builder: answer });
+for (const [where, options, message] of [
+  [
+    "a refusal or no answer from builder",
+    refusal(async () => {
+      throw new FixedMessageError("Membership payments are unavailable");
+    }),
+    DISPUTE_NOT_ENDED,
+  ],
+  [
+    "a key that may not cancel",
+    refusal(async () => {
+      throw new FakeStripeError("more_permissions_required", 403);
+    }),
+    DISPUTE_NOT_ENDED,
+  ],
+  [
+    "a failed status read",
+    { retrieveError: new FakeStripeError("api_connection_error") },
+    DISPUTE_NOT_ENDED,
+  ],
 ] as const) {
-  void test(`7. any other Stripe error on the ${where} throws so the step retries`, async () => {
+  void test(`7. ${where} throws, so the step retries and then alerts, and never looks done`, async () => {
     const h = harness(fakeStripe({ [SUB]: live() }, options));
     const logs = captureLogs();
     try {
-      await assert.rejects(handleSubscriptionBillingEvent(withdrawn(), h.memoized, h.deps), {
-        code: "api_connection_error",
-      });
+      const failed: unknown = await handleSubscriptionBillingEvent(
+        withdrawn(),
+        h.memoized,
+        h.deps,
+      ).then(
+        () => assert.fail("must throw for Inngest to retry"),
+        (error: unknown) => error,
+      );
+      alarmFor(failed);
+      const alerts = logs.all().filter((line) => line.includes("alert="));
+      assert.equal(alerts.length, 1);
+      assert.match(alerts[0] ?? "", /alert=retries-exhausted/);
+      const detail: unknown = JSON.parse((alerts[0] ?? "").replace(/^[^{]*/, ""));
+      assert.equal(Reflect.get(Object(detail), "message"), message);
+      assert.deepEqual(logs.receipts(), []);
       assert.equal(
         h.memo.has(`cancel disputed subscription ${SUB}`),
         false,
@@ -1038,6 +1090,108 @@ for (const [where, options] of [
     }
   });
 }
+
+await test("7a. why Stripe couldn't be read is in the log before the alert", async () => {
+  const broken = new FakeStripeError("api_connection_error");
+  const status = harness(fakeStripe({ [SUB]: live() }, { retrieveError: broken }));
+  const plan = harness(fakeStripe({ [SUB]: live() }));
+  plan.deps.planDisputeCancel = async () => Promise.reject(broken);
+  const logs = captureLogs();
+  try {
+    await mapInOrder([status, plan], (h) =>
+      assert.rejects(handleSubscriptionBillingEvent(withdrawn(), h.memoized, h.deps), {
+        message: DISPUTE_NOT_ENDED,
+      }),
+    );
+    const cause = { name: broken.name, type: broken.type, code: broken.code };
+    const warned = (code: string) => {
+      const line = logs.all().find((entry) => entry.includes(`warning=${code} `)) ?? "";
+      const detail: unknown = JSON.parse(line.replace(/^[^{]*/, "") || "{}");
+      return detail;
+    };
+    assert.deepEqual(warned("dispute-status-unread"), {
+      disputeId: DISPUTE,
+      stripeSubscriptionId: SUB,
+      ...cause,
+    });
+    assert.deepEqual(warned("dispute-plan-unread"), {
+      stripeEventId: EVENT,
+      stripeSubscriptionId: SUB,
+      ...cause,
+    });
+  } finally {
+    logs.restore();
+  }
+});
+
+await test("7b. one plan that won't end doesn't hold up the others, and the log names it", async () => {
+  // The first plan fails at once. The second one ends only later.
+  const fake = fakeStripe(
+    { [SUB]: live(), [SUB_2]: live() },
+    {
+      builder: async ({ subscriptionId }) => {
+        if (subscriptionId === SUB) throw new Error("synthetic");
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        fake.state.set(subscriptionId, gone());
+        return "cancelled";
+      },
+    },
+  );
+  const h = harness(fake);
+  const logs = captureLogs();
+  try {
+    await assert.rejects(handleSubscriptionBillingEvent(withdrawn(), h.memoized, h.deps), {
+      message: DISPUTE_NOT_ENDED,
+    });
+    assert.equal(fake.state.get(SUB)?.status, "active");
+    assert.equal(fake.state.get(SUB_2)?.status, "canceled");
+    assert.equal(logs.receipts().length, 1);
+    const warnings = logs.all().filter((line) => line.includes("warning=dispute-plan-not-ended"));
+    assert.equal(warnings.length, 1);
+    assert.ok(warnings.every((line) => line.includes(`"stripeSubscriptionId":"${SUB}"`)));
+  } finally {
+    logs.restore();
+  }
+});
+
+await test("7c. the money came back: one alert of its own, no retry, and the plan runs on", async () => {
+  const fake = fakeStripe({ [SUB]: live() }, { builder: async () => "money-returned" });
+  const h = harness(fake);
+  const logs = captureLogs();
+  try {
+    await handleSubscriptionBillingEvent(withdrawn(), h.memoized, h.deps);
+    assert.equal(fake.cancels.length, 1);
+    assert.deepEqual(h.reconciled, ["active"]);
+    assert.deepEqual(
+      logs.all().filter((line) => line.includes("alert=")),
+      [
+        `[egghead-subscriptions] alert=dispute-money-returned ${JSON.stringify({
+          stripe_event_id: EVENT,
+          dispute_id: DISPUTE,
+          stripe_subscription_id: SUB,
+          stripe_customer_id: CUS,
+          message: DISPUTE_MONEY_RETURNED,
+        })}`,
+      ],
+    );
+    // Nothing may say the plan ended.
+    assert.deepEqual(logs.receipts(), []);
+    assert.deepEqual(logs.json(), []);
+  } finally {
+    logs.restore();
+  }
+});
+
+await test("7d. without a dispute or a customer to prove, builder isn't asked and a person looks", async () => {
+  const fake = fakeStripe({ [SUB]: live() });
+  await assert.rejects(endWith(fake, { disputeId: "unresolved" }), { message: DISPUTE_NOT_ENDED });
+  await assert.rejects(endWith(fake, { stripeCustomerId: null }), { message: DISPUTE_NOT_ENDED });
+  // The disputed plan is over or gone. The customer's other plans still count.
+  await mapInOrder([fakeStripe({ [SUB]: gone() }), fakeStripe({})], (over) =>
+    assert.rejects(endWith(over, { stripeCustomerId: null }), { message: DISPUTE_NOT_ENDED }),
+  );
+  assert.deepEqual(fake.cancels, []);
+});
 
 await test("8. writes not allowed: skipped, no cancel", async () => {
   const fake = fakeStripe({ [SUB]: live(), [SUB_2]: live() });
@@ -1067,6 +1221,22 @@ await test("8. writes not allowed: skipped, no cancel", async () => {
       .map((detail) => Reflect.get(Object(detail), "stripeSubscriptionId"));
     assert.equal(stepSkips.length, 2);
     assert.deepEqual(new Set(stepSkips), new Set([SUB, SUB_2]));
+    // One alert each: at the start, at the plan, and at each of the two cancels.
+    const alerts = logs.all().filter((line) => line.includes("alert="));
+    assert.equal(alerts.length, 4);
+    for (const line of alerts) {
+      assert.match(line, /alert=dispute-cancel-writes-blocked /);
+      assert.ok(line.includes(JSON.stringify(DISPUTE_WRITES_BLOCKED)), line);
+      assert.ok(line.includes(EVENT), line);
+    }
+    // Another signal that meets the same block stays quiet.
+    const quiet = harness(fake, () => false);
+    await handleSubscriptionBillingEvent(
+      signalEvent("invoice.payment_failed"),
+      quiet.memoized,
+      quiet.deps,
+    );
+    assert.equal(logs.all().filter((line) => line.includes("alert=")).length, 4);
     assert.deepEqual(fake.cancels, []);
     assert.deepEqual(logs.json(), []);
   } finally {

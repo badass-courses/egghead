@@ -51,15 +51,50 @@ export function chicagoDayOffset(day: string, days: number) {
   date.setUTCDate(date.getUTCDate() + days);
   return date.toISOString().slice(0, 10);
 }
+/** Which notice days are ours. Rails reads the same two settings by the same rules:
+ * - Nothing set: Rails sends.
+ * - A first day: ours from that day on, up to the day before `untilDay` if there is one.
+ * - Anything else (a day that doesn't exist, only the second one, or the second not after
+ *   the first): Rails sends, we don't, and we raise an alarm. Never "nobody sends". */
+export type RenewalDays =
+  | { state: "unset" | "invalid" }
+  | { state: "set"; firstDay: string; untilDay: string | null };
+export function renewalDays(input: {
+  firstDay: string | undefined;
+  untilDay: string | undefined;
+}): RenewalDays {
+  if (!input.firstDay && !input.untilDay) return { state: "unset" };
+  try {
+    const firstDay = chicagoDayOffset(input.firstDay ?? "", 0);
+    const untilDay = input.untilDay ? chicagoDayOffset(input.untilDay, 0) : null;
+    if (untilDay !== null && untilDay <= firstDay) return { state: "invalid" };
+    return { state: "set", firstDay, untilDay };
+  } catch {
+    return { state: "invalid" };
+  }
+}
 export function renewalDay(day: string) {
   return chicagoDayOffset(day, 15);
 }
 export function renewalRunDays(day: string) {
   return [0, -1, -2].map((offset) => chicagoDayOffset(day, offset));
 }
-export function renewalCandidate(
+/** A yearly plan that renews 15 days after `day` and will be charged by itself. */
+export function renewalCandidate(raw: unknown, day: string, catalogue?: TenantCatalogue) {
+  return yearlyRenewal(raw, day, NOTICE_STATUSES, catalogue);
+}
+/** The same plan with a payment that failed. Rails writes to it too. We don't: it needs the
+ * mail about the payment, not one that says it renews soon. The dry run lists it, so its
+ * comparison with Rails still adds up. */
+export function paymentFailedRenewal(raw: unknown, day: string, catalogue?: TenantCatalogue) {
+  return yearlyRenewal(raw, day, PAYMENT_FAILED_STATUSES, catalogue);
+}
+const NOTICE_STATUSES = new Set(["trialing", "active"]);
+const PAYMENT_FAILED_STATUSES = new Set(["past_due"]);
+function yearlyRenewal(
   raw: unknown,
   day: string,
+  statuses: ReadonlySet<string>,
   catalogue?: TenantCatalogue,
 ): RenewalCandidate | null {
   const target = renewalDay(day);
@@ -67,7 +102,7 @@ export function renewalCandidate(
   if (!parsed.success) return null;
   const sub = parsed.data;
   if (
-    !["trialing", "active", "past_due"].includes(sub.status) ||
+    !statuses.has(sub.status) ||
     sub.cancel_at_period_end ||
     !isEggheadSubscription(sub, sub.metadata, catalogue)
   )

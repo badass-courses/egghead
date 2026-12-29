@@ -20,9 +20,9 @@ const legacy = [
 	'the users table name used by the fake database',
 ]
 
-// Without them the eight MySQL cases are skipped. That's fine at your desk, not in CI.
+// Without them the nine MySQL cases are skipped. That's fine at your desk, not in CI.
 if (process.env.CI && !(process.env.STAFF_MYSQL_TEST_URL && process.env.INVITE_MYSQL_TEST_URL))
-	throw new Error('Set STAFF_MYSQL_TEST_URL and INVITE_MYSQL_TEST_URL, or eight cases are skipped')
+	throw new Error('Set STAFF_MYSQL_TEST_URL and INVITE_MYSQL_TEST_URL, or nine cases are skipped')
 
 export default defineConfig({
 	...workshops,
@@ -32,7 +32,9 @@ export default defineConfig({
 		minWorkers: 1,
 		// Each file by its name: scripts/merge-ready-paths.ts reads this list.
 		include: [
+			'test/switchb/machine-routes.test.ts',
 			'test/switchb/outage-rehearsal.test.ts',
+			'test/switchb/whole-way.test.ts',
 			'test/auth/staff-sign-in.test.ts',
 			'test/auth/staff-sign-in.mysql.test.ts',
 			'test/content/builder-job-registry.test.ts',

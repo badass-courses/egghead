@@ -1,13 +1,6 @@
 import { describe, expect, it } from "vitest";
 import rails from "./fixtures/rails-rendered.json";
-import {
-  RAILS_INVOICES_URL,
-  RECEIPT_INVOICES_URL,
-  premailerFinishText,
-  railsCurrency,
-  railsReceiptDate,
-  receiptEmail,
-} from "./email";
+import { premailerFinishText, railsCurrency, railsReceiptDate, receiptEmail } from "./email";
 
 const facts = (fixture: (typeof rails.rendered)[number]) => ({
   amountPaid: fixture.cents,
@@ -32,7 +25,7 @@ describe("StripeMailer.stripe_customer_receipt as Rails sent it", () => {
   it.each(rails.rendered)(
     "matches the complete Rails HTML, text, subject and sender: $cents cents, count $count, $interval",
     (fixture) => {
-      const email = receiptEmail("owner@example.invalid", facts(fixture), RAILS_INVOICES_URL);
+      const email = receiptEmail("owner@example.invalid", facts(fixture));
       expect(email.html).toBe(fixture.html);
       expect(email.text).toBe(fixture.text);
       expect(email.subject).toBe(fixture.subject);
@@ -76,15 +69,12 @@ describe("receipt formatting", () => {
   });
 });
 
-describe("the invoice link (owner ruling, option 3)", () => {
-  it("points at /profile until /invoices is built, and changes nothing else", () => {
-    const fixture = rails.rendered[0];
-    if (!fixture) throw new Error("Missing Rails fixture");
-    const email = receiptEmail("owner@example.invalid", facts(fixture));
-    expect(RECEIPT_INVOICES_URL).toBe("https://egghead.io/profile");
-    expect(email.html).toBe(fixture.html.replace(RAILS_INVOICES_URL, RECEIPT_INVOICES_URL));
-    expect(email.html).not.toContain(RAILS_INVOICES_URL);
-    expect(email.text).toContain("Click here. ( https://egghead.io/profile ) (log in required!)");
-    expect(email.html).toContain('href="https://egghead.io/user"');
-  });
+it("links only to pages that are there", () => {
+  const [fixture] = rails.rendered;
+  if (!fixture) throw new Error("Missing Rails fixture");
+  const email = receiptEmail("owner@example.invalid", facts(fixture));
+  const pages = new Set(["https://egghead.io/invoices", "https://egghead.io/user"]);
+  const links = [...email.html.matchAll(/<a [^>]*href="([^"]+)"/g)].map((link) => link[1]);
+  expect(new Set(links)).toEqual(pages);
+  expect(new Set(email.text.match(/https:\/\/\S+/g))).toEqual(pages);
 });
