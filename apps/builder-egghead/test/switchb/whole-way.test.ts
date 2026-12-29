@@ -1399,8 +1399,9 @@ it.skipIf(!mysqlUrl)(
 		)
 		const close = { id: another.id }
 		const open = { ...close, version: revisedCourse.version, lastKnownState: 'draft' }
-		const newlyFree = ['Lesson leaving: pro to free', 'Lesson older-lesson: pro to free', 'private-lesson']
-		const restricted = ['Lesson leaving: free to pro', 'Lesson older-lesson: free to pro', 'private-lesson']
+		const privateChange = "Lesson private-lesson: you can't read it. Tell its owner that this course changed."
+		const newlyFree = ['Lesson leaving: pro to free', 'Lesson older-lesson: pro to free', privateChange]
+		const restricted = ['Lesson leaving: free to pro', 'Lesson older-lesson: free to pro', privateChange]
 		const unpublished = await mcp('unpublish_post', close)
 		expect(unpublished.warnings).toEqual(expect.arrayContaining(newlyFree))
 		expect(unpublished.warnings).toHaveLength(3)
@@ -1414,6 +1415,13 @@ it.skipIf(!mysqlUrl)(
 		expect((await deviceUnpublish.json()).warnings).toEqual(expect.arrayContaining(newlyFree))
 		const devicePublish = await program('PUT', '/api/posts?action=publish', open)
 		expect((await devicePublish.json()).warnings).toEqual(expect.arrayContaining(restricted))
+		const archivedCourse = await mcp('archive_post', close)
+		expect(archivedCourse.warnings).toEqual(expect.arrayContaining(newlyFree))
+		wires.searchFailures.add(another.id)
+		const unfinished = await refusal('publish_post', { ...open, lastKnownState: 'archived' })
+		wires.searchFailures.delete(another.id)
+		expect(unfinished).toMatchObject({ code: 'SavedIncomplete', warnings: expect.arrayContaining(restricted) })
+		expect(await mcp('get_post', close)).toMatchObject({ fields: { state: 'published' } })
 		await pool.query(
 			"DELETE FROM egghead_ContentResourceResource WHERE resourceOfId='parts' OR (resourceOfId=? AND resourceId IN ('parts','unmarked'))",
 			[another.id],
@@ -1435,6 +1443,18 @@ it.skipIf(!mysqlUrl)(
 		await mcp('unpublish_post', { id: 'leaving' })
 		await mcp('unpublish_post', { id: another.id })
 		await mcp('unpublish_post', { id: lesson.id })
+		const deleteCourse = Post.parse(await mcp('create_post', {
+			...create, postType: 'course', title: 'Temporary course', idempotencyKey: 'temporary course',
+		}))
+		await pool.query(
+			"INSERT INTO egghead_ContentResourceResource (resourceOfId,resourceId) VALUES (?, 'older-lesson')",
+			[deleteCourse.id],
+		)
+		await mcp('publish_post', { id: deleteCourse.id, version: deleteCourse.version, lastKnownState: 'draft' })
+		const courseDeleted = await program('DELETE', '/api/posts?id=' + deleteCourse.id)
+		expect(await courseDeleted.json()).toMatchObject({ warnings: ['Lesson older-lesson: pro to free'] })
+		const repeatedDelete = await program('DELETE', '/api/posts?id=' + deleteCourse.id)
+		expect(await repeatedDelete.json()).toMatchObject({ warnings: [] })
 
 		await pool.query(
 			"UPDATE egghead_ContentResource SET fields=JSON_SET(fields,'$.postType','unsupported-format') WHERE id=?",

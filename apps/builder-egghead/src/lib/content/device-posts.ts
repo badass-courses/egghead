@@ -51,8 +51,7 @@ export async function devicePostRequest(
     if (request.method === "DELETE") {
       const id = params.get("id");
       if (!id) return invalid();
-      await deleteDevicePost(ability, id, audit);
-      return respond({ message: "Post deleted successfully" });
+      return respond(await deleteDevicePost(ability, id, audit));
     }
     const body: unknown = await request.json().catch(() => null);
     if (request.method === "POST") {
@@ -107,6 +106,7 @@ export async function devicePostRequest(
         code,
         id: failure.id,
         currentState: failure.currentState,
+        warnings: failure.warnings,
         changes: failure.changes,
         fields: failure.fields,
       },

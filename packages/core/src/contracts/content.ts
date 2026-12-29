@@ -25,6 +25,7 @@ export class ContentFailure extends Schema.TaggedError<ContentFailure>()("Conten
   id: Schema.optional(id),
   currentState: Schema.optional(Schema.String),
   failedIds: Schema.optional(Schema.Array(id)),
+  warnings: Schema.optional(Schema.Array(Schema.String)),
   changes: Schema.optional(
     Schema.Array(
       Schema.Struct({
@@ -226,9 +227,9 @@ export const unpublishPostContract = defineContract("unpublish_post", {
 });
 export const archivePostContract = defineContract("archive_post", {
   ...common,
-  description: "Archive a post.",
+  description: "Archive a post. Course warnings name lessons whose access changed.",
   input: Schema.Struct({ id }),
-  output: ContentPost,
+  output: unpublishPostContract.output,
   annotations: write,
 });
 

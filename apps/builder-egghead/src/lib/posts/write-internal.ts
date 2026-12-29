@@ -57,7 +57,7 @@ import { recordPostWrite } from './post-audit'
 import { getPost } from './read'
 import { pagesBeforeDelete, refreshWeb } from './refresh-web'
 import { savePostFields } from './save-fields'
-import { accessMarks, type LessonAccessChange } from './site-access'
+import { accessMarks, trackCoursePublication, type LessonAccessChange } from './site-access'
 
 /**
  * Unguarded post writers. Server-only, so none of them gets a Next action id.
@@ -339,6 +339,7 @@ export async function writePostUpdateToDatabase(input: {
 }
 
 export class PostUpdateIncomplete extends Error {
+	warnings?: string[]
 	constructor(
 		cause: unknown,
 		readonly id: string,
@@ -603,7 +604,7 @@ function publicationFields(
  */
 export async function deletePostFromDatabase(
 	id: string,
-	device?: { audit: ContentAudit; post: Post; wasDeleted: boolean },
+	device?: DeviceDelete & { post: Post },
 ) {
 	requirePublishingOpen()
 	if (device && !usesCourseBuilderPosts()) throw new Error('CourseBuilder posts required')
@@ -620,7 +621,7 @@ export async function deletePostFromDatabase(
 			id,
 			'post',
 			post.fields.slug,
-			device && { audit: device.audit, ownerId: post.createdById, wasDeleted: device.wasDeleted },
+			device && { ...device, ownerId: post.createdById },
 		)
 		return true
 	}
@@ -653,16 +654,22 @@ export async function deletePostFromDatabase(
 	return true
 }
 
+type DeviceDelete = {
+	audit: ContentAudit
+	wasDeleted: boolean
+	reportAccess?: (changes: LessonAccessChange[]) => void
+}
+
 // Keep the outline and tags available for recovery. The retained edges also
 // let search rebuild lesson paths after the parent stops being visible.
 export async function deleteCourseBuilderResource(
 	id: string,
 	type: 'post' | 'section',
 	slug?: string,
-	device?: { audit: ContentAudit; ownerId: string; wasDeleted: boolean },
+	device?: DeviceDelete & { ownerId: string },
 ) {
 	requireStagedIndex()
-	const row = await db.transaction(async (tx) => {
+	const { row, changes } = await db.transaction(async (tx) => {
 		const [resource] = await tx
 			.select()
 			.from(contentResource)
@@ -678,12 +685,15 @@ export async function deleteCourseBuilderResource(
 		if (device && resource.createdById !== device.ownerId)
 			throw new PostOwnerConflict('Post unavailable')
 		// A second authorized delete still finishes the index and page refresh.
-		if (resource.deletedAt || (device && resource.fields?.state === 'deleted')) return resource
+		if (resource.deletedAt || (device && resource.fields?.state === 'deleted')) return { row: resource }
 		if (device?.wasDeleted)
 			throw new PostStateConflict(
 				PostStateSchema.parse(resource.fields?.state ?? 'draft'),
 				'This post was restored. It was not deleted.',
 			)
+		const compare = device?.reportAccess && resource.fields?.postType === 'course'
+			? await trackCoursePublication(tx, id)
+			: undefined
 		await tx
 			.update(contentResource)
 			.set({
@@ -695,8 +705,9 @@ export async function deleteCourseBuilderResource(
 				},
 			})
 			.where(eq(contentResource.id, id))
-		return resource
+		return { row: resource, changes: compare && (await compare()).changes }
 	})
+	if (changes) device?.reportAccess?.(changes)
 	try {
 		invalidatePosts([id], slug ? [slug] : [])
 		refreshWeb([id])

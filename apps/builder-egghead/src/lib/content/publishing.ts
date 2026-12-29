@@ -41,7 +41,7 @@ import {
 } from "@/lib/posts/write-internal";
 import { writePostInstructor } from "@/lib/posts/write-instructor";
 import { UnsupportedCredits } from "@/lib/posts/credits";
-import { siteAccess } from "@/lib/posts/site-access";
+import { siteAccess, type LessonAccessChange } from "@/lib/posts/site-access";
 import { StructurePaused } from "@/lib/posts/course-links";
 import { LessonVideoRequired, videoStatus } from "@/lib/posts/post-video";
 import { canAttachVideo } from "@/server/video-parent-access";
@@ -52,7 +52,7 @@ import type { PublishingStore } from "./store";
 
 const missing = () => new ContentFailure({ code: "NotFound", message: "Post not found" });
 const conflict = (message: string) => new ContentFailure({ code: "Conflict", message });
-async function savedIncomplete({ id, operation }: PostUpdateIncomplete) {
+async function savedIncomplete({ id, operation, warnings }: PostUpdateIncomplete) {
   // Another editor may have changed the post since this request committed.
   let currentState: PostState | undefined;
   try {
@@ -76,6 +76,7 @@ async function savedIncomplete({ id, operation }: PostUpdateIncomplete) {
   }
   return new ContentFailure({
     code: "SavedIncomplete",
+    warnings,
     id,
     currentState,
     message: "The post was saved, but the request did not finish. " + next,
@@ -276,13 +277,44 @@ export async function createDevicePost(
   return { ...(await readSavedPost(ability, created.id)), created: true };
 }
 
+async function withWarnings<T extends object>(
+  ability: AppAbility,
+  action: PostAction | "delete",
+  course: boolean,
+  write: (reportAccess?: (changes: LessonAccessChange[]) => void) => Promise<T>,
+) {
+  const warnings = action === "publish" ? [...publishWarnings] : [];
+  const compare = course && action !== "save";
+  function report(changes: LessonAccessChange[]) {
+    for (const { row, before, after } of changes) {
+      const readable = ability.can("read", subject("Content", { ...row, resources: null }));
+      warnings.push(
+        readable
+          ? `Lesson ${row.id}: ${before} to ${after}`
+          : `Lesson ${row.id}: you can't read it. Tell its owner that this course changed.`,
+      );
+    }
+  }
+  try {
+    const result = await write(compare ? report : undefined);
+    return { ...result, ...((compare || action === "publish") && { warnings }) };
+  } catch (error) {
+    if (error instanceof PostUpdateIncomplete && warnings.length) error.warnings = warnings;
+    throw error;
+  }
+}
+
 export async function deleteDevicePost(ability: AppAbility, id: string, audit: ContentAudit) {
   requireLocal();
   const { post, row } = await load(ability, { id }, "delete");
-  return deletePostFromDatabase(post.id, {
-    audit,
-    post,
-    wasDeleted: !!row.deletedAt || post.fields.state === "deleted",
+  return withWarnings(ability, "delete", post.fields.postType === "course", async (reportAccess) => {
+    await deletePostFromDatabase(post.id, {
+      audit,
+      post,
+      reportAccess,
+      wasDeleted: !!row.deletedAt || post.fields.state === "deleted",
+    });
+    return { message: "Post deleted successfully" };
   });
 }
 
@@ -302,8 +334,7 @@ export async function changeDevicePost(ability: AppAbility, input: Change, audit
     throw conflict("Read the post and supply lastKnownState and version before publishing.");
   await checkVideo(ability, input.videoResourceId);
   const fields = input.fields ?? {};
-  const warnings = input.action === "publish" ? [...publishWarnings] : [];
-  const checkAccess = input.action === "publish" || input.action === "unpublish";
+  return withWarnings(ability, input.action, post.fields.postType === "course", async (reportAccess) => {
   const saved = await writePostUpdateToDatabase({
     currentPost: post,
     action: input.action,
@@ -314,22 +345,14 @@ export async function changeDevicePost(ability: AppAbility, input: Change, audit
     device: {
       audit,
       titleSupplied: fields.title !== undefined,
-      ...(checkAccess && {
-        reportAccess(changes) {
-          for (const { row, before, after } of changes) {
-            const readable = ability.can("read", subject("Content", { ...row, resources: null }));
-            warnings.push(readable ? `Lesson ${row.id}: ${before} to ${after}` : row.id);
-          }
-        },
-      }),
+      reportAccess,
       version: input.version,
       draftOnly: input.draftOnly,
       videoResourceId: input.videoResourceId,
     },
   });
-  const result = await readSavedPost(ability, saved.id);
-  const report = input.action === "publish" || (checkAccess && post.fields.postType === "course");
-  return { ...result, ...(report && { warnings }) };
+  return readSavedPost(ability, saved.id);
+  });
 }
 
 export function publishingStore(ability: AppAbility): PublishingStore {
