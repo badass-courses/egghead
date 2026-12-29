@@ -95,7 +95,7 @@ content call update_post "$work/edit.json"
 
 ## 3. Upload and check the video
 
-Use an absolute path to a finished file up to 5 GB (5,000,000,000 bytes) for one PUT. Uploads replace the video link. The CLI checks for a draft before uploading and again before submitting the upload. If you intend to change a non-draft post, check `get_post` and explicitly add `--replace-published`.
+Use an absolute path to a finished file up to 5 GB (5,000,000,000 bytes) for one PUT. Don't edit, rename or replace the file during the upload. Uploads replace the video link. The CLI checks for a draft before uploading and again before submitting the upload. If you intend to change a non-draft post, check `get_post` and explicitly add `--replace-published`.
 
 ```sh
 content upload "$HOME/Videos/filter.mp4" --post "$id" > "$work/upload.json"
@@ -111,7 +111,7 @@ The CLI streams the file, saves the file address and retry key beside the token,
 - To resume an interrupted upload, repeat the command as the same editor on the same machine.
 - To start over after processing failed, or restore this file after another video replaced it, add `--new`. Run only one `--new` upload per post at a time.
 - If a run with `--new` is interrupted, check `get_post` and the CLI's `fix`. The CLI removes the old receipt just before the PUT. Retry **with `--new`** if it stopped before that point and **without `--new`** from that point on. If you got no reply, try without the flag first.
-- If the reply gives the same video ID as the one you were replacing, run the upload again with `--new`.
+- Before using `--new`, note the video IDs from earlier uploads to this post, because each upload overwrites `upload.json`. If a retry without `--new` returns one of those earlier IDs, it used an old receipt. Run the upload again with `--new`.
 
 A retry during processing or duplicate delivery of a job can leave an unused copy at Mux. The post ends up with one video.
 

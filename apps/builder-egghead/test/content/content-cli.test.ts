@@ -4,6 +4,7 @@ import {
   mkdtemp,
   readdir,
   readFile,
+  rename,
   rm,
   stat,
   symlink,
@@ -313,6 +314,33 @@ it.each([
   expect(keys[1]).not.toEqual(keys[0]);
   expect(failed.fix).toMatch(/without --new/);
 });
+
+it.each(["write", "remove"])(
+  "reports a local receipt %s failure before notifying the builder",
+  async (action) => {
+    await login();
+    const video = join(root, "clip.mp4");
+    await writeFile(video, "clip");
+    request
+      .mockResolvedValueOnce(tools())
+      .mockResolvedValueOnce(post())
+      .mockImplementationOnce(async () => {
+        // Make the receipt folder unavailable even when running as a privileged user.
+        const dir = join(root, "egghead", "builder.test");
+        await rename(dir, join(root, "moved"));
+        await writeFile(dir, "file");
+        return signed("https://storage.test/clip");
+      })
+      .mockResolvedValueOnce(new Response());
+    const flags = action === "remove" ? ["--new"] : [];
+    expect(await run("upload", video, "--post", "draft", ...flags)).toMatchObject({
+      error: { code: "PrivateFile" },
+      fix: expect.stringMatching(/receipt.*disk space.*permissions/i),
+    });
+    expect(request).toHaveBeenCalledTimes(action === "remove" ? 3 : 4);
+    expect(output.join("")).not.toContain(root);
+  },
+);
 
 it("keeps the previous receipt and recommends --new when signing fails", async () => {
   await login();

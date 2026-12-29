@@ -239,6 +239,14 @@ function unreadable(): never {
   return fail("InputFile", "Choose a readable video file.", commands.upload);
 }
 
+function receiptFailure(action: "write" | "remove"): never {
+  return fail(
+    "PrivateFile",
+    `Cannot ${action} the upload receipt. Check disk space and folder permissions before retrying.`,
+    commands.upload,
+  );
+}
+
 async function savedUpload(receipt: string) {
   try {
     return progress.parse(JSON.parse(await readPrivate(receipt)));
@@ -347,7 +355,7 @@ async function prepareVideo(
         const winner = await savedUpload(receipt);
         if (winner) return winner;
       }
-      throw error;
+      return receiptFailure("write");
     }
   } finally {
     await clip.close();
@@ -381,7 +389,7 @@ async function upload(origin: string, dir: string, token: string, options: Uploa
       async (receipt) => {
         if (!fresh) return;
         // From this point on, a normal retry must never resume the previous video.
-        await rm(receipt, { force: true });
+        await rm(receipt, { force: true }).catch(() => receiptFailure("remove"));
         retryWithNew = false;
       },
     );
