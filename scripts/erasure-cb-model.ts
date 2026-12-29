@@ -22,6 +22,7 @@ import {
   NATIVE_REQUEST_AUTHORITY,
   NATIVE_REQUEST_INELIGIBLE,
   NATIVE_REQUEST_SOURCE,
+  railsIdOfFacts,
 } from "./erasure-cb-native-request";
 import { SHARED_ADDRESS_UNCLEAR, type Neighbour } from "./erasure-cb-shared-address";
 import { scrubSubscriptionFields } from "./erasure-cb-subscription-fields";
@@ -1253,11 +1254,12 @@ export async function buildPlan(input: {
     }
     // Rails deleted somebody who had moved off this address. Whoever has it now
     // didn't ask for that, and evidence without bindings wouldn't say so below.
+    const deletedInRails = railsIdOfFacts(rail);
     if (
       !native &&
-      rail?.resolvedRailsUserId &&
-      input.leftRailsIds?.has(rail.resolvedRailsUserId) &&
-      boundRailsId(user) !== rail.resolvedRailsUserId
+      deletedInRails !== null &&
+      input.leftRailsIds?.has(deletedInRails) &&
+      boundRailsId(user) !== deletedInRails
     ) {
       candidate.blockers.push("RAILS_ACCOUNT_LEFT_ADDRESS");
       if (reviewedGroup === "delete") candidate.group = "held: unresolved coverage";

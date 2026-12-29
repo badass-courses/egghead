@@ -350,6 +350,31 @@ export function onlyRailsAccount(rail: RailsFacts): string | null {
     : null;
 }
 
+/** Whose deletion or account this evidence is about. Once a newer account has the
+ * address, the exporter resolves nobody and names the deleted one apart. */
+export const railsIdOfFacts = (rail: RailsFacts | undefined): string | null =>
+  rail?.ownRailsUserId ?? rail?.resolvedRailsUserId ?? null;
+
+/** What one account's facts say about its deletion and its plans. */
+const deletionAndPlans = (facts: RailsFacts) =>
+  JSON.stringify([
+    facts.erasureAt,
+    facts.subscriptions.map(({ createdAt, live }) => `${createdAt} ${live}`).toSorted(),
+    (facts.subscriptionIds ?? []).toSorted(),
+    facts.customerIds.toSorted(),
+  ]);
+
+const loginIsHere = (facts: RailsFacts) => facts.loginAtAddress === true;
+
+/** One account's facts from more than one address: Rails can have the login at one
+ * and a contact at another. The login's count, if both say the same. */
+function oneSetOf(found: readonly RailsFacts[]): RailsFacts | undefined {
+  if (found.length < 2) return found[0];
+  return found.filter(loginIsHere).length === 1 && new Set(found.map(deletionAndPlans)).size === 1
+    ? found.find(loginIsHere)
+    : undefined;
+}
+
 /** If Rails deleted them itself, that deletion is the authority, not a request. */
 const notDeleted = (facts: RailsFacts | undefined) =>
   facts?.erasureAt === null ? facts : undefined;
@@ -368,7 +393,7 @@ function railsFactsOf(
     readonly rails: ReadonlyMap<string, RailsFacts>;
     readonly moved: readonly MovedMember[];
     readonly deleted: ReadonlySet<string>;
-    readonly listed: ReadonlySet<string>;
+    readonly listed: ReadonlyMap<string, string>;
   },
 ): RailsFacts | undefined {
   const { rails, moved } = input;
@@ -377,13 +402,13 @@ function railsFactsOf(
   const id = onlyRailsAccount(rail);
   // Rails has nobody here, or somebody else whose rows are settled apart from this
   // person: they left this address and it was released, they are deleted already and
-  // the record of their move went with them, or the index has them here, and then
+  // the record of their move went with them, or the index has them right here, and then
   // erasure-cb-shared-address.ts says what becomes of them.
   const nothingHere =
     railsNeverKnew(rail) ||
     (id !== null &&
       (input.deleted.has(id) ||
-        input.listed.has(id) ||
+        input.listed.get(request.hmac) === id ||
         moved.some(
           (member) =>
             member.released && member.former === request.hmac && member.railsUserId === id,
@@ -400,8 +425,8 @@ function railsFactsOf(
   if (others.length || (id !== own && !nothingHere)) return undefined;
   const facts = [
     ...new Set([request.hmac, ...theirs.map((member) => member.former)].map((at) => rails.get(at))),
-  ].filter((found) => found !== undefined && onlyRailsAccount(found) === own);
-  return facts.length === 1 ? notDeleted(facts[0]) : undefined;
+  ].flatMap((found) => (found && onlyRailsAccount(found) === own ? [found] : []));
+  return notDeleted(oneSetOf(facts));
 }
 
 /**
@@ -420,8 +445,8 @@ export function applyNativeRequests(input: {
   moved?: readonly MovedMember[];
   /** Rails ids with a deletion mark. */
   deleted?: ReadonlySet<string>;
-  /** Rails ids the sign-up index has at the address their facts stand under. */
-  listed?: ReadonlySet<string>;
+  /** By request: the Rails id its facts name, if the sign-up index has it there too. */
+  listed?: ReadonlyMap<string, string>;
   asOf: number;
 }): { rails: Map<string, RailsFacts>; findings: Map<string, string[]> } {
   const rails = new Map(input.rails);
@@ -434,7 +459,7 @@ export function applyNativeRequests(input: {
       rails: input.rails,
       moved: input.moved ?? [],
       deleted: input.deleted ?? new Set(),
-      listed: input.listed ?? new Set(),
+      listed: input.listed ?? new Map(),
     });
     if (!rail) {
       findings.set(request.hmac, [NATIVE_REQUEST_INELIGIBLE]);

@@ -8,7 +8,7 @@
 // access), so the planner can import it.
 import { z } from "zod";
 
-/** The evidence doesn't say whether another old account is still at the address. */
+/** Nothing says for certain whether another old account is still at the address. */
 export const SHARED_ADDRESS_UNCLEAR = "SHARED_ADDRESS_UNCLEAR";
 /** It has an account here, under another address. That one has to be deleted first. */
 export const SHARED_ADDRESS_NEEDS_OWN_REQUEST = "SHARED_ADDRESS_NEEDS_OWN_REQUEST";
@@ -42,7 +42,9 @@ export type Neighbour = {
 
 export function judgeNeighbour(input: {
   readonly deleted: boolean;
-  readonly released: boolean;
+  /** Whether an operator moved it off this address and released that. `unreadable`
+   * if a move is on record, but no longer whose. */
+  readonly released: "yes" | "no" | "unreadable";
   /**
    * Whether it is what the person asked us to delete: Rails has its login at this
    * address today, or did when Rails deleted it. `no` if its member has left the
@@ -56,11 +58,13 @@ export function judgeNeighbour(input: {
   if (input.deleted) return { goes: "address" };
   // They moved away, here or in Rails. Their row says nothing about whoever has
   // the address now.
-  if (input.released || input.askedFor === "no") return { goes: "nothing" };
+  if (input.released === "yes" || input.askedFor === "no") return { goes: "nothing" };
   // An account here is more than index rows and has checks of its own. Its own
   // deletion takes all of it, this row too.
   if (input.hasAccountHere) return { goes: "nothing", hold: SHARED_ADDRESS_NEEDS_OWN_REQUEST };
-  if (input.askedFor === "unclear") return { goes: "nothing", hold: SHARED_ADDRESS_UNCLEAR };
+  // Rails never hears of a move here, so its yes doesn't settle whose move it was.
+  if (input.askedFor === "unclear" || input.released === "unreadable")
+    return { goes: "nothing", hold: SHARED_ADDRESS_UNCLEAR };
   if (input.paysOnOldSite) return { goes: "account", hold: SHARED_ADDRESS_STILL_PAYS };
   return input.usedSince
     ? { goes: "account", hold: SHARED_ADDRESS_USED_SINCE }

@@ -43,6 +43,7 @@ import {
 import {
   NATIVE_REQUEST_SOURCE,
   applyNativeRequests,
+  railsIdOfFacts,
   readNativeRequests,
   refuseWrongAccount,
 } from "./erasure-cb-native-request";
@@ -928,25 +929,27 @@ export async function runCli(
     const marked = await deletedRailsIds(
       db,
       legacyIndex,
-      (railsFile?.facts ?? []).flatMap(({ evidence }) => evidence.resolvedRailsUserId ?? []),
+      (railsFile?.facts ?? []).flatMap(({ evidence }) => railsIdOfFacts(evidence) ?? []),
     );
     const deleted = new Set(
-      (railsFile?.facts ?? []).flatMap(({ hmac, evidence }) =>
-        requestedHashes.has(hmac) && marked.has(evidence.resolvedRailsUserId ?? "")
-          ? [evidence.resolvedRailsUserId ?? ""]
-          : [],
-      ),
+      (railsFile?.facts ?? []).flatMap(({ hmac, evidence }) => {
+        const railsUserId = railsIdOfFacts(evidence);
+        return railsUserId !== null && requestedHashes.has(hmac) && marked.has(railsUserId)
+          ? [railsUserId]
+          : [];
+      }),
     );
     const leftRailsIds = new Set([...marked, ...moved.map((member) => member.railsUserId)]);
     // Whose customers and plans Rails means: a moved member's are theirs, never
     // whoever's has the address now.
     const references = new Map<string, Set<string>>();
     for (const { hmac, evidence } of railsFile?.facts ?? []) {
+      const railsUserId = railsIdOfFacts(evidence);
       const member = moved.find(
-        (entry) => entry.former === hmac && entry.railsUserId === evidence.resolvedRailsUserId,
+        (entry) => entry.former === hmac && entry.railsUserId === railsUserId,
       );
       // Nobody's any more: they are deleted, and only their address is left in Rails.
-      if (deleted.has(evidence.resolvedRailsUserId ?? "")) continue;
+      if (railsUserId !== null && deleted.has(railsUserId)) continue;
       for (const id of [...evidence.customerIds, ...evidence.subscriptionIds]) {
         const owners = references.get(id) ?? new Set<string>();
         owners.add(member?.now ?? hmac);
@@ -1009,7 +1012,7 @@ export async function runCli(
       [...matches.values()].flatMap((match) => {
         const railsUserId = evidenceAt.get(match.hmac)?.resolvedRailsUserId;
         return requestedHashes.has(match.hmac) && railsUserId
-          ? [{ emails: match.rawEmails, railsUserId }]
+          ? [{ hmac: match.hmac, emails: match.rawEmails, railsUserId }]
           : [];
       }),
     );
@@ -1094,7 +1097,7 @@ export async function runCli(
         id,
         match,
         rail: rails.get(match.hmac),
-        atAddress: evidenceAt.get(match.hmac),
+        factsAt: (hmac) => evidenceAt.get(hmac),
         deadlineAt,
       });
     const neighbours = new Map<string, readonly Neighbour[]>();
@@ -1200,28 +1203,6 @@ export async function runCli(
         rows: Object.values(data).reduce((n, rows) => n + rows.length, 0),
       });
     });
-    // Which other old accounts hold somebody. Private, like the candidates.
-    const holding = [...neighbours].flatMap(([id, others]) =>
-      others.flatMap(({ railsUserId, hold, hasAccountHere, paysOnOldSite }) =>
-        hold
-          ? [
-              {
-                hmac: matches.get(id)?.hmac ?? refuse("TARGET_MATCH_MISSING"),
-                railsUserId,
-                code: hold,
-                hasAccountHere,
-                paysOnOldSite,
-              },
-            ]
-          : [],
-      ),
-    );
-    if (!args.apply && holding.length)
-      await writeFile(
-        `${out}.shared-addresses.json`,
-        JSON.stringify({ version: 1, accounts: holding }) + "\n",
-        { mode: 0o600, flag: "wx" },
-      );
     const data = combine(targetData, columns);
     const dates = temporalEvidence({
       data,
@@ -1363,6 +1344,22 @@ export async function runCli(
       auxiliarySentinel === "absent",
     );
     const baseReceipt = publicReceipt({ plan, key, source, schema, asOf });
+    // Every other old account at somebody's address, and what becomes of it: whoever
+    // approves the plan has to see one that goes along. Private, like the candidates.
+    const accounts = plan.candidates.flatMap(({ id, hmac, group, blockers }) =>
+      (neighbours.get(id) ?? []).map((other) => ({
+        hmac,
+        personGoes: group === "delete" && !blockers.length,
+        railsUserId: other.railsUserId,
+        goes: other.goes,
+        code: other.hold ?? null,
+        hasAccountHere: other.hasAccountHere,
+        paysOnOldSite: other.paysOnOldSite,
+      })),
+    );
+    const sharedBytes = JSON.stringify({ version: 2, accounts }) + "\n";
+    if (!args.apply && accounts.length)
+      await writeFile(`${out}.shared-addresses.json`, sharedBytes, { mode: 0o600, flag: "wx" });
     const remainingApplyMs = plan.candidates
       .filter((candidate) => candidate.group === "delete")
       .reduce(
@@ -1425,6 +1422,10 @@ export async function runCli(
       nativeRequests: nativeRequests?.file.requests.length ?? 0,
       ignoredTables: ignoredTableNames,
       legacyIdentityIndex: legacyIndex.kind,
+      sharedAddresses: {
+        accounts: accounts.length,
+        sha256: accounts.length ? sha(sharedBytes) : null,
+      },
       retainedWriterPolicies: Object.fromEntries(retainedWriterPolicies),
       stripeMs,
       discoveryMs: scannedMs,
