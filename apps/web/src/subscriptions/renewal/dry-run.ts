@@ -1,13 +1,15 @@
 import { mapInOrder } from "../grants/in-order";
 import type { RenewalReadDeps } from "./handler";
 import { renewalCandidates } from "./handler";
+import { paymentFailedRenewal } from "./policy";
 import type { RenewalRecipient } from "./recipient";
 
 export type RenewalDryRow = {
   subscriptionSuffix: string;
   ownerUserId: string | null;
   cbUserId: string | null;
-  status: "would-send" | "owner-mismatch" | "owner-unavailable" | "erased";
+  /** `payment-failed`: Rails would write to this one, we don't. */
+  status: "would-send" | "payment-failed" | "owner-mismatch" | "owner-unavailable" | "erased";
 };
 /** Read-only eligibility/recipient probe, never claims or sends. Journal is not inspected:
  * useful before the operator has applied DDL, but not an authorization to enable.
@@ -17,27 +19,40 @@ export async function dryRunRenewals(
   day: string,
   suppressed: (recipient: RenewalRecipient, created: number) => Promise<boolean>,
 ): Promise<RenewalDryRow[]> {
-  const candidates = await renewalCandidates(deps, day);
-  return mapInOrder(candidates, async (candidate): Promise<RenewalDryRow> => {
-    let recipient;
-    try {
-      recipient = await deps.recipient(candidate.subscriptionId, candidate.customerId);
-    } catch {
+  const rows = await deps.subscriptions(day);
+  const listed = { ...deps, subscriptions: async () => rows };
+  const candidates = await renewalCandidates(listed, day);
+  const paymentFailed = await renewalCandidates(listed, day, paymentFailedRenewal);
+  const noNotice = new Set(paymentFailed.map((candidate) => candidate.subscriptionId));
+  return mapInOrder(
+    [...candidates, ...paymentFailed],
+    async (candidate): Promise<RenewalDryRow> => {
+      let recipient;
+      try {
+        recipient = await deps.recipient(candidate.subscriptionId, candidate.customerId);
+      } catch {
+        return {
+          subscriptionSuffix: candidate.subscriptionId.slice(-8),
+          ownerUserId: null,
+          cbUserId: null,
+          status: "owner-unavailable",
+        };
+      }
+      const erased = recipient ? await suppressed(recipient, candidate.created) : false;
       return {
         subscriptionSuffix: candidate.subscriptionId.slice(-8),
-        ownerUserId: null,
-        cbUserId: null,
-        status: "owner-unavailable",
+        ownerUserId: recipient?.legacyUserId ?? null,
+        cbUserId: recipient?.userId ?? null,
+        status: !recipient
+          ? "owner-mismatch"
+          : erased
+            ? "erased"
+            : noNotice.has(candidate.subscriptionId)
+              ? "payment-failed"
+              : "would-send",
       };
-    }
-    const erased = recipient ? await suppressed(recipient, candidate.created) : false;
-    return {
-      subscriptionSuffix: candidate.subscriptionId.slice(-8),
-      ownerUserId: recipient?.legacyUserId ?? null,
-      cbUserId: recipient?.userId ?? null,
-      status: !recipient ? "owner-mismatch" : erased ? "erased" : "would-send",
-    };
-  });
+    },
+  );
 }
 function identity(row: { subscriptionSuffix: string; ownerUserId: string | null }) {
   return JSON.stringify([row.subscriptionSuffix, row.ownerUserId]);

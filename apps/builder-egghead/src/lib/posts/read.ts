@@ -136,7 +136,10 @@ export const getCachedPost = unstable_cache(
 /**
  * Get a post by slug or ID
  */
-export async function getPost(slug: string): Promise<Post | null> {
+export async function getPost(
+	slug: string,
+	{ initializeVersion = true } = {},
+): Promise<Post | null> {
 	const postData = await db.query.contentResource.findFirst({
 		where: and(
 			isNull(contentResource.deletedAt),
@@ -179,7 +182,7 @@ export async function getPost(slug: string): Promise<Post | null> {
 		[postData],
 	)
 
-	if (!post.currentVersionId) {
+	if (initializeVersion && !post.currentVersionId) {
 		await createNewPostVersion(post)
 	}
 

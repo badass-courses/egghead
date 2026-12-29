@@ -5,22 +5,26 @@ import {
   reportSubscriptionReceipt,
   reportSubscriptionSkip,
 } from "../alerts";
+import { membershipTopic } from "../membership-events";
 import { routedEventSchema } from "../ownership-seam";
+import { OLD_PLAN_RECEIPT_EVENT } from "../webhook-contract";
 import type { RenewalRecipient } from "../renewal/recipient";
 import { isEggheadSubscription, type TenantCatalogue } from "@egghead/core/egghead-tenant";
 import type { ReceiptFacts } from "./email";
 import type { ReceiptPrepared } from "./delivery";
 import type { ReceiptJournal, ReceiptJournalState, ReceiptTerminalState } from "./journal";
+import { RECEIPT_SIGNAL } from "./old-plans";
 
 // Rails: RecordTransactionWorker records each paid invoice's transaction and then
 // StripeMailer.stripe_customer_receipt mails the account owner, skipping CB-owned
-// events. CourseBuilder sends that receipt for the events it owns, once per invoice.
+// events. CourseBuilder sends that receipt for the events it owns, once per invoice, and
+// from the agreed moment on (old-plans.ts) for the plans Rails still bills.
 
-export const RECEIPT_SIGNAL = "invoice.payment_succeeded";
 /** A first invoice can land before checkout writes the owner's row. */
 export const RECEIPT_RECIPIENT_WAITS = 6;
 
 export type ReceiptEvent = {
+  name: string;
   data: {
     stripeEvent: { id: string; data: { object: { id: string; customer?: unknown } } };
     routing?: unknown;
@@ -56,7 +60,7 @@ const idOf = z
   .nullable()
   .optional()
   .transform((value) => (value == null ? null : typeof value === "string" ? value : value.id));
-const invoiceSchema = z.object({
+export const invoiceSchema = z.object({
   id: z.string().min(1),
   status: z.string().nullable(),
   amount_paid: z.number().int(),
@@ -70,6 +74,7 @@ const invoiceSchema = z.object({
     .optional(),
   billing_reason: z.string().nullable().optional(),
   status_transitions: z.object({ paid_at: z.number().int().positive().nullable() }),
+  paid_out_of_band: z.boolean().optional(),
 });
 const subscriptionSchema = z.object({
   id: z.string().min(1),
@@ -130,7 +135,8 @@ export async function planReceipt(
     return skip("receipt-invoice-unpaid");
   // Rails mails per recorded charge; a zero-amount invoice has none.
   if (paid.amount_paid <= 0) return skip("receipt-zero-amount", false);
-  if (paid.currency !== "usd") return skip("receipt-currency-unsupported");
+  // Somebody marked it as paid by hand: Stripe took no money, so Rails has no charge either.
+  if (paid.paid_out_of_band) return skip("receipt-paid-by-hand", false);
   const raw = await deps.subscription(subscriptionId);
   const subscription = subscriptionSchema.safeParse(raw);
   if (
@@ -141,6 +147,8 @@ export async function planReceipt(
     return skip("receipt-subscription-mismatch");
   if (!isEggheadSubscription(raw, subscription.data.metadata, deps.catalogue))
     return skip("receipt-not-egghead", false);
+  // Only now: another site may charge in any currency.
+  if (paid.currency !== "usd") return skip("receipt-currency-unsupported");
   const intervals = new Set(
     subscription.data.items.data.map((item) => item.price.recurring.interval),
   );
@@ -174,12 +182,13 @@ const outcomeSchema = z.enum([
 ]);
 export type ReceiptOutcome = z.infer<typeof outcomeSchema>;
 
-/** An existing journal row's outcome. Only a released row may be claimed again. */
+/** An existing journal row's outcome. Only a released row may be claimed again. The others
+ * keep their own name: a run that lost its step result hasn't told anybody yet. */
 function existingOutcome(state: ReceiptJournalState): ReceiptOutcome | null {
   if (state === "released") return null;
   // A run that mailed but lost its step result: the receipt went, say so again.
   if (state === "sent") return "sent-replay";
-  return state === "claimed" ? "stuck-claimed" : "duplicate";
+  return state === "claimed" ? "stuck-claimed" : state;
 }
 
 async function record(
@@ -277,22 +286,28 @@ export async function handleReceiptEvent(event: ReceiptEvent, run: StepRun, deps
   };
   if (event.data.signal?.type !== RECEIPT_SIGNAL || !invoiceId)
     return { status: "skipped", reason: "not-a-paid-invoice" } as const;
+  // A plan Rails still bills. The webhook has decided that this receipt is ours, so Rails
+  // doesn't send it: from here on, every reason not to send it is an alarm.
+  const oldPlan = event.name === membershipTopic(OLD_PLAN_RECEIPT_EVENT);
   if (!deps.writesAllowed()) {
-    reportSubscriptionSkip("writes-blocked", detail);
+    if (oldPlan)
+      reportSubscriptionAlert("receipt-not-sent", { ...detail, reason: "writes-blocked" });
+    else reportSubscriptionSkip("writes-blocked", detail);
     return { status: "skipped", reason: "writes-blocked" } as const;
   }
-  // Ownership was decided at receipt, for this event's own time. Never for Rails.
+  // Ownership was decided at receipt, for this event's own time.
   const routing = routedEventSchema.safeParse(event.data.routing);
   if (!routing.success) {
     reportSubscriptionAlert("receipt-routing-missing", detail);
     return { status: "skipped", reason: "routing-missing" } as const;
   }
-  if (routing.data.stamp.owner !== "cb") {
+  if (routing.data.stamp.owner !== "cb" && !oldPlan) {
     reportSubscriptionSkip("not-owner", { ...detail, owner: routing.data.stamp.owner });
     return { status: "not-owner" } as const;
   }
   if (!deps.enabled()) {
-    reportSubscriptionReceipt("receipt-disabled", detail);
+    if (oldPlan) reportSubscriptionAlert("receipt-not-sent", { ...detail, reason: "disabled" });
+    else reportSubscriptionReceipt("receipt-disabled", detail);
     return { status: "skipped", reason: "disabled" } as const;
   }
   const planned = plannedSchema.parse(
@@ -305,7 +320,8 @@ export async function handleReceiptEvent(event: ReceiptEvent, run: StepRun, deps
     ),
   );
   if (planned.kind === "skip") {
-    if (planned.alert) reportSubscriptionAlert(planned.reason, detail);
+    if (planned.alert || (oldPlan && planned.reason === "receipt-not-egghead"))
+      reportSubscriptionAlert(planned.reason, detail);
     else reportSubscriptionReceipt(planned.reason, detail);
     return { status: "skipped", reason: planned.reason } as const;
   }
@@ -320,7 +336,7 @@ export async function handleReceiptEvent(event: ReceiptEvent, run: StepRun, deps
       }),
     ),
   );
-  if (finished !== null) return finish(finished, ids);
+  if (finished !== null) return finish(finished, ids, oldPlan);
   // The owner's row may still be in flight for a first invoice; renewals never wait.
   if (!(await ownerReady(run, deps, planned, 0))) {
     reportSubscriptionAlert("receipt-owner-missing", ids);
@@ -329,13 +345,19 @@ export async function handleReceiptEvent(event: ReceiptEvent, run: StepRun, deps
   const outcome = outcomeSchema.parse(
     await run("send receipt", () => withPorts(deps, (ports) => attemptReceipt(ports, planned))),
   );
-  return finish(outcome, ids);
+  return finish(outcome, ids, oldPlan);
 }
 
-function finish(outcome: ReceiptOutcome, ids: Record<string, string | undefined>) {
+function finish(
+  outcome: ReceiptOutcome,
+  ids: Record<string, string | undefined>,
+  oldPlan: boolean,
+) {
   if (outcome === "sent") reportSubscriptionReceipt("subscription.receipt_sent", ids);
   else if (outcome === "sent-replay")
     reportSubscriptionReceipt("subscription.receipt_sent", { ...ids, replay: "journal" });
+  else if (outcome === "disabled" && oldPlan)
+    reportSubscriptionAlert("receipt-not-sent", { ...ids, reason: "disabled" });
   else if (["disabled", "erased", "duplicate"].includes(outcome))
     reportSubscriptionReceipt(`receipt-${outcome}`, ids);
   else reportSubscriptionAlert(`receipt-${outcome}`, ids);
