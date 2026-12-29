@@ -192,6 +192,10 @@ beforeEach(() => {
 	// Only egghead.io's own address for this. The rehearsal counts and refuses the rest.
 	const refuse = globalThis.fetch
 	vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+		if (url === 'https://api.mux.com/video/v1/assets' && init?.method === 'POST')
+			return Response.json({ data: {
+				id: randomUUID(), status: 'preparing', playback_ids: [{ id: randomUUID(), policy: 'public' }],
+			} })
 		if (url !== 'https://egghead.io/api/content-refresh') return refuse(url, init)
 		told.push(JSON.parse(z.string().parse(init?.body)))
 		return new Response(null, { status: 204 })
@@ -212,6 +216,7 @@ const routes: [path: RegExp, load: () => Promise<Route>][] = [
 	[/^\/oauth\/token$/, () => import('@/app/oauth/token/route')],
 	[/^\/oauth\/revoke$/, () => import('@/app/oauth/revoke/route')],
 	[/^\/api\/posts$/, () => import('@/app/api/posts/route')],
+	[/^\/api\/uploads\/new$/, () => import('@/app/api/uploads/new/route')],
 	[/^\/api\/content-mcp$/, () => import('@/app/api/content-mcp/route')],
 ]
 
@@ -2029,6 +2034,47 @@ it.skipIf(!mysqlUrl)(
 		expect(unconfirmed.message).toMatch(/no transcript/i)
 		expect(JSON.stringify(unconfirmed)).not.toContain('local send failure')
 		expect((await stored(guest.id)).post?.fields.contentMcpAudit.at(-1)).toMatchObject({ userId: author.id })
+		await checkUploadRetries()
+		async function checkUploadRetries() {
+			const uploadDraft = await mcp('create_post', {
+				title: 'A video upload', postType: 'lesson', idempotencyKey: 'upload draft',
+			})
+			const upload = () => program('POST', '/api/uploads/new', {
+				file: { name: 'intro.mp4', url: 'https://files.test/intro.mp4' },
+				metadata: { parentResourceId: uploadDraft.id },
+				idempotencyKey: 'one upload',
+			})
+			const start = wires.job.mock.calls.length
+			const responses = await Promise.all([upload(), upload()])
+			const [first, second] = await Promise.all(responses.map((response) => response.json()))
+			expect(first).toMatchObject({ success: true, videoResourceId: expect.any(String) })
+			expect(second).toEqual(first)
+			const events = wires.job.mock.calls.slice(start)
+			expect(events).toHaveLength(2)
+			const { videoUploaded } = await import('@coursebuilder/video-processing/functions/video-uploaded')
+			const { courseBuilderAdapter } = await import('@/db')
+			// Deliver both events, even if the queue would normally collapse them into one.
+			for (const [event] of events) {
+				expect(event).toMatchObject({
+					id: first.videoResourceId, data: { fileName: first.videoResourceId, parentResourceId: uploadDraft.id },
+				})
+				await Reflect.apply(videoUploaded.handler, undefined, [{
+					event, db: courseBuilderAdapter,
+					step: { run: (_name: string, work: () => unknown) => work(), sendEvent: async () => ({}) },
+					partyProvider: { broadcastMessage: async () => ({}) },
+				}])
+			}
+			expect(await rows("SELECT id FROM egghead_ContentResource WHERE fields->>'$.originalMediaUrl'=?", ['https://files.test/intro.mp4']))
+				.toEqual([{ id: first.videoResourceId }])
+			expect(await rows('SELECT resourceId FROM egghead_ContentResourceResource WHERE resourceOfId=?', [uploadDraft.id]))
+				.toEqual([{ resourceId: first.videoResourceId }])
+			const muxCalls = () => vi.mocked(fetch).mock.calls.filter(([url]) => url === 'https://api.mux.com/video/v1/assets').length
+			const assets = muxCalls()
+			expect(assets).toBeGreaterThan(0)
+			expect(await (await upload()).json()).toEqual(first)
+			expect(wires.job.mock.calls).toHaveLength(start + 2)
+			expect(muxCalls()).toBe(assets)
+		}
 		await mcp('unpublish_post', { id: series.id })
 		await mcp('unpublish_post', { id: guest.id })
 		await Promise.all(wires.later)
