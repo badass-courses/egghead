@@ -15,6 +15,8 @@ import {
 	PostAccess,
 	PostAction,
 	PostSchema,
+	PostState,
+	PostStateSchema,
 	PostUpdate,
 	updatePostSlug,
 } from '@/lib/posts'
@@ -167,13 +169,16 @@ export async function writePostUpdateToDatabase(input: {
 	postUpdate: ClientPostUpdate
 	/** Left out, nobody chose it: the save says nothing about it. */
 	chosenAccess?: PostAccess
+	lastKnownState?: PostState
 	action: PostAction
 	updatedById: string
 }) {
 	requirePublishingOpen()
+	const local = usesCourseBuilderPosts()
 	const {
-		currentPost = await getPost(input.postUpdate.id),
+		currentPost = await getPost(input.postUpdate.id, { initializeVersion: !local }),
 		chosenAccess,
+		lastKnownState,
 		action = 'save',
 		updatedById,
 	} = input
@@ -201,7 +206,6 @@ export async function writePostUpdateToDatabase(input: {
 	}
 
 	const postSlug = updatePostSlug(currentPost, postUpdate.fields.title)
-	const local = usesCourseBuilderPosts()
 	const { eggheadLessonId } = currentPost.fields
 	// Set whenever this save needs a version, because the fields hashed below are
 	// the ones stored. The hashes can only differ if someone else's save landed
@@ -227,22 +231,35 @@ export async function writePostUpdateToDatabase(input: {
 		)
 	}
 
-	const fields = local
-		? await publicationFields(currentPost, postUpdate, action)
-		: {}
+	if (local) requireStagedIndex()
+	await savePostFields(
+		currentPost.id,
+		{
+			...sentFields(sent),
+			slug: postSlug,
+			...(chosenAccess && accessMarks(chosenAccess)),
+		},
+		local
+			? (row) =>
+					publicationFields(row, currentPost, sent.visibility, action, lastKnownState)
+			: undefined,
+	)
 
-	await savePostFields(currentPost.id, {
-		...sentFields(sent),
-		...fields,
-		slug: postSlug,
-		...(chosenAccess && accessMarks(chosenAccess)),
-	})
+	// Keep the original text on a first edit, but only once the save has
+	// succeeded. A refused publish must leave the version history alone.
+	if (local && !currentPost.currentVersionId)
+		await createNewPostVersion(currentPost)
 
 	if (local)
 		invalidatePosts([currentPost.id], [currentPost.fields.slug, postSlug])
 	refreshWeb([currentPost.id], [currentPost.fields.slug])
 	const updatedPost = await getPost(currentPost.id)
 
+	if (local && !updatedPost)
+		throw new PostStateConflict(
+			'deleted',
+			'Your changes were saved. The post was then deleted.',
+		)
 	if (!updatedPost || (local && updatedPost.id !== currentPost.id)) {
 		throw new Error(`Post with id ${currentPost.id} not found.`)
 	}
@@ -426,28 +443,39 @@ async function linkedCourses(id: string) {
 	return courses
 }
 
-async function publicationFields(
+export class PostStateConflict extends Error {
+	constructor(
+		readonly currentState: PostState,
+		message = `This post is now ${currentState === 'draft' ? 'a draft' : currentState}. Your changes were not saved.`,
+	) {
+		super(message)
+	}
+}
+
+function publicationFields(
+	row: StoredResource,
 	current: Post,
-	update: PostUpdate,
+	sentVisibility: ClientPostUpdate['fields']['visibility'],
 	action: PostAction,
+	lastKnownState = current.fields.state,
 ) {
-	requireStagedIndex()
-	const row = await db.query.contentResource.findFirst({
-		where: eq(contentResource.id, current.id),
-	})
 	if (
-		!row ||
 		row.id !== current.id ||
 		row.type !== 'post' ||
-		row.deletedAt ||
-		row.createdById !== current.createdById ||
-		row.fields?.state === 'deleted'
+		row.createdById !== current.createdById
 	)
 		throw new Error('Post unavailable')
 	const stored = row.fields ?? {}
-	const { visibility } = update.fields
+	if (row.deletedAt || stored.state === 'deleted')
+		throw new PostStateConflict('deleted')
+	const storedState = PostStateSchema.parse(stored.state ?? 'draft')
+	// Only publishing depends on what the caller saw. A save keeps the text
+	// and the publication state we read under the lock.
+	if (action === 'publish' && storedState !== lastKnownState)
+		throw new PostStateConflict(storedState)
+	const visibility = sentVisibility ?? stored.visibility ?? 'public'
 	const state = {
-		save: current.fields.state,
+		save: storedState,
 		publish: 'published',
 		unpublish: 'draft',
 		archive: 'archived',
@@ -466,7 +494,8 @@ async function publicationFields(
 		// A legacy private marker may be the only thing keeping a post hidden.
 		// An ordinary title edit must not clear it.
 		visibilityState:
-			action === 'save' && visibility === current.fields.visibility
+			action === 'save' &&
+			(sentVisibility === undefined || sentVisibility === current.fields.visibility)
 				? (stored.visibilityState ?? visibility)
 				: visibility,
 		firstPublishedAt,
