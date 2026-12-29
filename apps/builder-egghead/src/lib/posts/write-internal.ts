@@ -58,6 +58,7 @@ import { getPost } from './read'
 import { pagesBeforeDelete, refreshWeb } from './refresh-web'
 import { savePostFields } from './save-fields'
 import { accessMarks, trackCoursePublication, type LessonAccessChange } from './site-access'
+import { eachInTurn } from '../utils/each-in-turn'
 
 /**
  * Unguarded post writers. Server-only, so none of them gets a Next action id.
@@ -711,11 +712,15 @@ export async function deleteCourseBuilderResource(
 	try {
 		invalidatePosts([id], slug ? [slug] : [])
 		refreshWeb([id])
-		await Promise.all([
-			type === 'post' && refreshPostInTypeSense(id),
-			(type === 'section' || row.fields?.postType === 'course') &&
-				refreshCourseChildren(id),
-			refreshLinkedCourses(id),
+		await eachInTurn([
+			async () => {
+				if (type === 'post') await refreshPostInTypeSense(id)
+			},
+			async () => {
+				if (type === 'section' || row.fields?.postType === 'course')
+					await refreshCourseChildren(id)
+			},
+			() => refreshLinkedCourses(id),
 		])
 	} catch (error) {
 		if (!device) throw error
@@ -727,10 +732,10 @@ async function refreshLinkedCourses(id: string) {
 	const courses = await linkedCourses(id)
 	if (!courses.size) return
 	invalidatePosts(courses.keys())
-	await Promise.all(
+	await eachInTurn(
 		[...courses.values()]
 			.filter((course) => course.type === 'post')
-			.map((course) => refreshPostInTypeSense(course.id)),
+			.map((course) => () => refreshPostInTypeSense(course.id)),
 	)
 }
 

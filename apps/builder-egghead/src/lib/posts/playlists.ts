@@ -14,6 +14,7 @@ import { requireAttachableVideo } from '@/server/video-parent-access'
 import { and, eq, isNull } from 'drizzle-orm'
 import { z } from 'zod'
 
+import { eachInTurn } from '@/lib/utils/each-in-turn'
 import { ContentResource } from '@coursebuilder/core/schemas'
 
 import { getEggheadToken } from '../egghead'
@@ -45,7 +46,7 @@ async function refreshParents(ids: string[], removed: string[] = []) {
 	const parents = new Set(ids)
 	invalidatePosts(parents)
 	refreshWeb([...parents, ...removed])
-	await Promise.all([...parents].map((id) => refreshCourseChildren(id)))
+	await eachInTurn([...parents].map((id) => () => refreshCourseChildren(id)))
 }
 
 const AddResourceInputSchema = z.object({
@@ -180,13 +181,12 @@ export const removePostFromCoursePost = async ({
 	if (local) {
 		// A removed lesson is no longer discoverable from the parent.
 		const child = rows.get(postId)
-		await Promise.all([
-			refreshParents([resourceOfId], [postId]),
-			child?.type === 'section'
-				? refreshCourseChildren(postId)
-				: child?.type === 'post'
-					? refreshPostInTypeSense(postId)
-					: undefined,
+		await eachInTurn([
+			() => refreshParents([resourceOfId], [postId]),
+			async () => {
+				if (child?.type === 'section') await refreshCourseChildren(postId)
+				if (child?.type === 'post') await refreshPostInTypeSense(postId)
+			},
 		])
 		return result
 	}

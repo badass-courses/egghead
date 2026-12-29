@@ -1091,3 +1091,79 @@ describe.each([
     expect(links()).toHaveLength(0);
   });
 });
+
+describe("when search fails for one after a saved change", () => {
+  /** The change fails for it at once. All others take a moment, longer than that. */
+  function breaks(broken: string) {
+    const slowly = (write: () => unknown) => async (id: string) => {
+      if (id === broken) throw new Error(`${broken} is broken`);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      return write();
+    };
+    mocks.upsert.mockImplementation((doc: Row) =>
+      slowly(() => documents.set(String(doc.id), doc))(String(doc.id)),
+    );
+    mocks.remove.mockImplementation((id: string) => slowly(() => documents.delete(id))(id));
+  }
+  const coursesOf = (id: string) => documents.get(id)?.parentResources;
+  const inCourse = [expect.objectContaining({ id: "course" })];
+  beforeEach(async () => {
+    fields("lesson").state = "published";
+    seed("first", "lesson");
+    link("course", "first");
+    link("course", "lesson", 1);
+    await saveOnScreen(edit("course"));
+    expect([coursesOf("first"), coursesOf("lesson")]).toEqual([inCourse, inCourse]);
+  });
+
+  it("a deleted course's lessons are still told", async () => {
+    breaks("course");
+    await expect(deleteOnScreen("course")).rejects.toThrow("course is broken");
+    expect(resource("course")?.deletedAt).toBeInstanceOf(Date);
+    expect([coursesOf("first"), coursesOf("lesson")]).toEqual([[], []]);
+  });
+
+  it("every course of a deleted lesson still gets its turn", async () => {
+    link("next", "lesson");
+    breaks("course");
+    await expect(deleteOnScreen("lesson")).rejects.toThrow("course is broken");
+    expect(resource("lesson")?.deletedAt).toBeInstanceOf(Date);
+    expect([documents.has("lesson"), documents.has("next")]).toEqual([false, true]);
+  });
+
+  it("the course a lesson moved to still gets its turn", async () => {
+    breaks("first");
+    await expect(updateResourcePosition(move)).rejects.toThrow("first is broken");
+    expect(coursesOf("lesson")).toEqual([expect.objectContaining({ id: "next" })]);
+  });
+
+  it("a lesson that left its course is still told", async () => {
+    breaks("first");
+    await expect(remove()).rejects.toThrow("first is broken");
+    expect(coursesOf("lesson")).toEqual([]);
+  });
+
+  it("a section that left its course is still told", async () => {
+    seed("section", "lesson", {}, "section");
+    seed("nested", "lesson");
+    link("course", "section", 2);
+    link("section", "nested");
+    await saveOnScreen(edit("course"));
+    expect(coursesOf("nested")).toEqual(inCourse);
+    breaks("first");
+    await expect(
+      removePostFromCoursePost({ resourceOfId: "course", postId: "section" }),
+    ).rejects.toThrow("first is broken");
+    expect(coursesOf("nested")).toEqual([]);
+  });
+
+  it("reports the first failure of several", async () => {
+    mocks.upsert.mockImplementation(async (doc: Row) => {
+      throw new Error(`${doc.id} is broken`);
+    });
+    mocks.remove.mockImplementation(async (id: string) => {
+      throw new Error(`${id} stays`);
+    });
+    await expect(deleteOnScreen("course")).rejects.toThrow("course stays");
+  });
+});
