@@ -1229,6 +1229,19 @@ describe("disconnecting GitHub", () => {
     expect(fieldsOf("member")).toHaveProperty("githubDisconnectedAt");
     expect(fieldsOf("other")).toEqual({});
   });
+  it("deletes one link after another, and sends nothing more after a failure", async () => {
+    for (const id of [GITHUB_ID, GITHUB_ID + 1, GITHUB_ID + 2]) seedLink("member", id);
+    const jar: Jar = new Map();
+    await signIn(jar);
+    db.sql.length = 0;
+    db.during = async (sql) => {
+      if (sql === Q.deleteGithubLink) throw new Error("synthetic lost statement");
+    };
+    await disconnect(jar).catch(() => {});
+    expect(db.sql.filter((sql) => sql === Q.deleteGithubLink)).toHaveLength(1);
+    expect(db.sql.at(-1)).toBe(Q.deleteGithubLink);
+    expect(db.accounts.filter(({ userId }) => userId === "member")).toHaveLength(3);
+  });
   it("needs a signed-in member, and never acts for another", async () => {
     seedLink("member");
     expect(await disconnect(new Map())).toEqual({ status: "unauthorized" });
