@@ -39,7 +39,7 @@ import {
   LOOK_ALIKE_COURSE_PATTERN,
   LOOK_ALIKE_PATH_PATTERN,
   lookAlikeDestination,
-} from "./look-alike-courses";
+} from "./look-alikes";
 
 // Both hosts send these links straight to the same page. Only the public site
 // carries the reader's query along.

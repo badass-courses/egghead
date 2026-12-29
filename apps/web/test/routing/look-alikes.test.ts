@@ -1,5 +1,5 @@
-// Copies of a course, and lessons that are in their course twice: every old address
-// goes to the full course in one step, on both hosts.
+// Copies of a course, lessons that are in their course twice, and lessons that were
+// recorded again: every old address takes one step to the one that stays, on both hosts.
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -15,7 +15,7 @@ import {
   LEGACY_REDIRECTS,
   movedPageDestination,
 } from "../../src/routing/legacy-redirects";
-import { DOUBLE_LESSONS, LOOK_ALIKE_COURSES } from "../../src/routing/look-alike-courses";
+import { DOUBLE_LESSONS, LOOK_ALIKE_COURSES, RECORDED_AGAIN } from "../../src/routing/look-alikes";
 import { REPLACED_LESSONS, replacedLessonDestination } from "../../src/routing/replaced-lessons";
 import { firstMatch, redirects, resolveAppRoute } from "./route-table";
 
@@ -51,6 +51,38 @@ const doubles = [
   [MONGO, COMPASS, "access-mongo-databases-from-mongo-db-compass~cb5n2"],
 ] as const;
 
+const FAUNA = "/the-complete-guide-to-faunadb-74bef44b/faunadb-";
+const recordedAgain = [
+  ["egghead-an-introduction-to-faunadb", `${FAUNA}an-introduction-to-faunadb`],
+  ["egghead-creating-your-first-faunadb-database", `${FAUNA}creating-your-first-faunadb-database`],
+  [
+    "egghead-overview-of-the-faunadb-query-language",
+    `${FAUNA}overview-of-the-faunadb-query-language-fql`,
+  ],
+  [
+    "egghead-fql-page-objects-can-be-arguments-to-array-functions",
+    `${FAUNA}fql-page-objects-can-be-arguments-to-array-functions`,
+  ],
+  ["egghead-using-fql-lambdas-in-array-functions", `${FAUNA}using-fql-lambda-in-array-functions`],
+  [
+    "egghead-accessing-fields-through-refs-with-select",
+    `${FAUNA}accessing-fields-through-refs-with-select`,
+  ],
+  ["elm-elm-in-7-minutes", "/elm-elm-in-5-minutes"],
+  [
+    "react-bootstrap-a-typescript-react-project",
+    "/typescript-bootstrap-a-typescript-react-project",
+  ],
+  [
+    "react-create-stateless-react-components-using-typescript",
+    "/typescript-create-stateless-react-components-using-typescript",
+  ],
+  [
+    "react-create-stateful-react-components-using-typescript",
+    "/typescript-create-stateful-react-components-using-typescript",
+  ],
+] as const;
+
 const courseForwards = courses.flatMap(([copy, full]) => [
   [`/${copy}`, `/${full}`] as const,
   [`/courses/${copy}`, `/${full}`] as const,
@@ -64,6 +96,14 @@ const lessonForwards = [
     [`/${goes}`, `/${course}/${stays}`] as const,
     [`/lessons/${goes}`, `/${course}/${stays}`] as const,
     [`/lessons/${goes}/embed`, `/lessons/${stays}/embed`] as const,
+  ]),
+  ...recordedAgain.flatMap(([older, newer]) => [
+    [`/${older}`, newer] as const,
+    [`/lessons/${older}`, newer] as const,
+    [
+      `/lessons/${older}/embed`,
+      `/lessons/${newer.slice(newer.lastIndexOf("/") + 1)}/embed`,
+    ] as const,
   ]),
   // Both at once: the double lesson, under a copy of its course.
   [
@@ -84,6 +124,7 @@ void test("the lists name these courses and lessons, and no others", () => {
     [...DOUBLE_LESSONS].map(([goes, { course, stays }]) => [course, goes, stays]),
     doubles,
   );
+  assert.deepEqual([...RECORDED_AGAIN], recordedAgain);
 });
 
 void test("every old address takes one permanent step, and the query comes along", () => {
@@ -115,7 +156,7 @@ void test("a course and its lessons take one step with a slash at the end too", 
     assert.equal(firstMatch(redirects, `${from}/`), undefined, from);
     assert.equal(visit(`${from}/`).headers.get("location"), `https://egghead.io${to}`, from);
   }
-  // The double lessons lose the slash first, like the other lessons that were replaced.
+  // A single lesson loses the slash first, like the other lessons that were replaced.
   for (const [from] of lessonForwards.slice(0, -1))
     assert.equal(firstMatch(redirects, `${from}/`)?.destination, from);
 });
@@ -152,6 +193,7 @@ void test("nothing else is touched", () => {
     `/${ZOD}-12345678/some-lesson`,
     // A lesson's own name in another course is another lesson.
     `/some-course/${COMPASS}`,
+    "/some-course/elm-elm-in-7-minutes",
     `/${MSW}-9933b7f5/${COMPASS}`,
     // Addresses nobody ever had.
     "/css-fundamentals/some-lesson/more",

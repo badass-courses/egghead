@@ -16,7 +16,7 @@ const accountingSchema = z.object({
     closedMembership: countSchema,
     home: countSchema,
   }),
-  total: z.literal(2445),
+  total: z.literal(2442),
 });
 
 export async function readContentGapAccounting() {

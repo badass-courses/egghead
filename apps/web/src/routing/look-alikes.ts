@@ -1,5 +1,6 @@
-// Courses that are on the site more than once. Every lesson of a copy is in the full
-// course too, so a copy's address, and all under it, goes there.
+// Copies of a course, lessons that are in their course twice, and lessons that were
+// recorded again. The old address goes to the one that stays. Every lesson of a course's
+// copy is in the full course too.
 
 /** The full course, and what its copies are called: a name, and its endings if it has any. */
 const COPIES = [
@@ -55,6 +56,47 @@ export const DOUBLE_LESSONS: ReadonlyMap<
   ],
 ]);
 
+/** Old lessons that their teacher recorded again later. The address goes to the newer one. */
+export const RECORDED_AGAIN: ReadonlyMap<string, string> = new Map([
+  [
+    "egghead-an-introduction-to-faunadb",
+    "/the-complete-guide-to-faunadb-74bef44b/faunadb-an-introduction-to-faunadb",
+  ],
+  [
+    "egghead-creating-your-first-faunadb-database",
+    "/the-complete-guide-to-faunadb-74bef44b/faunadb-creating-your-first-faunadb-database",
+  ],
+  [
+    "egghead-overview-of-the-faunadb-query-language",
+    "/the-complete-guide-to-faunadb-74bef44b/faunadb-overview-of-the-faunadb-query-language-fql",
+  ],
+  [
+    "egghead-fql-page-objects-can-be-arguments-to-array-functions",
+    "/the-complete-guide-to-faunadb-74bef44b/faunadb-fql-page-objects-can-be-arguments-to-array-functions",
+  ],
+  [
+    "egghead-using-fql-lambdas-in-array-functions",
+    "/the-complete-guide-to-faunadb-74bef44b/faunadb-using-fql-lambda-in-array-functions",
+  ],
+  [
+    "egghead-accessing-fields-through-refs-with-select",
+    "/the-complete-guide-to-faunadb-74bef44b/faunadb-accessing-fields-through-refs-with-select",
+  ],
+  ["elm-elm-in-7-minutes", "/elm-elm-in-5-minutes"],
+  [
+    "react-bootstrap-a-typescript-react-project",
+    "/typescript-bootstrap-a-typescript-react-project",
+  ],
+  [
+    "react-create-stateless-react-components-using-typescript",
+    "/typescript-create-stateless-react-components-using-typescript",
+  ],
+  [
+    "react-create-stateful-react-components-using-typescript",
+    "/typescript-create-stateful-react-components-using-typescript",
+  ],
+]);
+
 const copyNames = COPIES.map(({ name, endings }) => `${name}(?:${endings.join("|")})`).join("|");
 /** The names of the copies, for a pattern that must leave them to the proxy. */
 export const LOOK_ALIKE_COURSE_PATTERN = `(?:${copyNames})`;
@@ -62,13 +104,18 @@ export const LOOK_ALIKE_COURSE_PATTERN = `(?:${copyNames})`;
 export const LOOK_ALIKE_PATH_PATTERN = `(?:(?:courses|playlists)/(?=[^/]+/?$))?${LOOK_ALIKE_COURSE_PATTERN}(?:/[^/]+)?`;
 
 const coursePath = /^\/(?:courses\/|playlists\/)?([^/]+)$/;
-const doublePath = /^\/(?:lessons\/)?([^/]+)$/;
+const lessonPath = /^\/(?:lessons\/)?([^/]+)$/;
 const embedPath = /^\/lessons\/([^/]+)\/embed$/;
 const entryPath = /^\/([^/]+)\/([^/]+)$/;
 
+function newerLesson(slug = "") {
+  const double = DOUBLE_LESSONS.get(slug);
+  return double ? `/${double.course}/${double.stays}` : RECORDED_AGAIN.get(slug);
+}
+
 /**
- * Where an address of a copy or of a double lesson leads, in one step. A name that the
- * full course doesn't have is kept, so it ends at that course's "Page not found".
+ * Where such an address leads, in one step. A lesson name that the full course doesn't
+ * have is kept, so it ends at that course's "Page not found".
  */
 export function lookAlikeDestination(pathname: string): string | undefined {
   const path = pathname.toLowerCase().replaceAll("%7e", "~");
@@ -76,11 +123,11 @@ export function lookAlikeDestination(pathname: string): string | undefined {
   const course = LOOK_ALIKE_COURSES.get(coursePath.exec(path)?.[1] ?? "");
   if (course) return `/${course}`;
 
-  const double = DOUBLE_LESSONS.get(doublePath.exec(path)?.[1] ?? "");
-  if (double) return `/${double.course}/${double.stays}`;
+  const lesson = newerLesson(lessonPath.exec(path)?.[1]);
+  if (lesson) return lesson;
 
-  const player = DOUBLE_LESSONS.get(embedPath.exec(path)?.[1] ?? "");
-  if (player) return `/lessons/${player.stays}/embed`;
+  const player = newerLesson(embedPath.exec(path)?.[1]);
+  if (player) return `/lessons/${player.slice(player.lastIndexOf("/") + 1)}/embed`;
 
   const [, collection = "", entry = ""] = entryPath.exec(path) ?? [];
   const full = LOOK_ALIKE_COURSES.get(collection);

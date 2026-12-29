@@ -11,7 +11,7 @@ vi.mock("../../src/db/local-docker", () => ({
 }));
 
 import { getEggheadSitemapEntriesUncached, SITEMAP_STATIC_PATHS } from "../../src/content/sitemap";
-import { DOUBLE_LESSONS, LOOK_ALIKE_COURSES } from "../../src/routing/look-alike-courses";
+import { DOUBLE_LESSONS, LOOK_ALIKE_COURSES, RECORDED_AGAIN } from "../../src/routing/look-alikes";
 
 const lists = {
   course: "ORDER BY course.updatedAt",
@@ -29,7 +29,11 @@ it("lists a course that has copies once, and a double lesson under the name that
       ...[...LOOK_ALIKE_COURSES.keys(), ...full].map((course) => `/${course}/a-lesson`),
       ...double.flatMap(({ course, goes, stays }) => [`/${course}/${goes}`, `/${course}/${stays}`]),
     ],
-    standalone: [...double.map(({ goes }) => goes), "a-lesson-of-its-own"],
+    standalone: [
+      ...double.map(({ goes }) => goes),
+      ...RECORDED_AGAIN.keys(),
+      "a-lesson-of-its-own",
+    ],
   };
   execute.mockImplementation(async (sql: string) => [
     (sql.includes(lists.course)
