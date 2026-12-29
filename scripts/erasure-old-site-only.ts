@@ -50,6 +50,7 @@ import {
   type NativeRequest,
 } from "./erasure-cb-native-request";
 import { discover } from "./erasure-cb-reads";
+import { sequence } from "./erasure-cb-sequence";
 import { connect, inventory, queryRows, type Db } from "./erasure-cb-store";
 import { readStripe } from "./erasure-cb-stripe";
 import { deleteRefusals, readRefusals, refusalKey } from "./erasure-old-site-only-refusals";
@@ -71,6 +72,10 @@ export type OldSiteFacts = {
   /** An operator moved a member off or onto the address. */
   readonly moved: boolean;
   readonly othersAtAddress: number;
+  /** The sign-up index has them at the address as well. */
+  readonly listedAtAddress: boolean;
+  /** Another address they had there is in use here: by an account, a sign-up or a move. */
+  readonly otherAddressHere: boolean;
   /** A refusal of marketing mail at the address hangs together with somebody else's. */
   readonly refusalShared: boolean;
   readonly blocked: boolean;
@@ -93,6 +98,9 @@ export function judgeOldSiteOnly(facts: OldSiteFacts): string[] {
     OLD_SITE_SEVERAL_AT_ADDRESS: facts.atAddress > 1,
     OLD_SITE_ADDRESS_MOVED: facts.moved,
     OLD_SITE_SHARED_ADDRESS: facts.othersAtAddress > 0,
+    // The file and the index disagree about who had it.
+    OLD_SITE_NOT_IN_INDEX: facts.atAddress === 1 && !facts.listedAtAddress,
+    OLD_SITE_OTHER_ADDRESS_HERE: facts.otherAddressHere,
     OLD_SITE_REFUSAL_SHARED: facts.refusalShared,
     OLD_SITE_ALREADY_BLOCKED: facts.blocked,
     OLD_SITE_FOUND_ELSEWHERE: facts.elsewhere.length > 0,
@@ -126,6 +134,7 @@ export const OUTSIDE = {
   customerIo: "by hand: delete the person",
   kit: "by hand: delete the subscriber",
   front: "by hand, after the last answer",
+  otherAddresses: "not blocked: only the address they wrote from is",
   keptFile: "run erasure:kept-file --drop-deleted next",
   oldDatabase: "still has them, and so do its snapshots, until they are destroyed",
 } as const;
@@ -135,17 +144,20 @@ type Subject = {
   readonly email: string;
   readonly hmac: string;
   readonly railsUserId: string | null;
+  /** Hashes of the other addresses the old site had for them, without somebody else's. */
+  readonly contacts: readonly string[];
   /** The key of the marketing refusals, if the database has them. */
   readonly refusalsKey: string | null;
 };
 const ids = z.array(z.object({ id: z.string() }));
+const marksFor = (values: readonly string[]) => values.map(() => "?").join(", ");
 
 /** What the database says now. `lock` holds back new rows until the caller commits. */
 async function readHere(
   db: Db,
   columns: readonly Column[],
   access: Keyed,
-  { email, hmac, railsUserId, refusalsKey }: Subject,
+  { email, hmac, railsUserId, contacts, refusalsKey }: Subject,
   lock: "" | " FOR SHARE" = "",
 ) {
   const has = (table: string) => columns.some((column) => column.table === table);
@@ -170,64 +182,87 @@ async function readHere(
           )
       : [];
   // A token of somebody's who has an account here is that account's.
-  const owners = tokens.length
+  const owners = tokens.map((token) => token.userId);
+  const holders = owners.length
     ? await read(
         "egghead_User",
-        `SELECT id FROM egghead_User WHERE id IN (${tokens.map(() => "?").join(", ")})`,
-        tokens.map((token) => token.userId),
+        `SELECT id FROM egghead_User WHERE id IN (${marksFor(owners)})`,
+        owners,
       )
     : [];
-  const identifiers = identityTokenIdentifiers(hmac);
-  const intents = await read(
-    NATIVE_SIGNUP_INTENT_TABLE,
-    `SELECT intentId AS id FROM ${NATIVE_SIGNUP_INTENT_TABLE} WHERE identityHmac = ?`,
-    [hmac],
-  );
-  const links = await read(
-    "egghead_VerificationToken",
-    `SELECT identifier AS id FROM egghead_VerificationToken WHERE identifier IN (${identifiers.map(() => "?").join(", ")})`,
-    identifiers,
-  );
-  const moves = await read(
-    MOVES_TABLE,
-    `SELECT id FROM ${MOVES_TABLE} WHERE oldHmac = ? OR newHmac = ?`,
-    [hmac, hmac],
-  );
+  const signups = async (at: readonly string[]) => {
+    if (!at.length) return 0;
+    const identifiers = at.flatMap((one) => identityTokenIdentifiers(one));
+    const intents = await read(
+      NATIVE_SIGNUP_INTENT_TABLE,
+      `SELECT intentId AS id FROM ${NATIVE_SIGNUP_INTENT_TABLE} WHERE identityHmac IN (${marksFor(at)})`,
+      [...at],
+    );
+    const links = await read(
+      "egghead_VerificationToken",
+      `SELECT identifier AS id FROM egghead_VerificationToken WHERE identifier IN (${marksFor(identifiers)})`,
+      identifiers,
+    );
+    return intents.length + links.length;
+  };
+  const moves = async (at: readonly string[]) =>
+    at.length
+      ? (
+          await read(
+            MOVES_TABLE,
+            `SELECT id FROM ${MOVES_TABLE} WHERE oldHmac IN (${marksFor(at)}) OR newHmac IN (${marksFor(at)})`,
+            [...at, ...at],
+          )
+        ).length
+      : 0;
   const blocks = await read(
     "egghead_ErasureSuppression",
     "SELECT hmac AS id FROM egghead_ErasureSuppression WHERE hmac = ?",
     [hmac],
   );
+  const listedAt = await legacyIdentityHmac(email, access.key);
   const listed = z
     .array(z.object({ emailHmac: z.string(), id: z.string() }))
     .parse(
       await queryRows(
         db,
         `SELECT emailHmac, CAST(railsUserId AS CHAR) AS id FROM ${LEGACY_INDEX_TABLE} WHERE emailHmac = ? OR railsUserId = ?${lock}`,
-        [await legacyIdentityHmac(email, access.key), railsUserId ?? "0"],
+        [listedAt, railsUserId ?? "0"],
       ),
     );
   const refusals = await readRefusals(db, refusalsKey, email, lock && " FOR UPDATE");
+  const own = listed.filter((row) => row.id === railsUserId);
+  const atAddress = own.filter((row) => row.emailHmac === listedAt).length;
   return {
-    accountHere: users.length + bound.length + owners.length > 0,
-    signupStarted: intents.length + links.length > 0,
-    moved: moves.length > 0,
+    accountHere: users.length + bound.length + holders.length > 0,
+    signupStarted: (await signups([hmac])) > 0,
+    moved: (await moves([hmac])) > 0,
+    otherAddressHere: (await signups(contacts)) + (await moves(contacts)) > 0,
     blocked: blocks.length > 0,
-    othersAtAddress: listed.filter((row) => row.id !== railsUserId).length,
-    indexRows: listed.filter((row) => row.id === railsUserId).length,
+    othersAtAddress: listed.length - own.length,
+    listedAtAddress: atAddress > 0,
+    indexRows: own.length,
+    indexRowsElsewhere: own.length - atAddress,
     feedTokens: tokens.length,
     refusals: refusals.ids,
     refusalShared: refusals.shared,
   };
 }
 
-/** Every other place that has the address, or an id of theirs at Stripe. */
+const places = (hits: readonly { readonly table: string; readonly column: string }[]) =>
+  [...new Set(hits.map((hit) => `${hit.table}.${hit.column}`))].toSorted();
+
+/**
+ * Every other place that has the address, or an id of theirs at Stripe. And every place
+ * that has another address the old site knew for them, unless that one is somebody else's.
+ */
 async function readElsewhere(
   db: Db,
   columns: Column[],
   key: string,
-  hmac: string,
+  { hmac, contacts }: Pick<Subject, "hmac" | "contacts">,
   rail: RailsFacts | null,
+  file: KeptFile,
 ) {
   const theirs = [
     ...(rail?.customerIds ?? []),
@@ -236,18 +271,44 @@ async function readElsewhere(
   ];
   const found = await discover(db, columns, key, {
     fullPayloads: true,
-    requiredHashes: [hmac],
+    requiredHashes: [hmac, ...contacts],
     requiredSubjects: theirs.map((id) => ({ id, hmac, memberships: [] })),
   });
-  return [
-    ...new Set(
+  // Another old account's login, and the account here at that address is that one's.
+  // Then it's somebody else's, and says nothing about this person.
+  const theirsHere: string[] = [];
+  const logins = byLogin(file.people);
+  await sequence([...contacts], async (contact) => {
+    const others = new Set((logins.get(contact) ?? []).map((entry) => entry.id));
+    const accounts = found.hits
+      .filter(
+        (hit) => hit.hmac === contact && hit.table === "egghead_User" && hit.column === "email",
+      )
+      .flatMap((hit) => hit.owner ?? []);
+    if (!others.size || !accounts.length) return;
+    const bound = z
+      .array(z.object({ railsUserId: z.string().nullable() }))
+      .parse(
+        await queryRows(
+          db,
+          `SELECT CAST(legacyRailsUserId AS CHAR) AS railsUserId FROM egghead_User WHERE id IN (${marksFor(accounts)})`,
+          accounts,
+        ),
+      );
+    if (bound.every((row) => row.railsUserId !== null && others.has(row.railsUserId)))
+      theirsHere.push(contact);
+  });
+  const own = contacts.filter((contact) => !theirsHere.includes(contact));
+  return {
+    elsewhere: places(
       found.hits
         .filter((hit) => hit.hmac === hmac)
         // The writers' own ledgers keep Stripe's ids, also after the pass.
-        .filter((hit) => hit.kind === "email" || !retainedWriterPolicies.has(hit.table))
-        .map((hit) => `${hit.table}.${hit.column}`),
+        .filter((hit) => hit.kind === "email" || !retainedWriterPolicies.has(hit.table)),
     ),
-  ].toSorted();
+    otherAddresses: places(found.hits.filter((hit) => own.includes(hit.hmac))),
+    own,
+  };
 }
 
 async function readFacts(input: {
@@ -269,12 +330,21 @@ async function readFacts(input: {
   const person = people.length === 1 ? people[0] : undefined;
   const requestedAt = Date.parse(request.requestedAt);
   const rail = person ? personFacts(person, now) : null;
+  const {
+    elsewhere,
+    otherAddresses,
+    own: contacts,
+  } = await readElsewhere(db, columns, key, { hmac, contacts: person?.contacts ?? [] }, rail, file);
   const here = await readHere(db, columns, access, {
     email,
     hmac,
     railsUserId: person?.id ?? null,
+    contacts,
     refusalsKey: input.refusalsKey,
   });
+  const contactOf = file.people.filter(
+    (entry) => entry.id !== person?.id && entry.contacts.includes(hmac),
+  ).length;
   const stripe = rail
     ? (
         await readStripe({
@@ -303,9 +373,10 @@ async function readFacts(input: {
   const facts: OldSiteFacts = {
     ...here,
     atAddress: people.length,
-    onlyAContact: !people.length && file.people.some((entry) => entry.contacts.includes(hmac)),
+    onlyAContact: !people.length && contactOf > 0,
     openDeletion: file.deletions.some((row) => row.hmac === hmac),
-    elsewhere: await readElsewhere(db, columns, key, hmac, rail),
+    elsewhere,
+    otherAddressHere: here.otherAddressHere || otherAddresses.length > 0,
     // Nobody to ask about isn't a missing answer: another line says that already.
     // Stripe's answer is never complete for a line in the file that isn't.
     complete: !rail || (stripe?.complete === true && !stripe.coverageGaps?.length),
@@ -319,7 +390,9 @@ async function readFacts(input: {
         (stripe?.latest ?? 0) > requestedAt ||
         (stripe?.paidChargesAfterErasure ?? 0) > 0),
   };
-  return { facts, here, railsUserId: person?.id ?? null };
+  // Whose contact it also is proves nothing, so it holds nobody. But it is said.
+  const said = { elsewhere, otherAddresses, alsoContactOf: contactOf };
+  return { facts, here, said, railsUserId: person?.id ?? null, contacts };
 }
 
 /** All of it, or nothing. */
@@ -332,10 +405,16 @@ async function deletePerson(input: {
   readonly plan: OldSitePlan;
   readonly request: NativeRequest;
   readonly email: string;
+  readonly contacts: readonly string[];
 }) {
-  const { db, columns, access, plan, email } = input;
-  const { refusalsKey } = input;
-  const subject = { email, hmac: plan.hmac, railsUserId: plan.railsUserId, refusalsKey };
+  const { db, columns, access, plan, email, contacts, refusalsKey } = input;
+  const subject = {
+    email,
+    hmac: plan.hmac,
+    railsUserId: plan.railsUserId,
+    contacts,
+    refusalsKey,
+  };
   const removed = async (sql: string, expected: number) => {
     const [result] = await db.execute({ sql, timeout: 5000 }, [plan.railsUserId]);
     if (z.object({ affectedRows: z.number() }).parse(result).affectedRows !== expected)
@@ -352,6 +431,8 @@ async function deletePerson(input: {
       now.moved ||
       now.blocked ||
       now.othersAtAddress ||
+      now.otherAddressHere ||
+      !now.listedAtAddress ||
       now.refusalShared ||
       now.refusals.length !== plan.refusals ||
       now.indexRows !== plan.indexRows ||
@@ -450,11 +531,13 @@ export async function runOldSiteOnly(
     const access = await legacyIndexAccess(db, columns, env, key);
     if (access.kind !== "keyed") return refuse("LEGACY_INDEX_ABSENT");
     const refusalsKey = refusalKey(columns, env, key);
+    /** Whether they are gone. Null if not, or if it isn't this command that did it. */
     const done = async (railsUserId: string) => {
       const here = await readHere(db, columns, access, {
         email: address,
         hmac: request.hmac,
         railsUserId,
+        contacts: [],
         refusalsKey,
       });
       const marked = await deletedRailsIds(db, access, [railsUserId]);
@@ -463,19 +546,20 @@ export async function runOldSiteOnly(
         "SELECT source, liftedAt FROM egghead_ErasureSuppression WHERE hmac = ?",
         [request.hmac],
       );
-      return (
+      const gone =
         marked.has(railsUserId) &&
         block?.["source"] === NATIVE_REQUEST_SOURCE &&
         block["liftedAt"] === null &&
-        here.indexRows + here.feedTokens + here.refusals.length === 0 &&
-        !here.accountHere
-      );
+        here.indexRows + here.feedTokens + here.refusals.length === 0;
+      // An account made while this ran is new. It stays, and the pass holds it as returned.
+      return gone ? { newAccountHere: here.accountHere } : null;
     };
     // A run that was cut off after its commit: say so instead of holding.
-    if (plan && (await done(plan.railsUserId)))
-      return { mode: "apply", state: "deleted", alreadyDone: true, outside: OUTSIDE };
+    const before = plan && (await done(plan.railsUserId));
+    if (before)
+      return { mode: "apply", state: "deleted", alreadyDone: true, ...before, outside: OUTSIDE };
     if (plan && !(now - Date.parse(plan.createdAt) <= PLAN_MAX_AGE_MS)) refuse("PLAN_EXPIRED");
-    const { facts, here, railsUserId } = await readFacts({
+    const { facts, here, said, railsUserId, contacts } = await readFacts({
       db,
       columns,
       access,
@@ -494,7 +578,7 @@ export async function runOldSiteOnly(
         mode: values.apply ? "apply" : "dry-run",
         state: "held",
         holds,
-        elsewhere: facts.elsewhere,
+        ...said,
       };
     const drafted = {
       format: "egghead-erasure-old-site-only/v1",
@@ -510,7 +594,13 @@ export async function runOldSiteOnly(
     } as const satisfies OldSitePlan;
     const planSha256 = shaOf(planText(drafted));
     const { indexRows, feedTokens, refusals } = drafted;
-    const counts = { indexRows, feedTokens, refusals };
+    const counts = {
+      indexRows,
+      indexRowsElsewhere: here.indexRowsElsewhere,
+      feedTokens,
+      refusals,
+      alsoContactOf: said.alsoContactOf,
+    };
     if (!plan) {
       await writeBridgePrivate(planPath, planText(drafted));
       return { mode: "dry-run", state: "ready", planSha256, ...counts, outside: OUTSIDE };
@@ -525,11 +615,11 @@ export async function runOldSiteOnly(
       plan,
       request,
       email: address,
+      contacts,
     });
-    // Somebody can have signed up while this ran. Then the block stands and the account
-    // too, and the next run of the pass finds it.
-    if (!(await done(plan.railsUserId))) refuse("OLD_SITE_READBACK_FAILED");
-    return { mode: "apply", state: "deleted", planSha256, ...counts, outside: OUTSIDE };
+    const after = await done(plan.railsUserId);
+    if (!after) return refuse("OLD_SITE_READBACK_FAILED");
+    return { mode: "apply", state: "deleted", planSha256, ...counts, ...after, outside: OUTSIDE };
   } finally {
     await db.end();
   }

@@ -174,7 +174,8 @@ void test("actual Ruby sealed binding facts use own opt-out HMAC after scramble,
     const subscription = models["AccountSubscription"]?.[0];
     assert.ok(subscription);
     subscription["created_at"] = null;
-    subscription["status"] = twin ? "trialing" : "canceled";
+    // Rails has both spellings.
+    subscription["status"] = twin ? "trialing" : "cancelled";
     models["Mailkick::OptOut"]?.push({
       active: true,
       list: null,

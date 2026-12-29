@@ -22,7 +22,7 @@ It says itself until when it may be used, with `--keep-until`. After that every 
 Each step waits on the one before. Lockjaw runs them.
 
 1. **Rails writes nothing any more:** no sign-in, no sale, no deletion. Write down the time. That is `--closed-at`.
-2. **The last evidence of the open deletions.** Run the [first handoff](erasure-cb-pass.md#first-handoff-schema-and-hashed-candidates), and the export in Rails for its candidates, once more. This needs a Rails that still runs but no longer writes.
+2. **The last evidence of the open deletions.** Run the [first handoff](erasure-cb-pass.md#first-handoff-schema-and-hashed-candidates), and the export in Rails for its candidates, once more. This needs a Rails that still runs but no longer writes. **Settle every deletion whose Rails account the evidence can't name,** while Rails can still be asked. Such a deletion can never be taken out of the file again. `--build` counts them as `openDeletionsWithoutId`.
 3. **The export from Rails' database,** through a login that can only read:
 
    ```sh
@@ -47,19 +47,32 @@ Each step waits on the one before. Lockjaw runs them.
 
 5. **Check it before Rails goes off:**
    - `users` has to be Rails' own count of accounts, and `people` its count of those with an address.
+   - `openDeletionsWithoutId` has to be 0. If it isn't, settle those first and take the evidence again.
+   - `deletedInRailsAndBack` are people Rails deleted who proved their address here since. They stay, so there is nothing to do.
    - `droppedAsDeleted` are people we had deleted here and Rails still had. Compare it with [the list of old members deleted by a direct request](erasure-cb-pass.md#an-old-member).
    - Run `--evidence` for the candidates of step 2, and a dry run of the pass with it. It has to put everybody where the dry run with Rails' own evidence puts them. Explain every difference first.
+   - **One difference is expected: old plans that only copy another.** Rails' own evidence calls an old plan running for as long as nobody cancelled it. In the file, one without a Stripe id doesn't run if the account has a plan at Stripe that is paid until the same day: Stripe answers for both. Any other plan without a Stripe id runs only until its own date.
 
 6. Keep `keptSha256`, and keep the file twice, on two hosts. Rails can go off now.
 
-| Code                                                          | What it means                                                                                                           |
-| ------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
-| `KEPT_EXPORT_BEFORE_CLOSING`, `KEPT_DELETIONS_BEFORE_CLOSING` | The export, or the evidence, was taken before `--closed-at`. Something could still change after it. Take it again       |
-| `KEPT_DELETIONS_OUTDATED`                                     | Somebody has an account at the address of a deleted person, and the evidence doesn't know them. Take the evidence again |
-| `KEPT_FILE_CUT_SHORT`, `KEPT_EXPORT_COUNTS_DIFFER`            | The export isn't whole. Take it again                                                                                   |
-| `KEPT_EXPORT_INVALID`                                         | A line isn't what the export writes. Page Piston                                                                        |
-| `FILE_SHA_MISMATCH`, `PRIVATE_FILE_REQUIRED`                  | Another file than the fingerprint says, or one that others can read                                                     |
-| `KEPT_FILE_INVALID`                                           | The wrong suppression key, or a damaged file. Take the other copy                                                       |
+| Code                                                          | What it means                                                                                                                                                                                                                          |
+| ------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `KEPT_EXPORT_BEFORE_CLOSING`, `KEPT_DELETIONS_BEFORE_CLOSING` | The export, or the evidence, was taken before `--closed-at`. Something could still change after it. Take it again                                                                                                                      |
+| `KEPT_DELETIONS_OUTDATED`                                     | Somebody has an account at the address of a deleted person, and the evidence doesn't know them. Take the evidence again                                                                                                                |
+| `KEPT_FILE_CUT_SHORT`, `KEPT_EXPORT_COUNTS_DIFFER`            | The export isn't whole. Take it again                                                                                                                                                                                                  |
+| `KEPT_EXPORT_INVALID`                                         | A line isn't what the export writes, or the file isn't UTF-8. Page Piston                                                                                                                                                              |
+| `KEPT_WRITES_AFTER_CLOSING:<number>`                          | So many accounts have a sign-in, plan or purchase from after `--closed-at`, or were made after it. The time is wrong, Rails still wrote, or this is a copy of the database that lags behind. Find out which, and take the export again |
+| `KEPT_DELETIONS_INCOMPLETE`                                   | The evidence doesn't say that Rails was read in full for an open deletion. Take it again with the exporter from the newest `main`                                                                                                      |
+| `KEPT_DELETIONS_MISSING:<number>`                             | Rails deleted so many people who still have an account here, and the evidence doesn't have them. See below                                                                                                                             |
+| `FILE_SHA_MISMATCH`, `PRIVATE_FILE_REQUIRED`                  | Another file than the fingerprint says, or one that others can read                                                                                                                                                                    |
+| `KEPT_FILE_INVALID`                                           | The wrong suppression key, or a damaged file. Take the other copy                                                                                                                                                                      |
+
+**`KEPT_DELETIONS_MISSING` stops the file, because nobody could find these people once Rails is off.** `<out>.missing-deletions.json` names them, by their account here and their Rails id. It is private. Page Piston with the number. Usually one of these is why:
+
+- Their address isn't on the block list. Do the [suppression load](erasure-suppression.md) once more, then take the evidence again.
+- They have another address here than Rails had. The block is on the old one. This needs [the way for a member who moved](erasure-cb-pass.md#an-old-member), before Rails goes off.
+
+Then build again. Destroy the list afterwards.
 
 ## Delete somebody who has an account here
 
@@ -74,9 +87,16 @@ pnpm erasure:kept-file --evidence \
 
 `railsSha256` is the pin for `--rails-sha`. Make the evidence again for the apply, from the same file: the pass takes none that is older than 15 minutes, and refuses `ERASURE_AUTHORITY_CHANGED` if the kept file is another one than at the dry run.
 
+**Look at `contactOnly` before anybody approves the plan.** It counts the candidates whose address is no login of the old site, and yet another address of some old account there. The evidence says that nobody had the address, and that's right: a contact proves nothing. But it can be the person's own old account, and that one would stay behind. `<out>.contact-only.json` has the hashes of those addresses. It is private, and is deleted with the evidence.
+
+- **Support asks each of them openly:** "Did you ever use another email address with us?" Never say that we found one, and never hint at it. It can be a stranger's account.
+- If they name one, they prove that address too, and its account goes by its own request.
+- If they don't, go on. It holds nobody.
+
 **Whether a plan still runs:** the file only knows what was so when Rails closed.
 
 - **A plan at Stripe:** Stripe says it, every time. A plan Stripe can't find holds the person with `STRIPE_ID_UNRESOLVED`, and so does an answer that never came.
+- **An old plan that only copies one at Stripe** doesn't count: Stripe answers for both.
 - **Any other plan** runs until the day it was paid for. If the old site had no such day, the person holds as `paid`. Page Piston with the case: a person has to find out.
 
 ### After every run
@@ -87,7 +107,7 @@ pnpm erasure:kept-file --drop-deleted \
   --out "$PRIVATE/rails-kept.next.sealed"
 ```
 
-It writes the file again without everybody who has a deletion mark. Compare `dropped` with the number of old members the run deleted. Then keep the new file twice, write down its `keptSha256`, and **destroy the old file and every copy of it.** Until that is done the person isn't gone. `--evidence` refuses `KEPT_FILE_HAS_DELETED_PEOPLE` until you have done it.
+It writes the file again without everybody who has a deletion mark. Compare `dropped` with the number of old members the run deleted. Then keep the new file twice, write down its `keptSha256`, and **destroy the old file and every copy of it.** The command says so too (`destroy`). Until that is done the person isn't gone. `--evidence` refuses `KEPT_FILE_HAS_DELETED_PEOPLE` until you have done it.
 
 ## Somebody who only has the old account
 
@@ -109,22 +129,30 @@ It needs the environment of the pass: both keys, `ERASURE_CB_DATABASE_URL` and `
 
 **To delete,** run the same line with `--apply --expect-plan <planSha256>`, a login that can write, `EGGHEAD_ERASURE_OPERATOR=Lockjaw` and `EGGHEAD_ERASURE_OLD_SITE_ONLY_APPROVED=true`, within an hour of the dry run. It checks everything again. Then, in one transaction, it deletes their rows, their feed address and their refusals of marketing mail, blocks the address and leaves the deletion mark. If a run was cut off, run it again: it says `alreadyDone` if the person was gone already.
 
-| Reason to hold                 | What it means, and what to do                                                                                                                                        |
-| ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `OLD_SITE_ACCOUNT_HERE`        | They have an account here after all, maybe under another address. File them for the pass, with `oldMember`                                                           |
-| `OLD_SITE_SIGNUP_STARTED`      | Somebody began to sign up with the address. Wait until that has run out, and ask the person if it was them                                                           |
-| `OLD_SITE_DELETION_OPEN`       | Rails had deleted whoever had the address, and that isn't finished here. Take the pass's ordinary path                                                               |
-| `OLD_SITE_NOBODY_AT_ADDRESS`   | The old site had no account at the address. Ask which other address they might have used                                                                             |
-| `OLD_SITE_CONTACT_ONLY`        | The address is only another address of some account. The request has to come from that account's own one. Don't tell them which one it is                            |
-| `OLD_SITE_SEVERAL_AT_ADDRESS`  | Two old accounts whose addresses differ only in how they are written. Page Piston                                                                                    |
-| `OLD_SITE_ADDRESS_MOVED`       | We moved a member off or onto the address here. Page Piston                                                                                                          |
-| `OLD_SITE_SHARED_ADDRESS`      | The sign-up index has another old account at the address. Page Piston                                                                                                |
-| `OLD_SITE_REFUSAL_SHARED`      | A refusal of marketing mail at the address hangs together with a member's or another address's, or with more than 100 others. Ask the owner of that list whose it is |
-| `OLD_SITE_ALREADY_BLOCKED`     | The address is blocked already. Find out by whom and why before anything else                                                                                        |
-| `OLD_SITE_FOUND_ELSEWHERE`     | Another table names the person. `elsewhere` says which table and column. Page Piston: this command doesn't touch those                                               |
-| `OLD_SITE_STILL_PAYS`          | A plan runs. Support cancels it first, as for anybody else                                                                                                           |
-| `OLD_SITE_EVIDENCE_INCOMPLETE` | Stripe didn't answer in full, or doesn't have a plan or customer the old site had. Run it again once. If it holds again, page Piston                                 |
-| `OLD_SITE_USED_SINCE`          | They signed in, bought or paid after they asked. Support asks whether they still want it. If so, file a new request with the time of that answer                     |
+What it prints, besides the counts of what goes:
+
+- `indexRowsElsewhere`: so many of their rows in the index were at other addresses. They go too. **Those addresses aren't blocked,** because we only have hashes of them, and only the address they wrote from is proved.
+- `alsoContactOf`: their address is also a contact of so many other old accounts. It holds nobody. Support asks openly which other addresses they used, as [above](#delete-somebody-who-has-an-account-here), and never says why.
+- `newAccountHere: true`: the deletion is done, and somebody made an account at the address while it ran. That one is new, and stays. The pass doesn't delete it either. Page Piston, and Support asks the person whether it is theirs.
+
+| Reason to hold                 | What it means, and what to do                                                                                                                                                                                                                                                                                         |
+| ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `OLD_SITE_ACCOUNT_HERE`        | They have an account here after all, maybe under another address. File them for the pass, with `oldMember`                                                                                                                                                                                                            |
+| `OLD_SITE_SIGNUP_STARTED`      | Somebody began to sign up with the address. Wait until that has run out, and ask the person if it was them                                                                                                                                                                                                            |
+| `OLD_SITE_DELETION_OPEN`       | Rails had deleted whoever had the address, and that isn't finished here. Take the pass's ordinary path                                                                                                                                                                                                                |
+| `OLD_SITE_NOBODY_AT_ADDRESS`   | The old site had no account at the address. Ask which other address they might have used                                                                                                                                                                                                                              |
+| `OLD_SITE_CONTACT_ONLY`        | The address is only another address of some account. The request has to come from that account's own one. Don't tell them which one it is                                                                                                                                                                             |
+| `OLD_SITE_SEVERAL_AT_ADDRESS`  | Two old accounts whose addresses differ only in how they are written. Page Piston                                                                                                                                                                                                                                     |
+| `OLD_SITE_ADDRESS_MOVED`       | We moved a member off or onto the address here. Page Piston                                                                                                                                                                                                                                                           |
+| `OLD_SITE_SHARED_ADDRESS`      | The sign-up index has another old account at the address. Page Piston                                                                                                                                                                                                                                                 |
+| `OLD_SITE_NOT_IN_INDEX`        | The kept file has them at the address, and the sign-up index doesn't. One of the two is wrong. Page Piston                                                                                                                                                                                                            |
+| `OLD_SITE_OTHER_ADDRESS_HERE`  | Another address the old site had for them is in use here: by an account, a sign-up or an address change. `otherAddresses` says in which tables. It can be their own account, or somebody else's. Page Piston. An account of whoever had that address as their login on the old site doesn't hold: it is that person's |
+| `OLD_SITE_REFUSAL_SHARED`      | A refusal of marketing mail at the address hangs together with a member's, another address's or a second profile's, or with more than 100 others. Ask the owner of that list whose it is                                                                                                                              |
+| `OLD_SITE_ALREADY_BLOCKED`     | The address is blocked already. Find out by whom and why before anything else                                                                                                                                                                                                                                         |
+| `OLD_SITE_FOUND_ELSEWHERE`     | Another table names the person. `elsewhere` says which table and column. Page Piston: this command doesn't touch those                                                                                                                                                                                                |
+| `OLD_SITE_STILL_PAYS`          | A plan runs. Support cancels it first, as for anybody else                                                                                                                                                                                                                                                            |
+| `OLD_SITE_EVIDENCE_INCOMPLETE` | Stripe didn't answer in full, or doesn't have a plan or customer the old site had. Run it again once. If it holds again, page Piston                                                                                                                                                                                  |
+| `OLD_SITE_USED_SINCE`          | They signed in, bought or paid after they asked. Support asks whether they still want it. If so, file a new request with the time of that answer                                                                                                                                                                      |
 
 | Refusal                                          | What it means                                                                                     |
 | ------------------------------------------------ | ------------------------------------------------------------------------------------------------- |
@@ -132,7 +160,7 @@ It needs the environment of the pass: both keys, `ERASURE_CB_DATABASE_URL` and `
 | `OLD_SITE_ADDRESS_MISMATCH`                      | The address isn't the one in the request                                                          |
 | `PLAN_MISMATCH`, `PLAN_EXPIRED`                  | Another plan, file, request or database than at the dry run, or older than an hour. Dry run again |
 | `OLD_SITE_ROWS_CHANGED`                          | Something about the person changed while it ran. Nothing was deleted. Dry run again               |
-| `OLD_SITE_READBACK_FAILED`                       | It was deleted, but something about them is there again, such as a new account. Page Piston       |
+| `OLD_SITE_READBACK_FAILED`                       | It was deleted, but something of theirs is there again. Page Piston                               |
 | `LOCKJAW_OPERATOR_REQUIRED`, `APPROVAL_REQUIRED` | Not run by Lockjaw, not approved, or `EGGHEAD_DB_READ_ONLY` is set                                |
 | `WRONG_DATABASE`                                 | `--database` isn't the database of the login                                                      |
 

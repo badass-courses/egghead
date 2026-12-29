@@ -25,8 +25,9 @@ const movedRows = z.array(
 
 /**
  * Members from Rails who left one of these addresses and don't have it again. And the
- * addresses somebody left whose account is gone: it was deleted by hand, since the
- * pass deletes the record as well, and nothing says any more who it was.
+ * addresses somebody left of whom nothing says which old account was theirs: their
+ * account has no Rails id, or it is gone. That one was deleted by hand, since the pass
+ * deletes the record as well.
  */
 export async function readMovedMembers(
   db: Db,
@@ -45,20 +46,20 @@ export async function readMovedMembers(
         batch,
       ),
     );
-    for (const { former, email } of rows) if (email === null) byNobodyKnown.add(former);
     const moved = await Promise.all(
-      rows
-        .flatMap(({ email, railsUserId, ...row }) =>
-          email === null || railsUserId === null ? [] : [{ ...row, email, railsUserId }],
-        )
-        .map(async ({ former, state, railsUserId, email }) => ({
-          former,
-          railsUserId,
-          now: await suppressionHmac(email, key),
-          released: state === "released",
-        })),
+      rows.map(async ({ former, state, railsUserId, email }) => ({
+        former,
+        railsUserId,
+        now: email === null ? null : await suppressionHmac(email, key),
+        released: state === "released",
+      })),
     );
-    found.push(...moved.filter(({ former, now }) => former !== now));
+    for (const { now, railsUserId, ...row } of moved) {
+      // They have it again.
+      if (now === row.former) continue;
+      if (now === null || railsUserId === null) byNobodyKnown.add(row.former);
+      else found.push({ ...row, railsUserId, now });
+    }
   });
   return { moved: found, byNobodyKnown };
 }

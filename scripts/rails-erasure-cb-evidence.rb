@@ -202,9 +202,9 @@ begin
           ErasureCbSupport.fact_family('account_subscriptions')
           AccountSubscription.where(account_id: account.id).find_each do |subscription|
             subscription_ids << subscription.stripe_subscription_id if subscription.stripe_subscription_id.to_s.start_with?('sub_')
-            live_subscription_count += 1 unless %w[canceled incomplete_expired].include?(subscription.status.to_s)
+            live_subscription_count += 1 unless %w[canceled cancelled incomplete_expired].include?(subscription.status.to_s)
             complete = false if subscription.created_at.nil?
-            subscriptions << { createdAt: iso.call(subscription.created_at), live: !%w[canceled incomplete_expired].include?(subscription.status.to_s) } if subscription.created_at
+            subscriptions << { createdAt: iso.call(subscription.created_at), live: !%w[canceled cancelled incomplete_expired].include?(subscription.status.to_s) } if subscription.created_at
           end
         end
         ErasureCbSupport.fact_family('purchases')

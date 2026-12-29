@@ -34,8 +34,8 @@ export function refusalKey(columns: readonly Column[], env: NodeJS.ProcessEnv, k
 
 /**
  * Every refusal that hangs together with this address, and whether anybody else's does
- * too: a member's, another address's, or one id that too many share. Then a person has
- * to say whose is whose.
+ * too: a member's, another address's, a second profile's of one kind, or one id that too
+ * many share. Then a person has to say whose is whose.
  */
 export async function readRefusals(
   db: Db,
@@ -61,12 +61,18 @@ export async function readRefusals(
     for (const row of added) found.set(row.id, row);
     return added;
   };
+  const asked = new Set<string>();
   const follow = async (rows: readonly Refusal[]): Promise<void> => {
     if (!rows.length || found.size > MOST) return;
     const ids = rows.map((row) => row.id);
     const events = rows.map((row) => row.eventKey);
     const originals = rows.flatMap((row) => row.originalId ?? []);
-    const profiles = rows.filter((row) => row.kind === "contact" || row.kind === "cio");
+    const profiles = rows.filter((row) => {
+      const profile = `${row.kind}:${row.identifier}`;
+      if ((row.kind !== "contact" && row.kind !== "cio") || asked.has(profile)) return false;
+      asked.add(profile);
+      return true;
+    });
     const links: [string, string[]][] = [
       [among("eventKey", events), events],
       [among("originalId", ids), ids],
@@ -85,10 +91,15 @@ export async function readRefusals(
   };
   await follow(await read("kind = 'address' AND identifier = ?", [address]));
   const all = [...found.values()];
+  /** One person has one profile in each of our lists. */
+  const profilesOf = (kind: string) =>
+    new Set(all.filter((row) => row.kind === kind).map((row) => row.identifier)).size;
   return {
     ids: all.map((row) => row.id).toSorted(),
     shared:
       all.length > MOST ||
+      profilesOf("cio") > 1 ||
+      profilesOf("contact") > 1 ||
       all.some(
         (row) => row.kind === "user" || (row.kind === "address" && row.identifier !== address),
       ),

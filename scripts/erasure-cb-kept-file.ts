@@ -12,6 +12,7 @@ import { readFile, stat, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { z } from "zod";
 import {
   LEGACY_IDENTITY_KEY_ENV,
@@ -22,19 +23,20 @@ import { errorCode, railsEvidenceSchema, refuse } from "./erasure-cb-evidence";
 import {
   assertKept,
   buildKeptFile,
+  contactOnly,
+  deletedId,
   keptFacts,
   keptRailsIds,
   openKeptFile,
   readKeptExport,
   sealKeptFile,
   withoutPeople,
-  type KeptFile,
 } from "./erasure-cb-kept-file-model";
 import { LEGACY_INDEX_MARKER_TABLE } from "./erasure-cb-legacy-index";
 import { legacyIndexAccess } from "./erasure-cb-legacy-index-db";
 import { openPlan, sealPlan } from "./erasure-cb-pass";
 import { sequence } from "./erasure-cb-sequence";
-import { connect, inventory, queryRows } from "./erasure-cb-store";
+import { connect, inventory, queryRows, type Db } from "./erasure-cb-store";
 
 const HELP = `Usage:
   pnpm erasure:kept-file --build --export <file> --export-sha <sha256> \\
@@ -55,44 +57,79 @@ export async function readPinned(path: string | undefined, expected: string | un
   if (shaOf(bytes) !== given(expected)) refuse("FILE_SHA_MISMATCH");
   return bytes;
 }
-async function writeNew(path: string | undefined, bytes: string | Buffer) {
+async function writeNew(path: string | undefined, bytes: string | Buffer, flag = "wx") {
   const at = await paidPrivatePath(given(path)).catch(() => refuse("PRIVATE_FILE_REQUIRED"));
-  await writeFile(at, bytes, { flag: "wx", mode: 0o600 });
+  await writeFile(at, bytes, { flag, mode: 0o600 });
   return shaOf(bytes);
 }
+const batchesOf = (ids: readonly string[], size: number) =>
+  Array.from({ length: Math.ceil(ids.length / size) }, (_, index) =>
+    ids.slice(index * size, (index + 1) * size),
+  );
 
-/** Of everybody in the file, the ones with a deletion mark. */
+/** Of these Rails ids, the ones with a deletion mark. */
 async function readDeleted(
-  file: KeptFile,
+  db: Db,
+  ids: readonly string[],
   env: NodeJS.ProcessEnv,
   key: string,
-  open: typeof connect,
 ): Promise<ReadonlySet<string>> {
-  const db = await open(given(env["ERASURE_CB_DATABASE_URL"]), "read-only");
-  try {
-    // Refuses a wrong or missing key: under it, nobody would look deleted.
-    const access = await legacyIndexAccess(db, await inventory(db), env, key);
-    if (access.kind !== "keyed") return refuse("LEGACY_INDEX_ABSENT");
-    const rows = await queryRows(
-      db,
-      `SELECT railsIdHmac FROM ${LEGACY_INDEX_MARKER_TABLE} WHERE keyFingerprint = ?`,
-      [access.fingerprint],
+  // Refuses a wrong or missing key: under it, nobody would look deleted.
+  const access = await legacyIndexAccess(db, await inventory(db), env, key);
+  if (access.kind !== "keyed") return refuse("LEGACY_INDEX_ABSENT");
+  const rows = await queryRows(
+    db,
+    `SELECT railsIdHmac FROM ${LEGACY_INDEX_MARKER_TABLE} WHERE keyFingerprint = ?`,
+    [access.fingerprint],
+  );
+  const marks = new Set(rows.map((row) => row["railsIdHmac"]));
+  const deleted = new Set<string>();
+  await sequence(batchesOf(ids, 5000), async (batch) => {
+    const markers = await Promise.all(batch.map((id) => legacyRailsIdMarker(id, access.key)));
+    for (const [index, id] of batch.entries()) if (marks.has(markers[index] ?? "")) deleted.add(id);
+  });
+  return deleted;
+}
+
+const accountRows = z.array(
+  z.object({ id: z.string(), email: z.string(), railsUserId: z.string() }),
+);
+/**
+ * The accounts here whose Rails account Rails deleted. `cameBack`: their address was
+ * blocked, and they took the block off themselves by signing in. They stay.
+ */
+async function readAccountsOf(db: Db, railsUserIds: readonly string[], key: string) {
+  const found: { id: string; railsUserId: string; hmac: string; cameBack: boolean }[] = [];
+  await sequence(batchesOf(railsUserIds, 1000), async (batch) => {
+    const rows = accountRows.parse(
+      await queryRows(
+        db,
+        `SELECT id, email, CAST(legacyRailsUserId AS CHAR) AS railsUserId FROM egghead_User WHERE legacyRailsUserId IN (${batch.map(() => "?").join(", ")})`,
+        [...batch],
+      ),
     );
-    const marks = new Set(rows.map((row) => row["railsIdHmac"]));
-    const ids = keptRailsIds(file);
-    const deleted = new Set<string>();
-    const batches = Array.from({ length: Math.ceil(ids.length / 5000) }, (_, index) =>
-      ids.slice(index * 5000, (index + 1) * 5000),
+    if (!rows.length) return;
+    const accounts = await Promise.all(
+      rows.map(async ({ id, email, railsUserId }) => ({
+        id,
+        railsUserId,
+        hmac: await suppressionHmac(email, key),
+      })),
     );
-    await sequence(batches, async (batch) => {
-      const markers = await Promise.all(batch.map((id) => legacyRailsIdMarker(id, access.key)));
-      for (const [index, id] of batch.entries())
-        if (marks.has(markers[index] ?? "")) deleted.add(id);
-    });
-    return deleted;
-  } finally {
-    await db.end();
-  }
+    const lifted = new Set(
+      (
+        await queryRows(
+          db,
+          `SELECT hmac FROM egghead_ErasureSuppression WHERE liftedAt IS NOT NULL AND hmac IN (${accounts.map(() => "?").join(", ")})`,
+          accounts.map((account) => account.hmac),
+        )
+      ).map((row) => row["hmac"]),
+    );
+    found.push(
+      ...accounts.map((account) => Object.assign(account, { cameBack: lifted.has(account.hmac) })),
+    );
+  });
+  return found;
 }
 
 const candidateSchema = z.strictObject({
@@ -129,8 +166,15 @@ export async function runKeptFile(
     refuse("INPUT_INVALID");
   const key = given(env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"]);
   given(env[LEGACY_IDENTITY_KEY_ENV]);
-  const open = deps.connect ?? connect;
   const now = (deps.now ?? Date.now)();
+  const reading = async <T>(read: (db: Db) => Promise<T>) => {
+    const db = await (deps.connect ?? connect)(given(env["ERASURE_CB_DATABASE_URL"]), "read-only");
+    try {
+      return await read(db);
+    } finally {
+      await db.end();
+    }
+  };
 
   if (values.build) {
     const exported = await readKeptExport(
@@ -147,8 +191,32 @@ export async function runKeptFile(
       approval: given(values.approval),
     });
     assertKept(built, now);
+    const { deleted, accounts } = await reading(async (db) => ({
+      deleted: await readDeleted(db, [...keptRailsIds(built), ...exported.deleted], env, key),
+      accounts: await readAccountsOf(db, exported.deleted, key),
+    }));
+    // Rails deleted them, we didn't, and the last evidence doesn't have them. Once Rails is
+    // off, nobody could find them any more.
+    const openIds = new Set(built.deletions.map(deletedId));
+    const openHashes = new Set(built.deletions.map((row) => row.hmac));
+    const missing = accounts.filter(
+      ({ railsUserId, hmac, cameBack }) =>
+        !cameBack &&
+        !openIds.has(railsUserId) &&
+        !openHashes.has(hmac) &&
+        !deleted.has(railsUserId),
+    );
+    if (missing.length) {
+      const list = missing.map(({ id, railsUserId }) => ({ userId: id, railsUserId }));
+      await writeNew(
+        `${given(values.out)}.missing-deletions.json`,
+        `${JSON.stringify({ version: 1, accounts: list })}\n`,
+        "w",
+      );
+      refuse(`KEPT_DELETIONS_MISSING:${missing.length}`);
+    }
     // Rails still had everybody we deleted here ourselves.
-    const file = withoutPeople(built, await readDeleted(built, env, key, open));
+    const file = withoutPeople(built, deleted);
     const { people, scrambled, withoutAddress, users } = exported.counts;
     return {
       event: "kept_file_built",
@@ -159,6 +227,8 @@ export async function runKeptFile(
       withoutAddress,
       kept: file.people.length,
       openDeletions: file.deletions.length,
+      openDeletionsWithoutId: file.deletions.filter((row) => deletedId(row) === null).length,
+      deletedInRailsAndBack: accounts.filter((account) => account.cameBack).length,
       droppedAsDeleted:
         built.people.length + built.deletions.length - file.people.length - file.deletions.length,
       keepUntil: file.header.keepUntil,
@@ -168,7 +238,7 @@ export async function runKeptFile(
   const bytes = await readPinned(values.kept, values["kept-sha"]);
   const file = openKeptFile(bytes, key);
   assertKept(file, now);
-  const deleted = await readDeleted(file, env, key, open);
+  const deleted = await reading((db) => readDeleted(db, keptRailsIds(file), env, key));
   if (values["drop-deleted"]) {
     const left = withoutPeople(file, deleted);
     return {
@@ -178,6 +248,7 @@ export async function runKeptFile(
       dropped:
         file.people.length + file.deletions.length - left.people.length - left.deletions.length,
       kept: left.people.length,
+      destroy: "the file this read, and every copy of it: it still has them",
     };
   }
   // Somebody deleted can't stand in it as if they were still there.
@@ -194,11 +265,19 @@ export async function runKeptFile(
     erasureAuthoritySha256: shaOf(bytes),
     facts,
   });
+  const contacts = contactOnly(file, hmacs);
+  if (contacts.length)
+    await writeNew(
+      `${given(values.out)}.contact-only.json`,
+      `${JSON.stringify({ version: 1, hmacs: contacts })}\n`,
+    );
   return {
     event: "kept_file_evidence",
     railsSha256: await writeNew(values.out, sealPlan(evidence, key, "rails-evidence")),
     candidates: hmacs.length,
     known: facts.filter((row) => (row.evidence.railsUserCount ?? 0) > 0).length,
+    // Another account's contact: they may have used another address there.
+    contactOnly: contacts.length,
     keptSha256: shaOf(bytes),
   };
 }

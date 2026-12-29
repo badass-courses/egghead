@@ -346,23 +346,44 @@ void test("Rails has an old account at the address that isn't in the index: nobo
     await held(w, ["NATIVE_REQUEST_INELIGIBLE"]);
   }));
 
+/** Rails deleted this account, in evidence from before it said whose the address is. */
+const olderDeletion = (railsUserId: string): Facts => {
+  const {
+    preAxiomBindings: _bindings,
+    preAxiomUnresolvedBindings: _unresolved,
+    preAxiomReadComplete: _read,
+    preAxiomLiveSubscriptions: _live,
+    loginAtAddress: _login,
+    railsUserCount: _count,
+    ...older
+  } = railsAccount(railsUserId, {
+    erasureAt: "2026-05-01T00:00:00.000Z",
+    authoritySource: "axiom-completed-deletion-start",
+    activityAfterDeletion: 0,
+  });
+  return older;
+};
+
+void test("a member without a Rails id left the address, and Rails deletes the old account there: whoever has it now holds", () =>
+  inWorld(async (w) => {
+    await w.person("left", HERE);
+    await w.person("new", FORMER);
+    await w.moved("left", FORMER, HERE, "released");
+    await w.blockedByRails(FORMER);
+    await w.given({ requests: [] }, [[FORMER, olderDeletion("101")]]);
+    await held(w, ["RAILS_ACCOUNT_LEFT_ADDRESS"]);
+    // They have it again, so it is theirs.
+    await w.db.query("DELETE FROM egghead_User WHERE id = 'new'");
+    await w.db.execute("UPDATE egghead_User SET email = ? WHERE id = 'left'", [FORMER]);
+    await w.given({ requests: [] }, [[FORMER, olderDeletion("101")]]);
+    assert.equal((await w.dry()).expectedDeleteCount, 1);
+  }));
+
 void test("Rails deletes the member who left: whoever has the address now holds, whatever the evidence has", () =>
   inWorld(async (w) => {
     await releasedAddress(w);
     await w.blockedByRails(FORMER);
-    const {
-      preAxiomBindings: _bindings,
-      preAxiomUnresolvedBindings: _unresolved,
-      preAxiomReadComplete: _read,
-      preAxiomLiveSubscriptions: _live,
-      loginAtAddress: _login,
-      railsUserCount: _count,
-      ...older
-    } = railsAccount("101", {
-      erasureAt: "2026-05-01T00:00:00.000Z",
-      authoritySource: "axiom-completed-deletion-start",
-      activityAfterDeletion: 0,
-    });
+    const older = olderDeletion("101");
     const today = { ...older, preAxiomBindings: [], preAxiomUnresolvedBindings: 0 };
     const refused = async () => {
       await w.given({ requests: [] }, [[FORMER, today]]);

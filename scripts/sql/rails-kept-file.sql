@@ -7,26 +7,30 @@
 --   psql -X "$RAILS_READONLY_DATABASE_URL" \
 --     -f scripts/sql/rails-kept-file.sql -o "$PRIVATE/rails-kept.jsonl"
 --
--- Output: JSONL. One line that says when, one line per Rails account that has an
--- address, then one last line of counts, so a file that was cut short is refused:
+-- Output: JSONL in UTF-8. One line that says when, one line per Rails account that has
+-- an address, one with only the id of each that Rails deleted, then one last line of
+-- counts, so a file that was cut short is refused:
 --
 --   {"kind":"meta","format":"egghead-rails-kept-export/v1","takenAt":"…Z"}
 --   {"kind":"person","id":"1","email":"…","contacts":["…"],"createdAt":"…Z",
 --    "lastSignInAt":"…Z","customerIds":["cus_…"],"plans":[…],"purchases":[…]}
---   {"kind":"counts","people":1,"scrambled":0,"withoutAddress":0,"users":1,"plans":0,"purchases":0}
+--   {"kind":"deleted","id":"2"}
+--   {"kind":"counts","people":1,"scrambled":1,"withoutAddress":0,"users":2,"plans":0,"purchases":0}
 --
 --   plans      createdAt, the Stripe subscription if it has one, whether Rails calls
 --              it running, and until when it is paid. A date means the end of that day.
 --   purchases  a claimed gift counts as bought by somebody else, as Rails doesn't say
 --              who paid. Only the member's own purchases have a charge.
 --
--- The same facts as scripts/rails-erasure-cb-evidence.rb reads for one address. Two
--- things differ: a plan says until when it is paid, and an old opt-out doesn't make
--- an address somebody's. Whoever Rails deleted has only a scrambled address left.
--- They are counted, never written.
+-- The same facts as scripts/rails-erasure-cb-evidence.rb reads for one address. Three
+-- things differ: a plan says until when it is paid, an old plan that only copies an
+-- account's plan at Stripe doesn't run, and an old opt-out doesn't make an address
+-- somebody's. Whoever Rails deleted has only a scrambled address left, and
+-- that is never written.
 
 \set QUIET on
 \set ON_ERROR_STOP on
+\encoding UTF8
 \pset format unaligned
 \pset tuples_only on
 \pset pager off
@@ -60,16 +64,30 @@ customers AS (
   WHERE c.customer_id ~ '^cus_[A-Za-z0-9]+$'
   GROUP BY c.user_id
 ),
+-- Until which days their accounts' plans at Stripe are paid.
+at_stripe AS (
+  SELECT DISTINCT o.user_id,
+    (to_timestamp(p.current_period_end) AT TIME ZONE 'UTC')::date AS paid_until
+  FROM owned o
+  JOIN account_subscriptions p ON p.account_id = o.account_id
+  WHERE p.stripe_subscription_id ~ '^sub_[A-Za-z0-9]+$'
+),
 plan_rows AS (
   SELECT s.user_id, 0 AS kind, s.id::bigint AS id, s.created_at,
     s.stripe_subscription_id AS stripe_id,
-    s.cancelled_on IS NULL AND COALESCE(s.state, '') <> 'canceled' AS running,
+    s.cancelled_on IS NULL AND COALESCE(s.state, '') <> 'canceled'
+      -- Without a subscription of its own it only copies the other: Stripe answers for
+      -- both, and the copy holds nobody once that one ends.
+      AND (a.user_id IS NULL OR COALESCE(s.stripe_subscription_id, '') ~ '^sub_[A-Za-z0-9]+$')
+      AS running,
     -- GREATEST leaves out what is null.
     GREATEST(s."currentPeriodEnd"::timestamp + interval '1 day', s.expires_on) AS paid_until
   FROM subscriptions s
+  LEFT JOIN at_stripe a ON a.user_id = s.user_id
+    AND a.paid_until = GREATEST(s."currentPeriodEnd", s.expires_on::date)
   UNION ALL
   SELECT o.user_id, 1, p.id, p.created_at, p.stripe_subscription_id,
-    COALESCE(p.status, '') NOT IN ('canceled', 'incomplete_expired'),
+    COALESCE(p.status, '') NOT IN ('canceled', 'cancelled', 'incomplete_expired'),
     to_timestamp(p.current_period_end) AT TIME ZONE 'UTC'
   FROM owned o
   JOIN account_subscriptions p ON p.account_id = o.account_id
@@ -127,6 +145,11 @@ LEFT JOIN customers cu ON cu.user_id = u.id
 LEFT JOIN plans pl ON pl.user_id = u.id
 LEFT JOIN purchases pu ON pu.user_id = u.id
 WHERE u.email ~ '@' AND u.email !~ '^user_[0-9]+_[0-9a-f]{8}@example\.com$'
+ORDER BY u.id;
+
+SELECT json_build_object('kind', 'deleted', 'id', u.id::text)::text
+FROM users u
+WHERE u.email ~ '^user_[0-9]+_[0-9a-f]{8}@example\.com$'
 ORDER BY u.id;
 
 WITH people AS (

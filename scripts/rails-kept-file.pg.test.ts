@@ -33,10 +33,14 @@ function localTestUrl(rawUrl: string) {
 }
 const psql = (url: string, args: string[], input = "") =>
   execFileSync("psql", ["-X", url, "-v", "ON_ERROR_STOP=1", ...args], {
-    encoding: "utf8",
     input,
-    // Another time zone than Rails', to show that the times don't move.
-    env: { ...process.env, PGOPTIONS: `-c search_path=${SCHEMA} -c TimeZone=America/New_York` },
+    env: {
+      ...process.env,
+      // Another time zone than Rails', to show that the times don't move.
+      PGOPTIONS: `-c search_path=${SCHEMA} -c TimeZone=America/New_York`,
+      // And another encoding, as a terminal can set it.
+      ...(input ? {} : { PGCLIENTENCODING: "LATIN1" }),
+    },
   });
 
 const plan = (
@@ -83,6 +87,7 @@ INSERT INTO users VALUES
 INSERT INTO contacts (user_id, email) VALUES
   (101, 'owner@example.invalid'), (101, 'second@example.invalid'),
   (101, 'second@example.invalid'), (101, NULL), (NULL, 'stray@example.invalid'),
+  (103, 'jürgen@example.invalid'),
   (104, 'user_104_contact_9_0a1b2c3d@example.com');
 INSERT INTO accounts VALUES (71, 'cus_Account'), (72, 'cus_Other'), (73, NULL);
 INSERT INTO roles VALUES
@@ -95,12 +100,22 @@ INSERT INTO account_subscriptions VALUES
   (1, 71, 'active', 1788220800, '2020-01-01', 'sub_Account'),
   (2, 71, 'canceled', NULL, '2019-01-01', 'sub_Ended'),
   (3, 73, NULL, NULL, NULL, NULL),
-  (4, 72, 'active', NULL, '2020-01-01', 'sub_NotTheirs');
+  (4, 72, 'active', NULL, '2020-01-01', 'sub_NotTheirs'),
+  (5, 73, 'cancelled', 1798761599, '2019-02-01', 'none');
 INSERT INTO subscriptions VALUES
   (1, 101, '2016-01-01', '2026-03-01', '2026-02-01', NULL, NULL, 'cus_Legacy', 'sub_Legacy'),
   (2, 101, '2016-02-01', NULL, '2026-04-01 12:00', NULL, 'canceled', 'not a customer', 'odd'),
   (3, 101, '2016-03-01', NULL, NULL, '2017-01-01', NULL, NULL, ''),
-  (4, 104, '2016-03-01', NULL, NULL, NULL, NULL, NULL, NULL);
+  (4, 104, '2016-03-01', NULL, NULL, NULL, NULL, NULL, NULL),
+  -- Copies of the account's plan at Stripe, by either date. Then one with a subscription
+  -- of its own, one that runs a day longer, a copy of a plan that isn't at Stripe, and one
+  -- of somebody who only has a seat there.
+  (5, 101, '2017-01-01', '2026-09-01', NULL, NULL, NULL, NULL, 'stand-in'),
+  (6, 101, '2017-02-01', '2026-01-01', '2026-09-01 00:00', NULL, NULL, NULL, NULL),
+  (7, 101, '2017-03-01', '2026-09-01', NULL, NULL, NULL, NULL, 'sub_Own'),
+  (8, 101, '2017-04-01', '2026-09-02', NULL, NULL, NULL, NULL, NULL),
+  (9, 101, '2017-05-01', '2026-12-31', NULL, NULL, NULL, NULL, NULL),
+  (10, 103, '2017-06-01', '2026-09-01', NULL, NULL, NULL, NULL, NULL);
 INSERT INTO sellable_purchases VALUES
   (1, 101, '2018-01-01', 'paid', 'ch_One'), (2, 101, '2018-02-01', 'refunded', 'tok_odd'),
   (3, 101, NULL, NULL, 'py_Two'), (4, NULL, '2018-01-01', 'paid', NULL),
@@ -117,8 +132,9 @@ await test(
     const before = Date.now();
     const read = () => psql(url, ["-f", EXPORT]);
     const text = read();
-    assert.doesNotMatch(text, /user_104|sub_NotTheirs|cus_Other|stray@/);
-    const { takenAt, people, counts } = await readKeptExport(Buffer.from(text), key);
+    assert.doesNotMatch(text.toString(), /user_104|sub_NotTheirs|cus_Other|stray@/);
+    const { takenAt, people, deleted, counts } = await readKeptExport(text, key);
+    assert.deepEqual(deleted, ["104"]);
     // UTC, whatever zone the server and this session use.
     assert.ok(Math.abs(Date.parse(takenAt) - before) < 60_000, takenAt);
     assert.deepEqual(counts, {
@@ -127,7 +143,7 @@ await test(
       scrambled: 1,
       withoutAddress: 2,
       users: 7,
-      plans: 6,
+      plans: 13,
       purchases: 4,
     });
     const hash = (email: string) => suppressionHmac(email, key);
@@ -145,9 +161,15 @@ await test(
           plan("2016-01-01T00:00:00.000Z", "sub_Legacy", true, "2026-03-02T00:00:00.000Z"),
           plan("2016-02-01T00:00:00.000Z", null, false, "2026-04-01T12:00:00.000Z"),
           plan("2016-03-01T00:00:00.000Z", null, false, null),
+          plan("2017-01-01T00:00:00.000Z", null, false, "2026-09-02T00:00:00.000Z"),
+          plan("2017-02-01T00:00:00.000Z", null, false, "2026-09-01T00:00:00.000Z"),
+          plan("2017-03-01T00:00:00.000Z", "sub_Own", true, "2026-09-02T00:00:00.000Z"),
+          plan("2017-04-01T00:00:00.000Z", null, true, "2026-09-03T00:00:00.000Z"),
+          plan("2017-05-01T00:00:00.000Z", null, true, "2027-01-01T00:00:00.000Z"),
           plan("2020-01-01T00:00:00.000Z", "sub_Account", true, "2026-09-01T00:00:00.000Z"),
           plan("2019-01-01T00:00:00.000Z", "sub_Ended", false, null),
           plan(null, null, true, null),
+          plan("2019-02-01T00:00:00.000Z", null, false, "2026-12-31T23:59:59.000Z"),
         ],
         purchases: [
           {
@@ -175,6 +197,8 @@ await test(
         ...plain,
         id: "103",
         login: await hash("seat@example.invalid"),
+        contacts: [await hash("jürgen@example.invalid")],
+        plans: [plan("2017-06-01T00:00:00.000Z", null, true, "2026-09-02T00:00:00.000Z")],
         createdAt: "2016-01-01T00:00:00.000Z",
         lastSignInAt: "2024-01-01T00:00:00.000Z",
       },
@@ -192,7 +216,7 @@ await test(
       ["-q"],
       "ALTER TABLE users ADD stripe_customer_id text; UPDATE users SET stripe_customer_id = 'cus_User' WHERE id = 103;",
     );
-    const again = await readKeptExport(Buffer.from(read()), key);
+    const again = await readKeptExport(read(), key);
     assert.deepEqual(again.people[2]?.customerIds, ["cus_User"]);
     // Rails is read only for it: a read that would write something fails.
     psql(

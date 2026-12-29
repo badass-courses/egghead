@@ -9,6 +9,7 @@ import { railsEvidenceSchema, railsFactSchema } from "./erasure-cb-evidence";
 import {
   assertKept,
   buildKeptFile,
+  contactOnly,
   keptFacts,
   keptRailsIds,
   openKeptFile,
@@ -46,17 +47,18 @@ const plan = (more: object = {}) => ({
   ...more,
 });
 type ExportRow = ReturnType<typeof person> & { plans: object[]; purchases: object[] };
-const exported = (people: ExportRow[], counts: object = {}) =>
+const exported = (people: ExportRow[], counts: object = {}, deleted: string[] = []) =>
   Buffer.from(
     [
       { kind: "meta", format: "egghead-rails-kept-export/v1", takenAt: TAKEN },
       ...people,
+      ...deleted.map((id) => ({ kind: "deleted", id })),
       {
         kind: "counts",
         people: people.length,
-        scrambled: 0,
+        scrambled: deleted.length,
         withoutAddress: 0,
-        users: people.length,
+        users: people.length + deleted.length,
         plans: people.reduce((sum, row) => sum + row.plans.length, 0),
         purchases: people.reduce((sum, row) => sum + row.purchases.length, 0),
         ...counts,
@@ -90,6 +92,7 @@ const deletion = (more: object = {}): z.input<typeof railsFactSchema> => ({
   coverage: "complete",
   railsUserCount: 1,
   resolvedRailsUserId: "201",
+  preAxiomReadComplete: true,
   ...more,
 });
 async function kept(
@@ -151,6 +154,7 @@ void test("an export that was cut short, or doesn't add up, is refused without q
       { people: 3, users: 3 },
       { users: 3 },
       { scrambled: 1 },
+      { scrambled: 1, users: 3 },
       { plans: 1 },
       { purchases: 1 },
     ].map((counts) =>
@@ -161,6 +165,11 @@ void test("an export that was cut short, or doesn't add up, is refused without q
   );
   const twice = [person("101", "a@example.invalid"), person("101", "b@example.invalid")];
   await assert.rejects(readKeptExport(exported(twice), key), { code: "KEPT_EXPORT_COUNTS_DIFFER" });
+  // Rails deleted somebody, or has them. Not both.
+  await assert.rejects(readKeptExport(exported(people, {}, ["101"]), key), {
+    code: "KEPT_EXPORT_COUNTS_DIFFER",
+  });
+  assert.deepEqual((await readKeptExport(exported(people, {}, ["104"]), key)).deleted, ["104"]);
   const odd = exported([person("101", "a@example.invalid", { extra: "a@example.invalid" })]);
   await assert.rejects(readKeptExport(odd, key), (error: Error) => {
     assert.equal(error.message, "KEPT_EXPORT_INVALID");
@@ -172,6 +181,50 @@ void test("an export that was cut short, or doesn't add up, is refused without q
     ["101", "102"],
   );
   assert.equal(counts.people, 2);
+});
+
+void test("an address in another encoding is refused: its hash would be nobody's", async () => {
+  const text = exported([person("101", "jürgen@example.invalid")]).toString();
+  const { people } = await readKeptExport(Buffer.from(text), key);
+  assert.equal(people[0]?.login, await hash("jürgen@example.invalid"));
+  await assert.rejects(readKeptExport(Buffer.from(text, "latin1"), key), {
+    code: "KEPT_EXPORT_INVALID",
+  });
+});
+
+void test("anything written after Rails is said to have closed is refused, with how many wrote", async () => {
+  const at = (time: string) => [
+    { createdAt: time },
+    { lastSignInAt: time },
+    { plans: [plan({ createdAt: time })] },
+    { purchases: [{ createdAt: time, unrefunded: true, own: true, chargeId: null }] },
+  ];
+  const others = person("102", "b@example.invalid", { createdAt: null, lastSignInAt: null });
+  await Promise.all(
+    at("2026-09-01T08:00:00.001Z").map((more) =>
+      assert.rejects(kept([person("101", "a@example.invalid", more), others]), {
+        code: "KEPT_WRITES_AFTER_CLOSING:1",
+      }),
+    ),
+  );
+  // Until then it could.
+  await Promise.all(
+    at(CLOSED).map(async (more) => kept([person("101", "a@example.invalid", more), others])),
+  );
+});
+
+void test("an open deletion goes in only if Rails was read in full for it", async () => {
+  const hmac = await hash("deleted@example.invalid");
+  await Promise.all(
+    [undefined, false].map((preAxiomReadComplete) =>
+      assert.rejects(kept([], [{ hmac, evidence: deletion({ preAxiomReadComplete }) }]), {
+        code: "KEPT_DELETIONS_INCOMPLETE",
+      }),
+    ),
+  );
+  // Whoever isn't deleted is in the export, so their last evidence doesn't matter.
+  const alive = { erasureAt: null, authoritySource: undefined, preAxiomReadComplete: undefined };
+  assert.deepEqual((await kept([], [{ hmac, evidence: deletion(alive) }])).deletions, []);
 });
 
 void test("nothing taken before Rails closed goes in, and the file ends on its date", async () => {
@@ -209,6 +262,14 @@ void test("nobody, one login, a contact and two logins at an address", async () 
   assert.equal(two.railsUserCount, 2);
   assert.equal(onlyRailsAccount(two), null);
   assert.equal(railsNeverKnew(two), false);
+  // But the file knows whose contact it is, and says so. Not when it's a login as well,
+  // or one of an open deletion.
+  const hmacs = await Promise.all(at);
+  assert.deepEqual(contactOnly(await kept(people), hmacs), [hmacs[2]]);
+  const login = person("104", "contact@example.invalid");
+  assert.deepEqual(contactOnly(await kept([...people, login]), hmacs), []);
+  const open = [{ hmac: hmacs[2] ?? "", evidence: deletion() }];
+  assert.deepEqual(contactOnly(await kept(people, open), hmacs), []);
   // The pass takes all four.
   for (const found of facts) railsFactSchema.parse(found);
 });
@@ -307,6 +368,37 @@ void test("an open deletion keeps its last evidence as it was, and wins over a n
   });
 });
 
+const newer = (railsUserId: string) => ({ railsUserId, createdAt: "2026-08-02T00:00:00.000Z" });
+void test("a newer account that is deleted by now goes from the open deletion too", async () => {
+  const at = await hash("deleted@example.invalid");
+  const binding = {
+    railsUserId: "201",
+    optOutSource: "login" as const,
+    scrambled: true,
+    namesClear: true,
+    canContact: false,
+  };
+  const open = (accounts: string[]) =>
+    deletion({
+      resolvedRailsUserId: null,
+      ownRailsUserId: "201",
+      railsUserCount: 1 + accounts.length,
+      newerRailsAccounts: accounts.map(newer),
+      preAxiomBindings: [{ ...binding, otherLiveUsers: accounts.length }],
+    });
+  const file = await kept([], [{ hmac: at, evidence: open(["301", "302"]) }]);
+  // Every id the file still has is looked for.
+  assert.deepEqual(keptRailsIds(file).toSorted(), ["201", "301", "302"]);
+  const evidenceWithout = (...ids: string[]) =>
+    withoutPeople(file, new Set(ids)).deletions.map((row) => row.evidence);
+  assert.deepEqual(evidenceWithout("999"), [railsFactSchema.parse(open(["301", "302"]))]);
+  assert.deepEqual(evidenceWithout("301"), [railsFactSchema.parse(open(["302"]))]);
+  // Nobody newer is left: an ordinary deletion of the one account.
+  const alone = deletion({ preAxiomBindings: [{ ...binding, otherLiveUsers: 0 }] });
+  assert.deepEqual(evidenceWithout("301", "302"), [railsFactSchema.parse(alone)]);
+  assert.deepEqual(evidenceWithout("201"), []);
+});
+
 void test("deletions the evidence couldn't settle stay in the file too", async () => {
   const at = await hash("deleted@example.invalid");
   const unsettled = [
@@ -353,6 +445,8 @@ void test("somebody only on the old site: every reason to hold has its own code"
     signupStarted: false,
     moved: false,
     othersAtAddress: 0,
+    listedAtAddress: true,
+    otherAddressHere: false,
     refusalShared: false,
     blocked: false,
     elsewhere: [],
@@ -370,6 +464,8 @@ void test("somebody only on the old site: every reason to hold has its own code"
     [{ atAddress: 2 }, "OLD_SITE_SEVERAL_AT_ADDRESS"],
     [{ moved: true }, "OLD_SITE_ADDRESS_MOVED"],
     [{ othersAtAddress: 1 }, "OLD_SITE_SHARED_ADDRESS"],
+    [{ listedAtAddress: false }, "OLD_SITE_NOT_IN_INDEX"],
+    [{ otherAddressHere: true }, "OLD_SITE_OTHER_ADDRESS_HERE"],
     [{ refusalShared: true }, "OLD_SITE_REFUSAL_SHARED"],
     [{ blocked: true }, "OLD_SITE_ALREADY_BLOCKED"],
     [{ elsewhere: ["egghead_Comment.fields"] }, "OLD_SITE_FOUND_ELSEWHERE"],

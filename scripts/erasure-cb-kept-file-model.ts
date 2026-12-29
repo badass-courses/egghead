@@ -60,6 +60,8 @@ const exportedPerson = z.strictObject({
   contacts: z.array(z.string()),
   ...factsShape,
 });
+/** Rails deleted them: only their id is left there. */
+const exportedDeletion = z.strictObject({ kind: z.literal("deleted"), id: railsIdSchema });
 const exportMeta = z.strictObject({
   kind: z.literal("meta"),
   format: z.literal("egghead-rails-kept-export/v1"),
@@ -101,13 +103,24 @@ export type KeptFile = {
 };
 
 const NEWLINE = 0x0a;
-/** Line by line, because the whole text can be longer than one string may be. */
-function* lines(bytes: Buffer): Generator<string, undefined> {
+/**
+ * Line by line, because the whole text can be longer than one string may be. In another
+ * encoding an address would have another hash, and its owner would be nobody.
+ */
+function* lines(bytes: Buffer, invalid: string): Generator<string, undefined> {
+  const strict = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  const text = (start: number, end: number) => {
+    try {
+      return strict.decode(bytes.subarray(start, end));
+    } catch {
+      return refuse(invalid);
+    }
+  };
   let start = 0;
   while (start < bytes.length) {
     const end = bytes.indexOf(NEWLINE, start);
     if (end === -1) return refuse("KEPT_FILE_CUT_SHORT");
-    yield bytes.toString("utf8", start, end);
+    yield text(start, end);
     start = end + 1;
   }
   return undefined;
@@ -154,19 +167,22 @@ async function withoutAddresses(
   };
 }
 
+const exportRow = z.discriminatedUnion("kind", [exportedPerson, exportedDeletion, exportCounts]);
 /** One export, checked against its own counts. */
 export async function readKeptExport(bytes: Buffer, key: string) {
   const invalid = "KEPT_EXPORT_INVALID";
   const people: KeptPerson[] = [];
+  const deleted: string[] = [];
   let meta: z.infer<typeof exportMeta> | undefined;
   let counts: z.infer<typeof exportCounts> | undefined;
   const batches: z.infer<typeof exportedPerson>[][] = [];
-  for (const line of lines(bytes)) {
+  for (const line of lines(bytes, invalid)) {
     if (counts) refuse(invalid);
     if (!meta) meta = parsed(line, exportMeta, invalid);
     else {
-      const row = parsed(line, z.union([exportedPerson, exportCounts]), invalid);
+      const row = parsed(line, exportRow, invalid);
       if (row.kind === "counts") counts = row;
+      else if (row.kind === "deleted") deleted.push(row.id);
       else {
         // The addresses are hashed a batch at a time.
         const batch = batches.at(-1);
@@ -183,13 +199,15 @@ export async function readKeptExport(bytes: Buffer, key: string) {
     people.reduce((total, person) => total + of(person), 0);
   if (
     counts.people !== people.length ||
+    counts.scrambled !== deleted.length ||
     counts.people + counts.scrambled + counts.withoutAddress !== counts.users ||
     counts.plans !== sum((person) => person.plans.length) ||
     counts.purchases !== sum((person) => person.purchases.length) ||
-    new Set(people.map((person) => person.id)).size !== people.length
+    new Set([...people.map((person) => person.id), ...deleted]).size !==
+      people.length + deleted.length
   )
     refuse("KEPT_EXPORT_COUNTS_DIFFER");
-  return { takenAt: meta.takenAt, people, counts };
+  return { takenAt: meta.takenAt, people, deleted, counts };
 }
 
 /** Puts the export and the last evidence of the open deletions into one file. */
@@ -207,7 +225,21 @@ export function buildKeptFile(input: {
   if (Date.parse(evidence.capturedAt) < Date.parse(closedAt))
     refuse("KEPT_DELETIONS_BEFORE_CLOSING");
   if (!(Date.parse(input.keepUntil) > Date.parse(takenAt))) refuse("KEPT_FILE_EXPIRED");
+  // The time is typed in. An account, a sign-in, a plan or a purchase from after it says
+  // that Rails still wrote, or that this is a copy that lags behind.
+  const later = people.filter((person) =>
+    [
+      person.createdAt,
+      person.lastSignInAt,
+      ...person.plans.map((plan) => plan.createdAt),
+      ...person.purchases.map((purchase) => purchase.createdAt),
+    ].some((at) => (date(at) ?? -Infinity) > Date.parse(closedAt)),
+  );
+  if (later.length) refuse(`KEPT_WRITES_AFTER_CLOSING:${later.length}`);
   const deletions = evidence.facts.filter(isDeletion);
+  // After this nobody can ask Rails again.
+  if (deletions.some((row) => row.evidence.preAxiomReadComplete !== true))
+    refuse("KEPT_DELETIONS_INCOMPLETE");
   // A login at a deleted person's address is a newer account, and the evidence has to
   // name it. Otherwise it would be taken for the one that was deleted.
   const logins = byLogin(people);
@@ -271,7 +303,7 @@ export function openKeptFile(bytes: Buffer, key: string): KeptFile {
     // The wrong key, or a file that was changed.
     return refuse(invalid);
   }
-  const rows = lines(text);
+  const rows = lines(text, invalid);
   const {
     people: size,
     deletions: open,
@@ -303,7 +335,7 @@ export function byLogin(people: readonly KeptPerson[]): ReadonlyMap<string, read
 }
 
 /** Whom an open deletion is about, if the evidence knows. */
-const deletedId = ({ evidence }: Deletion) =>
+export const deletedId = ({ evidence }: Deletion) =>
   evidence.ownRailsUserId ?? evidence.resolvedRailsUserId ?? null;
 
 /** Every Rails id the file still says something about. */
@@ -311,15 +343,45 @@ export const keptRailsIds = (file: KeptFile): string[] => [
   ...new Set([
     ...file.people.map((person) => person.id),
     ...file.deletions.flatMap((row) => deletedId(row) ?? []),
+    ...file.deletions.flatMap((row) =>
+      (row.evidence.newerRailsAccounts ?? []).map((account) => account.railsUserId),
+    ),
   ]),
 ];
+
+/**
+ * An open deletion without the newer accounts that are deleted by now. The rest of what it
+ * says is about the deleted person alone, so it reads as if those had never been there.
+ */
+function withoutNewer(row: Deletion, deleted: ReadonlySet<string>): Deletion {
+  const { newerRailsAccounts, ownRailsUserId, ...evidence } = row.evidence;
+  const left = newerRailsAccounts?.filter((account) => !deleted.has(account.railsUserId)) ?? [];
+  const gone = (newerRailsAccounts?.length ?? 0) - left.length;
+  if (!gone) return row;
+  const [first, ...others] = left;
+  const facts = {
+    ...evidence,
+    railsUserCount: Math.max(0, (evidence.railsUserCount ?? 0) - gone),
+    preAxiomBindings: evidence.preAxiomBindings?.map((binding) =>
+      Object.assign({}, binding, { otherLiveUsers: Math.max(0, binding.otherLiveUsers - gone) }),
+    ),
+  };
+  return {
+    hmac: row.hmac,
+    evidence: first
+      ? { ...facts, ownRailsUserId, newerRailsAccounts: [first, ...others] }
+      : { ...facts, resolvedRailsUserId: ownRailsUserId ?? null },
+  };
+}
 
 /** The file without the lines of these people. */
 export function withoutPeople(file: KeptFile, deleted: ReadonlySet<string>): KeptFile {
   return {
     header: file.header,
     people: file.people.filter((person) => !deleted.has(person.id)),
-    deletions: file.deletions.filter((row) => !deleted.has(deletedId(row) ?? "")),
+    deletions: file.deletions
+      .filter((row) => !deleted.has(deletedId(row) ?? ""))
+      .map((row) => withoutNewer(row, deleted)),
   };
 }
 
@@ -379,6 +441,16 @@ export function personFacts(person: KeptPerson, now: number): RailsFacts {
       ? "partial"
       : "complete",
   };
+}
+
+/** Of these addresses, the ones that are nobody's login and some account's contact. */
+export function contactOnly(file: KeptFile, hmacs: readonly string[]): string[] {
+  const known = new Set([
+    ...file.people.map((person) => person.login),
+    ...file.deletions.map((row) => row.hmac),
+  ]);
+  const contacts = new Set(file.people.flatMap((person) => person.contacts));
+  return hmacs.filter((hmac) => contacts.has(hmac) && !known.has(hmac));
 }
 
 /** The facts for each of these addresses, as Rails would have given them. */
