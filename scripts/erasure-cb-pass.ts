@@ -627,6 +627,13 @@ export async function runCli(
     ? await verifySentinelGuard(args["sentinel-guard-live"], deps.repoDir)
     : null;
   const key = z.string().min(1).parse(env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"]);
+  const marketingKey =
+    env["EGGHEAD_MARKETING_OPT_OUT"] === "true" ? env["EGGHEAD_MARKETING_HMAC_KEY"] : undefined;
+  if (
+    env["EGGHEAD_MARKETING_OPT_OUT"] === "true" &&
+    (!marketingKey?.trim() || marketingKey === key)
+  )
+    refuse("MARKETING_LIST_UNAVAILABLE");
   const raw = z.string().min(1).parse(env["ERASURE_CB_DATABASE_URL"]);
   const stripeKey = z.string().min(1).parse(env["ERASURE_STRIPE_READ_KEY"]);
   const out = z.string().min(1).parse(args.out);
@@ -823,6 +830,10 @@ export async function runCli(
   };
   try {
     const columns = await inventory(db);
+    if (
+      columns.some((column) => column.table === "egghead_MarketingOptOut") !== Boolean(marketingKey)
+    )
+      refuse("MARKETING_LIST_UNAVAILABLE");
     // Index key custody before any read: refuses with a fixed code, never skips.
     const legacyIndex = await legacyIndexAccess(db, columns, env, key);
     if (recordKey) {
@@ -1096,6 +1107,7 @@ export async function runCli(
       const deadlineAt = performance.now() + readBudget;
       await deps.beforeRead?.("held-readback", id, db);
       return targeted({
+        marketingKey,
         db,
         columns,
         id,
@@ -1138,6 +1150,7 @@ export async function runCli(
         neighbours.set(id, await neighboursNow(db, id, match, deadlineAt));
         data = withProvisional(
           await targeted({
+            marketingKey,
             db,
             columns,
             id,
@@ -1256,6 +1269,7 @@ export async function runCli(
       if (!snapshot) refuse("TARGET_CLOSURE_MISSING");
       pieces.push(
         await buildPlan({
+          marketingKey,
           snapshot,
           columns,
           key,
@@ -1367,7 +1381,15 @@ export async function runCli(
       ? Math.min(Date.parse(sourceProof.expiresAt), Date.parse(sourceProof.verifiedAt) + 3600000) -
         Date.now()
       : writerWindowMs;
+    const profileCounts = marketingKey
+      ? {
+          unprovenMarketingProfileRows: new Set(
+            plan.candidates.flatMap((c) => c.unprovenProfileRows ?? []),
+          ).size,
+        }
+      : {};
     const fullReceipt = {
+      ...profileCounts,
       remainingApplyMs,
       maxDeleteUsers,
       writerWindowMs,
@@ -1501,6 +1523,7 @@ export async function runCli(
         sha256: sha(bytes),
         groups: fullReceipt.groups,
         blockerCounts: fullReceipt.blockerCounts,
+        ...profileCounts,
         paidChargesAfterErasure: fullReceipt.paidChargesAfterErasure,
         payloadScanMs: scannedMs,
         expectedDeleteCount: fullReceipt.groups.delete,
@@ -1586,6 +1609,7 @@ export async function runCli(
       try {
         await deps.beforeRead?.("preflight", candidate.id, db);
         await targeted({
+          marketingKey,
           db,
           columns,
           id: candidate.id,
@@ -1759,6 +1783,7 @@ export async function runCli(
           neighbours.set(candidate.id, others);
           let transactionLockRoundTrips = 0;
           const fresh = await targeted({
+            marketingKey,
             db,
             columns,
             id: candidate.id,
@@ -1774,6 +1799,7 @@ export async function runCli(
             },
           });
           const current = await buildPlan({
+            marketingKey,
             snapshot: fresh,
             columns,
             key,
@@ -1841,6 +1867,7 @@ export async function runCli(
               await deps.beforeRead?.("commit-check", candidate.id, witness);
               othersNow = await neighboursNow(witness, candidate.id, match, start + 18000);
               return targeted({
+                marketingKey,
                 db: witness,
                 columns,
                 id: candidate.id,

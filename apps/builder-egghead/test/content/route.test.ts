@@ -10,6 +10,7 @@ const { identityLookup, storeOpened } = vi.hoisted(() => ({
   storeOpened: vi.fn(),
 }));
 vi.mock("@/server/ability-for-request", () => ({ getUserAbilityForRequest: identityLookup }));
+vi.mock("@/lib/content/publishing", () => ({ publishingStore: vi.fn() }));
 vi.mock("@/lib/content/coursebuilder-store", () => ({
   courseBuilderContentStore: () => {
     storeOpened();
@@ -31,7 +32,10 @@ vi.mock("@/lib/content/coursebuilder-store", () => ({
 }));
 import { DELETE, GET, POST } from "../../src/app/api/content-mcp/route";
 
-afterEach(() => vi.resetAllMocks());
+afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.resetAllMocks();
+});
 const request = (actorLabel?: string) =>
   new NextRequest("https://example.invalid/api/content-mcp", {
     method: "POST",
@@ -102,4 +106,57 @@ it("proxy delegates only bearer content MCP calls, without weakening editor acti
   expect(
     decideAccess("/api/content-mcp", { ...anonymous, hasBearer: true, serverAction: true }),
   ).toBe("deny");
+});
+
+const writes = [
+  "create_draft",
+  "update_draft",
+  "create_post",
+  "update_post",
+  "attach_video",
+  "publish_post",
+  "unpublish_post",
+  "archive_post",
+];
+
+const settings = [
+  "BUILDER_HEADLESS_PUBLISHING",
+  "BUILDER_CB_POSTS",
+  "BUILDER_CB_INDEX",
+  "EGGHEAD_BUILDER_NATIVE_STAFF_LOGIN",
+];
+
+async function toolsWithSettings(missing?: string) {
+  const user = { id: "author", name: null, roles: [] };
+  identityLookup.mockResolvedValue({ user, tokenId: "token-hash", ability: getAbility({ user }) });
+  for (const name of settings) vi.stubEnv(name, missing === name ? undefined : "true");
+  const listed = await (await POST(request("test-agent"))).json();
+  return listed.result.tools.map((tool: { name: string }) => tool.name);
+}
+
+it("lists publishing tools when all settings are enabled", async () => {
+  expect(await toolsWithSettings()).toEqual(["list_posts", "get_post", ...writes]);
+});
+
+it.each(settings)("keeps the original tools without %s", async (missing) => {
+  expect(await toolsWithSettings(missing)).toEqual([
+    "list_posts",
+    "get_post",
+    "create_draft",
+    "update_draft",
+  ]);
+  const response = await POST(
+    new NextRequest(request("test-agent"), {
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "create_post", arguments: {} },
+      }),
+    }),
+  );
+  expect((await response.json()).result).toMatchObject({
+    isError: true,
+    content: [{ text: "Unknown content capability" }],
+  });
 });

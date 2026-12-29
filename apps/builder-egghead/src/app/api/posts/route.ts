@@ -1,3 +1,4 @@
+import { headlessPublishingEnabled } from "@/lib/content/headless";
 import { NextRequest, NextResponse } from "next/server";
 import { courseBuilderAdapter } from "@/db";
 import { PostActionSchema, PostStateSchema } from "@/lib/posts";
@@ -15,6 +16,7 @@ import {
   PostUpdateIncomplete,
   writePostUpdateToDatabase,
 } from "@/lib/posts/write-internal";
+import { PostVersionCollisionError } from "@/lib/posts-version-query";
 import { getUserAbilityForRequest } from "@/server/ability-for-request";
 import { canAttachVideo } from "@/server/video-parent-access";
 import { subject } from "@casl/ability";
@@ -25,15 +27,32 @@ const corsHeaders = {
   "Access-Control-Allow-Headers": "Content-Type, Authorization",
 };
 
+const deviceHeaders = {
+  ...corsHeaders,
+  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Actor-Label",
+};
+
 const refusal = ({ message, code, status }: PostWriteRefusal) =>
   NextResponse.json({ error: message, code }, { status, headers: corsHeaders });
 
 export async function OPTIONS() {
-  return NextResponse.json({}, { headers: corsHeaders });
+  return NextResponse.json(
+    {},
+    { headers: headlessPublishingEnabled() ? deviceHeaders : corsHeaders },
+  );
 }
 
 export async function GET(request: NextRequest) {
-  const { ability, user } = await getUserAbilityForRequest(request);
+  const identity = await getUserAbilityForRequest(request);
+  const { ability, user } = identity;
+  if (
+    identity.user &&
+    headlessPublishingEnabled() &&
+    (request.nextUrl.searchParams.has("id") || request.nextUrl.searchParams.has("slug"))
+  ) {
+    const { devicePostRequest } = await import("@/lib/content/device-posts");
+    return devicePostRequest(request, identity, deviceHeaders);
+  }
   if (!user)
     return NextResponse.json({ error: "Unauthorized" }, { status: 401, headers: corsHeaders });
   const { searchParams } = new URL(request.url);
@@ -59,7 +78,12 @@ export async function GET(request: NextRequest) {
 }
 
 export async function POST(request: NextRequest) {
-  const { ability, user } = await getUserAbilityForRequest(request);
+  const identity = await getUserAbilityForRequest(request);
+  const { ability, user } = identity;
+  if (identity.user && headlessPublishingEnabled()) {
+    const { devicePostRequest } = await import("@/lib/content/device-posts");
+    return devicePostRequest(request, identity, deviceHeaders);
+  }
 
   if (ability.cannot("create", "Content")) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401, headers: corsHeaders });
@@ -102,7 +126,12 @@ export async function POST(request: NextRequest) {
 }
 
 export async function PUT(request: NextRequest) {
-  const { ability, user } = await getUserAbilityForRequest(request);
+  const identity = await getUserAbilityForRequest(request);
+  const { ability, user } = identity;
+  if (identity.user && headlessPublishingEnabled()) {
+    const { devicePostRequest } = await import("@/lib/content/device-posts");
+    return devicePostRequest(request, identity, deviceHeaders);
+  }
   if (!user)
     return NextResponse.json({ error: "Unauthorized" }, { status: 401, headers: corsHeaders });
   const body = await request.json();
@@ -128,7 +157,10 @@ export async function PUT(request: NextRequest) {
     local && action === "publish" ? body.lastKnownState : undefined,
   );
   if (!lastKnownState.success) {
-    return NextResponse.json({ error: "Invalid lastKnownState" }, { status: 400, headers: corsHeaders });
+    return NextResponse.json(
+      { error: "Invalid lastKnownState" },
+      { status: 400, headers: corsHeaders },
+    );
   }
 
   // CourseBuilder creates versions inside the save, after checking publication.
@@ -156,6 +188,12 @@ export async function PUT(request: NextRequest) {
     if (error instanceof PostWriteRefusal) {
       return refusal(error);
     }
+    if (error instanceof PostVersionCollisionError) {
+      return NextResponse.json(
+        { error: error.message, code: error.code },
+        { status: 409, headers: corsHeaders },
+      );
+    }
     if (error instanceof PostStateConflict) {
       return NextResponse.json(
         { error: error.message, code: "post_state_conflict", currentState: error.currentState },
@@ -178,7 +216,12 @@ export async function PUT(request: NextRequest) {
 }
 
 export async function DELETE(request: NextRequest) {
-  const { ability, user } = await getUserAbilityForRequest(request);
+  const identity = await getUserAbilityForRequest(request);
+  const { ability, user } = identity;
+  if (identity.user && headlessPublishingEnabled()) {
+    const { devicePostRequest } = await import("@/lib/content/device-posts");
+    return devicePostRequest(request, identity, deviceHeaders);
+  }
   if (!user)
     return NextResponse.json({ error: "Unauthorized" }, { status: 401, headers: corsHeaders });
   const { searchParams } = new URL(request.url);

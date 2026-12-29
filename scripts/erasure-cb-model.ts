@@ -91,6 +91,7 @@ export type Candidate = {
   authoritySource?: AuthoritySource;
   holdReason?: PreAxiomHold | "AUTHORITY_SOURCE_CONFLICT";
   blockers: string[];
+  unprovenProfileRows?: string[];
   changes: Change[];
   /** Erased-Rails-id markers to record (index-key digests); omitted when none. */
   legacyIndexMarkers?: string[];
@@ -187,6 +188,7 @@ export const deleteTables = [
   "Invite",
   "NativeSignupIntent",
   "MemberEmailChange",
+  "MarketingOptOut",
 ] as const;
 export const moneyTables = [
   "Purchase",
@@ -340,7 +342,37 @@ function strings(value: Cell | undefined): string[] {
     return [value];
   }
 }
+const marketingProfileKey = (row: Row) => JSON.stringify([row["kind"], row["identifier"]]);
+
+/** Only direct member rows establish profile ownership. Copies neither
+ * add an owner nor cancel another member's claim. */
+function marketingProfileOwners(stops: Row[]) {
+  const direct = new Map<string, Set<string>>();
+  for (const row of stops) {
+    if (row["kind"] !== "user" || row["originalId"] !== null) continue;
+    const event = z.string().parse(row["eventKey"]);
+    const members = direct.get(event) ?? new Set<string>();
+    members.add(z.string().parse(row["identifier"]));
+    direct.set(event, members);
+  }
+  const owners = new Map<string, Set<string>>();
+  const verified = new Map<string, Set<string>>();
+  for (const row of stops) {
+    if (row["kind"] !== "contact" && row["kind"] !== "cio") continue;
+    const members = direct.get(z.string().parse(row["eventKey"]));
+    if (!members) continue;
+    const links = row["source"] === "operator-link" ? verified : owners;
+    const key = marketingProfileKey(row);
+    const linked = links.get(key) ?? new Set<string>();
+    for (const member of members) linked.add(member);
+    links.set(key, linked);
+  }
+  return (row: Row) =>
+    verified.get(marketingProfileKey(row)) ?? owners.get(marketingProfileKey(row));
+}
+
 export async function buildPlan(input: {
+  marketingKey?: string | undefined;
   snapshot: Snapshot;
   columns: Column[];
   key: string;
@@ -419,6 +451,16 @@ export async function buildPlan(input: {
     ),
   );
   const digest = (email: string) => digestCache.get(normalizeSuppressionEmail(email)) ?? "";
+  const addressByBlock = new Map<string, string>();
+  const marketingKey = input.marketingKey;
+  if (marketingKey) {
+    await Promise.all(
+      [...digestCache].map(async ([address, hash]) => {
+        if (tombstones.has(hash))
+          addressByBlock.set(hash, await suppressionHmac(address, marketingKey));
+      }),
+    );
+  }
   const candidates: Candidate[] = [];
   const primaryByTable = new Map(
     [...new Set(columns.map((column) => column.table))].map((table) => [
@@ -709,6 +751,58 @@ export async function buildPlan(input: {
       if (row && !current.includes(row)) current.push(row);
       selected.set(hit.table, current);
     }
+    const marketing = "egghead_MarketingOptOut";
+    const stops = snapshot[marketing] ?? [];
+    const keepHashes = new Set<Row>();
+    if (marketingKey) {
+      const verified = addressByBlock.get(hmac);
+      // The same event ties an original to all its copies. Only the exact
+      // block just read under lock can take the place of an address refusal.
+      const matched = stops.filter(
+        (r) =>
+          (r["kind"] === "user" && r["identifier"] === id) ||
+          (verified && r["kind"] === "address" && r["identifier"] === verified),
+      );
+      const ownEvents = new Set(
+        matched.filter((r) => r["kind"] === "user").map((r) => r["eventKey"]),
+      );
+      const events = new Set(matched.map((r) => r["eventKey"]));
+      const otherMembers = new Set(
+        stops
+          .filter((r) => r["kind"] === "user" && r["identifier"] !== id)
+          .map((r) => r["eventKey"]),
+      );
+      const owners = marketingProfileOwners(stops);
+      // Follow every occurrence of a profile tied to this person. A copy
+      // made at signup alone says nothing about who owns a profile.
+      for (const row of stops) if (owners(row)?.has(id)) events.add(row["eventKey"]);
+      const unproven: string[] = [];
+      selected.set(
+        marketing,
+        stops.filter((row) => {
+          if (row["kind"] === "user") return row["identifier"] === id;
+          if (row["kind"] === "address") {
+            if (verified && verified === row["identifier"]) return true;
+            // A shared profile or mailbox gives no claim on another member's address.
+            if (
+              ownEvents.has(row["eventKey"]) ||
+              (events.has(row["eventKey"]) && !otherMembers.has(row["eventKey"]))
+            ) {
+              keepHashes.add(row);
+              return true;
+            }
+            return false;
+          }
+          if (!events.has(row["eventKey"])) return false;
+          const linked = owners(row);
+          if (linked?.size === 1) return linked.has(id);
+          unproven.push(z.string().parse(row["id"]));
+          return false;
+        }),
+      );
+      if (unproven.length) candidate.blockers.push("MARKETING_PROFILE_OWNERSHIP_UNPROVEN");
+      candidate.unprovenProfileRows = unproven.toSorted();
+    } else if (stops.length) candidate.blockers.push("MARKETING_LIST_UNAVAILABLE");
     const sessions = rows(snapshot, "Session").filter(owns);
     // Session has no createdAt, so an extant session is unprovable historical
     // activity: preserve. A native subject's own sessions are deleted with it.
@@ -925,7 +1019,8 @@ export async function buildPlan(input: {
     // Scan email columns using the same HMAC, never SQL collation/equality. JSON strings are
     // matched exactly to known IDs/emails, not substrings or LIKE. Unmapped matches stop apply.
     for (const [table, source] of Object.entries(snapshot)) {
-      if (!isOwnedTable(table) || table === "egghead_ErasureSuppression") continue;
+      if (!isOwnedTable(table) || table === "egghead_ErasureSuppression" || table === marketing)
+        continue;
       if (retainedWriterPolicies.has(table)) {
         if (
           source.some((row) =>
@@ -997,7 +1092,15 @@ export async function buildPlan(input: {
           )
         )
           candidate.blockers.push("NON_PERSONAL_ORGANIZATION");
-        let set: Row | null = null;
+        // An address without its own verified block keeps only an independent refusal.
+        let set: Row | null =
+          marketingKey && keepHashes.has(row)
+            ? {
+                originalId: null,
+                endingKey: null,
+                eventKey: keyed(["detached", row["id"]], marketingKey),
+              }
+            : null;
         if (
           typeof row["userId"] === "string" &&
           row["userId"] !== id &&

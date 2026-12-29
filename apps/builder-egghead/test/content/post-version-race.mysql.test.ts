@@ -102,10 +102,9 @@ describe.skipIf(!mysqlUrl)("first version of a post, on MySQL", () => {
     vi.stubEnv("NEXT_PUBLIC_APP_NAME", prefix);
     vi.stubEnv("SKIP_ENV_VALIDATION", "true");
     pool = mysql.createPool({ uri: mysqlUrl, connectionLimit: 4, dateStrings: true });
-    const ddl = readFileSync(
-      new URL("../fixtures/live-schema.sql", import.meta.url),
-      "utf8",
-    ).split(";");
+    const ddl = readFileSync(new URL("../fixtures/live-schema.sql", import.meta.url), "utf8").split(
+      ";",
+    );
     for (const name of [
       "ContentResource",
       "ContentResourceVersion",
@@ -180,6 +179,43 @@ describe.skipIf(!mysqlUrl)("first version of a post, on MySQL", () => {
     expect(reasons(results).join()).toContain("uq_resource_version_number");
   });
 
+  it("opens the editor without borrowing a version from another post", async () => {
+    await getPost("post_1");
+    await pool.query(`UPDATE ${versions} SET resourceId='post_2'`);
+    await pool.query(`UPDATE ${prefix}_ContentResource SET currentVersionId=NULL`);
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(await getPost("post_1")).toMatchObject({ id: "post_1", currentVersionId: null });
+      expect(log).toHaveBeenCalledWith("Post version belongs to another post", "post_1");
+      expect(await rows(`SELECT resourceId FROM ${versions}`)).toEqual([{ resourceId: "post_2" }]);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it("logs the row id and paths without invalid values", async () => {
+    await pool.query(
+      `UPDATE ${prefix}_ContentResource SET fields=JSON_SET(fields,'$.postType','other-kind')`,
+    );
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(await getPost("post_1")).toBeNull();
+      expect(log.mock.calls).toEqual([["Error parsing post", "post_1", [["fields", "postType"]]]]);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it("restores the matching pointer when a second save moved it since the read", async () => {
+    const first = await getPost("post_1");
+    if (!first) throw new Error("Missing first post");
+    await createNewPostVersion({ ...first, fields: { ...first.fields, body: "Another edit" } });
+    await createNewPostVersion(first);
+    expect(await rows(`SELECT currentVersionId FROM ${prefix}_ContentResource`)).toEqual([
+      { currentVersionId: first.currentVersionId },
+    ]);
+  });
+
   it("still fails on any other database error", async () => {
     before = async (sql) => {
       if (isInsert(sql)) throw new Error("connection lost");
@@ -200,6 +236,45 @@ describe.skipIf(!mysqlUrl)("first version of a post, on MySQL", () => {
     ]);
     expect(arrived()).toBe(2);
     expect(results.map(({ status }) => status).toSorted()).toEqual(["fulfilled", "rejected"]);
-    expect(reasons(results).join()).toContain("Duplicate entry");
+    expect(reasons(results).join()).toContain("Post version belongs to another post");
+  });
+
+  it.each([2, 3])("starts a new chain when restoring the first of %i versions", async (length) => {
+    const first = await getPost("post_1");
+    if (!first?.currentVersionId) throw new Error("No first version");
+    const edit = { ...first };
+    const expected = [];
+    for (let n = 2; n <= length; n++) {
+      const parentVersionId = edit.currentVersionId;
+      edit.fields = { ...first.fields, title: "Edit " + n };
+      await createNewPostVersion(edit);
+      expected.push({ id: edit.currentVersionId, parentVersionId });
+    }
+    await pool.query(`DELETE FROM ${versions} WHERE id = ?`, [first.currentVersionId]);
+    await createNewPostVersion({ ...edit, fields: first.fields });
+    expect(
+      await rows(`SELECT id, parentVersionId FROM ${versions} ORDER BY versionNumber`),
+    ).toEqual([...expected, { id: first.currentVersionId, parentVersionId: null }]);
+  });
+
+  it("rejects a same-text post without changing the existing pointer", async () => {
+    const first = await getPost("post_1");
+    if (!first) throw new Error("No post");
+    const same = { ...first, currentVersionId: null, fields: { ...first.fields, slug: "" } };
+    await createNewPostVersion(same);
+    await pool.query(
+      `INSERT INTO ${prefix}_ContentResource (id, type, createdById, fields)
+      VALUES ('post_2', 'post', 'owner', ?)`,
+      [JSON.stringify(same.fields)],
+    );
+    const before = await rows(
+      `SELECT id, currentVersionId FROM ${prefix}_ContentResource ORDER BY id`,
+    );
+    await expect(createNewPostVersion({ ...same, id: "post_2" })).rejects.toThrow(
+      /Post version belongs to another post/,
+    );
+    expect(
+      await rows(`SELECT id, currentVersionId FROM ${prefix}_ContentResource ORDER BY id`),
+    ).toEqual(before);
   });
 });

@@ -199,7 +199,19 @@ export function statementTemplate(sql: string) {
     );
 }
 
+const digest = (value: unknown) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+const copyMarketing = `INSERT INTO egghead_MarketingOptOut (id,eventKey,kind,identifier,source,refusedAt,originalId)
+      SELECT UUID(),a.eventKey,'user',?,a.source,a.refusedAt,a.id
+      FROM egghead_MarketingOptOut a
+      LEFT JOIN egghead_MarketingOptOut u ON u.eventKey=a.eventKey AND u.kind='user'
+      LEFT JOIN (SELECT BINARY userId AS owner, MAX(createdAt) AS moved
+        FROM egghead_MemberEmailChange WHERE oldHmac=? AND state='released' GROUP BY BINARY userId) c
+        ON c.owner=BINARY u.identifier AND u.identifier<>? AND c.moved<=a.refusedAt
+      WHERE a.kind='address' AND a.identifier=? AND a.endedAt IS NULL
+      GROUP BY a.id,a.eventKey,a.source,a.refusedAt HAVING COUNT(u.id)=COUNT(c.owner)`;
+
 export function allowedMembershipStatement(sql: string) {
+  if (sql === copyMarketing) return process.env["EGGHEAD_MARKETING_OPT_OUT"] === "true";
   if (sql.length > 16_384) return false;
   return membershipStatements.has(statementTemplate(sql));
 }
@@ -256,6 +268,17 @@ const tokenIdentifierBinds = new Map<string, (count: number) => readonly number[
  * anything but an email limit's marker.
  */
 export function allowedMembershipBinds(sql: string, values: readonly unknown[]) {
+  if (sql === copyMarketing) {
+    const [id, former, sameId, address] = values;
+    return (
+      values.length === 4 &&
+      typeof id === "string" &&
+      /^[!-?A-~]{1,255}$/.test(id) &&
+      id === sameId &&
+      digest(former) &&
+      digest(address)
+    );
+  }
   const template = statementTemplate(sql);
   const marker = markerIdentifierBinds.get(template);
   if (marker) {

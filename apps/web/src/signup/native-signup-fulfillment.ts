@@ -10,6 +10,7 @@ import { z } from "zod";
 import { runtimeSuppressionCheck } from "../access/erasure-suppression";
 import { nativeSignupIntents, isPaymentState, PAYMENT_STATES } from "../db/native-signup-intents";
 import { merchantCustomer, merchantPrice, merchantProduct, users } from "../db/schema";
+import { copyAtSignup } from "../marketing/copy";
 import {
   reportSubscriptionAlert,
   checkoutSupportReference,
@@ -544,5 +545,6 @@ export async function resolvePaidBuyerIn(
   if (isErasureSentinelUser({ id: userId, email: email }) || (await deps.isSuppressed(tx, email)))
     throw new SignupPark("signup-park-rails", "suppressed");
 
+  if (!existing) await copyAtSignup(tx, userId, email);
   return userId;
 }
