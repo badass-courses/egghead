@@ -2634,6 +2634,7 @@ void test("PR 172 H3: the start refuses every non-ASCII address with the same fi
               { emailNormalized: email, now: Date.now() },
               {
                 isSuppressed: async () => false,
+                isLifted: async () => false,
                 isFormerAddress: async () => false,
                 cbUserExists: async () => true,
                 railsIdHeldByOtherCbUser: async () => false,

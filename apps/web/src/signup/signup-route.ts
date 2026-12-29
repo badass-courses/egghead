@@ -1,5 +1,6 @@
 import { createSuppressionCheck, suppressionHmac } from "@egghead/core/erasure-suppression";
 import { z } from "zod";
+import { DO_NOT_CONTACT_SOURCE } from "../db/erasure-suppression";
 import { isMissingTableError } from "../db/missing-table";
 import { reportSubscriptionAlert } from "../subscriptions/alerts";
 import {
@@ -58,8 +59,10 @@ export type SignupRoute =
   | { readonly kind: "rails"; readonly reason: RailsRouteReason };
 
 export type SignupRouteReaders = {
-  /** Lifted or not, any suppression row routes to Rails until slice 2. */
+  /** Any suppression row, lifted or not. */
   readonly isSuppressed: (emailNormalized: string) => Promise<boolean>;
+  /** The row was lifted, and the address wasn't erased again. Asked only when there is a row. */
+  readonly isLifted: (emailNormalized: string) => Promise<boolean>;
   readonly cbUserExists: (emailNormalized: string) => Promise<boolean>;
   /** True when a recorded email change moved a member off this address. */
   readonly isFormerAddress: (emailNormalized: string) => Promise<boolean>;
@@ -155,7 +158,19 @@ export async function resolveMembershipIdentity(
   if (!isAsciiEmail(emailNormalized)) throw new TypeError("resolveSignupRoute expects ASCII");
   if (!Number.isFinite(now)) throw new TypeError("resolveSignupRoute expects a time");
 
-  if (await guarded("suppression_read_failed", () => readers.isSuppressed(emailNormalized)))
+  const hasAccount = () =>
+    guarded("cb_user_read_failed", () => readers.cbUserExists(emailNormalized));
+  const suppressed = await guarded("suppression_read_failed", () =>
+    readers.isSuppressed(emailNormalized),
+  );
+  // A lift opens an address again for the account it has here, and for nobody new.
+  if (
+    suppressed &&
+    !(
+      (await guarded("suppression_read_failed", () => readers.isLifted(emailNormalized))) &&
+      (await hasAccount())
+    )
+  )
     return rails("suppressed");
   // The index comes before the CB account check: an existing CB account with
   // a live Rails subscription or an unresolved Rails identity still goes to
@@ -185,8 +200,9 @@ export async function resolveMembershipIdentity(
     // An operator's move leaves the member's Rails id on their account, so the
     // index can still list the address they left. That is a former address.
     return rails((await isFormerAddress()) ? "former_address" : "rails_id_already_linked");
-  if (await guarded("cb_user_read_failed", () => readers.cbUserExists(emailNormalized)))
-    return { kind: "existing_cb_account" };
+  if (await hasAccount()) return { kind: "existing_cb_account" };
+  // A lifted address whose account went away since the first look.
+  if (suppressed) return rails("suppressed");
   // After the account check: a member who holds this address now keeps it. With
   // no holder, a sign-up here would start a second account beside the member's.
   if (await isFormerAddress()) return rails("former_address");
@@ -234,7 +250,7 @@ export function mysqlSignupRouteReaders(client: SqlQueryClient): SignupRouteRead
   const suppression = createSuppressionCheck({
     purpose: "access",
     key: () => process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"],
-    // Deliberately ignores liftedAt: a lift restores Rails access, not CB sign-up.
+    // Ignores liftedAt: the router asks isLifted, and then for an account.
     contains: async (hmac) => {
       const [rows] = await client.query(
         "SELECT 1 AS present FROM egghead_ErasureSuppression WHERE hmac = ? LIMIT 1",
@@ -247,6 +263,17 @@ export function mysqlSignupRouteReaders(client: SqlQueryClient): SignupRouteRead
   return {
     isSuppressed: (emailNormalized) =>
       guarded("suppression_read_failed", () => suppression(emailNormalized)),
+    isLifted: (emailNormalized) =>
+      guarded("suppression_read_failed", async () => {
+        const key = process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
+        // Without a key isSuppressed has already refused, with its alert.
+        if (!key) return false;
+        const [rows] = await client.query(
+          "SELECT 1 AS present FROM egghead_ErasureSuppression WHERE hmac = ? AND source <> ? AND liftedAt IS NOT NULL AND (reErasedAt IS NULL OR reErasedAt < liftedAt) LIMIT 1",
+          [await suppressionHmac(emailNormalized, key), DO_NOT_CONTACT_SOURCE],
+        );
+        return presence.parse(rows).length > 0;
+      }),
     cbUserExists: (emailNormalized) =>
       guarded("cb_user_read_failed", async () => {
         // The collation folds accents and case, so only an exact row counts

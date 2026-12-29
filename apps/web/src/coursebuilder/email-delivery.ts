@@ -1,6 +1,9 @@
 import { setTimeout } from "node:timers/promises";
 import type { SuppressionCheck } from "@egghead/core/erasure-suppression";
-import { runtimeSuppressionCheck } from "../access/erasure-suppression";
+import {
+  accountMailSuppressionCheck,
+  runtimeSuppressionCheck,
+} from "../access/erasure-suppression";
 import { getEnv } from "../env";
 import { isLoginOnlyCanary } from "./login-only-canary";
 import { getEggheadRuntime, isReadOnlyBeta } from "../runtime";
@@ -71,6 +74,16 @@ export async function sendEmail(email: OutboundEmail, options: SendEmailOptions)
       return requiredCheck(recipient);
     },
   });
+}
+
+/** Mail that someone with an account here just asked for. It alone also reaches an address
+ * whose suppression was lifted. Never use it for anything they didn't ask for. */
+export async function sendAccountEmail(
+  email: OutboundEmail,
+  options: Omit<SendEmailOptions, "isSuppressed">,
+) {
+  if (isReadOnlyBeta()) return { status: "disabled" } as const;
+  return deliverEmail(email, { ...options, isSuppressed: accountMailSuppressionCheck() });
 }
 
 /** Shared fixture-only refusal; no storage access and never provider HTTP. */

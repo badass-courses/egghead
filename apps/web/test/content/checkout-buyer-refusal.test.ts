@@ -49,6 +49,7 @@ type Known = {
   live?: boolean;
   ids?: readonly string[];
   suppressed?: boolean;
+  lifted?: boolean;
   /** The account the address belongs to, as routing reads it. */
   account?: boolean;
   heldByOther?: boolean;
@@ -61,6 +62,7 @@ function readers(known: Known = {}): SignupRouteReaders {
       if (known.failing) throw new Error("lost buyer@example.invalid");
       return known.suppressed ?? false;
     },
+    isLifted: async () => known.lifted ?? false,
     cbUserExists: async () => known.account ?? true,
     isFormerAddress: async () => false,
     railsIdHeldByOtherCbUser: async () => known.heldByOther ?? false,
@@ -118,6 +120,13 @@ it("sells to a confirmed account the old site never had", async () => {
 it("sells to one whose address has an old-site account without a running plan", async () => {
   f.readers.mockReturnValue(readers({ ids: ["105"] }));
   expect(await membershipBuyerRefusal(user)).toBeNull();
+});
+it("sells to one whose suppressed address was lifted, and not when the old site still bills it", async () => {
+  const lifted = { suppressed: true, lifted: true };
+  f.readers.mockReturnValue(readers(lifted));
+  expect(await membershipBuyerRefusal(user)).toBeNull();
+  f.readers.mockReturnValue(readers({ ...lifted, ids: ["105"], live: true }));
+  await expectRefused("billing-elsewhere", "live_rails_subscription");
 });
 it("sells to an imported account as before, without asking by address", async () => {
   f.account.mockResolvedValue([imported]);

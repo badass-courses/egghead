@@ -111,8 +111,7 @@ function neverClears(_route: never): false {
  * The second half of a lapsed Rails payer's fresh-customer checkout, run only
  * when billingOverlap found ended egghead subscriptions and nothing else.
  * Stripe says the old plan ended; this asks the same questions routing asks:
- * - any suppression row, lifted or not (a lift restores Rails access, not a
- *   CB purchase);
+ * - a suppression row, unless it was lifted and this address has an account here;
  * - the legacy index, read only from a fresh, completed run under this key.
  *   It is the tiebreaker: a live Rails subscription there refuses even when
  *   Stripe shows the plan ended, and an unavailable or ambiguous index
