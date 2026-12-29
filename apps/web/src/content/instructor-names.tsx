@@ -11,12 +11,12 @@ function instructorInitials(name: string) {
   return `${firstInitial}${lastInitial}`.toUpperCase();
 }
 
-function InstructorName({ image, name }: RecordedInstructor) {
+function InstructorName({ image, name, title }: RecordedInstructor & { title: string }) {
   const safeImage = sharedPicture(image);
 
   return (
     <div
-      aria-label={`Instructor: ${name}`}
+      aria-label={`${title}: ${name}`}
       className="inline-flex min-w-0 max-w-full items-center gap-2 text-sm font-extrabold text-foreground"
     >
       <span
@@ -33,14 +33,21 @@ function InstructorName({ image, name }: RecordedInstructor) {
   );
 }
 
-/** Who teaches a course or a lesson. Nothing at all when nobody is recorded. */
-export function InstructorNames({ instructors }: { instructors: RecordedInstructor[] }) {
+/** Who teaches a course or a lesson, or gave a talk. `title` is what a screen reader calls them.
+ * Nothing at all when nobody is recorded. */
+export function InstructorNames({
+  instructors,
+  title = "Instructor",
+}: {
+  instructors: RecordedInstructor[];
+  title?: string | undefined;
+}) {
   if (instructors.length === 0) return null;
 
   return (
     <div className="flex min-w-0 flex-wrap gap-x-5 gap-y-2">
       {instructors.map(({ image, name }) => (
-        <InstructorName image={image} key={name} name={name} />
+        <InstructorName image={image} key={name} name={name} title={title} />
       ))}
     </div>
   );

@@ -128,6 +128,7 @@ function talkPage(videoHlsUrl: string) {
       slug: "synthetic-talk",
       description: "",
       body: null,
+      people: [],
       canonicalPath: "/synthetic-talk",
       unlisted: false,
       imageUrl: null,

@@ -460,15 +460,20 @@ describe.skipIf(!testUrl)("archive plans and public listing parity", () => {
         ["lesson-in-taught", "lesson"],
         ["lesson-by-mail", "lesson"],
         ["lesson-elsewhere", "post"],
+        ["talk-given", "post", "talk"],
+        ["talk-by-nobody", "talk", "talk"],
+        ["talk-withdrawn", "post", "talk"],
+        ["article-written", "post", "article"],
+        ["podcast-recorded", "post", "podcast"],
       ] as const;
       await db.query(
         "INSERT INTO egghead_ContentResource (id, type, createdById, fields, createdAt) VALUES ?",
         [
-          lessons.map(([id, type]) => [
+          lessons.map(([id, type, postType = "lesson"]) => [
             id,
             type,
             "maker",
-            JSON.stringify({ slug: id, title: id, state: "published", postType: "lesson" }),
+            JSON.stringify({ slug: id, title: id, state: "published", postType }),
             "2026-03-02 00:00:00",
           ]),
         ],
@@ -483,6 +488,11 @@ describe.skipIf(!testUrl)("archive plans and public listing parity", () => {
         ],
       );
       const recorded = [
+        ["talk-given", "second", 1, null],
+        ["talk-given", "teacher", 1, null],
+        ["talk-withdrawn", "teacher", 0, null],
+        ["article-written", "teacher", 1, null],
+        ["podcast-recorded", "teacher", 1, null],
         ["lesson-taught", "teacher", 1, null],
         ["lesson-by-mail", "by-mail", 1, null],
         ["lesson-elsewhere", "elsewhere", 1, null],
@@ -573,6 +583,24 @@ describe.skipIf(!testUrl)("archive plans and public listing parity", () => {
       ["without one from elsewhere", "eli-elsewhere", null],
     ])("a teacher's own feed: %s", async (_, slug, image) => {
       expect((await readInstructorFeed(slug))?.instructor.avatarUrl).toBe(image);
+    });
+
+    it.each([
+      ["a talk shows who gave it", "talk-given", "talk", [ada, zoe], 1],
+      ["a talk shows nobody when nobody is recorded", "talk-by-nobody", "talk", [], 1],
+      ["a talk shows nobody whose record was withdrawn", "talk-withdrawn", "talk", [], 1],
+      ["an article shows who wrote it", "article-written", "article", [ada], 1],
+      // Whether their records say who made them hasn't been looked at.
+      ["a podcast doesn't ask", "podcast-recorded", "podcast", [], 0],
+    ] as const)("%s", async (_, slug, family, people, asked) => {
+      queries.length = 0;
+      const page = await getPublicContentBySlug(slug, [family]);
+      expect(page?.id).toBe(slug);
+      expect(page?.people).toEqual(people);
+      expect(JSON.stringify(page)).not.toMatch(/Row Creator|maker/);
+      expect(queries.filter(({ sql }) => sql.includes("egghead_ContentContribution"))).toHaveLength(
+        asked,
+      );
     });
 
     it("reads a lesson's teachers with one statement more", async () => {
