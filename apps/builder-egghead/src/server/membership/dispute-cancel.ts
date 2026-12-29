@@ -16,7 +16,8 @@ type Refusal =
 	/** Stripe doesn't have the plan or shows only part of it, or it isn't this
 	 * customer's, or it is in test mode. */
 	| 'plan'
-	/** The plan was bought after the bank took the money, so a person decides. */
+	/** The plan was bought after the bank took the money, or in the same second, so a
+	 * person decides. */
 	| 'newer-plan'
 	/** Stripe took the cancel, and the plan still runs. */
 	| 'still-running'
@@ -110,7 +111,7 @@ async function endPlan(stripe: Client, input: Request): Promise<Answer> {
 	if (!plan || !plan.livemode || idOf(plan.customer) !== input.customerId) refuse('plan')
 	if (plan !== disputed) await assertEgghead(stripe, plan)
 	if (ENDED.has(plan.status)) return { status: 'already-canceled' }
-	if (plan.created > takenAt) refuse('newer-plan')
+	if (plan.created >= takenAt) refuse('newer-plan')
 
 	try {
 		const ended = await stripe.subscriptions.cancel(plan.id, { prorate: false, invoice_now: false })
