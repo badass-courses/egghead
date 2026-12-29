@@ -7490,7 +7490,8 @@ void test("marketing erasure follows a directly linked profile to its separate r
       ('four','different','contact','linked','test',NOW()),
       ('five','shared','user','target','test',NOW()),
       ('six','shared','user','other','test',NOW()),
-      ('seven','shared','cio','linked','test',NOW())`);
+      ('seven','shared','cio','only-here','test',NOW())`);
+    await f.db.query("UPDATE egghead_MarketingOptOut SET originalId='five' WHERE id='six'");
     const mailbox = await suppressionHmac("another@example.invalid", "synthetic-marketing");
     await f.db.execute(
       "INSERT INTO egghead_MarketingOptOut (id,eventKey,kind,identifier,source,refusedAt) VALUES ('eight','standalone','address',?,'test',NOW())",
@@ -7514,13 +7515,24 @@ void test("marketing erasure holds a copied member beside an unproven profile an
     await marketingTarget(f);
     await f.db
       .query(`INSERT INTO egghead_MarketingOptOut (id,eventKey,kind,identifier,source,refusedAt,originalId) VALUES
-    ('one','event','address','lost','test',NOW(),NULL),
-    ('two','event','user','target','test',NOW(),'one'),
-    ('three','event','cio','unlinked','test',NOW(),NULL),
-    ('four','event','contact','unknown','test',NOW(),NULL)`);
+    ('private-row-1','event','address','lost','test',NOW(),NULL),
+    ('private-row-2','event','user','target','test',NOW(),'private-row-1'),
+    ('private-row-3','event','cio','unlinked','test',NOW(),NULL),
+    ('private-row-4','event','contact','unknown','test',NOW(),NULL)`);
+    const emitted: unknown[] = [];
     assert.equal(
-      await runCli([...f.args, "--out", f.out], f.env, { http: emptyHttp, emit: f.emit }),
+      await runCli([...f.args, "--out", f.out], f.env, {
+        http: emptyHttp,
+        emit: (event) => {
+          emitted.push(event);
+        },
+      }),
       3,
+    );
+    assert.ok(emitted.length > 0);
+    assert.doesNotMatch(
+      (await readFile(f.out, "utf8")) + JSON.stringify(emitted),
+      /unprovenProfileRows|private-row-/,
     );
     const held = await receiptData(f.out);
     assert.equal(held.unprovenMarketingProfileRows, 2);
@@ -7619,25 +7631,92 @@ void test("marketing erasure rechecks a second profile owner added after the pla
     ]);
   }));
 
-void test("marketing erasure refuses a profile chain beyond the read limit", async () =>
+void test("marketing erasure checks both sides of the profile read limit", async () =>
   fixture(async (f) => {
     await marketingTarget(f);
     await f.db.query(
       "INSERT INTO egghead_MarketingOptOut (id,eventKey,kind,identifier,source,refusedAt) VALUES ('root','0','user','target','test',NOW())",
     );
-    const links = Array.from({ length: 20 }, (_, i) => [String(i), String(i + 1)]).flatMap(
-      ([a, b], i) => [
-        ["left-" + i, a, "cio", "p" + i, "test", "2020-01-01"],
-        ["right-" + i, b, "cio", "p" + i, "test", "2020-01-01"],
-      ],
-    );
-    await f.db.query(
-      "INSERT INTO egghead_MarketingOptOut (id,eventKey,kind,identifier,source,refusedAt) VALUES ?",
-      [links],
-    );
+    // Each step reads an event, then the matching profile in the next event.
+    const extend = async (i: number) => {
+      const links = [
+        ["left-" + i, String(i), "cio", "p" + i, "test", "2020-01-01"],
+        ["right-" + i, String(i + 1), "cio", "p" + i, "test", "2020-01-01"],
+      ];
+      if (i % 2)
+        links.push(["user-" + i, String(i + 1), "user", "owner-" + i, "test", "2020-01-01"]);
+      await f.db.query(
+        "INSERT INTO egghead_MarketingOptOut (id,eventKey,kind,identifier,source,refusedAt) VALUES ?",
+        [links],
+      );
+    };
+    await sequence([0, 1, 2, 3, 4, 5, 6], extend);
+    await f.dry();
+    await extend(7);
     await assert.rejects(
-      runCli([...f.args, "--out", f.out], f.env, { http: emptyHttp, emit: f.emit }),
+      runCli([...f.args, "--out", path.join(f.dir, "over.json")], f.env, {
+        http: emptyHttp,
+        emit: f.emit,
+      }),
       (error: unknown) =>
         error instanceof ErasureError && error.code === "MARKETING_PROFILE_READ_LIMIT",
+    );
+  }));
+
+void test("marketing erasure counts direct owners even beside a signup copy", async () =>
+  fixture(async (f) => {
+    await marketingTarget(f);
+    await f.db
+      .query(`INSERT INTO egghead_MarketingOptOut (id,eventKey,kind,identifier,source,refusedAt,originalId) VALUES
+      ('one','mine','user','target','test',NOW(),NULL),
+      ('two','mine','contact','common','test',NOW(),NULL),
+      ('three','theirs','user','other','test',NOW(),NULL),
+      ('four','theirs','contact','common','test',NOW(),NULL),
+      ('five','theirs','address','mailbox','test',NOW(),NULL),
+      ('six','theirs','user','copy','test',NOW(),'five')`);
+    assert.equal(
+      await runCli([...f.args, "--out", f.out], f.env, { http: emptyHttp, emit: f.emit }),
+      3,
+    );
+    assert.equal((await receiptData(f.out)).unprovenMarketingProfileRows, 2);
+  }));
+
+void test("marketing erasure holds two direct members in one operator link despite a single ordinary owner", async () =>
+  fixture(async (f) => {
+    await marketingTarget(f);
+    await f.db
+      .query(`INSERT INTO egghead_MarketingOptOut (id,eventKey,kind,identifier,source,refusedAt) VALUES
+      ('one','mine','user','target','test',NOW()),
+      ('two','mine','cio','common','test',NOW()),
+      ('three','proof','user','target','operator-link',NOW()),
+      ('four','proof','user','other','operator-link',NOW()),
+      ('five','proof','cio','common','operator-link',NOW())`);
+    assert.equal(
+      await runCli([...f.args, "--out", f.out], f.env, { http: emptyHttp, emit: f.emit }),
+      3,
+    );
+    assert.equal((await receiptData(f.out)).unprovenMarketingProfileRows, 2);
+  }));
+
+void test("marketing erasure leaves the other member's address intact when only a profile connects them", async () =>
+  fixture(async (f) => {
+    await marketingTarget(f);
+    await f.db
+      .query(`INSERT INTO egghead_MarketingOptOut (id,eventKey,kind,identifier,source,refusedAt,originalId) VALUES
+      ('one','mine','user','target','operator-link',NOW(),NULL),
+      ('two','mine','cio','common','operator-link',NOW(),NULL),
+      ('three','theirs','user','other','test',NOW(),NULL),
+      ('four','theirs','cio','common','test',NOW(),NULL),
+      ('five','theirs','address','mailbox','test',NOW(),'three')`);
+    const address = () => queryRows(f.db, "SELECT * FROM egghead_MarketingOptOut WHERE id='five'");
+    const before = await address();
+    assert.equal(before.length, 1);
+    await f.dry();
+    const apply = await f.applyArgs();
+    assert.equal(await runCli(apply.argv, f.env, { http: emptyHttp, emit: f.emit }), 0);
+    assert.deepEqual(await address(), before);
+    assert.deepEqual(
+      await queryRows(f.db, "SELECT id FROM egghead_MarketingOptOut WHERE kind='cio'"),
+      [],
     );
   }));

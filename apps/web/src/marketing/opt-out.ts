@@ -1,7 +1,6 @@
 import { createHmac, randomUUID } from "node:crypto";
 import { normalizeSuppressionEmail, suppressionHmac } from "@egghead/core/erasure-suppression";
-import { and, asc, desc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
-import { z } from "zod";
+import { and, asc, desc, eq, gt, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import type { MySql2Database } from "drizzle-orm/mysql2";
 import { runtimeSuppressionCheck } from "../access/erasure-suppression";
 import { marketingOptOut as stops } from "../db/marketing-opt-out";
@@ -67,11 +66,11 @@ const refused = (reason: string) => {
 /** Supply all known contact GUIDs and profile IDs. Passing these checks grants no consent. */
 export async function maySendMarketing(person: MarketingPerson) {
   const verified = process.env["EGGHEAD_MARKETING_LIST_VERIFIED"] === "true";
-  if (!marketingEnabled())
-    return verified
-      ? refused("configuration")
-      : !(await runtimeSuppressionCheck("send")(person.email));
   try {
+    if (!marketingEnabled())
+      return verified
+        ? refused("configuration")
+        : !(await runtimeSuppressionCheck("send")(person.email));
     const email = normalizeSuppressionEmail(person.email);
     if (!person.userId?.trim() || !email) return refused("identity");
     if (!verified) return refused("unverified");
@@ -106,13 +105,11 @@ export async function maySendMarketing(person: MarketingPerson) {
   }
 }
 
+const memberFields = { id: users.id, email: users.email, createdAt: users.createdAt };
+
 async function lockMember(tx: Transaction, id: string) {
-  const [member] = await tx
-    .select({ id: users.id, email: users.email })
-    .from(users)
-    .where(eq(users.id, id))
-    .for("update");
-  return member?.id === id ? normalizeSuppressionEmail(member.email) : undefined;
+  const [member] = await tx.select(memberFields).from(users).where(eq(users.id, id)).for("update");
+  return member?.id === id ? member : undefined;
 }
 
 async function erased(tx: Transaction, email: string) {
@@ -152,21 +149,26 @@ const mismatch = () =>
 
 async function resolveRefusal(tx: Transaction, input: Refusal) {
   const email = normalizeSuppressionEmail(input.email ?? "");
-  const member = input.userId ? await lockMember(tx, input.userId) : undefined;
-  if (!z.email().max(254).safeParse(email).success) {
+  let member = input.userId ? await lockMember(tx, input.userId) : undefined;
+  if (!email.includes("@") || email.length > 254) {
     if (input.email !== undefined) mismatch();
     return targets({ ...input, userId: member ? (input.userId ?? "") : "" });
   }
   const address = (await erased(tx, email))
     ? undefined
     : await suppressionHmac(email, marketingKey());
-  if (member === email) return targets(input, address);
+  if (member && normalizeSuppressionEmail(member.email) === email) return targets(input, address);
 
   const changes = memberEmailChanges;
   const old = await suppressionHmac(email, blockKey());
-  const departure = (later: boolean) =>
-    tx
-      .select({ userId: changes.userId, state: changes.state })
+  const departure = async (later: boolean, lock: boolean) => {
+    const query = tx
+      .select({
+        id: changes.id,
+        userId: changes.userId,
+        state: changes.state,
+        createdAt: changes.createdAt,
+      })
       .from(changes)
       .where(
         and(
@@ -177,50 +179,70 @@ async function resolveRefusal(tx: Transaction, input: Refusal) {
         ),
       )
       .orderBy(later ? asc(changes.createdAt) : desc(changes.createdAt), changes.id)
+      .limit(1);
+    const [move] = await (lock ? query.for("update") : query);
+    return move;
+  };
+
+  // An older account can still have arrived at this address after the refusal.
+  const present = async (holder: typeof member, until?: Date) => {
+    if (!holder?.createdAt || holder.createdAt > input.refusedAt) return false;
+    const [arrival] = await tx
+      .select({ id: changes.id })
+      .from(changes)
+      .where(
+        and(
+          eq(changes.userId, holder.id),
+          eq(changes.newHmac, old),
+          gt(changes.createdAt, input.refusedAt),
+          until ? lte(changes.createdAt, until) : undefined,
+        ),
+      )
       .limit(1)
       .for("update");
+    return !arrival;
+  };
 
-  // The first departure after an address-only refusal identifies its holder.
-  // A named member must match the address or their own recorded departure.
-  let [prior] = await departure(!input.userId);
-  if (!prior && !input.userId) {
+  let prior;
+  if (input.userId) {
+    prior = await departure(false, true);
+    if (!prior || prior.userId !== input.userId) {
+      mismatch();
+      return address ? targets({ cioIds: input.cioIds ?? [] }, address) : [];
+    }
+  } else {
     const [holder] = await tx
-      .select({ id: users.id, email: users.email, createdAt: users.createdAt })
+      .select(memberFields)
       .from(users)
       .where(eq(users.email, email))
       .limit(1)
       .for("update");
-    if (!holder) {
-      const [latest] = await departure(false);
-      if (latest?.state !== "released") prior = latest;
-    } else if (
-      !address &&
-      normalizeSuppressionEmail(holder.email) === email &&
-      holder.createdAt &&
-      holder.createdAt <= input.refusedAt
-    ) {
-      // A returning account may be older than its arrival at this mailbox.
-      const [arrival] = await tx
-        .select({ id: changes.id })
-        .from(changes)
-        .where(
-          and(
-            eq(changes.userId, holder.id),
-            eq(changes.newHmac, old),
-            gt(changes.createdAt, input.refusedAt),
-          ),
-        )
-        .limit(1)
-        .for("update");
-      if (!arrival) return targets({ ...input, userId: holder.id });
+    // Take member locks before move locks. Discover the departing member
+    // first, then make sure the same move still applies under lock.
+    const next = await departure(true, false);
+    const move = next ?? (await departure(false, false));
+    if (!move || (!next && (holder || move.state === "released"))) {
+      if (holder && normalizeSuppressionEmail(holder.email) === email && (await present(holder))) {
+        if (!address) return targets({ ...input, userId: holder.id });
+      } else if (move?.state === "released") mismatch();
+      return address ? targets(input, address) : [];
+    }
+    member = await lockMember(tx, move.userId);
+    prior = await departure(!!next, true);
+    if (
+      !prior ||
+      prior.id !== move.id ||
+      prior.userId !== move.userId ||
+      prior.state !== move.state ||
+      prior.createdAt.getTime() !== move.createdAt.getTime()
+    )
+      throw new Error("Marketing address changed");
+    if (!(await present(member, prior.createdAt))) {
+      mismatch();
+      return address ? targets({}, address) : [];
     }
   }
-  if (!prior || (input.userId && prior.userId !== input.userId)) {
-    if (input.userId) mismatch();
-    if (!address) return [];
-    return targets(input.userId ? { cioIds: input.cioIds ?? [] } : input, address);
-  }
-  const current = member ?? (await lockMember(tx, prior.userId));
+  const current = member && normalizeSuppressionEmail(member.email);
   const mailbox = prior.state !== "released" ? address : undefined;
   if (!current) return mailbox ? targets({ cioIds: input.cioIds ?? [] }, mailbox) : [];
   const entries = targets({ ...input, userId: prior.userId }, mailbox);
@@ -229,8 +251,35 @@ async function resolveRefusal(tx: Transaction, input: Refusal) {
   return entries;
 }
 
+/** Driver errors can contain the full query. Only the number may leave here. */
+export function marketingError(error: unknown) {
+  let errno = 0;
+  for (let depth = 0; depth < 4 && typeof error === "object" && error !== null; depth++) {
+    const value: unknown = Reflect.get(error, "errno");
+    if (typeof value === "number" && Number.isSafeInteger(value)) {
+      errno = value;
+      break;
+    }
+    error = Reflect.get(error, "cause");
+  }
+  return Object.assign(new Error(String(errno)), { errno });
+}
+
 export async function saveMarketingOptOut(db: MySql2Database, input: Refusal) {
   if (!marketingEnabled()) return;
+  const attempt = async (retries: number): Promise<void> => {
+    try {
+      await saveRefusal(db, input);
+    } catch (error) {
+      const safe = marketingError(error);
+      if (safe.errno === 1213 && retries > 0) return attempt(retries - 1);
+      throw safe;
+    }
+  };
+  await attempt(3);
+}
+
+async function saveRefusal(db: MySql2Database, input: Refusal) {
   if (!input.eventId.trim() || !/^[a-zA-Z0-9_-]{1,64}$/.test(input.source))
     throw new Error("Invalid marketing event");
   const eventKey = eventDigest(input.source, input.eventId);
@@ -241,7 +290,7 @@ export async function saveMarketingOptOut(db: MySql2Database, input: Refusal) {
       console.error("marketing_not_stored count=1 alert=marketing-blocked");
       return;
     }
-    const prior = await tx.select().from(stops).where(eq(stops.eventKey, eventKey));
+    const prior = await tx.select().from(stops).where(eq(stops.eventKey, eventKey)).for("update");
     // A retry can finish profile discovery, but cannot bind a different address or owner.
     if (prior.some((row) => row.endedAt)) {
       console.error("marketing_not_stored count=1 alert=marketing-ended-replay");
@@ -275,7 +324,7 @@ export async function endMarketingOptOut(db: MySql2Database, click: Click) {
   if (!click.clickId.trim()) throw new Error("Marketing click required");
   const endingKey = eventDigest("click", click.clickId);
   await db.transaction(async (tx) => {
-    const email = "email" in click ? click.email : await lockMember(tx, click.userId);
+    const email = "email" in click ? click.email : (await lockMember(tx, click.userId))?.email;
     if (!email) throw new Error("Marketing identity required");
     if (await erased(tx, email)) return;
     const entries =

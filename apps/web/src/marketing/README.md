@@ -64,6 +64,8 @@ The receipt counts held people under `MARKETING_PROFILE_OWNERSHIP_UNPROVEN`.
 For each row counted in `unprovenMarketingProfileRows`, verify ownership
 before retrying. A signup copy alone proves no ownership. Check standalone
 IDs too. The site has no independent directory of them.
+A widely shared ID can stop erasure with `MARKETING_PROFILE_READ_LIMIT`.
+Check the linked events and profile history with the list owner before retrying.
 
 1. While the address is still available, look up the original and normalized
    spellings at Customer.io. Compare profile history and recorded moves.

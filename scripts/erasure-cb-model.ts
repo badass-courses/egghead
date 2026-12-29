@@ -339,31 +339,27 @@ function strings(value: Cell | undefined): string[] {
 }
 const marketingProfileKey = (row: Row) => JSON.stringify([row["kind"], row["identifier"]]);
 
-/** A direct member row on an unshared event proves ownership of the
- * profile. An address copied at signup cannot prove that on its own. */
+/** Only direct member rows establish profile ownership. Copies neither
+ * add an owner nor cancel another member's claim. */
 function marketingProfileOwners(stops: Row[]) {
-  const members = stops.filter((row) => row["kind"] === "user");
-  const direct = new Map(
-    members
-      .filter(
-        (member) =>
-          member["originalId"] === null &&
-          !members.some(
-            (r) => r["eventKey"] === member["eventKey"] && r["identifier"] !== member["identifier"],
-          ),
-      )
-      .map((row) => [row["eventKey"], row["identifier"]]),
-  );
-  const owners = new Map<string, Set<Cell>>();
-  const verified = new Map<string, Set<Cell>>();
+  const direct = new Map<string, Set<string>>();
+  for (const row of stops) {
+    if (row["kind"] !== "user" || row["originalId"] !== null) continue;
+    const event = z.string().parse(row["eventKey"]);
+    const members = direct.get(event) ?? new Set<string>();
+    members.add(z.string().parse(row["identifier"]));
+    direct.set(event, members);
+  }
+  const owners = new Map<string, Set<string>>();
+  const verified = new Map<string, Set<string>>();
   for (const row of stops) {
     if (row["kind"] !== "contact" && row["kind"] !== "cio") continue;
-    const member = direct.get(row["eventKey"]);
-    if (!member) continue;
+    const members = direct.get(z.string().parse(row["eventKey"]));
+    if (!members) continue;
     const links = row["source"] === "operator-link" ? verified : owners;
     const key = marketingProfileKey(row);
-    const linked = links.get(key) ?? new Set<Cell>();
-    linked.add(member);
+    const linked = links.get(key) ?? new Set<string>();
+    for (const member of members) linked.add(member);
     links.set(key, linked);
   }
   return (row: Row) =>
@@ -740,7 +736,13 @@ export async function buildPlan(input: {
           (r["kind"] === "user" && r["identifier"] === id) ||
           (verified && r["kind"] === "address" && r["identifier"] === verified),
       );
-      const events = new Set(mine.map((r) => r["eventKey"]));
+      const ownEvents = new Set(mine.map((r) => r["eventKey"]));
+      const events = new Set(ownEvents);
+      const otherMembers = new Set(
+        stops
+          .filter((r) => r["kind"] === "user" && r["identifier"] !== id)
+          .map((r) => r["eventKey"]),
+      );
       const owners = marketingProfileOwners(stops);
       // Follow every occurrence of a profile tied to this person. A copy
       // made at signup alone says nothing about who owns a profile.
@@ -752,7 +754,11 @@ export async function buildPlan(input: {
           if (row["kind"] === "user") return row["identifier"] === id;
           if (row["kind"] === "address") {
             if (verified && verified === row["identifier"]) return true;
-            if (events.has(row["eventKey"])) {
+            // A profile alone gives no claim on another member's address.
+            if (
+              ownEvents.has(row["eventKey"]) ||
+              (events.has(row["eventKey"]) && !otherMembers.has(row["eventKey"]))
+            ) {
               keepHashes.add(row);
               return true;
             }

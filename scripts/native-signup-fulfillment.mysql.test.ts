@@ -3606,6 +3606,37 @@ void test("signup copies each open address refusal to its new account once", asy
       ),
       [{ originalId: "one", source: "test" }],
     );
+
+    const team = await teamFixture(false);
+    await pool.execute(
+      "INSERT INTO egghead_MarketingOptOut (id,eventKey,kind,identifier,source,refusedAt) VALUES ('team','team','address',?,'test',NOW())",
+      [await suppressionHmac(team.email, "synthetic-marketing")],
+    );
+    await pool.query(`CREATE TRIGGER retry_copy BEFORE INSERT ON egghead_MarketingOptOut FOR EACH ROW
+      BEGIN
+        IF NEW.identifier = 'first-attempt' THEN
+          SIGNAL SQLSTATE '40001' SET MYSQL_ERRNO = 1213, MESSAGE_TEXT = 'retry';
+        END IF;
+      END`);
+    let attempts = 0;
+    try {
+      const { userId } = await fulfillTeamCheckout(team.signed, team.snapshot, team.expanded, {
+        ...deps(),
+        newUserId: () => (++attempts === 1 ? "first-attempt" : randomUUID()),
+      });
+      assert.equal(attempts, 2);
+      assert.deepEqual(
+        (await usersFor(team.email)).map((row) => row["id"]),
+        [userId],
+      );
+      assert.equal((await subscriptionsFor(userId)).length, 1);
+      assert.deepEqual(
+        await rows("SELECT identifier FROM egghead_MarketingOptOut WHERE originalId='team'"),
+        [{ identifier: userId }],
+      );
+    } finally {
+      await pool.query("DROP TRIGGER retry_copy");
+    }
   } finally {
     delete process.env["EGGHEAD_MARKETING_OPT_OUT"];
     delete process.env["EGGHEAD_MARKETING_HMAC_KEY"];
