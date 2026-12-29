@@ -2060,11 +2060,16 @@ void test("what doesn't stand in a release's way is counted, or left alone", asy
 void test("two members who left one address are both released, or neither", async () => {
   const fake = fakeStripe();
   const { who } = await left(fake);
-  await db.query(
-    ...recordedChange(randomUUID(), "earlier-leaver", await hash(who.oldEmail), "done"),
-  );
+  const earlier = randomUUID();
+  await db.query(...recordedChange(earlier, "earlier-leaver", await hash(who.oldEmail), "done"));
   const release = await releasing(fake, who.oldEmail);
   assert.equal(release.dry["changes"], 2);
+  // One of them came back since: that isn't what was approved.
+  const set = "UPDATE egghead_MemberEmailChange SET state = ? WHERE id = ?";
+  await db.query(set, ["undone", earlier]);
+  await refuses(release.apply(), "PLAN_MISMATCH");
+  assert.deepEqual(await statesAt(who.oldEmail), ["done", "undone"]);
+  await db.query(set, ["done", earlier]);
   assert.deepEqual(await release.apply(), {
     mode: "apply",
     release: true,
