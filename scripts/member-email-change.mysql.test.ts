@@ -2747,7 +2747,8 @@ void test("sealed: a release takes the rows of everyone it releases, and stops a
     await inIndex(who.oldEmail, "9241");
     await moves(fake, who, from(who.oldEmail, who.newEmail));
     await inIndex(who.oldEmail, "9242");
-    // Only one of the two is recorded as gone.
+    // Only one of the two is recorded as gone from here. The other left another address.
+    await moves(fake, earlier, from(earlier.oldEmail, earlier.newEmail));
     const conflict: RefusalCode[] = ["RAILS_IDENTITY_CONFLICT"];
     const early = await releasing(fake, who.oldEmail);
     assert.deepEqual(early.dry.refusals, conflict);

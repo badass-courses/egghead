@@ -105,12 +105,7 @@ async function readRails(
     : [];
   const sealed = from.sealed && to.sealed;
   return {
-    rails:
-      sealed && railsUserId !== null
-        ? others.length
-          ? "conflict"
-          : "account"
-        : railsPlace(from, to, railsUserId),
+    rails: sealed ? (others.length ? "conflict" : "account") : railsPlace(from, to, railsUserId),
     sealed,
     otherRailsAccounts: { found: others.length, here: here.length },
   };

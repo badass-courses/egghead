@@ -145,7 +145,7 @@ export type DatabaseFacts = {
   readonly suppressed: boolean;
   readonly toReserved: boolean;
   readonly checkoutOpen: boolean;
-  /** `account`: the index is sealed and says nothing against this member's own link. */
+  /** `account`: the index is sealed and has nobody else at either address. */
   readonly rails: "none" | "moved" | "first" | "conflict" | "unavailable" | "account";
   /** The identity index is sealed: no load will ever move an address in it again. */
   readonly sealed: boolean;
