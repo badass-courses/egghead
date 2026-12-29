@@ -220,6 +220,9 @@ try {
       assert.equal(formatMembershipCost(2_000, "jpy", 1), "¥2,000");
       assert.equal(formatMembershipCost(500, "isk", 1), "ISK 5");
       assert.equal(formatMembershipCost(500, "ugx", 1), "UGX 5");
+      assert.equal(formatMembershipCost(149_000, "huf", 1), "HUF 1,490");
+      assert.equal(formatMembershipCost(5_250, "kwd", 2), "KWD 10.500");
+      assert.equal(formatMembershipCost(500, "no code", 1), null);
     }),
     check("CourseBuilder product prices use major currency units", () => {
       assert.equal(formatProductPrice(20, "usd"), "$20");
