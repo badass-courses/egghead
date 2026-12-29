@@ -1034,13 +1034,14 @@ void test("somebody Rails deleted, and a newer Rails account at the address: tha
     await w.left({ people: [], rows: [["202", HERE]], marks: ["101"] });
   }));
 
-for (const [when, deps] of [
-  ["between the plan and the delete", (add) => ({ beforeTransaction: add })],
+for (const [when, writes, deps] of [
+  ["between the plan and the delete", 0, (add) => ({ beforeTransaction: add })],
   [
     "while the delete runs",
+    1,
     (add) => ({ beforeRead: (phase) => (phase === "commit-check" ? add() : Promise.resolve()) }),
   ],
-] satisfies [string, (add: () => Promise<void>) => CliDependencies][])
+] satisfies [string, number, (add: () => Promise<void>) => CliDependencies][])
   void test(`the other old account gets an account here ${when}: everybody stays`, () =>
     inWorld(async (w) => {
       await movedOnto(w);
@@ -1051,7 +1052,13 @@ for (const [when, deps] of [
       const added = deps(async () => {
         await w.person("second", "second@example.invalid", "202");
       });
-      assert.equal(await w.apply(added), 2);
+      let begun = 0;
+      const beforeMutations = async () => {
+        begun += 1;
+      };
+      assert.equal(await w.apply({ ...added, beforeMutations }), 2);
+      // Seen as early as it can be: before the first row is written, if it was there by then.
+      assert.equal(begun, writes);
       await w.left({ people: ["old", "second"], rows: [...theirRows], marks: [] });
     }));
 
