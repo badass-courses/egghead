@@ -517,6 +517,8 @@ void test("the evidence for a member who moved has to cover the address Rails st
 void test("somebody new at a released address goes alone: the old member keeps account, row and plan", () =>
   inWorld(async (w) => {
     await releasedAddress(w);
+    // They have a row at another address as well. Only the one here has to be released.
+    await w.listed("before@example.invalid", "101");
     // The old member's customer is on the site too, and Rails names it under this address.
     await w.db.execute(
       "INSERT INTO egghead_MerchantCustomer (id,userId,merchantAccountId,identifier,createdAt) VALUES ('mc-old','old','account','cus_old','2020-01-01 00:00:00')",
@@ -526,7 +528,14 @@ void test("somebody new at a released address goes alone: the old member keeps a
     const plan = await erased(w, requests, { http: oldPlan });
     assert.equal(plan.legacyIndexMarkers, 0);
     assert.equal(plan.legacyIndexStays, 1);
-    await w.left({ people: ["old"], rows: [["101", FORMER]], marks: [] });
+    await w.left({
+      people: ["old"],
+      rows: [
+        ["101", FORMER],
+        ["101", "before@example.invalid"],
+      ],
+      marks: [],
+    });
     assert.deepEqual(
       await queryRows(w.db, "SELECT userId, identifier FROM egghead_MerchantCustomer"),
       [{ userId: "old", identifier: "cus_old" }],
