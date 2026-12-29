@@ -119,6 +119,8 @@ const writes = [
   "archive_post",
   "list_tags",
   "set_tags",
+  "get_course",
+  "set_course_lessons",
 ];
 
 const settings = [

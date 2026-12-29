@@ -974,6 +974,174 @@ it.skipIf(!mysqlUrl)(
 			courses: [{ id: course.id, title: 'A course', slug: course.fields.slug }],
 			tags: [{ id: 'one', name: 'One', primary: true }],
 		})
+		const outline = (id: string, bearer = token) => mcp('get_course', { id }, bearer)
+		const order = [{ id: 'section', lessonIds: [id] }]
+		const editOrder = (lastKnown: unknown, order: unknown) => ({ id: course.id, lastKnown, order })
+		expect(await refusal('get_course', { id: course.id }, other)).toMatchObject({
+			code: 'NotFound',
+		})
+		expect(await outline(course.id, admin)).toMatchObject({
+			id: course.id,
+			title: 'A course',
+			slug: course.fields.slug,
+			access: 'pro',
+			state: 'draft',
+			order,
+			items: [
+				{
+					id: 'section',
+					kind: 'section',
+					lessons: [
+						{ id, kind: 'lesson', title: create.title, slug, state: 'archived', access: 'free' },
+					],
+				},
+			],
+		})
+		expect(await refusal('set_course_lessons', editOrder(order, []), admin)).toMatchObject({
+			code: 'Conflict',
+		})
+		expect(await refusal('set_course_lessons', { id: course.id, order }, admin)).toMatchObject({
+			code: 'InvalidInput',
+		})
+		const another = Post.parse(
+			await mcp('create_post', {
+				...create,
+				postType: 'course',
+				idempotencyKey: 'second course',
+				title: 'Second course',
+			}),
+		)
+		const lesson = Post.parse(
+			await mcp('create_post', {
+				...create,
+				idempotencyKey: 'added lesson',
+				videoResourceId: VIDEO,
+			}),
+		)
+		await mcp('publish_post', { id: lesson.id, version: lesson.version, lastKnownState: 'draft' })
+		await mcp('publish_post', { id: another.id, version: another.version, lastKnownState: 'draft' })
+		const originalLesson = await stored(lesson.id)
+		const added = [{ id: lesson.id }, { id }]
+		const link = { id: another.id, lastKnown: [], order: added }
+		expect(await refusal('set_course_lessons', link, other)).toMatchObject({ code: 'NotFound' })
+		expect(
+			await refusal('set_course_lessons', {
+				...link,
+				order: [{ id }, { id: separate.id }, { id: lesson.id }],
+			}),
+		).toMatchObject({ code: 'NotFound' })
+		expect((await outline(another.id)).order).toEqual([])
+		expect(await refusal('set_course_lessons', { ...link, order: [{ id }, { id }] })).toMatchObject(
+			{ code: 'Conflict' },
+		)
+		await Promise.all(wires.later)
+		const refreshesBeforeOrder = wires.later.length
+		const races = await Promise.all([
+			call('set_course_lessons', link),
+			call('set_course_lessons', link),
+		])
+		const results = await Promise.all(races.map(async (response) => (await response.json()).result))
+		expect(results.filter((result) => !result.isError)).toHaveLength(1)
+		expect(JSON.parse(results.find((result) => result.isError).content[0].text)).toMatchObject({
+			code: 'Conflict',
+		})
+		expect(wires.later).toHaveLength(refreshesBeforeOrder + 1)
+		await Promise.all(wires.later)
+		expect(told.at(-1)).toMatchObject({ ids: expect.arrayContaining([another.id, lesson.id, id]) })
+		expect((await outline(another.id)).order).toEqual(added)
+		expect(wires.found.get(lesson.id)).toMatchObject({
+			courseLinked: true,
+			path: '/' + another.fields.slug + '/' + lesson.fields.slug,
+		})
+		expect(wires.found.has(another.id)).toBe(true)
+		expect(await stored(lesson.id)).toEqual(originalLesson)
+		expect((await stored(another.id)).post?.fields.contentMcpAudit.at(-1)).toMatchObject({
+			userId: author.id,
+			actorLabel: 'switchb-proof',
+		})
+		const nested = [{ id: 'section', lessonIds: [id, lesson.id] }]
+		await pool.query(
+			"INSERT INTO egghead_ContentResourceResource (resourceOfId,resourceId) VALUES (?, 'section')",
+			[another.id],
+		)
+		expect(await refusal('set_course_lessons', editOrder(order, nested), admin)).toMatchObject({
+			code: 'UnsupportedCourse',
+		})
+		await pool.query(
+			"DELETE FROM egghead_ContentResourceResource WHERE resourceOfId=? AND resourceId='section'",
+			[another.id],
+		)
+		await mcp('set_course_lessons', editOrder(order, nested), admin)
+		expect((await outline(course.id, admin)).order).toEqual(nested)
+		expect((await mcp('get_post', { id: lesson.id })).courses).toHaveLength(2)
+		const moved = [{ id: lesson.id }, { id: 'section', lessonIds: [id] }]
+		await mcp('set_course_lessons', editOrder(nested, moved), admin)
+		expect(await refusal('set_course_lessons', editOrder(nested, order), admin)).toMatchObject({
+			code: 'Conflict',
+		})
+		expect(await mcp('set_course_lessons', editOrder(moved, order), admin)).toMatchObject({
+			removedLessonIds: [lesson.id],
+			order,
+		})
+		expect((await mcp('get_post', { id: lesson.id })).courses).toHaveLength(1)
+		expect(await stored(lesson.id)).toEqual(originalLesson)
+		// A change of lesson owner also changes who may move it in the editor.
+		const reversed = [...added].reverse()
+		await pool.query("UPDATE egghead_ContentResource SET createdById='other' WHERE id=?", [
+			lesson.id,
+		])
+		expect(
+			await refusal('set_course_lessons', { id: another.id, lastKnown: added, order: reversed }),
+		).toMatchObject({ code: 'NotFound' })
+		await pool.query('UPDATE egghead_ContentResource SET createdById=? WHERE id=?', [
+			author.id,
+			lesson.id,
+		])
+		expect((await outline(another.id)).order).toEqual(added)
+		expect(
+			await mcp('set_course_lessons', { id: another.id, lastKnown: added, order: reversed }),
+		).toMatchObject({ order: reversed })
+		expect(
+			await mcp('set_course_lessons', { id: another.id, lastKnown: reversed, order: [] }),
+		).toMatchObject({ removedLessonIds: [id, lesson.id] })
+		expect(wires.found.get(lesson.id)).toMatchObject({
+			courseLinked: false,
+			path: '/' + lesson.fields.slug,
+		})
+		expect(await stored(lesson.id)).toEqual(originalLesson)
+		await pool.query(
+			"INSERT INTO egghead_ContentResource (id,type,createdById,fields) VALUES ('imported','course',?,JSON_OBJECT('slug','imported','title','Imported')), ('unmarked','post',?,JSON_OBJECT('postType','lesson','slug','unmarked','title','Unmarked','state','published'))",
+			[author.id, author.id],
+		)
+		expect(await refusal('get_course', { id: 'imported' })).toMatchObject({
+			code: 'UnsupportedCourse',
+		})
+		expect(
+			await refusal('set_course_lessons', { id: 'imported', lastKnown: [], order: [] }),
+		).toMatchObject({ code: 'UnsupportedCourse' })
+		expect(
+			await refusal('set_course_lessons', { ...link, order: [{ id: 'unmarked' }] }),
+		).toMatchObject({ code: 'Conflict', message: expect.stringMatching(/access/i) })
+		expect((await outline(another.id)).order).toEqual([])
+		await pool.query(
+			"INSERT INTO egghead_ContentResourceResource (resourceOfId,resourceId) VALUES (?, 'unmarked')",
+			[another.id],
+		)
+		expect(
+			await refusal('set_course_lessons', {
+				id: another.id,
+				lastKnown: [{ id: 'unmarked' }],
+				order: [],
+			}),
+		).toMatchObject({ code: 'Conflict', message: expect.stringMatching(/access/i) })
+		expect((await outline(another.id)).order).toEqual([{ id: 'unmarked' }])
+		await pool.query(
+			"DELETE FROM egghead_ContentResourceResource WHERE resourceOfId=? AND resourceId='unmarked'",
+			[another.id],
+		)
+		await mcp('unpublish_post', { id: another.id })
+		await mcp('unpublish_post', { id: lesson.id })
+
 		await pool.query(
 			"UPDATE egghead_ContentResource SET fields=JSON_SET(fields,'$.postType','unsupported-format') WHERE id=?",
 			[id],
@@ -1189,4 +1357,5 @@ it.skipIf(!mysqlUrl)(
 			wires.job.mock.calls.map(([event]) => z.object({ name: z.string() }).parse(event).name),
 		).not.toContain('post/created')
 	},
+	30000,
 )

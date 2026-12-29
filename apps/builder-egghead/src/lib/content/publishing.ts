@@ -43,6 +43,7 @@ import { siteAccess } from "@/lib/posts/site-access";
 import { LessonVideoRequired, videoStatus } from "@/lib/posts/post-video";
 import { canAttachVideo } from "@/server/video-parent-access";
 import { publishWarnings } from "@/lib/posts/publish-checklist";
+import { readCourse, writeCourseOrder } from "./course";
 import { headlessPublishingEnabled } from "./headless";
 import type { PublishingStore } from "./store";
 
@@ -333,6 +334,16 @@ export function publishingStore(ability: AppAbility): PublishingStore {
         ),
       ),
     publishing: {
+      getCourse: (id) =>
+        run(() => {
+          requireLocal();
+          return readCourse(ability, id);
+        }),
+      setCourseLessons: (input, audit) =>
+        run(() => {
+          requireLocal();
+          return writeCourseOrder(ability, input, audit);
+        }),
       listTags: () =>
         run(async () => {
           requireLocal();

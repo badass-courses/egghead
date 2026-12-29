@@ -50,6 +50,16 @@ With publishing off, the draft tools use the original unlisted draft store. With
 
 Use `list_tags` for the available IDs and names. Send `set_tags` the post `id`, the complete ordered `tagIds` and a `primaryTagId` from that list. To clear all tags, send an empty list and `null`. An unknown tag returns its ID and leaves the previous list in place.
 
+## Read and order a course
+
+Call `get_course` with the course `id`. Its `items` list has lesson and section details in order. A section can have a title without a slug or access setting. Keep the entire `order` array, including empty sections.
+
+Call `set_course_lessons` with `id`, the original `order` as `lastKnown`, and the full new `order`. Use `{"id":"lesson-a"}` for a direct lesson and `{"id":"section-a","lessonIds":["lesson-b","lesson-c"]}` for a section. Keep all existing sections and use each lesson at most once. The response names the lessons that left this course in `removedLessonIds`. Their posts and other courses stay intact.
+
+The writer compares the full order under lock. On a conflict, read again and review the new order before retrying. You need permission to manage the course, each added, removed or moved item and its parents. Course posts with lesson posts and one level of existing sections are supported. Imported course or lesson rows, nested sections and changes to a shared section return `UnsupportedCourse`.
+
+An explicit lesson access setting normally follows the lesson. Without a clear setting, membership in a published course can change who can watch. The writer checks what the site would show before and after the change. If access would change, it rolls back the entire order. Choose the lesson's access separately before trying again.
+
 ## Device API
 
 Use the same bearer token on `/api/posts`. The optional `X-Actor-Label` defaults to `device-api`. Send JSON with `POST` using the `create_post` arguments. Supply an `idempotencyKey` on every create. A new post returns 201 and `created: true`. A repeat returns 200 and `created: false`. Reusing a deleted post's key returns 409. Read with `GET ?id=...` or `GET ?slug=...`.

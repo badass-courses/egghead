@@ -85,6 +85,7 @@ export async function devicePostRequest(
         Unauthorized: [403, "Unauthorized"],
         Conflict: [409, failure.currentState ? "post_state_conflict" : "Conflict"],
         UnsupportedPost: [422, "unsupported_post"],
+        UnsupportedCourse: [422, "unsupported_course"],
         VersionCollision: [409, "post_version_collision"],
         StoreUnavailable: [503, "StoreUnavailable"],
         SavedIncomplete: [500, "post_saved_update_incomplete"],

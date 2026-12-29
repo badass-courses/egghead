@@ -12,6 +12,7 @@ export class ContentFailure extends Schema.TaggedError<ContentFailure>()("Conten
     "Unauthorized",
     "Conflict",
     "UnsupportedPost",
+    "UnsupportedCourse",
     "VersionCollision",
     "SavedIncomplete",
     "StoreUnavailable",
@@ -208,4 +209,44 @@ export const setTagsContract = defineContract("set_tags", {
   input: Schema.Struct({ id, tagIds: Schema.Array(id), primaryTagId: Schema.NullOr(id) }),
   output: ContentPost,
   annotations: write,
+});
+
+const CourseOrder = Schema.Array(
+  Schema.Struct({ id, lessonIds: Schema.optional(Schema.Array(id)) }),
+);
+export type CourseOrder = typeof CourseOrder.Type;
+const detail = {
+  id,
+  title: Schema.String,
+  slug: Schema.NullOr(Schema.String),
+  state: Schema.String,
+  access: Schema.NullOr(Schema.Literal("free", "pro")),
+};
+const lesson = Schema.Struct({ ...detail, kind: Schema.Literal("lesson") });
+const outline = {
+  ...detail,
+  version: id,
+  order: CourseOrder,
+  items: Schema.Array(
+    Schema.Union(
+      lesson,
+      Schema.Struct({ ...detail, kind: Schema.Literal("section"), lessons: Schema.Array(lesson) }),
+    ),
+  ),
+};
+export const getCourseContract = defineContract("get_course", {
+  ...common,
+  description:
+    "Read the course and its ordered sections and lessons. Keep order for the next change.",
+  input: Schema.Struct({ id }),
+  output: Schema.Struct(outline),
+  annotations: read,
+});
+export const setCourseLessonsContract = defineContract("set_course_lessons", {
+  ...common,
+  description:
+    "Replace all course links. Send the order you read as lastKnown and the full new order. Use {id} for a lesson or {id,lessonIds} for an existing section. Omitted lessons leave this course.",
+  input: Schema.Struct({ id, lastKnown: CourseOrder, order: CourseOrder }),
+  output: Schema.Struct({ ...outline, removedLessonIds: Schema.Array(id) }),
+  annotations: { ...write, destructive: true },
 });

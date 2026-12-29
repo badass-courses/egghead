@@ -15,6 +15,8 @@ import {
   readPostContract,
   listPostsContract,
   listTagsContract,
+  getCourseContract,
+  setCourseLessonsContract,
   setTagsContract,
   publishPostContract,
   unpublishPostContract,
@@ -58,6 +60,13 @@ export class ContentStore extends Context.Tag("egghead/ContentStore")<
       audit: ContentAudit,
     ) => Effect.Effect<ContentPost, ContentFailure>;
     readonly publishing?: {
+      getCourse: (
+        id: string,
+      ) => Effect.Effect<typeof getCourseContract.output.Type, ContentFailure>;
+      setCourseLessons: (
+        input: typeof setCourseLessonsContract.input.Type,
+        audit: ContentAudit,
+      ) => Effect.Effect<typeof setCourseLessonsContract.output.Type, ContentFailure>;
       listTags: () => Effect.Effect<typeof listTagsContract.output.Type, ContentFailure>;
       setTags: (
         post: ContentPost,
@@ -210,6 +219,20 @@ export const setTags = implement(setTagsContract, (input) =>
   }),
 );
 
+export const getCourse = implement(getCourseContract, ({ id }) =>
+  Effect.gen(function* () {
+    if (!(yield* ContentActor).canList) return yield* Effect.fail(missing());
+    return yield* (yield* publisher).getCourse(id);
+  }),
+);
+export const setCourseLessons = implement(setCourseLessonsContract, (input) =>
+  Effect.gen(function* () {
+    const actor = yield* ContentActor;
+    if (!actor.canCreate) return yield* Effect.fail(missing());
+    return yield* (yield* publisher).setCourseLessons(input, auditOf(actor));
+  }),
+);
+
 export const contentCapabilities = [listPosts, getPost, createDraft, updateDraft] as const;
 export const publishingCapabilities = [
   implement(listVersionedPostsContract, listPostsHandler),
@@ -224,6 +247,8 @@ export const publishingCapabilities = [
   archivePost,
   listTags,
   setTags,
+  getCourse,
+  setCourseLessons,
 ] as const;
 export type ContentCapability =
   | (typeof contentCapabilities)[number]
