@@ -2176,6 +2176,11 @@ it("route and own-form action statically configure the same 300-second after lif
     [
       ["../../src/app/api/auth/[...nextauth]/route.ts", "/api/auth/[...nextauth]"],
       ["../../src/app/login/page.tsx", "/login"],
+      // Their buttons email somebody, most of them after the answer.
+      ["../../src/app/pricing/page.tsx", "/pricing"],
+      ["../../src/app/signup/checkout/page.tsx", "/signup/checkout"],
+      ["../../src/app/team/invite/[token]/page.tsx", "/team/invite/[token]"],
+      ["../../src/app/team/page.tsx", "/team"],
     ].map(async ([source, page]) => {
       if (!source || !page) throw new Error("Missing duration probe source");
       // The installed App analyzer ignores pageType, but its shared d.ts
@@ -2192,10 +2197,9 @@ it("route and own-form action statically configure the same 300-second after lif
       return z.object({ maxDuration: z.number() }).parse(result);
     }),
   );
-  expect(info.map((result) => result.maxDuration)).toEqual([
-    queue.LOGIN_ONLY_MAX_DURATION_SECONDS,
-    queue.LOGIN_ONLY_MAX_DURATION_SECONDS,
-  ]);
+  expect(info.map((result) => result.maxDuration)).toEqual(
+    Array.from({ length: 6 }, () => queue.LOGIN_ONLY_MAX_DURATION_SECONDS),
+  );
 });
 
 it("cached foreground clients and captured methods cannot be used after acknowledgment", async () => {

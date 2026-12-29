@@ -35,6 +35,9 @@ import { TeamOptions, SubscriptionOptions, type SubscriptionOption } from "./sub
 import { nativeSignupStartAvailable } from "../../signup/native-signup-runtime";
 import { nativeSignupOffered } from "../../signup/native-signup-start";
 
+// Server Actions inherit their page duration, including after() work.
+export const maxDuration = 300;
+
 const title = "Membership pricing";
 const description = "Plans and prices for an egghead membership, for yourself or your team.";
 

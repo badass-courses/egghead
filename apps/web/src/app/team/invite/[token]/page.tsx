@@ -20,6 +20,9 @@ import {
 import { NavAccountFollows } from "../../../nav-account-follows";
 import { acceptTeamInvite, requestTeamInviteSignIn } from "../../actions";
 
+// Server Actions inherit their page duration, including after() work.
+export const maxDuration = 300;
+
 export const metadata: Metadata = {
   title: "Team invitation | egghead",
   description: "Accept an invitation to an egghead team membership.",
