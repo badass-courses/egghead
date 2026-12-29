@@ -625,6 +625,8 @@ interface Whole {
   readonly namesOf: NamesOf;
   /** The keys of the import's rows that stay as they are now, whatever the reason. */
   readonly staying: ReadonlySet<string>;
+  /** Who was on the block list at this look. Only to notice who has come off it since. */
+  readonly wereBlocked: ReadonlySet<string>;
 }
 interface Prepared {
   readonly whole: Whole;
@@ -845,7 +847,7 @@ async function prepare(
       !(row.table === SEAT && seatsOfBlocked.has(row.id)),
   );
   return {
-    whole: { all: rows, nowMs, namesOf, staying },
+    whole: { all: rows, nowMs, namesOf, staying, wereBlocked: blockedIds },
     check: {
       rows: rows.length,
       done,
@@ -964,7 +966,7 @@ async function writeBatch(
   db: EggheadDatabase,
   { rows, reliesOn }: Batch,
   columns: Columns,
-  { all, nowMs, namesOf, staying }: Whole,
+  { all, nowMs, namesOf, staying, wereBlocked }: Whole,
 ) {
   const key = suppressionKey();
   return db.transaction(async (tx) => {
@@ -1023,13 +1025,23 @@ async function writeBatch(
     const seatIds = idsIn(all, SEAT);
     const grantIds = idsIn(all, GRANT);
     const holders = (item: InState) => holdersOf(item.row.before, membersOf, seatIds, stayingNow);
+    const losing = open
+      .filter(takesAway)
+      .flatMap((item) => peopleIn(item.row.table, [item.now], membersOf))
+      .filter((id) => wereBlocked.has(id));
     // Only who is on the block list now: somebody can have come off it since the last look.
     const blockedIds = await blockedAccounts(
       tx,
-      open.flatMap((item) => [...namedIn(item), ...holders(item).map((seat) => seat.userId)]),
+      [
+        ...open.flatMap((item) => [...namedIn(item), ...holders(item).map((seat) => seat.userId)]),
+        ...losing,
+      ],
       namesOf,
       (people) => peopleBlocked(tx, people, key),
     );
+    // That look kept nothing for the sake of somebody blocked. Now it may have to.
+    if (losing.some((id) => !blockedIds.has(id)))
+      throw new UndoRowChangedError("somebody came off the block list while the undo ran");
     const blocked = blockedAmong(open, blockedIds, holders);
     // The start check had nobody on the block list here. Others may depend on their rows.
     if ([...blocked.values()].some(({ restored }) => restored === "nothing"))

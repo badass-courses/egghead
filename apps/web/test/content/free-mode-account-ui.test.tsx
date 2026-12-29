@@ -75,6 +75,14 @@ it("flag-off navigation retains both account entries", () => {
   expect(html.match(/Sign in/g)).toHaveLength(2);
 });
 
+it("reserves the sign-in panel without exposing a form while the session is pending", () => {
+  vi.stubEnv("EGGHEAD_FREE_MODE", "0");
+  const html = renderToStaticMarkup(<LoginPage searchParams={new Promise(() => {})} />);
+  expect(html).toContain("Checking your session");
+  expect(html).toContain("<span skullet-bar");
+  expect(html).not.toContain("<form");
+});
+
 for (const value of ["1", undefined, "0", "true"]) {
   it(`server layout passes flag ${value} through the real client nav`, () => {
     vi.stubEnv("EGGHEAD_FREE_MODE", value);

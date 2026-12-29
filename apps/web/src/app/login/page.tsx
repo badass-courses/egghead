@@ -1,3 +1,4 @@
+import { SkeletonBox } from "skullet/react";
 import { isMembershipApex } from "../../membership-host";
 import type { Metadata } from "next";
 import { headers } from "next/headers";
@@ -67,15 +68,18 @@ function LoginLoadingState() {
       <h1 className="sr-only" id="auth-loading-title">
         Checking your session
       </h1>
-      <div aria-hidden className="grid animate-pulse gap-3 motion-reduce:animate-none">
-        <span className="h-3 w-24 rounded-full bg-well" />
-        <span className="h-9 w-3/4 rounded-xl bg-well" />
-        <span className="h-5 w-full rounded-lg bg-well" />
+      <div aria-hidden className="grid gap-2.5">
+        <SkeletonBox width="7rem" height="0.875rem" />
+        <SkeletonBox width="72%" height="2.25rem" />
+        <SkeletonBox width="96%" height="1rem" />
+        <SkeletonBox width="62%" height="1rem" />
       </div>
-      <div aria-hidden className="grid animate-pulse gap-4 motion-reduce:animate-none">
-        <span className="h-4 w-28 rounded-full bg-well" />
-        <span className="h-13 w-full rounded-xl bg-well" />
-        <span className="h-13 w-full rounded-xl bg-well" />
+      <div aria-hidden className="grid gap-4">
+        <div className="grid gap-2">
+          <SkeletonBox width="7rem" height="1.25rem" />
+          <SkeletonBox width="100%" height="3.25rem" radius="0.75rem" />
+        </div>
+        <SkeletonBox width="100%" height="3rem" radius="0.75rem" />
       </div>
     </section>
   );

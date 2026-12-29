@@ -56,7 +56,11 @@ vi.mock("../../src/content/markdown-content", () => ({ MarkdownContent: vi.fn() 
 
 import type { JsonFields } from "../../src/content/fields";
 import { getLessonById } from "../../src/content/lesson";
-import { LessonFactsExperience, LessonPlayerExperience } from "../../src/content/lesson-page";
+import {
+  LessonEmbedPageStatic,
+  LessonFactsExperience,
+  LessonPlayerExperience,
+} from "../../src/content/lesson-page";
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -123,6 +127,20 @@ async function playback(fields: JsonFields, courseLinked = false) {
   const html = renderToStaticMarkup(await LessonPlayerExperience({ lesson }));
   return { html, lesson, lessonReads };
 }
+
+it("shows loading controls only while lesson access is pending", async () => {
+  const { lesson, html } = await playback({ isProContent: true });
+  const Pending = React.lazy(() => new Promise<{ default: () => null }>(() => {}));
+  const pending = renderToStaticMarkup(
+    await LessonEmbedPageStatic({ lesson, accessComponent: React.createElement(Pending) }),
+  );
+
+  expect(pending).toContain('data-video-state="pending"');
+  expect(pending).toContain("Loading lesson video");
+  expect(pending).toContain("<span skullet-bar");
+  expect(pending).not.toContain("https://example.com/video.mp4");
+  expect(html).not.toContain("Loading lesson video");
+});
 
 for (const fields of [
   { isProContent: true },

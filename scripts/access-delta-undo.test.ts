@@ -39,6 +39,7 @@ import {
   type UndoResult,
   type UndoStep,
 } from "../apps/web/src/access/rails-access-delta-undo";
+import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
 import { FIXTURE_DDL, FIXTURE_TABLES, ids, julyCourseBuilder } from "./access-delta.fixtures";
 import { novemberExportText, NOW_ISO } from "./access-delta.fixtures";
 import { describeError, isRetryable } from "./access-delta-errors";
@@ -2336,6 +2337,151 @@ void describe(
         assert.deepEqual([progress.written, progress.blocked, leftIn(end)], [0, [], ["s1 in_use"]]);
         assert.equal((await access()).get("p1")?.size, 1, what);
       }, Promise.resolve());
+    });
+
+    void test("somebody lifted before their batch keeps what the import gave them for what they lost", async () => {
+      const mine = grant("mine", { userId: "p1" });
+      const cases: [string, readonly Row[], Row][] = [
+        ["a grant of their own", [], grant("given", { userId: "p1" })],
+        [
+          "a grant of their team",
+          [seat("s1", "p1", "t1")],
+          grant("given", { organizationId: "t1" }),
+        ],
+      ];
+      await cases.reduce(async (previous, [what, seats, given]) => {
+        await previous;
+        await query("DELETE FROM egghead_ErasureSuppression");
+        const world = (grants: readonly Row[]): World => ({
+          egghead_User: [person("p1")],
+          egghead_Organization: [team("t1")],
+          egghead_OrganizationMembership: seats,
+          egghead_Entitlement: grants,
+        });
+        const rows = await imported(
+          world([mine]),
+          world([{ ...mine, metadata: { seen: true } }, given]),
+        );
+        // Somebody ends their old grant after the import, so the undo leaves it alone.
+        await query("UPDATE egghead_Entitlement SET deletedAt = ? WHERE id = 'mine'", [PAST]);
+        await blockAddress("p1@example.test");
+        const { start, progress, end } = await undo.undoImport(db, rows, {
+          now,
+          onProgress: async ({ batches }) => {
+            if (batches.length === 0) await liftBlocks("91");
+          },
+        });
+        assert.deepEqual(
+          [start.blockedPeople, start.open.remove, start.kept],
+          [["p1"], 1, []],
+          what,
+        );
+        assert.deepEqual(
+          [progress.written, end?.blockedPeople, end?.open.remove],
+          [0, [], 0],
+          what,
+        );
+        assert.deepEqual(
+          end?.kept.map(({ id }) => id),
+          ["given"],
+          what,
+        );
+        assert.equal((await access()).get("p1")?.size, 1, what);
+      }, Promise.resolve());
+    });
+
+    void test("a lift counts for one of several in a batch, after an unrelated batch, and in a swap", async () => {
+      const gift = (id: string, userId: string, more: Record<string, unknown> = {}) =>
+        grant(id, { userId, ...more });
+      const seen = { metadata: { seen: true } };
+      interface LiftCase {
+        readonly what: string;
+        readonly was: readonly Row[];
+        readonly is: readonly Row[];
+        readonly blocked: readonly string[];
+        readonly batchSize: number;
+        /** p1 is lifted after this many batches. */
+        readonly liftAfter: number;
+        readonly written: number;
+        readonly kept: string;
+        /** Whether each one has access at the end. */
+        readonly access: Readonly<Record<string, number>>;
+      }
+      const cases: readonly LiftCase[] = [
+        {
+          what: "somebody else in the batch is still blocked",
+          was: [gift("mine1", "p1"), gift("mine2", "p2")],
+          is: [
+            gift("mine1", "p1", seen),
+            gift("mine2", "p2", seen),
+            gift("given1", "p1"),
+            gift("given2", "p2"),
+          ],
+          blocked: ["p1", "p2"],
+          batchSize: 10,
+          liftAfter: 0,
+          written: 1,
+          kept: "given1",
+          access: { p1: 1, p2: 0 },
+        },
+        {
+          what: "a batch about somebody else came first",
+          was: [gift("mine1", "p1"), gift("theirs", "p2")],
+          is: [
+            gift("mine1", "p1", seen),
+            gift("theirs", "p2", { deletedAt: PAST }),
+            gift("given1", "p1"),
+          ],
+          blocked: ["p1"],
+          batchSize: 1,
+          liftAfter: 1,
+          written: 1,
+          kept: "given1",
+          access: { p1: 1, p2: 1 },
+        },
+        {
+          what: "the import moved somebody else's grant to them",
+          was: [gift("mine1", "p1"), gift("moved", "p2")],
+          is: [gift("mine1", "p1", seen), gift("moved", "p1")],
+          blocked: ["p1"],
+          batchSize: 10,
+          liftAfter: 0,
+          written: 0,
+          kept: "moved",
+          access: { p1: 1, p2: 0 },
+        },
+      ];
+      await mapInOrder(cases, async ({ what, ...one }) => {
+        await query("DELETE FROM egghead_ErasureSuppression");
+        const world = (grants: readonly Row[]): World => ({
+          egghead_User: [person("p1"), person("p2")],
+          egghead_Organization: [],
+          egghead_OrganizationMembership: [],
+          egghead_Entitlement: grants,
+        });
+        const rows = await imported(world(one.was), world(one.is));
+        // Their old grants end after the import, so the undo leaves those alone.
+        await query("UPDATE egghead_Entitlement SET deletedAt = ? WHERE id LIKE 'mine%'", [PAST]);
+        await mapInOrder(one.blocked, (id) => blockAddress(`${id}@example.test`));
+        const { start, progress, end } = await undo.undoImport(db, rows, {
+          now,
+          batchSize: one.batchSize,
+          onProgress: async ({ batches }) => {
+            // The lift is for p1's Rails account alone.
+            if (batches.length === one.liftAfter) await liftBlocks("91");
+          },
+        });
+        assert.deepEqual([start.blockedPeople.toSorted(), start.kept], [one.blocked, []], what);
+        assert.equal(progress.written, one.written, what);
+        assert.deepEqual(end?.open, nothingLeft, what);
+        assert.deepEqual(
+          end?.kept.map(({ id }) => id),
+          [one.kept],
+          what,
+        );
+        const has = await access();
+        assert.deepEqual({ p1: has.get("p1")?.size, p2: has.get("p2")?.size }, one.access, what);
+      });
     });
 
     void test("a seat of an account that is gone ends, also in a team in use", async () => {

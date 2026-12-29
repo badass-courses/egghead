@@ -1,3 +1,4 @@
+import { PendingDetails } from "../loading-states";
 import Link from "next/link";
 import { Suspense } from "react";
 
@@ -31,7 +32,7 @@ async function MembershipReceipts() {
 export default function InvoicesPage() {
   return (
     <RecoveryPage title={title}>
-      <Suspense fallback={<p>Checking your sign-in…</p>}>
+      <Suspense fallback={<PendingDetails label="Checking your sign-in…" />}>
         <MembershipReceipts />
       </Suspense>
       <p>

@@ -57,9 +57,10 @@ const openAgain = and(
   ),
 );
 
-/** For mail that someone with an account here just asked for: their sign-in link, or the
- * note that we have their payment. Every other mail keeps `runtimeSuppressionCheck("send")`,
- * which a lift doesn't open. The caller must have found the account. */
+/** For mail that someone with an account here just asked for (their sign-in link, or a note
+ * instead of it), and for a team owner's invitation. Every other mail keeps
+ * `runtimeSuppressionCheck("send")`, which a lift doesn't open. The caller must have found
+ * the account. */
 export function accountMailSuppressionCheck(): SuppressionCheck {
   const check = createSuppressionCheck({
     purpose: "send",

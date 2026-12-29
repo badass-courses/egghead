@@ -1,3 +1,4 @@
+import { WorkshopsSkeleton } from "../../workshops/workshop-loading";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
@@ -63,7 +64,13 @@ async function WorkshopDrafts({ searchParams }: { searchParams: Promise<{ cursor
 
 export default function WorkshopDraftsPage(props: { searchParams: Promise<{ cursor?: string }> }) {
   return (
-    <Suspense fallback={<output>Loading workshop drafts…</output>}>
+    <Suspense
+      fallback={
+        <Container as="main" size="wide">
+          <WorkshopsSkeleton />
+        </Container>
+      }
+    >
       <WorkshopDrafts {...props} />
     </Suspense>
   );
