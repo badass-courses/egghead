@@ -190,6 +190,7 @@ async function world(f: Fixture) {
         expectedDeleteCount: z.number(),
         legacyIndexMarkers: z.number(),
         legacyIndexStays: z.number(),
+        timings: z.array(z.object({ rows: z.number() })),
         targets: z.array(
           z.object({ prefix: z.string(), group: z.string(), blockers: z.array(z.string()) }),
         ),
@@ -574,7 +575,7 @@ for (const first of ["old", "new"] as const)
           first === "new" ? await w.newOwner(FORMER, "new") : await w.request(FORMER),
         ];
         await w.given({ requests }, [[FORMER, withOldCustomer]]);
-        await erased(w, requests, { http: oldPlan });
+        return erased(w, requests, { http: oldPlan });
       };
       if (first === "old") {
         await leaver();
@@ -585,7 +586,8 @@ for (const first of ["old", "new"] as const)
           "INSERT INTO egghead_MerchantCustomer (id,userId,merchantAccountId,identifier,createdAt) VALUES ('mc-old',?,'account','cus_old','2020-01-01 00:00:00')",
           [TOMBSTONE],
         );
-        await owner();
+        // Their account and their entry on the block list, and no row of the old member's.
+        assert.deepEqual((await owner()).timings, [{ rows: 2 }]);
         assert.deepEqual(await queryRows(w.db, "SELECT id, userId FROM egghead_MerchantCustomer"), [
           { id: "mc-old", userId: TOMBSTONE },
         ]);
