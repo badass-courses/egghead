@@ -889,7 +889,13 @@ it.skipIf(!mysqlUrl)(
 		})
 		expect(await drafts()).toEqual(beforeDraft)
 		const keyedDraft = { ...articleInput, idempotencyKey: 'article draft' }
-		const article = Post.parse(await mcp('create_draft', keyedDraft))
+		const firstDraft = await mcp('create_draft', keyedDraft)
+		expect(firstDraft.created).toBe(true)
+		const article = Post.parse(firstDraft)
+		const repeatedDraft = await mcp('create_draft', { ...keyedDraft, body: 'Different text' })
+		expect(repeatedDraft).toMatchObject({
+			id: article.id, created: false, fields: { body: keyedDraft.body },
+		})
 		expect(await mcp('create_post', keyedDraft)).toMatchObject({ id: article.id, created: false })
 		expect(await drafts()).toHaveLength(beforeDraft.length + 1)
 		const latestDraft = await mcp('update_draft', { id: article.id, body: 'Second draft' })
@@ -1402,6 +1408,14 @@ it.skipIf(!mysqlUrl)(
 		const privateChange = "Lesson private-lesson: you can't read it. Tell its owner that this course changed."
 		const newlyFree = ['Lesson leaving: pro to free', 'Lesson older-lesson: pro to free', privateChange]
 		const restricted = ['Lesson leaving: free to pro', 'Lesson older-lesson: free to pro', privateChange]
+		const hiddenCourse = await mcp('update_post', { ...close, fields: { visibility: 'private' } })
+		expect(hiddenCourse.fields).toMatchObject({ state: 'published', visibility: 'private' })
+		expect(hiddenCourse.warnings).toEqual(expect.arrayContaining(newlyFree))
+		expect(hiddenCourse.warnings).toHaveLength(3)
+		expect((await mcp('get_post', { id: 'leaving' })).fields).toMatchObject({ access: 'free' })
+		const visibleCourse = await program('PUT', '/api/posts', { ...close, fields: { visibility: 'public' } })
+		expect((await visibleCourse.json()).warnings).toEqual(expect.arrayContaining(restricted))
+		expect((await mcp('get_post', { id: 'leaving' })).fields).toMatchObject({ access: 'pro' })
 		const unpublished = await mcp('unpublish_post', close)
 		expect(unpublished.warnings).toEqual(expect.arrayContaining(newlyFree))
 		expect(unpublished.warnings).toHaveLength(3)

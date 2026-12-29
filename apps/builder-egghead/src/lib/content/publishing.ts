@@ -287,7 +287,6 @@ async function withWarnings<T extends object>(
   write: (reportAccess?: (changes: LessonAccessChange[]) => void) => Promise<T>,
 ) {
   const warnings = action === "publish" ? [...publishWarnings] : [];
-  const compare = course && action !== "save";
   function report(changes: LessonAccessChange[]) {
     for (const { row, before, after } of changes) {
       const readable = ability.can("read", subject("Content", { ...row, resources: null }));
@@ -299,8 +298,8 @@ async function withWarnings<T extends object>(
     }
   }
   try {
-    const result = await write(compare ? report : undefined);
-    return { ...result, ...((compare || action === "publish") && { warnings }) };
+    const result = await write(course ? report : undefined);
+    return { ...result, ...((course || action === "publish") && { warnings }) };
   } catch (error) {
     if (error instanceof PostUpdateIncomplete && warnings.length) error.warnings = warnings;
     throw error;
@@ -338,23 +337,23 @@ export async function changeDevicePost(ability: AppAbility, input: Change, audit
   await checkVideo(ability, input.videoResourceId);
   const fields = input.fields ?? {};
   return withWarnings(ability, input.action, post.fields.postType === "course", async (reportAccess) => {
-  const saved = await writePostUpdateToDatabase({
-    currentPost: post,
-    action: input.action,
-    updatedById: audit.userId,
-    postUpdate: { id: post.id, fields: { title: post.fields.title, ...fields } },
-    chosenAccess: fields.access,
-    lastKnownState: input.lastKnownState,
-    device: {
-      audit,
-      titleSupplied: fields.title !== undefined,
-      reportAccess,
-      version: input.version,
-      draftOnly: input.draftOnly,
-      videoResourceId: input.videoResourceId,
-    },
-  });
-  return readSavedPost(ability, saved.id);
+    const saved = await writePostUpdateToDatabase({
+      currentPost: post,
+      action: input.action,
+      updatedById: audit.userId,
+      postUpdate: { id: post.id, fields: { title: post.fields.title, ...fields } },
+      chosenAccess: fields.access,
+      lastKnownState: input.lastKnownState,
+      device: {
+        audit,
+        titleSupplied: fields.title !== undefined,
+        reportAccess,
+        version: input.version,
+        draftOnly: input.draftOnly,
+        videoResourceId: input.videoResourceId,
+      },
+    });
+    return readSavedPost(ability, saved.id);
   });
 }
 

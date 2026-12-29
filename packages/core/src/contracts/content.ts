@@ -151,9 +151,9 @@ export const listVersionedPostsContract = {
 export const createVersionedDraftContract = {
   ...createDraftContract,
   description:
-    "Create a draft. Reuse the same idempotencyKey on retry. Keys are shared with create_post.",
+    "Create a draft. Reuse the same idempotencyKey on retry. Keys are shared with create_post. When created=false, nothing was written and the response shows the stored text.",
   input: Schema.Struct({ ...draftInput.fields, idempotencyKey: id }),
-  output: VersionedDraft,
+  output: Schema.Struct({ ...VersionedDraft.fields, created: Schema.Boolean }),
   annotations: { ...write, idempotent: true },
 };
 export const updateVersionedDraftContract = { ...updateDraftContract, output: VersionedDraft };
@@ -183,11 +183,17 @@ export const createPostContract = defineContract("create_post", {
   output: Schema.Struct({ ...ContentPost.fields, created: Schema.Boolean }),
   annotations: { ...write, idempotent: true },
 });
+const postWithWarnings = Schema.Struct({
+  ...ContentPost.fields,
+  warnings: Schema.optional(Schema.Array(Schema.String)),
+});
 export const updatePostContract = defineContract("update_post", {
   ...common,
-  description: "Update only supplied fields. Optionally check the version read." + versionScope,
+  description:
+    "Update only supplied fields. Optionally check the version read. Course warnings name lessons whose access changed." +
+    versionScope,
   input: Schema.Struct({ id, fields: Schema.optional(UpdateFields), version: Schema.optional(id) }),
-  output: ContentPost,
+  output: postWithWarnings,
   annotations: write,
 });
 const videoInput = { videoResourceId: id };
@@ -249,17 +255,14 @@ export const unpublishPostContract = defineContract("unpublish_post", {
   description:
     "Return a published post to draft state. Course warnings name lessons whose access changed.",
   input: Schema.Struct({ id }),
-  output: Schema.Struct({
-    ...ContentPost.fields,
-    warnings: Schema.optional(Schema.Array(Schema.String)),
-  }),
+  output: postWithWarnings,
   annotations: write,
 });
 export const archivePostContract = defineContract("archive_post", {
   ...common,
   description: "Archive a post. Course warnings name lessons whose access changed.",
   input: Schema.Struct({ id }),
-  output: unpublishPostContract.output,
+  output: postWithWarnings,
   annotations: write,
 });
 
