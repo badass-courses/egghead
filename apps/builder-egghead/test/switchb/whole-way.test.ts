@@ -1414,5 +1414,4 @@ it.skipIf(!mysqlUrl)(
 			wires.job.mock.calls.map(([event]) => z.object({ name: z.string() }).parse(event).name),
 		).not.toContain('post/created')
 	},
-	30000,
 )
