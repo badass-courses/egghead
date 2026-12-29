@@ -4,6 +4,7 @@ import {
   FixedMessageError,
   reportSubscriptionAlert,
   reportSubscriptionReceipt,
+  reportSubscriptionWarning,
   safeErrorSummary,
   SubscriptionDataError,
 } from "./alerts";
@@ -31,19 +32,19 @@ export interface DisputeCancelStripe {
   readonly events: { retrieve(id: string): PromiseLike<unknown> };
 }
 
-/** `money-returned`: the dispute was won, so the plan runs on. Builder answers with
- * exactly these. Anything else is a refusal. */
-export const DISPUTE_CANCEL_OUTCOMES = [
-  "cancelled",
-  "already-canceled",
-  "missing",
-  "money-returned",
-] as const;
+/** What builder answers. `money-returned`: the dispute was won, so the plan runs on.
+ * Anything else is a refusal. */
+export const BUILDER_DISPUTE_ANSWERS = ["cancelled", "already-canceled", "money-returned"] as const;
+/** `missing`: Stripe told web itself that it has no such plan. */
+export const DISPUTE_CANCEL_OUTCOMES = [...BUILDER_DISPUTE_ANSWERS, "missing"] as const;
 export type DisputeCancelOutcome = (typeof DISPUTE_CANCEL_OUTCOMES)[number];
 
 /** What a person reads when the bank didn't keep the money. */
 export const DISPUTE_MONEY_RETURNED =
   "The dispute's money came back, so the plan wasn't ended. Nothing to cancel; have a look.";
+/** What a person reads when a dispute came while membership changes were off. */
+export const DISPUTE_WRITES_BLOCKED =
+  "A dispute came while membership changes were off, and nothing tries again. Check the dispute in Stripe. If the money is still gone, cancel the plan.";
 
 export type DisputeCancelRequest = {
   readonly disputeId: string;
@@ -55,7 +56,7 @@ export type AskBuilderToEnd = (input: {
   readonly disputeId: string;
   readonly customerId: string;
   readonly subscriptionId: string;
-}) => Promise<DisputeCancelOutcome>;
+}) => Promise<(typeof BUILDER_DISPUTE_ANSWERS)[number]>;
 
 const subscriptionStatusSchema = z.object({ id: z.string().min(1), status: z.string().min(1) });
 
@@ -76,8 +77,19 @@ async function currentStatus(stripe: DisputeCancelStripe, id: string) {
  * member may be in the right. */
 function notEnded(): never {
   throw new FixedMessageError(
-    "A plan wasn't ended after a dispute. Check the dispute in Stripe, then cancel the plan.",
+    "A plan wasn't ended after a dispute. Check the dispute in Stripe. If the money is still gone, cancel the plan.",
   );
+}
+
+/** Say in the log why Stripe couldn't be read, then what a person has to do. */
+export function notRead(
+  code: "dispute-plan-unread" | "dispute-status-unread",
+  error: unknown,
+  ids: Record<string, string | null>,
+): never {
+  const { name, type, code: errorCode } = safeErrorSummary(error);
+  reportSubscriptionWarning(code, { ...ids, name, type, code: errorCode });
+  return notEnded();
 }
 
 /**
@@ -92,14 +104,16 @@ export async function cancelDisputedSubscription(
   { disputeId, stripeCustomerId, stripeSubscriptionId }: DisputeCancelRequest,
   askBuilder: AskBuilderToEnd,
 ): Promise<DisputeCancelOutcome> {
+  // Nobody looked for the customer's other plans, so this one's status doesn't settle it.
+  if (stripeCustomerId === null) notEnded();
   try {
     if (TERMINAL.has(await currentStatus(stripe, stripeSubscriptionId))) return "already-canceled";
   } catch (error) {
     if (isResourceMissing(error)) return "missing";
-    throw error;
+    return notRead("dispute-status-unread", error, { disputeId, stripeSubscriptionId });
   }
-  // Builder needs both to prove the dispute. Without them a person looks.
-  if (disputeId === UNRESOLVED_DISPUTE_ID || stripeCustomerId === null) notEnded();
+  // Builder can't prove a dispute it can't look up. A person has to.
+  if (disputeId === UNRESOLVED_DISPUTE_ID) notEnded();
   try {
     return await askBuilder({
       disputeId,

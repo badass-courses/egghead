@@ -47,10 +47,18 @@ Pausing sales doesn't stop this.
 - **`alert=dispute-money-returned`:** the dispute was won, so the plan runs on.
   There is nothing to cancel. Have a look at the dispute.
 - **`alert=retries-exhausted` with "A plan wasn't ended after a dispute":** act now.
-  Builder refused or didn't answer, several times. Look up the event's dispute in
-  Stripe. If the money is still gone, cancel the customer's running egghead plans
-  there: at once, no credit, no final invoice. The alert names the disputed plan;
-  `warning=dispute-plan-not-ended` names each plan that didn't end.
+  Builder refused or didn't answer, or Stripe couldn't be read, several times. Look
+  up the event's dispute in Stripe. If the money is still gone, cancel the customer's
+  running egghead plans there: at once, no credit, no final invoice. If builder's log
+  says `newer-plan`, the plan was bought after the bank took the money: ask first.
+  The alert names the disputed plan. `warning=dispute-plan-not-ended` names each plan
+  an attempt failed for, also one that ended on a later try, so look at its status
+  now. `warning=dispute-plan-unread` and `-status-unread` say why Stripe couldn't be
+  read.
+- **`alert=dispute-cancel-writes-blocked`:** the dispute came while membership changes
+  were off. It counts as handled, so nothing tries again. Do the same by hand. If it
+  has only an event id, the customer may be one that Rails still bills; then Rails
+  handles it.
 - `alert=dispute-cancel-disputed-unresolved`, `-siblings-skipped` or
   `-siblings-unlisted`: we couldn't tell whose plan it is, or list the others.
   Check the customer's plans in Stripe.

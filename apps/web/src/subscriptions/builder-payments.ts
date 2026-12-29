@@ -21,7 +21,7 @@ import {
   readTriedTeamSession,
 } from "@egghead/core/team-session";
 import { membershipCheckoutOrigin, subscriptionCheckoutReady } from "./configuration";
-import { DISPUTE_CANCEL_OUTCOMES } from "./dispute-cancel";
+import { BUILDER_DISPUTE_ANSWERS } from "./dispute-cancel";
 import type { PaymentAttempt, PaymentObservation } from "./team-attempt";
 import { FixedMessageError, reportSubscriptionAlert } from "./alerts";
 import { productionWriterRequested, subscriptionWriterOptions } from "./production";
@@ -193,7 +193,7 @@ export async function endDisputedPlan(input: {
   subscriptionId: string;
 }) {
   const result = z
-    .object({ status: z.enum(DISPUTE_CANCEL_OUTCOMES) })
+    .object({ status: z.enum(BUILDER_DISPUTE_ANSWERS) })
     .safeParse(await submit({ action: "dispute-cancel", ...input }));
   if (!result.success) unavailable();
   return result.data.status;
