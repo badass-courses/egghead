@@ -225,7 +225,7 @@ The target must match runtime, database, host hash and database-user hash. Write
 
 **No lift from the block list while an undo runs.** Ask whoever applies lifts (`returned:lift --command apply`) to stop, and wait until they confirm that none is running and that none will be started. Only then start the real run. Tell them when a real run has ended with 0 (everybody has their old access) or 2 (it is through, and some rows need the desk); the table below has both. After any other exit code nobody applies one, also not between two runs. If the undo is given up, Piston says when lifts can go on. The undo starts by ending the seats the import opened for people on the list, and it doesn't open one again when they come off it later. A lift from a sign-in changes nothing here, because it names no Rails account.
 
-**If a lift was applied anyway,** tell Piston and the Egghead desk who it was. That person can be without their team seat or another grant, and the undo may not list it. The batches after the lift look at everything again, but what was taken before it isn't given back. The next import gives them back what Rails still has for them. Don't open anything by hand.
+**If a lift was applied anyway,** tell Piston and the Egghead desk who it was. That person can be without their team seat or another grant, and the undo may not list it. Let the undo run on. Before it takes anything more from that person, it looks at everything again. What it already took of the import's access stays gone; their old access comes back only if the undo can still restore it. The next import gives them back what Rails still has for them. Don't open anything by hand.
 
 Then set these in one shell, the way the import had them when it was applied:
 
@@ -334,7 +334,7 @@ The other steps are only for rows with `blocked: false`:
 
 **`group_too_large`** means more than 40 rows would have to change in one transaction, and PlanetScale could end that. Nothing is written for anybody. Don't work around it by changing rows. Give the list to the desk, it is in `<cursor>.rollback-check.json`. The limit is `UNDO_MAX_GROUP`, and raising it needs a timing on a test database first, because forty rows took about ten of the 20 seconds.
 
-**Then compare with Stripe.** The grant writer skips an event when it thinks the end is already right, so after an undo it doesn't repair an old end by itself. Run `pnpm exec tsx apps/web/src/subscriptions/grants/compare-stripe.ts --out '<private file>'` and take what it finds to the desk, but nothing about somebody on the block list goes back to them. Compare with Rails as well, with a new dry run of the import. **The undo only knows the import's own rows.** Two things it can't see: a grant the import never touched that ran out by itself since, and something that was taken away by hand after the import had already closed it. The undo opens such a row again.
+**Then compare with Stripe.** The grant writer skips an event when it thinks the end is already right, so after an undo it doesn't repair an old end by itself. Run `pnpm exec tsx apps/web/src/subscriptions/grants/compare-stripe.ts --out '<private file>'` and take what it finds to the desk, but nothing about somebody on the block list goes back to them. Compare with Rails as well, with a new dry run of the import in a new folder. **The undo only knows the import's own rows.** Two things it can't see: a grant the import never touched that ran out by itself since, and something that was taken away by hand after the import had already closed it. The undo opens such a row again.
 
 **One at a time.** Don't run an undo beside an apply, a resume or another undo. There is no lock for that, only two checks. The undo looks at the import's cursor before every batch and once more at the end, and stops with exit 3 when it changed. The import looks for the undo's file (`<cursor>.rollback.json`) before it starts and at every batch, and stops when it is there. Both only work in the same folder, and nothing notices a second undo.
 
@@ -417,7 +417,7 @@ The saved plan names them (`blockedRailsUserIds`). Before its first write, an ap
 - the erasure is recorded before their batch looks: that batch rolls back and the run stops. The batches before it stay. Dry-run into a new folder, review it and apply that plan;
 - their batch has already looked: the erasure waits for the batch, then finds what it wrote and deletes it. The apply goes on.
 
-An address that is lifted for one Rails account and also new in the same plan can pass the dry run and still stop a later batch. Nothing is written for it; dry-run again.
+An address that is lifted for one Rails account and also new in the same plan can pass the dry run and still stop a later batch. Nothing is written for it; dry-run again in a new folder.
 
 Adding many addresses to the list and a batch can also wait for each other. MySQL then ends one of the two, and that one has written nothing. If it is the import, it exits 75: go on with `--resume`. If it is the command that adds the addresses, run it again. The deletion pass keeps that person for a later pass.
 
