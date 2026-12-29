@@ -8,12 +8,13 @@
 //
 // Each one reads the deletion marks in the database, and writes nothing there.
 import { createHash } from "node:crypto";
-import { readFile, stat, writeFile } from "node:fs/promises";
+import { readFile, rm, stat, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { suppressionHmac } from "@egghead/core/erasure-suppression";
+import { normalizeSuppressionEmail, suppressionHmac } from "@egghead/core/erasure-suppression";
 import { z } from "zod";
+import { isRailsScrubbedEmail } from "../apps/web/src/access/blocked-people";
 import {
   LEGACY_IDENTITY_KEY_ENV,
   legacyRailsIdMarker,
@@ -94,12 +95,23 @@ async function readDeleted(
 const accountRows = z.array(
   z.object({ id: z.string(), email: z.string(), railsUserId: z.string() }),
 );
+/** The address Rails left behind for this very account when it deleted it. */
+const isScrambledFor = (email: string, railsUserId: string) =>
+  isRailsScrubbedEmail(email) &&
+  normalizeSuppressionEmail(email).startsWith(`user_${railsUserId}_`);
 /**
  * The accounts here whose Rails account Rails deleted. `cameBack`: their address was
  * blocked, and they took the block off themselves by signing in. They stay.
+ * `scrambled`: they came here after that deletion, with the address it left behind.
  */
 async function readAccountsOf(db: Db, railsUserIds: readonly string[], key: string) {
-  const found: { id: string; railsUserId: string; hmac: string; cameBack: boolean }[] = [];
+  const found: {
+    id: string;
+    railsUserId: string;
+    hmac: string;
+    scrambled: boolean;
+    cameBack: boolean;
+  }[] = [];
   await sequence(batchesOf(railsUserIds, 1000), async (batch) => {
     const rows = accountRows.parse(
       await queryRows(
@@ -114,6 +126,7 @@ async function readAccountsOf(db: Db, railsUserIds: readonly string[], key: stri
         id,
         railsUserId,
         hmac: await suppressionHmac(email, key),
+        scrambled: isScrambledFor(email, railsUserId),
       })),
     );
     const lifted = new Set(
@@ -219,19 +232,26 @@ export async function runKeptFile(
       accounts: await readAccountsOf(db, exported.deleted, key),
       unknown: await readUnknownTo(db, known),
     }));
-    /** For a person to look at while Rails can still be asked. A new try replaces it. */
+    /**
+     * For a person to look at while Rails can still be asked. A new try replaces the list
+     * of an earlier one, and takes it away if there is nobody to name.
+     */
     const list = async (name: string, rows: readonly { id: string; railsUserId: string }[]) => {
-      if (!rows.length) return;
+      const at = `${given(values.out)}.${name}.json`;
+      if (!rows.length) {
+        await rm(at, { force: true });
+        return;
+      }
       const named = rows.map(({ id, railsUserId }) => ({ userId: id, railsUserId }));
-      await writeNew(
-        `${given(values.out)}.${name}.json`,
-        `${JSON.stringify({ version: 1, accounts: named })}\n`,
-        "w",
-      );
+      await writeNew(at, `${JSON.stringify({ version: 1, accounts: named })}\n`, "w");
     };
     const cameBack = accounts.filter((account) => account.cameBack);
     await list("came-back", cameBack);
     await list("unknown-to-rails", unknown);
+    // Their address here says itself that Rails deleted them, so they can still be found
+    // once Rails is off. They have to be cleared here all the same.
+    const scrambledHere = accounts.filter((account) => account.scrambled);
+    await list("scrambled-here", scrambledHere);
     // Rails deleted them, we didn't, and the last evidence doesn't have them. Once Rails is
     // off, nobody could find them any more.
     const openIds = new Set(built.deletions.map(deletedId));
@@ -240,8 +260,12 @@ export async function runKeptFile(
       built.deletions.filter((row) => deletedId(row) === null).map((row) => row.hmac),
     );
     const missing = accounts.filter(
-      ({ railsUserId, hmac, cameBack: back }) =>
-        !back && !openIds.has(railsUserId) && !openHashes.has(hmac) && !deleted.has(railsUserId),
+      ({ railsUserId, hmac, cameBack: back, scrambled: already }) =>
+        !back &&
+        !already &&
+        !openIds.has(railsUserId) &&
+        !openHashes.has(hmac) &&
+        !deleted.has(railsUserId),
     );
     await list("missing-deletions", missing);
     if (missing.length) refuse(`KEPT_DELETIONS_MISSING:${missing.length}`);
@@ -260,6 +284,7 @@ export async function runKeptFile(
       openDeletionsWithoutId: file.deletions.filter((row) => deletedId(row) === null).length,
       deletedInRailsAndBack: cameBack.length,
       unknownToRails: unknown.length,
+      scrambledHere: scrambledHere.length,
       droppedAsDeleted:
         built.people.length + built.deletions.length - file.people.length - file.deletions.length,
       keepUntil: file.header.keepUntil,

@@ -176,6 +176,7 @@ const defaults = {
 };
 let failUpdate: Table | undefined;
 let failWrites = false;
+let failLinks = false;
 let authorType: { id: string } | undefined;
 
 function database() {
@@ -224,7 +225,16 @@ function database() {
           );
         },
       },
-      contentResourceResource: { findMany: edges, findFirst: (query: Query) => edges(query)[0] },
+      contentResourceResource: {
+        findMany: (query: Query) => {
+          if (failLinks) {
+            failLinks = false;
+            throw new Error("lookup failed");
+          }
+          return edges(query);
+        },
+        findFirst: (query: Query) => edges(query)[0],
+      },
       contentResourceVersion: { findFirst: ({ where }: Query) => versions().findLast(where) },
       contentResourceTag: { findMany: findMany(contentResourceTag) },
       contentContributions: {
@@ -421,6 +431,7 @@ beforeEach(() => {
   old = fakeOldIndex();
   failUpdate = undefined;
   failWrites = false;
+  failLinks = false;
   authorType = { id: "author" };
   mocks.transaction.mockImplementation(
     async (run: (tx: ReturnType<typeof database>) => Promise<unknown>) => {
@@ -1089,5 +1100,174 @@ describe.each([
     await expect(add()).rejects.toThrow("indexing paused");
     expect(fields("lesson")).toEqual(before);
     expect(links()).toHaveLength(0);
+  });
+});
+
+describe("when search fails for one after a saved change", () => {
+  /** The change fails for it at once. All others take a moment, longer than that. */
+  function breaks(broken: string) {
+    const slowly = (write: () => unknown) => async (id: string) => {
+      if (id === broken) throw new Error(`${broken} is broken`);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      return write();
+    };
+    mocks.upsert.mockImplementation((doc: Row) =>
+      slowly(() => documents.set(String(doc.id), doc))(String(doc.id)),
+    );
+    mocks.remove.mockImplementation((id: string) => slowly(() => documents.delete(id))(id));
+  }
+  const coursesOf = (id: string) => documents.get(id)?.parentResources;
+  const inCourse = [expect.objectContaining({ id: "course" })];
+  beforeEach(async () => {
+    fields("lesson").state = "published";
+    seed("first", "lesson");
+    link("course", "first");
+    link("course", "lesson", 1);
+    await saveOnScreen(edit("course"));
+    expect([coursesOf("first"), coursesOf("lesson")]).toEqual([inCourse, inCourse]);
+  });
+
+  it("a deleted course's lessons are still told", async () => {
+    breaks("course");
+    await expect(deleteOnScreen("course")).rejects.toThrow("course is broken");
+    expect(resource("course")?.deletedAt).toBeInstanceOf(Date);
+    expect([coursesOf("first"), coursesOf("lesson")]).toEqual([[], []]);
+  });
+
+  it("every course of a deleted lesson still gets its turn", async () => {
+    link("next", "lesson");
+    breaks("course");
+    await expect(deleteOnScreen("lesson")).rejects.toThrow("course is broken");
+    expect(resource("lesson")?.deletedAt).toBeInstanceOf(Date);
+    expect([documents.has("lesson"), documents.has("next")]).toEqual([false, true]);
+  });
+
+  it("the course a lesson moved to still gets its turn", async () => {
+    breaks("first");
+    await expect(updateResourcePosition(move)).rejects.toThrow("first is broken");
+    expect(coursesOf("lesson")).toEqual([expect.objectContaining({ id: "next" })]);
+  });
+
+  it("a lesson that left its course is still told", async () => {
+    breaks("first");
+    await expect(remove()).rejects.toThrow("first is broken");
+    expect(coursesOf("lesson")).toEqual([]);
+  });
+
+  it("a section that left its course is still told", async () => {
+    seed("section", "lesson", {}, "section");
+    seed("nested", "lesson");
+    link("course", "section", 2);
+    link("section", "nested");
+    await saveOnScreen(edit("course"));
+    expect(coursesOf("nested")).toEqual(inCourse);
+    breaks("first");
+    await expect(
+      removePostFromCoursePost({ resourceOfId: "course", postId: "section" }),
+    ).rejects.toThrow("first is broken");
+    expect(coursesOf("nested")).toEqual([]);
+  });
+
+  describe("goes from quick to slow, so that being cut off costs least", () => {
+    /** Which posts search was told about, in order, and what the first one came after. */
+    let told: string[];
+    let before: { invalidated: unknown[]; web: unknown[] } | undefined;
+    beforeEach(async () => {
+      seed("section", "lesson", {}, "section");
+      seed("nested", "lesson");
+      link("course", "section", 2);
+      link("section", "nested");
+      await saveOnScreen(edit("course"));
+      mocks.invalidate.mockClear();
+      mocks.refreshWeb.mockClear();
+      told = [];
+      before = undefined;
+      const tell = (id: string) => {
+        before ??= {
+          invalidated: mocks.invalidate.mock.calls.map(([name]) => name),
+          web: mocks.refreshWeb.mock.calls.flat(2),
+        };
+        told.push(id);
+      };
+      mocks.upsert.mockImplementation((doc: Row) => tell(String(doc.id)));
+      mocks.remove.mockImplementation((id: string) => tell(id));
+    });
+
+    it("a deleted section's course is invalidated before any lesson is refreshed", async () => {
+      await removeSection("section", "/posts");
+      expect(before?.invalidated).toEqual(expect.arrayContaining(["section", "course"]));
+      expect(before?.web).toEqual(["section"]);
+      expect(told).toEqual(["nested", "course"]);
+    });
+
+    it("a deleted lesson goes before its course", async () => {
+      await deleteOnScreen("lesson");
+      expect(before?.invalidated).toEqual(expect.arrayContaining(["lesson", "course"]));
+      expect(told).toEqual(["lesson", "course"]);
+    });
+
+    it("a section is still finished when its courses can't be looked up", async () => {
+      const write = mocks.transaction.getMockImplementation();
+      mocks.transaction.mockImplementationOnce(async (run) => {
+        const result = await write?.(run);
+        failLinks = true;
+        return result;
+      });
+      await expect(removeSection("section", "/posts")).rejects.toThrow("lookup failed");
+      expect(resource("section")?.deletedAt).toBeInstanceOf(Date);
+      expect(told).toEqual(["nested"]);
+    });
+
+    it.each<[string, () => Promise<unknown>, string[], string[]]>([
+      ["a removed lesson", remove, ["course", "lesson"], ["lesson", "first", "nested"]],
+      [
+        "a removed section's lesson",
+        () => removePostFromCoursePost({ resourceOfId: "course", postId: "section" }),
+        ["course", "section"],
+        ["nested", "first", "lesson"],
+      ],
+      [
+        "a lesson that is added",
+        () => {
+          seed("added", "lesson");
+          return addResourceToResource({ parentResourceId: "course", resource: { id: "added" } });
+        },
+        ["course"],
+        ["added", "first", "lesson", "added", "nested"],
+      ],
+      [
+        "a lesson that moves",
+        () => updateResourcePosition(move),
+        ["course", "next"],
+        ["lesson", "first", "nested", "lesson"],
+      ],
+      [
+        "a lesson that moves in a batch",
+        () => updateResourcePositions([move]),
+        ["course", "next"],
+        ["lesson", "first", "nested", "lesson"],
+      ],
+      [
+        "nobody, when only the order changes,",
+        () => updateResourcePosition({ ...move, parentResourceId: "course" }),
+        ["course"],
+        ["first", "lesson", "nested"],
+      ],
+    ])("%s goes before the others, and after the pages", async (_, act, web, order) => {
+      await act();
+      expect(before?.web).toEqual(web);
+      expect(before?.invalidated).toContain("course");
+      expect(told).toEqual(order);
+    });
+  });
+
+  it("reports the first failure of several", async () => {
+    mocks.upsert.mockImplementation(async (doc: Row) => {
+      throw new Error(`${doc.id} is broken`);
+    });
+    mocks.remove.mockImplementation(async (id: string) => {
+      throw new Error(`${id} stays`);
+    });
+    await expect(deleteOnScreen("course")).rejects.toThrow("course stays");
   });
 });
