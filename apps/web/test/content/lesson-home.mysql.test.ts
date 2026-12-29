@@ -2,13 +2,12 @@
 // live schema. Everything happens in one transaction, so no row stays.
 //
 // A lesson can be in several courses. One of them is its home: its own address leads there.
-// Whether a lesson needs a plan, and which course somebody with a single course must have,
-// are read in the same place. These tests hold both against the statement used before.
+// Whether a lesson needs a plan, and which single courses open it, are read in the same
+// place. These tests hold the first against the statement used before, and home as well.
 import mysql, { type RowDataPacket } from "mysql2/promise";
 import { isValidElement } from "react";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
-import { entitlementGrantsAccess } from "../../src/access/evaluate";
 import Page, { generateMetadata } from "../../src/app/[slug]/[entry]/page";
 import { getLessonById, type LessonForPage } from "../../src/content/lesson";
 import { lessonRequiresAccess } from "../../src/content/lesson-access";
@@ -151,16 +150,6 @@ const before = `
   ORDER BY position ASC, createdAt DESC
   LIMIT 1`;
 
-const single = (playlist: number) =>
-  ({
-    entitlementType: "egghead_playlist_access",
-    sourceType: "made-up",
-    status: "active",
-    sellableId: String(playlist),
-    sellableType: "Playlist",
-    restrictedToCountry: null,
-  }) as const;
-
 describe.skipIf(!testUrl)("a lesson's home course", () => {
   const read = new Map<string, { now: LessonForPage; before: string | null }>();
 
@@ -273,9 +262,14 @@ describe.skipIf(!testUrl)("a lesson's home course", () => {
       const { now, before: was } = get(id);
       const home = homeOf(shape);
       expect([id, now.parentCourseId]).toEqual([id, home]);
+      const kept = published(shape).flatMap(([into, way]) => (ways[way].removed ? [] : [into]));
       expect([id, now.parentCourseLegacyRailsPlaylistId]).toEqual([
         id,
-        home ? courses[home].playlist : null,
+        home && kept.includes(home) ? courses[home].playlist : null,
+      ]);
+      expect([id, now.coursePlaylistIds.toSorted((a, b) => a - b)]).toEqual([
+        id,
+        kept.map((into) => courses[into].playlist).toSorted((a, b) => a - b),
       ]);
       expect(now.canonicalPath).toBe(home ? `/${home}/${id}` : `/${id}`);
       if (home === was || (home?.startsWith("twin") && was?.startsWith("twin"))) {
@@ -333,20 +327,19 @@ describe.skipIf(!testUrl)("a lesson's home course", () => {
     ]);
     const params = (slug: Course) => ({ params: Promise.resolve({ slug, entry: id }) });
 
-    it.each([
-      ["big", "small"],
-      ["small", "big"],
-    ] as const)(
-      "opens in %s for somebody who has that course alone, and not for %s",
-      async (here, other) => {
+    it.each(["big", "small"] as const)(
+      "keeps the course in the address on its page: %s",
+      async (here) => {
         const page = await Page(params(here));
         if (!isValidElement<{ lesson: LessonForPage }>(page)) throw new Error("Expected a page");
-        const { lesson: onPage } = page.props;
-        expect(onPage).toMatchObject({ id, parentCourseSlug: here });
-        expect(lessonRequiresAccess(onPage)).toBe(true);
-        const asks = { legacyRailsPlaylistId: onPage.parentCourseLegacyRailsPlaylistId };
-        expect(entitlementGrantsAccess(single(courses[here].playlist), asks)).toBe(true);
-        expect(entitlementGrantsAccess(single(courses[other].playlist), asks)).toBe(false);
+        expect(page.props.lesson).toMatchObject({
+          id,
+          parentCourseSlug: here,
+          parentCourseLegacyRailsPlaylistId: courses[here].playlist,
+          coursePlaylistIds: [courses.small.playlist, courses.big.playlist],
+          canonicalPath: `/${here}/${id}`,
+        });
+        expect(lessonRequiresAccess(page.props.lesson)).toBe(true);
       },
     );
 
