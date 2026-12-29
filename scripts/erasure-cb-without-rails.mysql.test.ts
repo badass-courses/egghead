@@ -776,6 +776,52 @@ void test("somebody Rails deleted holds the same way, and an answer needs no req
     await w.left({ people: [], rows: [["202", HERE]], marks: ["101"] });
   }));
 
+void test("somebody who came back to the old site under a new account isn't deleted by an answer", () =>
+  inWorld(async (w) => {
+    await sharedAddress(w);
+    await w.db.execute(
+      "INSERT INTO egghead_ErasureSuppression (hmac,source,createdAt) VALUES (?,'rails_mailkick','2026-05-01')",
+      [await hash(HERE)],
+    );
+    const at = "2026-05-01T00:00:00.000Z";
+    const facts = [
+      [
+        HERE,
+        railsAccount("101", {
+          erasureAt: at,
+          authoritySource: "axiom-completed-deletion-start",
+          firstDeletionStartedAt: at,
+          lastDeletionCompletedAt: at,
+          activityAfterDeletion: 0,
+          resolvedRailsUserId: null,
+          railsUserCount: 2,
+          ownRailsUserId: "101",
+          newerRailsAccounts: [{ railsUserId: "202", createdAt: "2026-05-02T00:00:00.000Z" }],
+          preAxiomBindings: [
+            {
+              railsUserId: "101",
+              optOutSource: "login",
+              scrambled: true,
+              namesClear: true,
+              canContact: false,
+              otherLiveUsers: 1,
+            },
+          ],
+        }),
+      ],
+    ] as const;
+    const answered = async (is: "same-person" | "somebody-else") => {
+      const sharedAddresses = [await w.shared(HERE, "202", is)];
+      await w.given({ requests: [], sharedAddresses }, facts);
+      return w.dry();
+    };
+    assert.equal((await answered("same-person")).expectedDeleteCount, 0);
+    // The new account is somebody else's: they keep it, and its row.
+    assert.equal((await answered("somebody-else")).expectedDeleteCount, 1);
+    assert.equal(await w.apply(), 0);
+    await w.left({ people: [], rows: [["202", HERE]], marks: ["101"] });
+  }));
+
 void test("a row that lands between the plan and the delete holds the person", () =>
   inWorld(async (w) => {
     await w.person("old", HERE, "101");

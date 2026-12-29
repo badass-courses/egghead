@@ -1268,10 +1268,12 @@ void test("a native buyer with a live subscription holds as paid; activity after
 
 void test("a request for anyone Rails knew holds, and a native row without a request is never deleted", async () => {
   const plan = await capture();
-  for (const id of ["linked", "railsrow", "railsknown", "indexed"]) {
+  for (const id of ["linked", "railsrow", "railsknown"]) {
     const candidate = find(plan, id);
     assert.ok(candidate.blockers.includes(NATIVE_REQUEST_INELIGIBLE), id);
   }
+  // Rails has nobody there now, and the index still has an old account at the address.
+  assert.deepEqual(find(plan, "indexed").blockers, ["SHARED_ADDRESS_UNANSWERED"]);
   // Rails knew it: the request never supplies an erasure time.
   assert.equal(find(plan, "railsknown").group, "erasure-time-unknown");
   const norequest = find(plan, "norequest");
