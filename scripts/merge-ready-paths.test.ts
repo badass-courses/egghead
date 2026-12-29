@@ -518,6 +518,7 @@ void test("a path taken out of the list names the files it covered", () => {
   const files = workflowFiles(".github/workflows/db-tests.yml");
   assert.deepEqual(uncovered([...files, ...directImports(files)], paths), [
     "scripts/member-email-change.mysql.test.ts",
+    "scripts/member-email-change-marketing.ts",
     "scripts/member-email-change-model.ts",
     "scripts/member-email-change-read.ts",
     "scripts/member-email-change.ts",

@@ -10,7 +10,8 @@ import mysql from "mysql2/promise";
 import { sql as marketingSql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/mysql2";
 import { saveMarketingOptOut } from "../apps/web/src/marketing/opt-out";
-import { copyAddressRefusals } from "../apps/web/src/marketing/copy";
+import { copyAddressRefusals, copyAtSignup } from "../apps/web/src/marketing/copy";
+import { releaseMarketing } from "./member-email-change-marketing";
 import { z } from "zod";
 import { ERASURE_SENTINEL_USER_ID } from "@egghead/core/erasure-sentinel";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
@@ -7256,7 +7257,7 @@ void test("CLI native request under a subject filter: a selected native subject 
   }));
 
 async function marketingTarget(f: Awaited<ReturnType<typeof setup>>) {
-  await nativeTarget(f);
+  const native = await nativeTarget(f);
   Object.assign(f.env, {
     EGGHEAD_MARKETING_OPT_OUT: "true",
     EGGHEAD_MARKETING_HMAC_KEY: "synthetic-marketing",
@@ -7268,6 +7269,7 @@ async function marketingTarget(f: Awaited<ReturnType<typeof setup>>) {
     ),
   );
   await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
+  return native;
 }
 
 void test("marketing erasure needs an exact block, keeps a lost address as a hash and leaves another member’s copy alone", async () =>
@@ -7696,6 +7698,71 @@ void test("marketing erasure holds two direct members in one operator link despi
       3,
     );
     assert.equal((await receiptData(f.out)).unprovenMarketingProfileRows, 2);
+  }));
+
+void test("marketing erasure after signup copies a late refusal leaves the previous member and address together", async () =>
+  fixture(async (f) => {
+    const native = await marketingTarget(f);
+    const bytes = canonicalNativeRequests({
+      ...native.reviewed,
+      requests: [{ ...native.request, userId: "target", askedHmac: f.hmac }],
+    });
+    await writeFile(native.file, bytes);
+    f.args[f.args.indexOf("--native-requests-sha") + 1] = nativeRequestSha(bytes);
+    await applyMigration(f, "0004-member-email-change.sql");
+    const email = "erase@example.invalid";
+    const current = "moved@example.invalid";
+    await f.db.query("DELETE FROM egghead_User WHERE id='target'");
+    await f.db.execute("DELETE FROM egghead_ErasureSuppression WHERE hmac=?", [f.hmac]);
+    await f.db.execute(
+      "INSERT INTO egghead_User (id,email,createdAt) VALUES ('previous',?,'2018-01-01')",
+      [current],
+    );
+    await f.db.execute(
+      "INSERT INTO egghead_MemberEmailChange (id,userId,oldHmac,newHmac,state,createdAt) VALUES (UUID(),'previous',?,?,'done','2019-01-01')",
+      [f.hmac, await suppressionHmac(current, key)],
+    );
+    const previous = process.env;
+    try {
+      process.env = { ...previous, ...f.env };
+      const db = drizzle(f.db);
+      await saveMarketingOptOut(db, {
+        email,
+        source: "test",
+        eventId: "late",
+        refusedAt: new Date("2019-01-02"),
+      });
+      const plan = await releaseMarketing(f.db, email, f.hmac);
+      assert.equal(plan?.kept, 1);
+      await db.transaction(async (tx) => {
+        await releaseMarketing(f.db, email, f.hmac, plan.digest);
+        await tx.execute(
+          marketingSql`UPDATE egghead_MemberEmailChange SET state='released' WHERE userId='previous'`,
+        );
+      });
+      await db.transaction(async (tx) => {
+        await tx.execute(
+          marketingSql`INSERT INTO egghead_User (id,email,createdAt) VALUES ('target',${email},'2020-01-02')`,
+        );
+        await copyAtSignup(tx, "target", email);
+      });
+    } finally {
+      process.env = previous;
+    }
+    const rows = () => queryRows(f.db, "SELECT * FROM egghead_MarketingOptOut ORDER BY id");
+    const before = await rows();
+    assert.ok(before.some((row) => row["identifier"] === "target" && row["originalId"]));
+    const keep = new Set(["previous", await suppressionHmac(current, "synthetic-marketing")]);
+    const expected = before.filter((row) => keep.has(z.string().parse(row["identifier"])));
+    assert.equal(expected.length, 2);
+    await f.db.execute(
+      "INSERT INTO egghead_ErasureSuppression (hmac,source,createdAt) VALUES (?,'cb_native_request','2023-01-01')",
+      [f.hmac],
+    );
+    await f.dry();
+    const apply = await f.applyArgs();
+    assert.equal(await runCli(apply.argv, f.env, { http: emptyHttp, emit: f.emit }), 0);
+    assert.deepEqual(await rows(), expected);
   }));
 
 void test("marketing erasure of a released mailbox's new holder preserves the previous member and their current address", async () =>
