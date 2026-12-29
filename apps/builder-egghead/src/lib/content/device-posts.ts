@@ -22,6 +22,13 @@ const update = z.strictObject({
   lastKnownState: PostStateSchema.optional(),
 });
 
+function operation(method: string) {
+  if (method === "GET") return "read";
+  if (method === "POST") return "create";
+  if (method === "DELETE") return "delete";
+  return "save";
+}
+
 export async function devicePostRequest(
   request: Request,
   identity: NonNullable<Awaited<ReturnType<typeof authenticateDevice>>>,
@@ -78,8 +85,7 @@ export async function devicePostRequest(
     );
     return respond(action.data === "publish" ? { ...post, warnings: publishWarnings } : post);
   } catch (error) {
-    const operation = request.method === "GET" ? "read" : request.method === "DELETE" ? "delete" : "save";
-    const failure = await publicationError(error, operation);
+    const failure = await publicationError(error, operation(request.method));
     const [status, code] = (
       {
         NotFound: [404, "NotFound"],
@@ -100,7 +106,6 @@ export async function devicePostRequest(
         code,
         id: failure.id,
         currentState: failure.currentState,
-        currentVersion: failure.currentVersion,
         changes: failure.changes,
         fields: failure.fields,
       },

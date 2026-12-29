@@ -11,7 +11,7 @@ import {
 import type { AppAbility } from "@/ability";
 import { db } from "@/db";
 import { contentResource, contentResourceResource as links } from "@/db/schema";
-import { PostSchema, postVersion } from "@/lib/posts";
+import { PostSchema } from "@/lib/posts";
 import {
   addLink,
   courseBuilderStructure,
@@ -63,8 +63,7 @@ async function load(tx: CourseTransaction, ability: AppAbility, id: string, writ
   if (!course || course.id !== id || !readable(ability, course)) throw missing();
   if (writing) editable(ability, course);
   if (course.type !== "post" || course.fields?.postType !== "course") throw unsupported();
-  const parsed = PostSchema.safeParse(course);
-  if (!parsed.success) throw unsupported();
+  if (!PostSchema.safeParse(course).success) throw unsupported();
   const rows = new Map<string, Row>();
   const hidden = new Set<string>();
   const edges: Edge[] = [];
@@ -103,12 +102,12 @@ async function load(tx: CourseTransaction, ability: AppAbility, id: string, writ
   const order = top.map((child) =>
     sections.includes(child) ? { id: child, lessonIds: nested.get(child) ?? [] } : { id: child },
   );
-  return { course, version: postVersion(parsed.data), order, rows, edges, sections, hidden };
+  return { course, order, rows, edges, sections, hidden };
 }
 
 type Outline = Awaited<ReturnType<typeof load>>;
 function describe(
-  { course, version, rows, hidden }: Outline,
+  { course, rows, hidden }: Outline,
   order: CourseOrder,
   access: Awaited<ReturnType<typeof siteAccess>>,
 ) {
@@ -129,7 +128,6 @@ function describe(
       : { ...details(rows.get(id)), kind: "lesson" as const };
   return {
     ...details(course),
-    version,
     order,
     items: order.map(({ id, lessonIds }) =>
       lessonIds
@@ -262,12 +260,14 @@ async function saveCourseOrder(
     });
   // The post index and editor can only update lesson posts.
   for (const row of rows.values()) {
-    if (row.type === "lesson" && !isDeepStrictEqual(before.get(row.id), after.get(row.id)))
+    if (row.type === "lesson" && !isDeepStrictEqual(before.get(row.id), after.get(row.id))) {
+      if (outline.hidden.has(row.id)) throw missing(row.id);
       throw new ContentFailure({
         code: "UnsupportedCourse",
         id: row.id,
         message: "This imported lesson cannot be moved here.",
       });
+    }
   }
   await tx
     .update(contentResource)

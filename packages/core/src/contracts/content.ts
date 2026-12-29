@@ -22,7 +22,6 @@ export class ContentFailure extends Schema.TaggedError<ContentFailure>()("Conten
   message: Schema.String,
   id: Schema.optional(id),
   currentState: Schema.optional(Schema.String),
-  currentVersion: Schema.optional(id),
   failedIds: Schema.optional(Schema.Array(id)),
   changes: Schema.optional(
     Schema.Array(
@@ -112,15 +111,16 @@ export const getPostContract = defineContract("get_post", {
   output: DraftPost,
   annotations: read,
 });
+const draftInput = Schema.Struct({
+  title: text(2, 90),
+  body: text(0, 200000),
+  postType: Schema.Literal("lesson", "article", "podcast", "course"),
+  fields: DraftFields,
+});
 export const createDraftContract = defineContract("create_draft", {
   ...common,
   description: "Create a native CourseBuilder draft. Does not publish or write to Rails.",
-  input: Schema.Struct({
-    title: text(2, 90),
-    body: text(0, 200000),
-    postType: Schema.Literal("lesson", "article", "podcast", "course"),
-    fields: DraftFields,
-  }),
+  input: draftInput,
   output: DraftPost,
   annotations: write,
 });
@@ -141,7 +141,14 @@ export const listVersionedPostsContract = {
   ...listPostsContract,
   output: Schema.Struct({ ...ContentPage.fields, posts: Schema.Array(VersionedDraft) }),
 };
-export const createVersionedDraftContract = { ...createDraftContract, output: VersionedDraft };
+export const createVersionedDraftContract = {
+  ...createDraftContract,
+  description:
+    "Create a draft. Reuse the same idempotencyKey on retry. Keys are shared with create_post.",
+  input: Schema.Struct({ ...draftInput.fields, idempotencyKey: id }),
+  output: VersionedDraft,
+  annotations: { ...write, idempotent: true },
+};
 export const updateVersionedDraftContract = { ...updateDraftContract, output: VersionedDraft };
 const versionScope =
   " Version covers title, body, description and address only. Access, visibility, tags and video can change independently.";
@@ -241,7 +248,6 @@ const lesson = Schema.Union(
 );
 const outline = {
   ...detail,
-  version: id,
   order: CourseOrder,
   items: Schema.Array(
     Schema.Union(
@@ -253,7 +259,7 @@ const outline = {
 export const getCourseContract = defineContract("get_course", {
   ...common,
   description:
-    "Read the course and its ordered sections and lessons. A linked lesson you cannot read shows only its ID and kind. Keep order for the next change.",
+    "Read the course and its ordered sections and lessons. A linked lesson you cannot read shows only its ID and kind. Keep order for the next change. Use get_post to read the text and version before publishing.",
   input: Schema.Struct({ id }),
   output: Schema.Struct(outline),
   annotations: read,

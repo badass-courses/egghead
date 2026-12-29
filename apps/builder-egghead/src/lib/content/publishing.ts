@@ -82,8 +82,9 @@ async function savedIncomplete({ id, operation }: PostUpdateIncomplete) {
 
 const unavailable = {
   read: "We couldn't read the requested content. Try again.",
+  create: "We couldn't tell whether the post was created. Repeat the same call with the same idempotencyKey.",
   delete:
-    "We couldn't tell whether the post was deleted. Check its state first. Only retry DELETE to finish cleanup if the post is still deleted.",
+    "We couldn't tell whether the post was deleted. If it's still there, read it again and decide whether to delete it. Only retry DELETE for cleanup if the post is still deleted.",
   order:
     "We couldn't tell whether the order was saved. Check get_course first. If the change is there, call update_post with only the id for the course and each removed lesson to refresh search and the website.",
   save: "We couldn't tell whether it was saved. Read the post first. If the change is there, call update_post with only the id to refresh search and the website.",
@@ -100,12 +101,7 @@ export async function publicationError(error: unknown, operation: Operation) {
       id: error.id,
       message: "Unknown tag: " + error.id,
     });
-  if (error instanceof PostVersionConflict)
-    return new ContentFailure({
-      code: "Conflict",
-      message: error.message,
-      currentVersion: error.currentVersion,
-    });
+  if (error instanceof PostVersionConflict) return conflict(error.message);
   if (error instanceof PostOwnerConflict)
     return conflict("The post owner changed. Nothing was saved. Read the post again.");
   if (error instanceof PostStateConflict)
@@ -243,16 +239,16 @@ async function checkVideo(ability: AppAbility, id: string | undefined) {
     throw new ContentFailure({ code: "Unauthorized", message: "You cannot attach this video" });
 }
 
-type Create = Omit<typeof createPostContract.input.Type, "idempotencyKey"> & {
-  idempotencyKey?: string;
-};
-export async function createDevicePost(ability: AppAbility, input: Create, audit: ContentAudit) {
+export async function createDevicePost(
+  ability: AppAbility,
+  input: typeof createPostContract.input.Type,
+  audit: ContentAudit,
+) {
   requireLocal();
   if (ability.cannot("create", "Content"))
     throw new ContentFailure({ code: "Unauthorized", message: "Cannot create Content" });
   // The primary key decides concurrent attempts. Leave room for the prefix in a page refresh.
   const id =
-    input.idempotencyKey &&
     "post_" +
       createHash("sha256")
         .update(JSON.stringify([audit.userId, input.idempotencyKey]))
@@ -271,7 +267,7 @@ export async function createDevicePost(ability: AppAbility, input: Create, audit
       contentMcpAudit: audit,
     });
   } catch (error) {
-    if (!id || !isDuplicatePostKey(error, id, "ContentResource")) throw error;
+    if (!isDuplicatePostKey(error, id, "ContentResource")) throw error;
     const existing = await readDevicePost(ability, { id }, audit.userId);
     return { ...existing, created: false };
   }
@@ -325,7 +321,6 @@ export async function changeDevicePost(ability: AppAbility, input: Change, audit
 export function publishingStore(ability: AppAbility): PublishingStore {
   return {
     get: (id) => run("read", () => readDevicePost(ability, { id })),
-    create: (input, audit) => run("save", () => createDevicePost(ability, input, audit)),
     revise: ({ id }, { fields, title, body }, audit) =>
       run("save", () =>
         changeDevicePost(
@@ -381,7 +376,7 @@ export function publishingStore(ability: AppAbility): PublishingStore {
           });
           return readSavedPost(ability, post.id);
         }),
-      create: (input, audit) => run("save", () => createDevicePost(ability, input, audit)),
+      create: (input, audit) => run("create", () => createDevicePost(ability, input, audit)),
       change: ({ id }, change, audit) =>
         run("save", () =>
           changeDevicePost(

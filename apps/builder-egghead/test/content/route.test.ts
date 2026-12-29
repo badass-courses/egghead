@@ -135,6 +135,9 @@ async function toolsWithSettings(missing?: string) {
   identityLookup.mockResolvedValue({ user, tokenId: "token-hash", ability: getAbility({ user }) });
   for (const name of settings) vi.stubEnv(name, missing === name ? undefined : "true");
   const listed = await (await POST(request("test-agent"))).json();
+  const draft = listed.result.tools.find((tool: { name: string }) => tool.name === "create_draft");
+  expect(draft.inputSchema.required.includes("idempotencyKey")).toBe(!missing);
+  expect(draft.annotations.idempotentHint).toBe(!missing);
   return listed.result.tools.map((tool: { name: string }) => tool.name);
 }
 

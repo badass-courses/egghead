@@ -298,6 +298,13 @@ const stored = async (id: string) => ({
 	),
 })
 
+function expectTextConflict(reply: unknown) {
+	expect(reply).toMatchObject({ code: 'Conflict' })
+	const message = JSON.stringify(reply)
+	expect(message).not.toMatch(/"currentVersion"|"version"|version~/i)
+	expect(message).toMatch(/text .*changed.*get_post.*GET \/api\/posts/i)
+}
+
 const Post = z.object({
 	version: z.string().min(1),
 	id: z.string(),
@@ -473,6 +480,13 @@ it.skipIf(!mysqlUrl)(
 			fields: { title: 'A lesson from a program' },
 		})
 		expect(draft.fields.state).toBe('draft')
+		const withoutText = await mcp('get_post', { id: draft.id })
+		expect(withoutText.fields).not.toHaveProperty('body')
+		expect(withoutText.fields).not.toHaveProperty('description')
+		expect(withoutText.version).toBe(draft.version)
+		expect((await mcp('list_posts', { limit: 50 })).posts).toContainEqual(
+			expect.objectContaining({ id: draft.id, version: withoutText.version }),
+		)
 		expect(await stored(draft.id)).toMatchObject({
 			post: {
 				createdById: author.id,
@@ -561,20 +575,17 @@ it.skipIf(!mysqlUrl)(
 		const version = (await mcp('get_post', { id })).version
 		expect(version).not.toEqual(publish.version)
 		const beforeConflict = await stored(id)
-		expect(await refusal('publish_post', publish)).toMatchObject({
-			code: 'Conflict',
-			currentVersion: version,
-		})
-		expect(
+		expectTextConflict(await refusal('publish_post', publish))
+		expectTextConflict(
 			await refusal('update_post', {
 				id,
 				version: publish.version,
 				fields: { body: 'Older text' },
 			}),
-		).toMatchObject({ code: 'Conflict', currentVersion: version })
+		)
 		const stale = await program('PUT', '/api/posts?action=publish', publish)
 		expect(stale.status).toBe(409)
-		expect(await stale.json()).toMatchObject({ currentVersion: version })
+		expectTextConflict(await stale.json())
 		expect(
 			(await program('PUT', '/api/posts?action=publish', { id, lastKnownState: 'draft' })).status,
 		).toBe(400)
@@ -673,7 +684,7 @@ it.skipIf(!mysqlUrl)(
 		// It publishes: the lesson is in search under its own id, and egghead.io is told.
 		const published = await program('PUT', '/api/posts?action=publish', {
 			id: draft.id,
-			version: draft.version,
+			version: withoutText.version,
 			lastKnownState: 'draft',
 			fields: { title: 'A lesson from a program', body: 'Written by a program.' },
 		})
@@ -864,14 +875,23 @@ it.skipIf(!mysqlUrl)(
 		).toMatchObject({ code: 'Unauthorized' })
 		expect((await stored(apiLesson.id)).linked).toEqual([{ resourceId: VIDEO }])
 
-		const article = Post.parse(
-			await mcp('create_draft', {
-				title: 'An article',
-				postType: 'article',
-				body: 'First draft',
-				fields: { summary: 'Short summary' },
-			}),
-		)
+		const articleInput = {
+			title: 'An article',
+			postType: 'article',
+			body: 'First draft',
+			fields: { summary: 'Short summary' },
+		}
+		const drafts = () => rows("SELECT id FROM egghead_ContentResource WHERE type='post' ORDER BY id")
+		const beforeDraft = await drafts()
+		expect(await refusal('create_draft', articleInput)).toMatchObject({
+			code: 'InvalidInput',
+			message: expect.stringMatching(/send .*idempotencyKey/i),
+		})
+		expect(await drafts()).toEqual(beforeDraft)
+		const keyedDraft = { ...articleInput, idempotencyKey: 'article draft' }
+		const article = Post.parse(await mcp('create_draft', keyedDraft))
+		expect(await mcp('create_post', keyedDraft)).toMatchObject({ id: article.id, created: false })
+		expect(await drafts()).toHaveLength(beforeDraft.length + 1)
 		const latestDraft = await mcp('update_draft', { id: article.id, body: 'Second draft' })
 		expect(latestDraft.version).not.toBe(article.version)
 		expect(latestDraft.version).toBe((await mcp('get_post', { id: article.id })).version)
@@ -893,10 +913,7 @@ it.skipIf(!mysqlUrl)(
 		expect(raced.status).toBe(409)
 		const racingDraft = await mcp('get_post', { id: article.id })
 		expect(racingDraft.version).not.toBe(latestDraft.version)
-		expect(await raced.json()).toMatchObject({
-			code: 'Conflict',
-			currentVersion: racingDraft.version,
-		})
+		expectTextConflict(await raced.json())
 		await pool.query(
 			"UPDATE egghead_ContentResource SET fields=JSON_SET(fields,'$.body','Second draft') WHERE id=?",
 			[article.id],
@@ -942,9 +959,9 @@ it.skipIf(!mysqlUrl)(
 			lastKnownState: 'draft',
 			version: readDraft.version,
 		})
+		expectTextConflict(staleDraft)
 		const reread = await mcp('get_post', { id: article.id })
 		expect(reread.version).not.toBe(readDraft.version)
-		expect(staleDraft).toMatchObject({ code: 'Conflict', currentVersion: reread.version })
 		expect((await mcp('list_posts', { limit: 50 })).posts).toContainEqual(
 			expect.objectContaining({ id: article.id, version: reread.version }),
 		)
@@ -1067,7 +1084,42 @@ it.skipIf(!mysqlUrl)(
 			}),
 		)
 		await mcp('publish_post', { id: lesson.id, version: lesson.version, lastKnownState: 'draft' })
-		await mcp('publish_post', { id: another.id, version: another.version, lastKnownState: 'draft' })
+		// Changing the outline does not count as reading a colleague's edit to the text.
+		const courseText = await mcp('get_post', { id: another.id })
+		const revision = {
+			body: 'Revised course text',
+			description: 'Revised description',
+		}
+		const savedText = await mcp('update_post', { id: another.id, fields: revision }, admin)
+		const fullText = { ...revision, title: 'Second course', slug: another.fields.slug }
+		expect(savedText.fields).toMatchObject(fullText)
+		expect(savedText.version).not.toBe(courseText.version)
+		const courseOrder = await outline(another.id)
+		const savedOrder = await mcp('set_course_lessons', {
+			id: another.id,
+			lastKnown: courseOrder.order,
+			order: [{ id: lesson.id }],
+		})
+		expect(courseOrder).not.toHaveProperty('version')
+		expect(savedOrder).not.toHaveProperty('version')
+		const staleCourse = await refusal('publish_post', {
+			id: another.id,
+			version: courseText.version,
+			lastKnownState: 'draft',
+		})
+		expectTextConflict(staleCourse)
+		const revisedCourse = await mcp('get_post', { id: another.id })
+		expect(revisedCourse.fields).toMatchObject({ ...fullText, state: 'draft' })
+		expect(revisedCourse.version).toBe(savedText.version)
+		expect((await mcp('list_posts', { limit: 50 })).posts).toContainEqual(
+			expect.objectContaining({
+				id: another.id,
+				version: revisedCourse.version,
+				fields: expect.objectContaining(fullText),
+			}),
+		)
+		await mcp('set_course_lessons', { id: another.id, lastKnown: savedOrder.order, order: [] })
+		await mcp('publish_post', { id: another.id, version: revisedCourse.version, lastKnownState: 'draft' })
 		const originalLesson = await stored(lesson.id)
 		const added = [{ id: lesson.id }, { id }]
 		const link = { id: another.id, lastKnown: [], order: added }
@@ -1243,6 +1295,27 @@ it.skipIf(!mysqlUrl)(
 		for (const failed of partial.failedIds) await mcp('update_post', { id: failed })
 		expect(wires.found.has(id)).toBe(false)
 		expect(await stored(lesson.id)).toEqual(originalLesson)
+		await pool.query(
+			"INSERT INTO egghead_ContentResource (id,type,createdById,fields) VALUES ('private-lesson','lesson','other',JSON_OBJECT('title','Private title','state','published'))",
+		)
+		await pool.query(
+			"INSERT INTO egghead_ContentResourceResource (resourceOfId,resourceId) VALUES (?, 'private-lesson')",
+			[another.id],
+		)
+		const privateOrder = await outline(another.id)
+		expect(privateOrder.items).toEqual([{ id: 'private-lesson', kind: 'lesson' }])
+		const refusedShift = await refusal('set_course_lessons', {
+			id: another.id,
+			lastKnown: privateOrder.order,
+			order: [{ id: lesson.id }, { id: 'private-lesson' }],
+		})
+		expect(refusedShift).toMatchObject({ code: 'NotFound', id: 'private-lesson' })
+		expect(JSON.stringify(refusedShift)).not.toMatch(/imported|private title|access|before|after/i)
+		expect((await outline(another.id)).order).toEqual(privateOrder.order)
+		await pool.query(
+			"DELETE FROM egghead_ContentResourceResource WHERE resourceOfId=? AND resourceId='private-lesson'",
+			[another.id],
+		)
 		await pool.query(
 			"INSERT INTO egghead_ContentResource (id,type,createdById,fields) VALUES ('imported','course',?,JSON_OBJECT('slug','imported','title','Imported')), ('unmarked','post',?,JSON_OBJECT('postType','lesson','slug','unmarked','title','Unmarked','state','published'))",
 			[author.id, author.id],
@@ -1439,10 +1512,40 @@ it.skipIf(!mysqlUrl)(
 		const lostReply = () => {
 			throw new Error('Commit interrupted')
 		}
+		const createdRows = (title: string) =>
+			rows("SELECT id FROM egghead_ContentResource WHERE type='post' AND fields->>'$.title'=?", [
+				title,
+			])
+		for (const name of ['create_draft', 'create_post']) {
+			const input = { ...articleInput, title: 'Retry ' + name, idempotencyKey: 'retry ' + name }
+			wires.afterCommit.mockImplementationOnce(lostReply)
+			const uncertain = await refusal(name, input)
+			expect(uncertain).toMatchObject({
+				code: 'StoreUnavailable',
+				message: expect.stringMatching(/repeat .*same .*idempotencyKey/i),
+			})
+			const committed = await createdRows(input.title)
+			const recovered = await mcp(name, input)
+			expect(committed).toEqual([{ id: recovered.id }])
+			expect(await createdRows(input.title)).toEqual(committed)
+		}
+		const deviceInput = { ...create, title: 'Retry device creation', idempotencyKey: 'retry device' }
 		wires.afterCommit.mockImplementationOnce(lostReply)
-		const interrupted = await refusal('create_post', {
-			...create,
-			idempotencyKey: 'unknown commit',
+		const uncertain = await program('POST', '/api/posts', deviceInput)
+		expect(uncertain.status).toBe(503)
+		expect(await uncertain.json()).toMatchObject({
+			code: 'StoreUnavailable',
+			error: expect.stringMatching(/repeat .*same .*idempotencyKey/i),
+		})
+		const committed = await createdRows(deviceInput.title)
+		const retry = await (await program('POST', '/api/posts', deviceInput)).json()
+		expect(retry.created).toBe(false)
+		expect(committed).toEqual([{ id: retry.id }])
+		expect(await createdRows(deviceInput.title)).toEqual(committed)
+		wires.afterCommit.mockImplementationOnce(lostReply)
+		const interrupted = await refusal('update_post', {
+			id: retry.id,
+			fields: { body: 'Changed after creation' },
 		})
 		expect(interrupted).toMatchObject({
 			code: 'StoreUnavailable',
@@ -1455,13 +1558,18 @@ it.skipIf(!mysqlUrl)(
 			order: [],
 		})
 		expect(unclearOrder.message).toMatch(/get_course.*update_post/i)
-		const retry = await mcp('create_post', { ...create, idempotencyKey: 'unknown commit' })
-		expect(retry.created).toBe(false)
+		wires.beforeLock.mockImplementationOnce(async () => {
+			throw new Error('Connection interrupted')
+		})
+		const stillThere = await program('DELETE', '/api/posts?id=' + retry.id)
+		expect(stillThere.status).toBe(503)
+		expect((await stillThere.json()).error).toMatch(/read .*again.*decide/i)
+		expect((await stored(retry.id)).post?.deletedAt).toBeNull()
 		wires.afterCommit.mockImplementationOnce(lostReply)
 		const unclearDelete = await program('DELETE', '/api/posts?id=' + retry.id)
 		expect(unclearDelete.status).toBe(503)
 		const deletion = await unclearDelete.json()
-		expect(deletion.error).toMatch(/delet/i)
+		expect(deletion.error).toMatch(/retry DELETE.*still deleted/i)
 		expect(deletion.error).not.toContain('update_post')
 
 		// A transfer after authorization must be checked against the locked row.

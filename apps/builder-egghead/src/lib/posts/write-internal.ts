@@ -528,8 +528,8 @@ export async function linkedCourses(id: string) {
 export class PostOwnerConflict extends Error {}
 
 export class PostVersionConflict extends Error {
-	constructor(readonly currentVersion: string) {
-		super('The post changed. Read the latest version before saving.')
+	constructor() {
+		super('The post text has changed. Read it again with get_post or GET /api/posts before retrying.')
 	}
 }
 
@@ -556,10 +556,8 @@ function publicationFields(
 	const stored = row.fields ?? {}
 	if (row.deletedAt || stored.state === 'deleted')
 		throw new PostStateConflict('deleted')
-	if (version !== undefined) {
-		const currentVersion = postVersion(PostSchema.parse(row))
-		if (currentVersion !== version) throw new PostVersionConflict(currentVersion)
-	}
+	if (version !== undefined && version !== postVersion(PostSchema.parse(row)))
+		throw new PostVersionConflict()
 	const storedState = PostStateSchema.parse(stored.state ?? 'draft')
 	// Only publishing depends on what the caller saw. A save keeps the text
 	// and the publication state we read under the lock.

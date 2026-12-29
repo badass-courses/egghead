@@ -177,7 +177,7 @@ const change = (id: string, input: PostChange) =>
     return yield* publishing.change(current, input, audit);
   });
 
-export const createPost = implement(createPostContract, (input) =>
+const createPostHandler = (input: typeof createPostContract.input.Type) =>
   Effect.gen(function* () {
     const actor = yield* ContentActor;
     if (!actor.canCreate)
@@ -185,8 +185,8 @@ export const createPost = implement(createPostContract, (input) =>
         new ContentFailure({ code: "Unauthorized", message: "Cannot create Content" }),
       );
     return yield* (yield* publisher).create(input, auditOf(actor));
-  }),
-);
+  });
+export const createPost = implement(createPostContract, createPostHandler);
 export const updatePost = implement(updatePostContract, ({ id, fields, version }) =>
   change(id, { action: "save", version, fields: fields ?? {} }),
 );
@@ -237,7 +237,7 @@ export const contentCapabilities = [listPosts, getPost, createDraft, updateDraft
 export const publishingCapabilities = [
   implement(listVersionedPostsContract, listPostsHandler),
   readDetails,
-  implement(createVersionedDraftContract, createDraftHandler),
+  implement(createVersionedDraftContract, (input) => createPostHandler(input)),
   implement(updateVersionedDraftContract, updateDraftHandler),
   createPost,
   updatePost,

@@ -45,7 +45,7 @@ const decode = (post: StoredPost) => {
     ),
   );
 };
-export type PublishingStore = Omit<typeof ContentStore.Service, "list">;
+export type PublishingStore = Omit<typeof ContentStore.Service, "list" | "create">;
 export function contentStoreLayer(persistence: ContentPersistence, publishing?: PublishingStore) {
   const read = (id: string) => operation(() => persistence.read(id));
   return Layer.succeed(ContentStore, {
