@@ -1,7 +1,11 @@
 import { contentReturnPath } from "@egghead/core/content-return";
 import { PendingDetails } from "../../loading-states";
 import { getMembershipDatabase } from "../../../subscriptions/database";
-import { discountCountry, displayDiscount } from "../../../subscriptions/discount-pricing";
+import {
+  discountCountry,
+  displayDiscount,
+  keptDiscount,
+} from "../../../subscriptions/discount-pricing";
 import { resolveDiscount } from "@egghead/discounts/catalog";
 import {
   hasSignupQuote,
@@ -29,7 +33,11 @@ import { getCurrentUser } from "../../../coursebuilder/current-user";
 import { isEggheadFreeMode } from "../../../free-mode";
 import { getActiveMembershipProducts, membershipPrices } from "../../../subscriptions/catalog";
 import { subscriptionCheckoutReady } from "../../../subscriptions/configuration";
-import { individualPlan, individualPricing } from "../../../subscriptions/individual-pricing";
+import {
+  discountQuery,
+  individualPlan,
+  individualPricing,
+} from "../../../subscriptions/individual-pricing";
 import { proOffer, proSeatCents } from "../../../subscriptions/public-offer";
 import { isNativeSignupEnabled } from "../../../signup/signup-route";
 import { continueNativeSignupCheckout } from "./actions";
@@ -106,7 +114,9 @@ async function SignupCheckoutBody({ searchParams }: Props) {
   }
   const plan = individualPlan(query["plan"]);
   const returnTo = contentReturnPath(query["returnTo"]);
-  const pricing = individualPricing(plan, "start", returnTo);
+  const country = discountCountry(await headers());
+  const pricing =
+    individualPricing(plan, "start", returnTo) + discountQuery(keptDiscount(query, plan, country));
   if (!subscriptionCheckoutReady() || !isNativeSignupEnabled(process.env)) redirect(pricing);
   if ((await getCurrentUser())?.id) redirect(pricing);
   const token = typeof query["t"] === "string" ? query["t"] : null;
@@ -129,7 +139,6 @@ async function SignupCheckoutBody({ searchParams }: Props) {
     discounted && signupDiscountEnabled()
       ? await reviewSignupQuote(getMembershipDatabase(), token, new Date())
       : null;
-  const country = discountCountry(await headers());
   // A discounted link sent while this guest's team checkout held the row never
   // stored its offer. Show the current one for its selection, as pricing does;
   // the click checks it again before anything closes and emails a new link.
@@ -188,6 +197,7 @@ async function SignupCheckoutBody({ searchParams }: Props) {
         <input name="priceId" type="hidden" value={chosen.priceId} />
         <input name="quotedCents" type="hidden" value={quotedCents} />
         {returnTo ? <input name="returnTo" type="hidden" value={returnTo} /> : null}
+        {terms ? <input name="keptDiscount" type="hidden" value={terms.selection} /> : null}
         {current ? (
           <>
             <input name="discountSelection" type="hidden" value={current.selection} />
