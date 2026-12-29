@@ -91,6 +91,8 @@ export async function devicePostRequest(
         Unauthorized: [403, "Unauthorized"],
         Conflict: [409, failure.currentState ? "post_state_conflict" : "Conflict"],
         UnsupportedPost: [422, "unsupported_post"],
+        UnsupportedCredits: [422, "unsupported_credits"],
+        AuthorUnavailable: [422, "author_unavailable"],
         UnsupportedCourse: [422, "unsupported_course"],
         StructurePaused: [503, "structure_paused"],
         LessonAccessChange: [409, "lesson_access_change"],

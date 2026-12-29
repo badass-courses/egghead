@@ -39,6 +39,8 @@ import {
   PostUpdateIncomplete,
   writePostUpdateToDatabase,
 } from "@/lib/posts/write-internal";
+import { writePostInstructor } from "@/lib/posts/write-instructor";
+import { UnsupportedCredits } from "@/lib/posts/credits";
 import { siteAccess } from "@/lib/posts/site-access";
 import { StructurePaused } from "@/lib/posts/course-links";
 import { LessonVideoRequired, videoStatus } from "@/lib/posts/post-video";
@@ -374,6 +376,20 @@ export function publishingStore(ability: AppAbility): PublishingStore {
               typeof fields?.name === "string" ? [{ id, name: fields.name }] : [],
             ),
           };
+        }),
+      setAuthor: ({ id, userId }, audit) =>
+        run("save", async () => {
+          requireLocal();
+          try {
+            await writePostInstructor(id, userId, audit);
+          } catch (error) {
+            if (error instanceof UnsupportedCredits)
+              throw new ContentFailure({ code: "UnsupportedCredits", id, message: error.message });
+            if (error instanceof PostWriteRefusal && error.status === 403)
+              throw new ContentFailure({ code: "AuthorUnavailable", id: userId, message: "Choose an active contributor with a display name." });
+            throw error;
+          }
+          return readSavedPost(ability, id);
         }),
       setTags: (post, { tagIds, primaryTagId }, audit) =>
         run("save", async () => {

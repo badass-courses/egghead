@@ -121,6 +121,7 @@ const writes = [
   "set_tags",
   "get_course",
   "set_course_lessons",
+  "set_author",
 ];
 
 const settings = [

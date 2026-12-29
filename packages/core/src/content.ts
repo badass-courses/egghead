@@ -18,6 +18,7 @@ import {
   getCourseContract,
   setCourseLessonsContract,
   setTagsContract,
+  setAuthorContract,
   publishPostContract,
   unpublishPostContract,
   updateDraftContract,
@@ -68,6 +69,10 @@ export class ContentStore extends Context.Tag("egghead/ContentStore")<
         audit: ContentAudit,
       ) => Effect.Effect<typeof setCourseLessonsContract.output.Type, ContentFailure>;
       listTags: () => Effect.Effect<typeof listTagsContract.output.Type, ContentFailure>;
+      setAuthor: (
+        input: typeof setAuthorContract.input.Type,
+        audit: ContentAudit,
+      ) => Effect.Effect<ContentPost, ContentFailure>;
       setTags: (
         post: ContentPost,
         input: typeof setTagsContract.input.Type,
@@ -206,6 +211,20 @@ export const archivePost = implement(archivePostContract, ({ id }) =>
   change(id, { action: "archive" }),
 );
 
+export const setAuthor = implement(setAuthorContract, (input) =>
+  Effect.gen(function* () {
+    const actor = yield* ContentActor;
+    if (!actor.canManageAll)
+      return yield* Effect.fail(
+        new ContentFailure({
+          code: "Unauthorized",
+          message: "Only an admin can assign an author.",
+        }),
+      );
+    return yield* (yield* publisher).setAuthor(input, auditOf(actor));
+  }),
+);
+
 export const listTags = implement(listTagsContract, () =>
   Effect.gen(function* () {
     if (!(yield* ContentActor).canList) return yield* Effect.fail(missing());
@@ -249,6 +268,7 @@ export const publishingCapabilities = [
   setTags,
   getCourse,
   setCourseLessons,
+  setAuthor,
 ] as const;
 export type ContentCapability =
   | (typeof contentCapabilities)[number]

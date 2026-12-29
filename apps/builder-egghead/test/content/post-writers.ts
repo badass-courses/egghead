@@ -9,7 +9,7 @@ export const TELLS_EGGHEAD = [
   "addTagToPost",
   "setPrimaryTagToPost",
   "removeTagFromPost",
-  "updatePostInstructor",
+  "writePostInstructor",
   "addResourceToResource",
   "updateResourcePosition",
   "updateResourcePositions",

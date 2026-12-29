@@ -1708,6 +1708,86 @@ it.skipIf(!mysqlUrl)(
 				vi.unstubAllEnvs()
 			}
 		}
+		// An administrator publishes a lesson for its author.
+		const videoResourceId = 'guest-video'
+		await pool.query("UPDATE egghead_User SET name='Second teacher' WHERE id='other'")
+		await pool.query("UPDATE egghead_User SET name='Program editor' WHERE id='admin'")
+		await pool.query(
+			"INSERT INTO egghead_ContentResource (id,type,createdById,fields) VALUES (?,'videoResource','admin',?)",
+			[videoResourceId, JSON.stringify({ state: 'ready', muxAssetId: 'asset', muxPlaybackId: 'ready' })],
+		)
+		const guest = Post.parse(await mcp('create_post', {
+			title: 'A guest lesson',
+			postType: 'lesson',
+			idempotencyKey: 'guest',
+			videoResourceId,
+		}, admin))
+		const assignment = { id: guest.id, userId: author.id }
+		const beforeAssignment = await stored(guest.id)
+		expect(await refusal('set_author', assignment)).toMatchObject({ code: 'Unauthorized' })
+		expect(await refusal('set_author', { ...assignment, userId: 'unknown' }, admin)).toMatchObject({
+			code: 'AuthorUnavailable', id: 'unknown',
+		})
+		expect(await stored(guest.id)).toEqual(beforeAssignment)
+		await pool.query(
+			"INSERT INTO egghead_ContributionType (id,slug,name) VALUES ('teaches','instructor','Instructor'), ('edits','editor','Editor')",
+		)
+		await pool.query(
+			"INSERT INTO egghead_ContentContribution (id,userId,contentId,contributionTypeId) VALUES ('coauthor','other',?,'edits')",
+			[guest.id],
+		)
+		for (const role of ['edits', 'teaches']) {
+			await pool.query("UPDATE egghead_ContentContribution SET contributionTypeId=? WHERE id='coauthor'", [role])
+			const original = await stored(guest.id)
+			expect(await refusal('set_author', assignment, admin)).toMatchObject({ code: 'UnsupportedCredits' })
+			expect(await stored(guest.id)).toEqual(original)
+		}
+		await pool.query("UPDATE egghead_ContentContribution SET contributionTypeId='writes' WHERE id='coauthor'")
+		await pool.query(
+			"UPDATE egghead_ContentResource SET fields=JSON_SET(fields,'$.instructor',JSON_OBJECT('name','Explicit teacher')) WHERE id=?",
+			[guest.id],
+		)
+		expect(await refusal('set_author', assignment, admin)).toMatchObject({ code: 'UnsupportedCredits' })
+		await pool.query(
+			"UPDATE egghead_ContentResource SET fields=JSON_REMOVE(fields,'$.instructor') WHERE id=?",
+			[guest.id],
+		)
+		await pool.query(
+			"INSERT INTO egghead_ContentResource (id,type,createdById,fields) VALUES ('talk','post','admin',JSON_OBJECT('postType','talk','title','Talk','slug','talk'))",
+		)
+		for (const id of ['talk', 'imported', 'older-lesson']) {
+			expect(await refusal('set_author', { ...assignment, id }, admin)).toMatchObject({ code: 'UnsupportedPost' })
+		}
+		const assigned = await mcp('set_author', assignment, admin)
+		expect(assigned).toMatchObject({ createdById: author.id, version: guest.version })
+		expect(await refusal('set_author', { id: guest.id, userId: 'other' })).toMatchObject({ code: 'Unauthorized' })
+		const handedOver = await stored(guest.id)
+		expect(handedOver.credited).toEqual(expect.arrayContaining([
+			{ userId: author.id, contributionTypeId: 'writes' },
+			{ userId: 'other', contributionTypeId: 'writes' },
+		]))
+		expect(handedOver.credited).toHaveLength(2)
+		expect(handedOver.post?.fields.contentMcpAudit.at(-1)).toMatchObject({
+			userId: 'admin', tokenId: expect.any(String), actorLabel: 'switchb-proof',
+		})
+		await mcp('publish_post', { id: guest.id, lastKnownState: 'draft', version: guest.version }, admin)
+		expect(wires.found.get(guest.id)).toMatchObject({
+			instructorNames: [author.name, 'Second teacher'],
+		})
+		const series = Post.parse(await mcp('create_post', {
+			title: 'A guest course', postType: 'course', idempotencyKey: 'series',
+		}, admin))
+		await mcp('publish_post', { id: series.id, lastKnownState: 'draft', version: series.version }, admin)
+		await pool.query("UPDATE egghead_ContentContribution SET contributionTypeId='teaches' WHERE contentId=?", [series.id])
+		await mcp('set_author', { ...assignment, id: series.id }, admin)
+		expect((await stored(series.id)).credited).toEqual([{ userId: author.id, contributionTypeId: 'teaches' }])
+		expect(wires.found.get(series.id)).toMatchObject({ instructorNames: [author.name] })
+		expect(await mcp('get_post', { id: guest.id })).toMatchObject({
+			createdById: author.id, fields: { state: 'published' },
+		})
+		await mcp('unpublish_post', { id: series.id })
+		await mcp('unpublish_post', { id: guest.id })
+		await Promise.all(wires.later)
 		const snapshot = await rows(
 			"SELECT id,fields FROM egghead_ContentResource WHERE type='post' ORDER BY id",
 		)

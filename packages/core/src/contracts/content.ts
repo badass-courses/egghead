@@ -12,6 +12,8 @@ export class ContentFailure extends Schema.TaggedError<ContentFailure>()("Conten
     "Unauthorized",
     "Conflict",
     "UnsupportedPost",
+    "UnsupportedCredits",
+    "AuthorUnavailable",
     "UnsupportedCourse",
     "StructurePaused",
     "LessonAccessChange",
@@ -180,6 +182,14 @@ export const updatePostContract = defineContract("update_post", {
   ...common,
   description: "Update only supplied fields. Optionally check the version read." + versionScope,
   input: Schema.Struct({ id, fields: Schema.optional(UpdateFields), version: Schema.optional(id) }),
+  output: ContentPost,
+  annotations: write,
+});
+export const setAuthorContract = defineContract("set_author", {
+  ...common,
+  description:
+    "Assign a contributor as the post's author. Admins only. Coauthors keep their credits.",
+  input: Schema.Struct({ id, userId: id }),
   output: ContentPost,
   annotations: write,
 });
