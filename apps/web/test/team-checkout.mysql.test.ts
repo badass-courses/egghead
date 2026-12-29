@@ -6550,7 +6550,11 @@ async function newBuyer() {
   }))
     vi.stubEnv(name, value);
 
+  /** Another customer with their address, and every request about it. */
+  const nobodys = `cus_nobodys${id}`;
+  const aboutNobodys: string[] = [];
   const at = {
+    nobodysCustomer: false,
     /** The page opens, but its answer never arrives. */
     loseAnswer: false,
     /** They pay on the first page: by now, as another click is told that its request
@@ -6645,6 +6649,12 @@ async function newBuyer() {
       const request = new Request(input, init);
       const url = new URL(request.url);
       const path = url.pathname.replace("/v1/", "");
+      if (at.nobodysCustomer && url.href.includes(nobodys)) {
+        aboutNobodys.push(`${request.method} ${path.replace(nobodys, "it")}`);
+        return path === `customers/${nobodys}`
+          ? Response.json({ ...customer(), id: nobodys, metadata: {} })
+          : stripeList([]);
+      }
       const expands = (field: string) =>
         [...url.searchParams].some(([name, value]) => name.startsWith("expand") && value === field);
       if (path === "checkout/sessions" && request.method === "POST") return create(request);
@@ -6674,7 +6684,10 @@ async function newBuyer() {
         return Response.json(customer());
       }
       if (path === "customers" || path === "customers/search")
-        return stripeList(Object.keys(customerMetadata).length ? [customer()] : []);
+        return stripeList([
+          ...(at.nobodysCustomer ? [{ ...customer(), id: nobodys, metadata: {} }] : []),
+          ...(Object.keys(customerMetadata).length ? [customer()] : []),
+        ]);
       if (path === `customers/${customerId}`) return Response.json(customer());
       if (path === "subscriptions") return stripeList(at.paid ? [subscription()] : []);
       if (path === `subscriptions/${sub}`) return Response.json(subscription());
@@ -6741,6 +6754,9 @@ async function newBuyer() {
   return {
     at,
     asked,
+    email,
+    customerId,
+    aboutNobodys,
     /** How many pages there are at Stripe, and under how many keys they were asked for. */
     opened: () => [pages.size, new Set(keys).size],
     click,
@@ -6808,6 +6824,22 @@ describe("a new member's way back to the lesson they came from", () => {
     expect(f.asked.map(back)).toEqual([["/lessons/first", "/lessons/first"]]);
     expect(await f.pay()).toMatchObject({ status: "active", seatCount: 1 });
     expect(f.welcomedTo()).toBe("/lessons/first");
+  });
+
+  // An address can have had an owner before them (docs/runbooks/member-email-change.md).
+  it("somebody's old customer has their address: they get their own, and that one is only read", async () => {
+    const f = await newBuyer();
+    f.at.nobodysCustomer = true;
+    expect(await f.click()).toEqual(f.page);
+    expect(f.asked.map((form) => form.get("customer"))).toEqual([f.customerId]);
+    expect(await f.pay()).toMatchObject({ status: "active", seatCount: 1 });
+    expect(f.aboutNobodys.length).toBeGreaterThan(0);
+    expect(f.aboutNobodys.filter((request) => !request.startsWith("GET "))).toEqual([]);
+    const [mapped] = await getEggheadMysqlPool().query(
+      "SELECT mc.identifier FROM egghead_MerchantCustomer mc JOIN egghead_User u ON u.id = mc.userId WHERE u.email = ?",
+      [f.email],
+    );
+    expect(mapped).toEqual([{ identifier: f.customerId }]);
   });
 
   it("without a lesson, everything stays as it was", async () => {

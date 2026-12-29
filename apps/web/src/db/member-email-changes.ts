@@ -16,6 +16,11 @@ export const MEMBER_EMAIL_CHANGE_STATES = [
    * when the undo happened, and the erasure pass has to know.
    */
   "moved_back",
+  /**
+   * Somebody else has the old address now and may sign up with it: Support
+   * confirmed who. The member still moved off it, so a release has no undo.
+   */
+  "released",
 ] as const;
 
 /**
@@ -26,11 +31,21 @@ export const MEMBER_EMAIL_CHANGE_STATES = [
  * `undo_pending` is left out because the member already has the old address back
  * in our database by then; only Stripe is outstanding. `moved_back` is left out
  * because its `oldHmac` is the address of the undone change, often a typo that
- * was never the member's, and stays open to its owner.
+ * was never the member's, and stays open to its owner. `released` is left out
+ * because the address is somebody else's now.
  */
 export const FORMER_ADDRESS_STATES = [
   "stripe_pending",
   "done",
+] as const satisfies readonly (typeof MEMBER_EMAIL_CHANGE_STATES)[number][];
+
+/**
+ * The member was moved off `oldHmac` and hasn't been moved back, whoever has the
+ * address now. The Rails import never puts it back on that member.
+ */
+export const MOVED_OFF_STATES = [
+  ...FORMER_ADDRESS_STATES,
+  "released",
 ] as const satisfies readonly (typeof MEMBER_EMAIL_CHANGE_STATES)[number][];
 
 /**
