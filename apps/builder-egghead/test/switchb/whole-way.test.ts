@@ -1119,26 +1119,83 @@ it.skipIf(!mysqlUrl)(
 		expect(
 			await refusal('set_course_lessons', { id: 'imported', lastKnown: [], order: [] }),
 		).toMatchObject({ code: 'UnsupportedCourse' })
+		await pool.query(
+			"INSERT INTO egghead_ContentResource (id,type,createdById,fields) VALUES ('older-lesson','lesson',?,JSON_OBJECT('slug','older-lesson','title','Imported lesson','state','published'))",
+			[author.id],
+		)
+		const adding = { ...link, order: [{ id: 'unmarked' }] }
+		const unchangedCourse = await stored(another.id)
+		const unchangedLesson = await stored('unmarked')
+		const unchangedImported = await stored('older-lesson')
+		const previousRefreshes = wires.later.length
+		const accessRefusal = await refusal('set_course_lessons', {
+			...adding,
+			order: [...adding.order, { id: 'older-lesson' }],
+		})
+		expect(accessRefusal).toMatchObject({
+			code: 'LessonAccessChange',
+			changes: expect.arrayContaining([
+				{
+					id: 'unmarked',
+					before: 'free',
+					after: 'pro',
+					next: expect.stringMatching(/update_post.*order/i),
+				},
+				{
+					id: 'older-lesson',
+					before: 'free',
+					after: 'pro',
+					next: expect.stringMatching(/imported/i),
+				},
+			]),
+		})
+		expect(accessRefusal.changes).toHaveLength(2)
 		expect(
-			await refusal('set_course_lessons', { ...link, order: [{ id: 'unmarked' }] }),
-		).toMatchObject({ code: 'Conflict', message: expect.stringMatching(/access/i) })
+			accessRefusal.changes.find((item: { id: string }) => item.id === 'older-lesson').next,
+		).not.toContain('update_post')
+		expect(await stored(another.id)).toEqual(unchangedCourse)
+		expect(await refusal('set_course_lessons', adding)).toMatchObject({
+			code: 'LessonAccessChange',
+			changes: [{ id: 'unmarked', before: 'free', after: 'pro' }],
+		})
 		expect((await outline(another.id)).order).toEqual([])
+		expect(await stored(another.id)).toEqual(unchangedCourse)
+		expect(await stored('unmarked')).toEqual(unchangedLesson)
+		expect(await stored('older-lesson')).toEqual(unchangedImported)
+		expect(wires.later).toHaveLength(previousRefreshes)
+		await mcp('update_post', { id: 'unmarked', fields: { access: 'free' } })
+		const marked = await stored('unmarked')
+		expect(await mcp('set_course_lessons', adding)).toMatchObject({
+			items: [{ id: 'unmarked', access: 'free' }],
+		})
+		expect(await stored('unmarked')).toEqual(marked)
+		await mcp('set_course_lessons', { id: another.id, lastKnown: adding.order, order: [] })
+		await mcp('unpublish_post', { id: 'unmarked' })
+
+		// A link from before access was chosen can also matter when a lesson leaves.
 		await pool.query(
-			"INSERT INTO egghead_ContentResourceResource (resourceOfId,resourceId) VALUES (?, 'unmarked')",
+			"INSERT INTO egghead_ContentResource (id,type,createdById,fields) VALUES ('leaving','post',?,JSON_OBJECT('postType','lesson','slug','leaving','title','Leaving','state','published'))",
+			[author.id],
+		)
+		await pool.query(
+			"INSERT INTO egghead_ContentResourceResource (resourceOfId,resourceId) VALUES (?, 'leaving')",
 			[another.id],
 		)
-		expect(
-			await refusal('set_course_lessons', {
-				id: another.id,
-				lastKnown: [{ id: 'unmarked' }],
-				order: [],
-			}),
-		).toMatchObject({ code: 'Conflict', message: expect.stringMatching(/access/i) })
-		expect((await outline(another.id)).order).toEqual([{ id: 'unmarked' }])
-		await pool.query(
-			"DELETE FROM egghead_ContentResourceResource WHERE resourceOfId=? AND resourceId='unmarked'",
-			[another.id],
-		)
+		const removing = { id: another.id, lastKnown: [{ id: 'leaving' }], order: [] }
+		const beforeRemoval = await stored(another.id)
+		const beforeLeaving = await stored('leaving')
+		expect(await refusal('set_course_lessons', removing)).toMatchObject({
+			code: 'LessonAccessChange',
+			changes: [{ id: 'leaving', before: 'pro', after: 'free' }],
+		})
+		expect(await stored(another.id)).toEqual(beforeRemoval)
+		expect(await stored('leaving')).toEqual(beforeLeaving)
+		await mcp('update_post', { id: 'leaving', fields: { access: 'pro' } })
+		expect(await mcp('set_course_lessons', removing)).toMatchObject({
+			removedLessonIds: ['leaving'],
+		})
+		expect(await mcp('get_post', { id: 'leaving' })).toMatchObject({ fields: { access: 'pro' } })
+		await mcp('unpublish_post', { id: 'leaving' })
 		await mcp('unpublish_post', { id: another.id })
 		await mcp('unpublish_post', { id: lesson.id })
 

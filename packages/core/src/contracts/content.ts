@@ -13,6 +13,7 @@ export class ContentFailure extends Schema.TaggedError<ContentFailure>()("Conten
     "Conflict",
     "UnsupportedPost",
     "UnsupportedCourse",
+    "LessonAccessChange",
     "VersionCollision",
     "SavedIncomplete",
     "StoreUnavailable",
@@ -21,6 +22,16 @@ export class ContentFailure extends Schema.TaggedError<ContentFailure>()("Conten
   id: Schema.optional(id),
   currentState: Schema.optional(Schema.String),
   currentVersion: Schema.optional(id),
+  changes: Schema.optional(
+    Schema.Array(
+      Schema.Struct({
+        id,
+        before: Schema.Literal("free", "pro"),
+        after: Schema.Literal("free", "pro"),
+        next: Schema.String,
+      }),
+    ),
+  ),
   fields: Schema.optional(Schema.Array(Schema.String)),
 }) {}
 

@@ -38,7 +38,8 @@ const unsupported = () =>
     message:
       "This kind of course can't be edited here. Use a course post with lesson posts and existing sections.",
   });
-const lesson = (row: Row) => row.type === "post" && row.fields?.postType === "lesson";
+const lesson = (row: Row) =>
+  row.type === "lesson" || (row.type === "post" && row.fields?.postType === "lesson");
 const section = (row: Row) => row.type === "section";
 const live = (row: Row) => !row.deletedAt && row.fields?.state !== "deleted";
 
@@ -80,7 +81,7 @@ async function load(tx: CourseTransaction, ability: AppAbility, id: string, writ
     for (const { edge, row } of result) {
       edges.push(edge);
       if (edge.deletedAt || !live(row)) continue;
-      if (row.type === "lesson" || (section(row) && edge.resourceOfId !== id)) throw unsupported();
+      if (section(row) && edge.resourceOfId !== id) throw unsupported();
       if (!lesson(row) && !section(row)) continue;
       readable(ability, row);
       if (rows.has(row.id)) throw unsupported();
@@ -229,16 +230,43 @@ async function saveCourseOrder(
   // Course membership can decide access for a lesson without its own choice.
   // Read our proposed links on the same connection and roll back any change.
   const proposed = await siteAccess(all, tx);
-  for (const [key, value] of access)
-    if (proposed.get(key) !== value)
-      throw conflict("The order would change lesson access. Choose the lesson's access first.");
+  const changes = [];
+  for (const row of rows.values()) {
+    const beforeAccess = access.get(row.id);
+    const afterAccess = proposed.get(row.id);
+    if (!beforeAccess || !afterAccess || beforeAccess === afterAccess) continue;
+    changes.push({
+      id: row.id,
+      before: beforeAccess,
+      after: afterAccess,
+      next:
+        row.type === "lesson"
+          ? "This imported lesson's access cannot be set here. Leave its links unchanged."
+          : "Use update_post to set the lesson's access explicitly, then send the order again.",
+    });
+  }
+  if (changes.length)
+    throw new ContentFailure({
+      code: "LessonAccessChange",
+      changes,
+      message: "This order would change who can watch. Nothing was saved.",
+    });
+  // The post index and editor can only update lesson posts.
+  for (const row of rows.values()) {
+    if (row.type === "lesson" && !isDeepStrictEqual(before.get(row.id), after.get(row.id)))
+      throw new ContentFailure({
+        code: "UnsupportedCourse",
+        id: row.id,
+        message: "This imported lesson cannot be moved here.",
+      });
+  }
   await tx
     .update(contentResource)
     .set({ fields: { ...course.fields, ...recordPostWrite(course.fields, audit) } })
     .where(eq(contentResource.id, id));
   return {
     result: { ...describe(outline, order, proposed), removedLessonIds },
-    refresh: [id, ...[...rows.values()].filter(lesson).map((row) => row.id)],
+    refresh: [id, ...[...rows.values()].filter((row) => row.type === "post").map((row) => row.id)],
   };
 }
 

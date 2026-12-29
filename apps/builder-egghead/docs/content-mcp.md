@@ -56,9 +56,9 @@ Call `get_course` with the course `id`. Its `items` list has lesson and section 
 
 Call `set_course_lessons` with `id`, the original `order` as `lastKnown`, and the full new `order`. Use `{"id":"lesson-a"}` for a direct lesson and `{"id":"section-a","lessonIds":["lesson-b","lesson-c"]}` for a section. Keep all existing sections and use each lesson at most once. The response names the lessons that left this course in `removedLessonIds`. Their posts and other courses stay intact.
 
-The writer compares the full order under lock. On a conflict, read again and review the new order before retrying. You need permission to manage the course, each added, removed or moved item and its parents. Course posts with lesson posts and one level of existing sections are supported. Imported course or lesson rows, nested sections and changes to a shared section return `UnsupportedCourse`.
+The writer compares the full order under lock. On a conflict, read again and review the new order before retrying. You need permission to manage the course, each added, removed or moved item and its parents. Course posts with lesson posts and one level of existing sections are supported. Imported courses, moves of imported lessons, nested sections and changes to a shared section return `UnsupportedCourse`.
 
-An explicit lesson access setting normally follows the lesson. Without a clear setting, membership in a published course can change who can watch. The writer checks what the site would show before and after the change. If access would change, it rolls back the entire order. Choose the lesson's access separately before trying again.
+An explicit lesson access setting normally follows the lesson. Without a clear setting, membership in a published course can change who can watch. The writer checks what the site would show before and after the change. If access would change, it rolls back the entire order. The `LessonAccessChange` error lists each affected lesson in `changes` with its `id`, access `before` and `after`, and a `next` step. For a lesson post, set `fields.access` explicitly with `update_post`, then send the order again. Imported lesson rows cannot be marked here.
 
 ## Device API
 
