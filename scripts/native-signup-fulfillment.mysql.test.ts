@@ -1529,6 +1529,7 @@ function racingStart(
       allowEmail: async () => true,
       emailSent: async () => {},
       giveBackEmail: async () => {},
+      liftHold: async () => async () => {},
       firstRequest: async () => true,
       issueCheckoutLink: (input) => store.issueSignupCheckoutLink(writer, input),
       existingUserId: (email) => existingUserId(pool, email),

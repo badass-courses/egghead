@@ -13,7 +13,7 @@ import { invalidReturns, unsafeCallbacks } from "./invalid-returns";
 import { offers as discountedOffers } from "../../../../scripts/discounted-pro-offers";
 import * as React from "react";
 import { renderToReadableStream, renderToStaticMarkup } from "react-dom/server";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   individualPricing,
   individualSignIn,
@@ -24,6 +24,11 @@ import { safeCallbackPath } from "../../src/server/auth-callback-path";
 const mocks = vi.hoisted(() => ({
   user: vi.fn(),
   coverage: vi.fn(),
+  billing: vi.fn(),
+  teammate: vi.fn(),
+  types: vi.fn(),
+  sources: vi.fn(),
+  importedSeat: vi.fn(),
   products: vi.fn(),
   start: vi.fn(),
   ready: vi.fn(),
@@ -71,8 +76,21 @@ vi.mock("../../src/subscriptions/status", () => ({
   getCurrentSubscriptionForUser: mocks.current,
   hasLibraryAccess: mocks.coverage,
 }));
-vi.mock("../../src/subscriptions/team", () => ({ getOwnedTeamSubscription: mocks.owned }));
+vi.mock("../../src/access/evaluate", () => ({
+  evaluateContentAccessForUser: async () => ({
+    granted: await mocks.coverage(),
+    entitlementTypes: mocks.types() ?? [],
+    sourceTypes: mocks.sources() ?? [],
+    importedTeamSeat: mocks.importedSeat(),
+  }),
+}));
+vi.mock("../../src/app/profile/actions", () => ({ manageMembership: vi.fn() }));
+vi.mock("../../src/subscriptions/team", () => ({
+  getTeamMembershipForUser: mocks.teammate,
+  getOwnedTeamSubscription: mocks.owned,
+}));
 vi.mock("../../src/subscriptions/billing", () => ({
+  getMemberBilling: mocks.billing,
   membershipIntervalLabel: (interval: string) => interval,
 }));
 // The real form, and what the pricing page gave it.
@@ -159,6 +177,8 @@ beforeEach(() => {
   vi.stubEnv("EGGHEAD_FREE_MODE", undefined);
   mocks.user.mockResolvedValue(null);
   mocks.coverage.mockResolvedValue(false);
+  mocks.teammate.mockResolvedValue(null);
+  mocks.billing.mockResolvedValue(null);
   mocks.writes.mockReturnValue(true);
   mocks.current.mockResolvedValue(null);
   mocks.owned.mockResolvedValue(null);
@@ -270,13 +290,30 @@ it.each([null, { id: "member" }])(
       plan: "quarterly",
       error: "billing-elsewhere",
     });
-    expect(html).toContain('href="/profile"');
+    // Signed out, the membership check is a sign-in (PR 230 follow-up).
+    expect(html).toContain(user ? 'href="/profile"' : 'href="/login?callbackUrl=%2Fprofile"');
     expect(html).toContain('href="/checkout/support"');
     expect(html).not.toContain("checkout=classic");
     expect(html).not.toContain('name="priceId"');
     expect(html).not.toContain("Sign in to subscribe");
   },
 );
+it("tells a signed-out buyer refused for billing elsewhere to sign in first", async () => {
+  mocks.user.mockResolvedValue(null);
+  const html = await page({ checkout: "individual", plan: "monthly", error: "billing-elsewhere" });
+  expect(html).toContain("If you already have an egghead account, sign in first.");
+  expect(html).toContain(">Sign in to check your membership</a>");
+  expect(html).toContain('href="/login?callbackUrl=%2Fprofile"');
+  expect(html).not.toContain(">Check your membership</a>");
+  expect(html).toContain('href="/checkout/support"');
+});
+it("a signed-in buyer refused for billing elsewhere keeps the membership link", async () => {
+  mocks.user.mockResolvedValue({ id: "member" });
+  const html = await page({ checkout: "individual", plan: "monthly", error: "billing-elsewhere" });
+  expect(html).toContain(">Check your membership</a>");
+  expect(html).not.toContain("sign in first");
+  expect(html).not.toContain("Sign in to check your membership");
+});
 it.each([
   { resume: "1" },
   { error: "checkout-pending" },
@@ -330,7 +367,9 @@ it.each([
     apex();
     vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", "1");
     const html = await page({ checkout: "individual", plan: "quarterly", ...query });
-    expect(html).toContain('href="/profile"');
+    expect(html).toContain(
+      "error" in query ? 'href="/login?callbackUrl=%2Fprofile"' : 'href="/profile"',
+    );
     expect(html).not.toContain("Back to pricing");
   },
 );
@@ -346,6 +385,98 @@ async function pressed(fields: FormData) {
   const url = new URL(sent.slice("redirect:".length), "https://egghead-web.vercel.app");
   return { url, html: await page(Object.fromEntries(url.searchParams)) };
 }
+describe("current membership on pricing", () => {
+  const plan = {
+    running: true,
+    billingInterval: "Yearly",
+    cost: "$150.00",
+    lastPayment: { amount: "$95.00", paidAt: new Date("2025-12-31T23:30:00Z") },
+    renewsAt: new Date("2026-12-31T23:30:00Z"),
+  };
+  beforeEach(() => {
+    mocks.user.mockResolvedValue({ id: "member" });
+    mocks.coverage.mockResolvedValue(true);
+  });
+  it("shows the actual payment, its date, and the next renewal to the payer", async () => {
+    apex();
+    mocks.billing.mockResolvedValue(plan);
+    const html = await page({ checkout: "individual", returnTo: LESSON });
+    expect(mocks.billing).toHaveBeenCalledWith("member", { includeLastPayment: true });
+    for (const text of [
+      "Yearly",
+      "$95.00",
+      "Dec 31, 2025",
+      "Next renewal",
+      "Dec 31, 2026",
+      "Manage membership",
+      "View payment history in Stripe",
+      LESSON,
+    ])
+      expect(html).toContain(text);
+    expect(html).not.toContain("$150.00");
+    expect(html).not.toContain('name="priceId"');
+  });
+  it("does not promise invoice history on the pilot portal", async () => {
+    mocks.billing.mockResolvedValue(plan);
+    const html = await page({ checkout: "individual" });
+    expect(html).toContain("Manage membership");
+    expect(html).not.toContain("View payment history");
+  });
+  it.each(["rails_gift", "rails_managed_subscription", "rails_account_subscription"])(
+    "identifies the source of %s access",
+    async (source) => {
+      mocks.sources.mockReturnValue([source]);
+      mocks.importedSeat.mockReturnValue(source === "rails_account_subscription");
+      const html = await page({ checkout: "individual" });
+      expect(html).toContain(
+        source === "rails_gift" ? "Gift membership" : "Your team owner manages team billing",
+      );
+      expect(html).not.toContain("Last payment");
+    },
+  );
+  it("shows imported team access alongside a separately owned subscription", async () => {
+    mocks.importedSeat.mockReturnValue(true);
+    mocks.billing.mockResolvedValue(plan);
+    const html = await page({ checkout: "individual" });
+    expect(html).toContain("Your team owner manages team billing");
+    expect(html).toContain("Your separate subscription");
+    expect(html).toContain("$95.00");
+  });
+  it("shows the end date instead of promising another charge", async () => {
+    mocks.billing.mockResolvedValue({ ...plan, cancelAtPeriodEnd: true });
+    const html = await page({ checkout: "individual" });
+    expect(html).toContain("Access through");
+    expect(html).toContain("Not renewing");
+    expect(html).not.toContain("Next renewal");
+  });
+  it("keeps team billing with the owner and hides an unrelated expired plan", async () => {
+    mocks.teammate.mockResolvedValue({ ownerId: "manager", ownerName: "Sam" });
+    mocks.billing.mockResolvedValue({ ...plan, running: false });
+    const html = await page({ checkout: "individual" });
+    expect(html).toContain("Sam manages team billing");
+    expect(html).not.toContain("Last payment");
+    expect(html).not.toContain("View payment history");
+    expect(html).not.toContain("Manage membership");
+  });
+  it.each([
+    ["egghead_lifetime_access", "Lifetime membership"],
+    ["egghead_staff_special_access", "Complimentary membership"],
+  ])("explains %s without inventing charges", async (type, label) => {
+    mocks.types.mockReturnValue([type]);
+    const html = await page({ checkout: "individual" });
+    expect(html).toContain(label);
+    expect(html).not.toContain("Last payment");
+    expect(html).not.toContain("Next renewal");
+  });
+  it("keeps the course link if billing is unavailable", async () => {
+    mocks.billing.mockResolvedValue("unavailable");
+    const html = await page({ checkout: "individual" });
+    expect(html).toContain("Get help with billing");
+    expect(html).toContain("Browse courses");
+    expect(html).not.toContain("View payment history");
+  });
+});
+
 it.each([
   ["their payment failed", "past_due", false, "Your membership has a payment problem."],
   ["they have access", "active", true, "Your account already has access."],

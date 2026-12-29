@@ -216,7 +216,7 @@ async function AccountState({
             <input
               aria-label="Email address"
               autoComplete="email"
-              className="min-h-13 rounded-xl border border-border-strong bg-well px-4 py-3 text-base font-semibold text-foreground shadow-well outline-none placeholder:font-semibold placeholder:text-muted-foreground/65 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-surface"
+              className="min-h-13 w-full min-w-0 rounded-xl border border-border-strong bg-well px-4 py-3 text-base font-semibold text-foreground shadow-well outline-none placeholder:font-semibold placeholder:text-muted-foreground/65 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-surface"
               id="email"
               inputMode="email"
               name="email"

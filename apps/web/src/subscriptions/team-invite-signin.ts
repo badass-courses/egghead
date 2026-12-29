@@ -5,6 +5,8 @@ import {
   withLoginOnlyDeferredWork,
 } from "../coursebuilder/login-only-deferred-work";
 import { sendAccountEmail, sendEmail } from "../coursebuilder/email-delivery";
+import { logEmailFailureCause } from "../coursebuilder/email-failure";
+import { emailLimit, type HoldLift } from "../coursebuilder/send-window";
 import { getAuthMysqlPool } from "../db/auth-database";
 import { getEnv } from "../env";
 import { existingUserId, issueSignInLink } from "../signup/signin-link";
@@ -59,6 +61,8 @@ export type TeamInviteSignInDeps = {
   readonly issueInviteLink: (input: BoundTeamInvite & { readonly now: Date }) => Promise<string>;
   /** Take this address's send window; false when it was already taken. */
   readonly reserveSend: (email: string, now: Date) => Promise<boolean>;
+  /** Today's one lift of Postmark's hold on this address. */
+  readonly liftHold: HoldLift;
   readonly now: () => Date;
 };
 
@@ -137,15 +141,23 @@ export async function planTeamInviteSignIn(
   };
 }
 
-export type TeamInviteSignInSend = (plan: TeamInviteSignInPlan, to: string) => Promise<void>;
+export type TeamInviteSignInSend = (
+  plan: TeamInviteSignInPlan,
+  to: string,
+  liftHold: HoldLift,
+) => Promise<void>;
 
 /** Postmark through the shared delivery path, which re-checks suppression. All but the first
  * link for somebody new also reach a lifted address: its route finds the account first, or
  * there is no email. */
-export const sendTeamInviteSignInEmail: TeamInviteSignInSend = async (plan, to) => {
+export const sendTeamInviteSignInEmail: TeamInviteSignInSend = async (plan, to, liftHold) => {
   const from = getEnv("POSTMARK_FROM_EMAIL") ?? "egghead <no-reply@egghead.local>";
   const send = plan.kind === "team_invite_join" ? sendEmail : sendAccountEmail;
-  await send(signupEmail({ ...plan, to, from }), { apiKey: getEnv("POSTMARK_API_KEY") });
+  await send(signupEmail({ ...plan, to, from }), {
+    apiKey: getEnv("POSTMARK_API_KEY"),
+    // They pressed the invitation's button for a link. The notes aren't one.
+    liftHold: "url" in plan ? liftHold : undefined,
+  });
 };
 
 /**
@@ -170,9 +182,11 @@ export async function deferTeamInviteSignIn(
   try {
     await withLoginOnlyDeferredWork(async () => {
       let planned: TeamInviteSignInPlan | null = null;
+      let own: TeamInviteSignInDeps | undefined;
       deferLoginOnlyToken(async () => {
         try {
-          planned = await planTeamInviteSignIn(input, deps());
+          own = deps();
+          planned = await planTeamInviteSignIn(input, own);
         } catch {
           console.error(TEAM_INVITE_SIGNIN_FAILURE);
           return false;
@@ -180,10 +194,11 @@ export async function deferTeamInviteSignIn(
         return planned !== null;
       });
       deferLoginOnlyDelivery(async () => {
-        if (!planned) return;
+        if (!planned || !own) return;
         try {
-          await send(planned, input.invite.email);
-        } catch {
+          await send(planned, input.invite.email, own.liftHold);
+        } catch (error) {
+          logEmailFailureCause(error);
           console.error(TEAM_INVITE_EMAIL_FAILURE);
         }
       });
@@ -216,6 +231,7 @@ export function runtimeTeamInviteSignInDeps(): TeamInviteSignInDeps {
     issueSignInLink: (input) => issueSignInLink(auth(), input),
     issueInviteLink: (input) => issueTeamInviteLink(auth(), input),
     reserveSend: (email, now) => reserveTeamInviteSend(auth(), email, now),
+    liftHold: async (email) => emailLimit(auth()).liftHold(email),
     now: () => new Date(),
   };
 }

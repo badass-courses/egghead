@@ -1,3 +1,4 @@
+import { sitePage, pageMetadata, StructuredData } from "../../content/page-head";
 import type { Metadata } from "next";
 
 import {
@@ -6,12 +7,18 @@ import {
 } from "../../static-pages/code-of-conduct-content";
 import { StaticMarkdownPage } from "../../static-pages/static-markdown-page";
 
-export const metadata: Metadata = {
-  title: `${codeOfConductTitle} | egghead`,
-  description: "The egghead community code of conduct.",
-  alternates: { canonical: "https://egghead.io/code-of-conduct" },
-};
+const page = sitePage(
+  codeOfConductTitle,
+  "The egghead community code of conduct.",
+  "/code-of-conduct",
+);
+export const metadata: Metadata = pageMetadata(page);
 
 export default function Page() {
-  return <StaticMarkdownPage markdown={codeOfConductMarkdown} title={codeOfConductTitle} />;
+  return (
+    <>
+      <StructuredData page={page} />
+      <StaticMarkdownPage markdown={codeOfConductMarkdown} title={codeOfConductTitle} />
+    </>
+  );
 }

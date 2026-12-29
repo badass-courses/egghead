@@ -8,7 +8,6 @@ import {
   getCourseLessonStaticParams,
 } from "../../../content/course";
 import { CourseLessonProgressExperience } from "../../../content/course-progress-experience";
-import { getLessonById, type LessonForPage } from "../../../content/lesson";
 import {
   CourseLessonPageStatic,
   LessonFactsExperience,
@@ -20,8 +19,8 @@ import {
   getPodcastShowBySlug,
 } from "../../../content/podcast";
 import { PodcastEpisodePageStatic } from "../../../content/podcast-page";
-import { pageRobots } from "../../../content/publication";
-import { SHARE_PICTURE } from "../../../content/share-picture";
+import { pageMetadata } from "../../../content/page-head";
+import { readCourseLesson, readPageHead } from "../../../content/read-page-head";
 import { slugParamOrNotFound } from "../../../routing/slug-param";
 
 // Curriculum links intentionally prefetch the full page, including watched state.
@@ -43,22 +42,6 @@ async function routeParams(params: CollectionEntryPageProps["params"]) {
   };
 }
 
-function lessonInRouteContext(input: {
-  course: NonNullable<Awaited<ReturnType<typeof getCourseBySlug>>>;
-  lesson: LessonForPage;
-  canonicalPath: string;
-}): LessonForPage {
-  return {
-    ...input.lesson,
-    courseLinked: true,
-    parentCourseId: input.course.id,
-    parentCourseSlug: input.course.slug,
-    parentCourseTitle: input.course.title,
-    parentCourseLegacyRailsPlaylistId: input.course.legacyRailsPlaylistId,
-    canonicalPath: input.canonicalPath,
-  };
-}
-
 export async function generateStaticParams() {
   const [courseLessons, podcastEpisodes] = await Promise.all([
     getCourseLessonStaticParams(),
@@ -75,55 +58,8 @@ export async function generateStaticParams() {
 
 export async function generateMetadata({ params }: CollectionEntryPageProps): Promise<Metadata> {
   const { collection, entry } = await routeParams(params);
-  const course = await getCourseBySlug(collection);
-  const courseLesson = course ? getCourseLesson(course, entry) : null;
-
-  if (course && courseLesson) {
-    const lesson = await getLessonById(courseLesson.id);
-    // A lesson in two courses has a page in each. Both name the one in its home course.
-    const original = `https://egghead.io${lesson?.canonicalPath ?? courseLesson.canonicalPath}`;
-
-    return {
-      title: `${lesson?.title ?? courseLesson.title} | ${course.title} | egghead`,
-      description: lesson?.description ?? courseLesson.description,
-      alternates: {
-        canonical: original,
-      },
-      robots: pageRobots(lesson),
-      openGraph: {
-        title: lesson?.title ?? courseLesson.title,
-        description: lesson?.description ?? courseLesson.description,
-        url: original,
-        type: "article",
-        images: [SHARE_PICTURE],
-      },
-    };
-  }
-
-  const podcastShow = await getPodcastShowBySlug(collection);
-  const podcastEpisode = podcastShow ? getPodcastEpisode(podcastShow, entry) : null;
-
-  if (podcastShow && podcastEpisode) {
-    return {
-      title: `${podcastEpisode.title} | ${podcastShow.title} | egghead`,
-      description: podcastEpisode.description,
-      alternates: {
-        canonical: `https://egghead.io${podcastEpisode.canonicalPath}`,
-      },
-      robots: pageRobots(podcastEpisode),
-      openGraph: {
-        title: podcastEpisode.title,
-        description: podcastEpisode.description,
-        url: `https://egghead.io${podcastEpisode.canonicalPath}`,
-        type: "article",
-        images: [SHARE_PICTURE],
-      },
-    };
-  }
-
-  return {
-    title: "Content not found | egghead",
-  };
+  const page = await readPageHead(collection, entry);
+  return page ? pageMetadata(page) : { title: "Content not found | egghead" };
 }
 
 export default async function CollectionEntryPage({ params }: CollectionEntryPageProps) {
@@ -132,15 +68,8 @@ export default async function CollectionEntryPage({ params }: CollectionEntryPag
   const courseLesson = course ? getCourseLesson(course, entry) : null;
 
   if (course && courseLesson) {
-    const lesson = await getLessonById(courseLesson.id);
-
-    if (!lesson) notFound();
-
-    const contextualLesson = lessonInRouteContext({
-      canonicalPath: courseLesson.canonicalPath,
-      course,
-      lesson,
-    });
+    const contextualLesson = await readCourseLesson(course, courseLesson);
+    if (!contextualLesson) notFound();
 
     return (
       <CourseLessonPageStatic

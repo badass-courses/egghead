@@ -58,6 +58,11 @@ const page = (unlisted: boolean) => ({
   description: "",
   canonicalPath: "/a-page",
   unlisted,
+  people: [],
+  instructors: [],
+  lessons: [],
+  family: "article",
+  state: "published",
 });
 const root = () => rootMetadata({ params: Promise.resolve({ slug: "a-page" }) });
 const entry = () =>

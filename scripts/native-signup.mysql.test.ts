@@ -151,6 +151,9 @@ void test("issue: one intent and one hashed checkout token; the link holds neith
   assert.notEqual(parsed?.secretHash, link.split(".")[1]);
 });
 
+/** Postmark holds nobody here. */
+const unasked = async () => assert.fail("No hold to lift");
+
 void test("reissue: same intent id, the earlier link's token is replaced, the expiry moves", async () => {
   const id = hmac(2);
   const first = issued(await issue(id));
@@ -694,7 +697,7 @@ void test("who the pricing page's form and an invitation's button may email when
           signInOrigin: async () => "https://egghead.example",
         },
       );
-      const delivery = plan ? (await deliverSignupStartEmail(plan, email)).status : null;
+      const delivery = plan ? (await deliverSignupStartEmail(plan, email, unasked)).status : null;
       if (paid)
         await db.query("DELETE FROM egghead_NativeSignupIntent WHERE identityHmac = ?", [
           identityHmac,
@@ -726,10 +729,11 @@ void test("who the pricing page's form and an invitation's button may email when
           issueSignInLink: (input) => issueSignInLink(db, input),
           issueInviteLink: async () => "synthetic-secret",
           reserveSend: async () => true,
+          liftHold: unasked,
           now: () => new Date(),
         },
       );
-      if (plan) await sendTeamInviteSignInEmail(plan, email);
+      if (plan) await sendTeamInviteSignInEmail(plan, email, unasked);
       return [plan?.kind ?? null, sent.length];
     };
     const account = (id: string, email: string) =>
@@ -840,9 +844,13 @@ void test("who the pricing page's form and an invitation's button may email when
       checkout_unavailable: { kind: "checkout_unavailable", url },
     };
     await mapInOrder(Object.values(others), async (plan) =>
-      assert.deepEqual(await deliverSignupStartEmail(plan, open), { status: "erased" }, plan.kind),
+      assert.deepEqual(
+        await deliverSignupStartEmail(plan, open, unasked),
+        { status: "erased" },
+        plan.kind,
+      ),
     );
-    await sendTeamInviteSignInEmail({ kind: "team_invite_join", url }, open);
+    await sendTeamInviteSignInEmail({ kind: "team_invite_join", url }, open, unasked);
     assert.deepEqual(sent, []);
     // A block that lands after the plan was made still stops it.
     await db.query("UPDATE egghead_ErasureSuppression SET liftedAt = NULL WHERE hmac = ?", [
@@ -852,19 +860,20 @@ void test("who the pricing page's form and an invitation's button may email when
       [{ kind: "sign_in", url }, { kind: "payment_received" }] as const,
       async (plan) =>
         assert.deepEqual(
-          await deliverSignupStartEmail(plan, open),
+          await deliverSignupStartEmail(plan, open, unasked),
           { status: "erased" },
           plan.kind,
         ),
     );
-    await sendTeamInviteSignInEmail({ kind: "team_invite_sign_in", url }, open);
-    await sendTeamInviteSignInEmail({ kind: "team_invite_help" }, open);
+    await sendTeamInviteSignInEmail({ kind: "team_invite_sign_in", url }, open, unasked);
+    await sendTeamInviteSignInEmail({ kind: "team_invite_help" }, open, unasked);
     assert.deepEqual(sent, []);
     // Without the key nobody can be looked up, so nothing goes.
     Reflect.deleteProperty(process.env, "EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY");
     const refused = await deliverSignupStartEmail(
       { kind: "sign_in", url },
       "nobody@example.invalid",
+      unasked,
     ).then(
       ({ status }) => status,
       () => "threw",

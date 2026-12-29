@@ -319,6 +319,53 @@ void test("deleted in Rails before, with a plan Rails has no id for: a plan the 
     });
   }));
 
+void test("the access we wrote ourselves when a course was merged goes with the person, and holds nobody", () =>
+  inWorld(async (w) => {
+    await w.person("old", HERE, "101");
+    await w.person("other", "other@example.invalid", "102");
+    await w.listed(HERE, "101");
+    await w.listed("other@example.invalid", "102");
+    await w.seal();
+    // Written after they asked: they did nothing for it.
+    await sequence(
+      [
+        ["bought", "rails_sellable_purchase", "old", "101"],
+        ["merged", "course_copy_merge", "old", "101"],
+        ["others", "course_copy_merge", "other", "102"],
+      ],
+      async ([id, sourceType, userId, railsUserId]) => {
+        await w.db.execute(
+          "INSERT INTO egghead_Entitlement (id,entitlementType,userId,sourceType,sourceId,metadata,createdAt,updatedAt) VALUES (?,'egghead_playlist_access',?,?,'4242',?,'2026-06-02','2026-06-02')",
+          [
+            id ?? "",
+            userId ?? "",
+            sourceType ?? "",
+            JSON.stringify({ railsUserId, railsSellablePurchaseId: "4242" }),
+          ],
+        );
+      },
+    );
+    const requests = [await w.request(HERE, { oldMember: true })];
+    const rails = [[HERE, railsAccount("101")]] as const;
+    // Real activity after that still holds them.
+    await w.db.query(
+      "INSERT INTO egghead_ResourceProgress (userId,resourceId,completedAt,createdAt,updatedAt,fields) VALUES ('old','lesson','2026-06-02','2026-06-02','2026-06-02','{}')",
+    );
+    await w.given({ requests }, rails);
+    const { targets } = await w.dry({}, ["--native-preflight"]);
+    assert.deepEqual(
+      targets.map((target) => target.group),
+      ["returned"],
+    );
+    await w.db.query("DELETE FROM egghead_ResourceProgress");
+    await w.given({ requests }, rails);
+    await erased(w, requests);
+    assert.deepEqual(
+      (await queryRows(w.db, "SELECT id FROM egghead_Entitlement")).map((row) => row["id"]),
+      ["others"],
+    );
+  }));
+
 void test("a request has to say that somebody is an old member, and only then", () =>
   inWorld(async (w) => {
     await w.person("old", HERE, "101");

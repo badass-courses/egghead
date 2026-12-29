@@ -29,6 +29,11 @@ const PRESS_HOLD_MS = 8 * 1000;
 const PRESS_SENT_MS = 2 * 60 * 1000;
 /** The email waits for that marker this long at most, then it goes anyway. */
 const PRESS_SENT_WAIT_MS = 2 * 1000;
+/** Postmark is asked at most this often to lift its hold on one address. An address that
+ * is really gone then bounces once a day, however often somebody types it. */
+const LIFT_WINDOW_MS = 24 * 60 * 60 * 1000;
+/** The email waits for this mark this long at most. */
+const LIFT_MARK_WAIT_MS = 2 * 1000;
 /** Every press has names of its own, two if its email went, so its markers pile up until
  * the daily sweep. From this many on, no new press is marked, and only the limit on
  * emails counts. */
@@ -40,6 +45,10 @@ const deadlock = z.object({ code: z.literal("ER_LOCK_DEADLOCK") });
 const DEADLOCK_TRIES = 4;
 const DEADLOCK_PAUSE_MS = 25;
 const LAST_TRY_AFTER_MS = 500;
+
+/** Takes today's one lift for an address. Null when it was taken before. Otherwise how to
+ * give it back, for when Postmark never answered. */
+export type HoldLift = (email: string) => Promise<(() => Promise<void>) | null>;
 
 /** One saved marker: the slot it holds and until when. */
 type SendMarker = { readonly identifier: string; readonly slot: string; readonly expires: Date };
@@ -191,6 +200,9 @@ export async function reserveSend(
  * saved late and hold this one press for up to two minutes. If its email was refused as
  * well, a request the browser resends in that time sends none. Pressing again does.
  *
+ * `liftHold` is a limit of its own, and `giveBack` leaves it alone: an email that didn't go
+ * doesn't earn the address another lift. When its mark can't be saved, the lift goes ahead.
+ *
  * `sent` has a time limit, because the email waits for it. The counting before it has none:
  * a slow database would then let through more emails than the limit allows.
  */
@@ -271,6 +283,17 @@ export function emailLimit(client: Pick<AuthSqlPool, "execute" | "within">) {
         // A logging failure must not decide whether the email goes.
       }
       return !answer;
+    },
+    liftHold: async (email: string, now = new Date()): ReturnType<HoldLift> => {
+      const window = { slots: [SEND_TOKEN], ms: LIFT_WINDOW_MS };
+      try {
+        const marker = await client.within(LIFT_MARK_WAIT_MS, (own) =>
+          takeSlot(own, "hold-lift-send", email, now, window),
+        );
+        return marker && (() => release(marker));
+      } catch {
+        return async () => {};
+      }
     },
     giveBack: async (): Promise<void> => {
       const [slots, name] = [taken, press?.marks ?? []];
