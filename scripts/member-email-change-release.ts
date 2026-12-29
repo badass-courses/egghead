@@ -35,6 +35,8 @@ const releasePlanSchema = z.strictObject({
   live: z.boolean(),
   /** The recorded changes this address is released from. */
   changes: z.array(z.uuid()).min(1),
+  /** Stripe customers at the address, as somebody looked at them. */
+  customersAtAddress: z.int().nonnegative(),
 });
 export type ReleasePlan = z.infer<typeof releasePlanSchema>;
 export const releasePlanText = (plan: ReleasePlan) => `${canonicalBridge(plan)}\n`;
@@ -83,21 +85,10 @@ async function readAddress(deps: ChangeDeps, email: string, addressHmac: string,
   );
   const changes = await select(
     db,
-    z.object({ id: z.string(), userId: z.string(), state: z.string() }),
-    `SELECT id, userId, state FROM egghead_MemberEmailChange WHERE oldHmac = ? ORDER BY id${forUpdate}`,
+    z.object({ id: z.string(), state: z.string() }),
+    `SELECT id, state FROM egghead_MemberEmailChange WHERE oldHmac = ? ORDER BY id${forUpdate}`,
     [addressHmac],
   );
-  const leavers = await mapInOrder(
-    changes.filter((change) => change.state === "done"),
-    ({ userId }) =>
-      select(
-        db,
-        z.object({ legacyRailsUserId: z.string().nullable() }),
-        "SELECT legacyRailsUserId FROM egghead_User WHERE id = ?",
-        [userId],
-      ),
-  );
-  const railsIds = new Set(leavers.flat().map((leaver) => leaver.legacyRailsUserId));
   const index = await readIndex(mysqlSignupRouteReaders(db), email, Date.now());
   const inState = (state: string) =>
     changes.filter((change) => change.state === state).map((change) => change.id);
@@ -109,8 +100,9 @@ async function readAddress(deps: ChangeDeps, email: string, addressHmac: string,
     taken: holders.length > 0,
     suppressed: listed.length > 0,
     indexUnavailable: index.kind === "unavailable",
-    // Rails has it on the member who left. Sign-up would refuse it anyway.
-    railsFirst: index.kind === "hits" && index.hits.some((hit) => railsIds.has(hit.railsUserId)),
+    // Rails still has it on someone. A sign-up here would be tied to that
+    // person's Rails account, whoever they are.
+    railsFirst: index.kind === "hits" && index.hits.length > 0,
   };
 }
 type AddressFacts = Awaited<ReturnType<typeof readAddress>>;
@@ -178,6 +170,7 @@ export async function planRelease(deps: ChangeDeps, request: ReleaseRequest) {
     target: deps.target,
     live: deps.live,
     changes: facts.done,
+    customersAtAddress: customers.count,
   };
   return {
     plan,
@@ -229,7 +222,8 @@ export async function applyRelease(
     if (!(Date.now() - Date.parse(plan.createdAt) <= PLAN_MAX_AGE_MS)) refuseChange("PLAN_EXPIRED");
     const refusals = judgeRelease(facts, customers.refusals);
     if (refusals.length) refuseChange(...refusals);
-    if (!sameIds(facts.done, plan.changes)) refuseChange("PLAN_MISMATCH");
+    if (!sameIds(facts.done, plan.changes) || customers.count !== plan.customersAtAddress)
+      refuseChange("PLAN_MISMATCH");
     await db.query(
       "UPDATE egghead_MemberEmailChange SET state = 'released' WHERE oldHmac = ? AND state = 'done'",
       [addressHmac],
