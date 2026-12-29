@@ -266,20 +266,29 @@ Rollback:
 
 1. Set EGGHEAD_RENEWAL_UNTIL_DAY to the same coming day here and in Rails, and read both
    back. Rails sends from that day on, and no day has two senders.
-2. On that day, see in Rails' log that it did send.
-3. Switch sending off only after that, and after our run on the day after. Until then it
-   still makes up for our last days.
+2. On that day, see in Rails' log that it did send. If Rails sent nothing at all, move the
+   until day to a later, coming day on both sides before our next run. That run makes up
+   for the missed day, for up to two days. If Rails sent even some, don't move it; find the
+   missing members by hand.
+3. Switch sending off only after that, and after our run on the day after has finished
+   without errors. It's the last one that makes up for our last days and reports what was
+   left unfinished. Switching off earlier raises `renewal-day-not-sent`, even if everything
+   was sent: a run that may not send can't know.
 4. Keep the tables and all rows.
 
 To come back to us:
 
-1. Set the new, later first day first, or change both settings in one deploy, on both
-   sides. **Never remove the until day first.** With the old first day alone, the days
-   that Rails has sent count as ours, and catch-up mails those members a second time.
-2. As long as the old until day still stands next to the new first day, that's a pair that
+1. Not before our run on the day after the until day has finished without errors. New
+   settings before that end the catch-up for our last days.
+2. Set a new first day that is still to come. Set it first, or change both settings in one
+   deploy, on both sides. **Never remove the until day first.** With the old first day
+   alone, the days that Rails has sent count as ours, and catch-up mails those members a
+   second time.
+3. As long as the old until day still stands next to the new first day, that's a pair that
    makes no sense: Rails sends, we don't, and `alert=renewal-cutover-day-invalid` says so.
    Remove the until day on both sides and read both back before the new day comes.
-3. Never move the first day backward.
+4. Switch sending on again before that day.
+5. Never move the first day backward.
 
 ## Explicit recovery of provider errors
 
