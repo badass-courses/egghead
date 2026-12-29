@@ -26,6 +26,7 @@ import { verifiedVolumePrice } from "./volume-price";
 import { proSeatCents } from "./public-offer";
 import { getGrantPeriodEnd } from "./grants/provider-period";
 import { getStripeSubscriptionCurrentPeriodEnd } from "./stripe";
+import { formatStripeAmount } from "./stripe-amount";
 
 export type MembershipBillingSummary = {
   billingInterval: string;
@@ -61,10 +62,6 @@ export type MemberBilling = Pick<
   oldPlan?: "running" | "unknown" | undefined;
 };
 
-const STRIPE_TWO_DECIMAL_ZERO_DECIMAL_CURRENCIES: Record<string, true> = {
-  ISK: true,
-  UGX: true,
-};
 export function formatProductPrice(unitAmount: number, currency: string) {
   if (!Number.isFinite(unitAmount) || !currency) return null;
 
@@ -89,18 +86,9 @@ export function formatMembershipCost(
   if (unitAmount === null || !Number.isFinite(unitAmount) || !currency) return null;
 
   try {
-    const currencyCode = currency.toUpperCase();
-    const formatter = new Intl.NumberFormat("en-US", {
-      style: "currency",
-      currency: currencyCode,
-    });
-    const fractionDigits =
-      currencyCode in STRIPE_TWO_DECIMAL_ZERO_DECIMAL_CURRENCIES
-        ? 2
-        : (formatter.resolvedOptions().maximumFractionDigits ?? 2);
     const itemQuantity = quantity && quantity > 0 ? quantity : 1;
 
-    return formatter.format((unitAmount * itemQuantity) / 10 ** fractionDigits);
+    return formatStripeAmount(unitAmount * itemQuantity, currency);
   } catch {
     return null;
   }
