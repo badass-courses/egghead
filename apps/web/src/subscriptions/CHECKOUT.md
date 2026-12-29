@@ -992,10 +992,12 @@ A guest's team link works the same way (`repeatedTeamCheckout`). For two minutes
 same click sent again for the same seats leads to the page the first one opened, after
 the first click's own checks. It opens and closes nothing. While the first click is
 still opening the page, or closing one for other seats, the repeat looks again for up to
-eight seconds. Then it says "We couldn’t start checkout just now", and the team page
+eight seconds. Our database gets no longer than that either. Then it says "We couldn’t start checkout just now", and the team page
 asks for their email again: a new link leads to the same page. If that follows a failed
 read, there is one line `warning=team-repeat-unread` with the error's type and code, to
-be read like `signup-repeat-unread`. If the page has closed, they review their team plan
+be read like `signup-repeat-unread`. If a check had refused them and only Stripe's last
+word about a payment was missing, one line `warning=checkout-refused` names that check,
+with the reason `checkout-retry`. If the page has closed, they review their team plan
 again. In every other case the link is a used one, as before.
 
 A guest whose team order is paid sees the thanks page, which says no payment is needed.

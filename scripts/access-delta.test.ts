@@ -4681,6 +4681,9 @@ void describe(
         // Nor does the undo's own row hold the address it moved the member off.
         await state("moved_back");
         assert.deepEqual(await planned(), free);
+        // Somebody else has the address now, so it still never goes back on 101.
+        await state("released");
+        assert.deepEqual(await planned(), held);
         // Rows it can't read are never "no changes".
         await query("ALTER TABLE egghead_MemberEmailChange RENAME COLUMN oldHmac TO unreadable");
         try {
