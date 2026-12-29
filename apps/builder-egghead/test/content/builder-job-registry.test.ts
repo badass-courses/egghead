@@ -269,14 +269,17 @@ it('reuses the bound link on insert retry and refuses a collision before mail', 
 	expect(h.mail).not.toHaveBeenCalled()
 })
 
-it('restarts the CB registry and replays completed invite and Slack steps without another send', async () => {
+it.each([
+	['invite', 'instructor invite created', invite, h.mail],
+	['Slack', 'notify-slack', post, h.slack],
+])('restarts the CB registry and replays completed %s steps without another send', async (_name, id, data, sent) => {
 	await serve('true')
 	vi.stubEnv('EGGHEAD_BUILDER_INSTRUCTOR_INVITES', 'true')
 	vi.stubEnv('EGGHEAD_BUILDER_POST_SLACK', 'true')
 	h.lookup.mockResolvedValue([{ id: 'one', email: invite.email, emailVerified: new Date() }])
 	h.author.mockResolvedValue({ id: 'u1', fields: { slackChannelId: 'C2' }, name: 'CB' })
 	const completed = new Map<string, unknown>()
-	const replay = (id: string, data: unknown) => job(id).handler({
+	const replay = () => job(id).handler({
 		event: { data },
 		notificationProvider: { sendNotification: h.slack },
 		step: {
@@ -289,12 +292,11 @@ it('restarts the CB registry and replays completed invite and Slack steps withou
 	})
 	for (let run = 0; run < 2; run++) {
 		if (run) await serve('true')
-		await replay('instructor invite created', invite)
-		await replay('notify-slack', post)
+		await replay()
 	}
-	expect(h.insert).toHaveBeenCalledOnce()
-	expect(h.mail).toHaveBeenCalledOnce()
-	expect(h.slack).toHaveBeenCalledOnce()
+	expect(sent).toHaveBeenCalledOnce()
+	expect(h.mail.mock.calls.length + h.slack.mock.calls.length).toBe(1)
+	expect(h.insert).toHaveBeenCalledTimes(sent === h.mail ? 1 : 0)
 	expect(h.legacy).not.toHaveBeenCalled()
 })
 
