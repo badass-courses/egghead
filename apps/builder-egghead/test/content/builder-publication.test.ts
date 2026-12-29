@@ -198,7 +198,13 @@ function database() {
           return (
             post && {
               ...post,
-              contributions: [],
+              contributions: rows(contentContributions)
+                .filter((credit) => credit.contentId === post.id)
+                .map((credit) => ({
+                  ...credit,
+                  contributionType: { slug: credit.contributionTypeId },
+                  user: { name: credit.userId },
+                })),
               resources: edges({ where: (edge) => edge.resourceOfId === post.id }),
               tags: rows(contentResourceTag)
                 .filter((edge) => edge.contentResourceId === post.id)
@@ -210,7 +216,13 @@ function database() {
       contentResourceResource: { findMany: edges, findFirst: (query: Query) => edges(query)[0] },
       contentResourceVersion: { findFirst: ({ where }: Query) => versions().findLast(where) },
       contentResourceTag: { findMany: findMany(contentResourceTag) },
-      contentContributions: { findMany: findMany(contentContributions) },
+      contentContributions: {
+        findMany: (query: Query) =>
+          findMany(contentContributions)(query).map((credit) => ({
+            ...credit,
+            contributionType: { slug: credit.contributionTypeId },
+          })),
+      },
       contributionTypes: { findFirst: () => ({ id: "author" }) },
       users: {
         findFirst: () => ({
@@ -787,14 +799,56 @@ describe.each([
     await failsLate(add, http);
     legacy.eggheadPgQuery.mockRejectedValue(down);
     await failsLate(() => updateResourcePositions([move]), legacy.eggheadPgQuery);
-    // This one is taken back. The refresh runs after the answer, so after that.
-    signIn("staff", "admin");
-    legacy.syncEggheadResourceInstructor.mockRejectedValue(down);
-    await failsLate(
-      () => updatePostInstructor("lesson", "next"),
-      legacy.syncEggheadResourceInstructor,
-    );
-    expect(resource("lesson")?.createdById).toBe("writer");
+  });
+
+  describe("changing the instructor with Rails", () => {
+    const credit = {
+      ...defaults,
+      id: "credit",
+      userId: "writer",
+      contentId: "lesson",
+      contributionTypeId: "author",
+      active: true,
+    };
+    const state = () => [resource("lesson")?.createdById, rows(contentContributions)[0]?.userId];
+    beforeEach(() => {
+      useRails();
+      signIn("staff", "admin");
+      fields("lesson").state = "published";
+      rows(contentContributions).push({ ...credit });
+    });
+
+    it.each(["post", "lesson"])("moves the record of a %s along, and search follows", async (type) => {
+      Object.assign(resource("lesson") ?? {}, { type });
+      // The new index takes only posts. The old one has its own tests.
+      await updatePostInstructor("lesson", "next");
+      expect(state()).toEqual(["next", "next"]);
+      expect(legacy.syncEggheadResourceInstructor.mock.calls).toEqual([["lesson", "next"]]);
+      if (type === "post") expect(documents.get("lesson")?.instructorNames).toEqual(["next"]);
+      else expect(documents.size).toBe(0);
+    });
+
+    it("changes nothing when Rails refuses", async () => {
+      legacy.syncEggheadResourceInstructor.mockRejectedValue(new Error("Rails is down"));
+      await updatePostInstructor("lesson", "next");
+      expect(state()).toEqual(["writer", "writer"]);
+      expect(mocks.refreshWeb).not.toHaveBeenCalled();
+      expect(documents.size).toBe(0);
+    });
+
+    it("changes both or neither", async () => {
+      failUpdate = contentResource;
+      await expect(updatePostInstructor("lesson", "next")).rejects.toThrow("write failed");
+      expect(state()).toEqual(["writer", "writer"]);
+      expect(mocks.refreshWeb).not.toHaveBeenCalled();
+    });
+
+    it("stays changed when search is down", async () => {
+      mocks.upsert.mockRejectedValue(new Error("index offline"));
+      await updatePostInstructor("lesson", "next");
+      expect(state()).toEqual(["next", "next"]);
+      expect(mocks.refreshWeb.mock.calls).toEqual([[["lesson"]]]);
+    });
   });
 
   it("tells egghead.io nothing when Rails refuses before the save", async () => {

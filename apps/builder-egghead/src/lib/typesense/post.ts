@@ -9,12 +9,14 @@ import {
 	contentResourceTag,
 } from '@/db/schema'
 import { and, asc, eq, isNull } from 'drizzle-orm'
+import * as z from 'zod'
 import {
 	instructorMatchKey,
 	normalizeInstructorDisplayName,
 } from '@egghead/core/instructor-encoding'
 import { getEggheadResource, getEggheadUserProfile } from '@/lib/egghead'
 import { Post, PostAction } from '@/lib/posts'
+import { activeCredits, teacherCredits } from '@/lib/posts/credits'
 import { getCoursesForPost } from '@/lib/posts/read'
 
 import { createTypesenseClient, getTypesenseCollectionName } from './client'
@@ -48,16 +50,6 @@ export async function upsertPostToTypeSense(post: Post, action: PostAction) {
 	} else {
 		// eggheadResource is either a lesson or a playlist
 		const eggheadResource = await getEggheadResource(post)
-		const eggheadUser = await getEggheadUserProfile(post.createdById)
-		const typeSenseInstructor = TypesenseInstructorSchema.parse({
-			id: eggheadUser.id,
-			name: eggheadUser.full_name,
-			first_name: eggheadUser.instructor?.first_name,
-			last_name: eggheadUser.instructor?.last_name,
-			url: eggheadUser.instructor?.website,
-			avatar_url: eggheadUser.instructor?.avatar_url,
-		})
-
 		const primaryTagDbRow = post?.tags?.find(
 			(tagRow) => post?.fields?.primaryTagId === tagRow.tagId,
 		)
@@ -69,6 +61,7 @@ export async function upsertPostToTypeSense(post: Post, action: PostAction) {
 		const courses = await getCoursesForPost(post.id)
 
 		const resourceId = eggheadResource ? String(eggheadResource.id) : postGuid
+		const teacher = await teacherOf(post, resourceId)
 
 		const resource = TypesensePostSchema.safeParse({
 			id: resourceId,
@@ -90,10 +83,6 @@ export async function upsertPostToTypeSense(post: Post, action: PostAction) {
 				...(primaryTagDbRow.tag.fields?.image_url && {
 					primary_tag_image_url: primaryTagDbRow.tag.fields.image_url,
 				}),
-			}),
-			...(eggheadUser && {
-				instructor_name: eggheadUser.instructor?.full_name,
-				instructor: typeSenseInstructor,
 			}),
 			...(eggheadResource?.published_at && {
 				published_at_timestamp: eggheadResource.published_at
@@ -144,6 +133,7 @@ export async function upsertPostToTypeSense(post: Post, action: PostAction) {
 				.documents()
 				.upsert({
 					...resource.data,
+					...teacher,
 					...(action === 'publish' && {
 						published_at_timestamp: post.updatedAt?.getTime() ?? Date.now(),
 					}),
@@ -192,9 +182,9 @@ function searchEntries({ id, fields }: Post) {
 	]
 }
 
-/** Takes a post's entries out, but not `kept`. An index that is down is no reason to fail. */
-async function removeEntries(post: Post, kept?: string) {
-	const filter_by = searchEntries(post)
+/** The filter for a post's entries, but not `kept`. */
+function entriesFilter(post: Post, kept?: string) {
+	return searchEntries(post)
 		.map(({ kinds, ids }) => ({ kinds, ids: ids.filter((id) => id !== kept) }))
 		.filter(({ ids }) => ids.length)
 		.map(
@@ -202,6 +192,85 @@ async function removeEntries(post: Post, kept?: string) {
 				`(id:=[${ids.map((id) => `\`${id}\``).join(', ')}] && type:=[${kinds.join(', ')}])`,
 		)
 		.join(' || ')
+}
+
+/** What an entry says about its teacher, as it is: the import wrote more than we do. */
+const EntryTeacher = z.object({
+	id: z.string(),
+	instructor_name: z.string().nullish(),
+	instructor: z.unknown().optional(),
+})
+
+/** Undefined when the post isn't in search. Fails when that can't be read. */
+async function teacherInSearch(post: Post, id?: string) {
+	const { hits = [] } = await createTypesenseClient()
+		.collections(getTypesenseCollectionName())
+		.documents()
+		.search({ q: '*', filter_by: entriesFilter(post) })
+	const entries = hits.map(({ document }) => EntryTeacher.parse(document))
+	const entry =
+		entries.find((found) => found.id === id && found.instructor_name) ??
+		entries.find((found) => found.instructor_name) ??
+		entries[0]
+	return (
+		entry && {
+			instructor_name: entry.instructor_name,
+			instructor: entry.instructor,
+		}
+	)
+}
+
+async function railsTeacher(userId: string) {
+	const user = await getEggheadUserProfile(userId)
+	return {
+		instructor_name: user.instructor?.full_name ?? undefined,
+		instructor: TypesenseInstructorSchema.parse({
+			id: user.id,
+			name: user.full_name,
+			first_name: user.instructor?.first_name,
+			last_name: user.instructor?.last_name,
+			url: user.instructor?.website,
+			avatar_url: user.instructor?.avatar_url,
+		}),
+	}
+}
+
+/**
+ * The teacher to write into search. Whoever is recorded as such, else the one who
+ * is there already. The post's owner is only the last resort: an import made many
+ * posts, and it didn't teach them.
+ */
+async function teacherOf(post: Post, entryId?: string) {
+	const [recorded] = teacherCredits(
+		await db.query.contentContributions.findMany({
+			where: and(eq(contentContributions.contentId, post.id), activeCredits()),
+			with: {
+				contributionType: { columns: { slug: true } },
+				user: { columns: { name: true } },
+			},
+		}),
+		post.createdById,
+	)
+	if (recorded) {
+		try {
+			const teacher = await railsTeacher(recorded.userId)
+			if (teacher.instructor_name) return teacher
+		} catch (error) {
+			console.error(`Teacher of post ${post.id} not read from egghead.io`, error)
+		}
+	}
+	const known = await teacherInSearch(post, entryId)
+	if (known && (known.instructor_name || !recorded)) return known
+	if (!recorded) return railsTeacher(post.createdById)
+	// Not in search yet. The site shows this name for them too.
+	const name = recorded.user?.name && normalizeInstructorDisplayName(recorded.user.name)
+	if (!name) throw new Error(`Post ${post.id} has a teacher without a name`)
+	return { instructor_name: name, instructor: { name } }
+}
+
+/** Takes a post's entries out, but not `kept`. An index that is down is no reason to fail. */
+async function removeEntries(post: Post, kept?: string) {
+	const filter_by = entriesFilter(post, kept)
 	if (!filter_by) return
 	try {
 		await createTypesenseClient()
@@ -397,10 +466,7 @@ async function searchDocument(id: string) {
 		with: {
 			createdBy: { columns: { name: true } },
 			contributions: {
-				where: and(
-					eq(contentContributions.active, true),
-					isNull(contentContributions.deletedAt),
-				),
+				where: activeCredits(),
 				with: {
 					contributionType: { columns: { slug: true } },
 					user: { columns: { name: true } },
@@ -427,17 +493,9 @@ async function searchDocument(id: string) {
 		article: [`/blog/${slug}`],
 		podcast: [`/podcasts/${slug}`],
 	}
-	const credits = row.contributions.filter(
-		(credit) => credit.contributionType?.slug === 'author',
-	)
+	const credits = teacherCredits(row.contributions, row.createdById)
 	const names = credits.length
-		? credits
-				.sort(
-					(a, b) =>
-						Number(b.userId === row.createdById) -
-							Number(a.userId === row.createdById) || a.id.localeCompare(b.id),
-				)
-				.map((credit) => credit.user?.name)
+		? credits.map((credit) => credit.user?.name)
 		: [row.createdBy?.name]
 	const instructors = new Map<string, string>()
 	for (const value of names) {

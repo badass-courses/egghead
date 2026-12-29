@@ -295,6 +295,8 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
       "ContentResourceTag",
       "Tag",
       "User",
+      "ContentContribution",
+      "ContributionType",
     ]) {
       const statement = ddl.find((part) =>
         part.trimStart().startsWith("CREATE TABLE `egghead_" + name + "` ("),
@@ -1028,6 +1030,42 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
       expect(await site(id), `round ${round}`).toBe("pro");
     }
   }, 60_000);
+
+  it("hands over the teacher's record, and leaves the others", async () => {
+    const { db } = await import("@/db");
+    const { changeTeacher } = await import("@/lib/posts/credits");
+    await pool.query(
+      "INSERT INTO egghead_ContributionType (id, slug, name) VALUES ('a', 'author', 'Author'), ('i', 'instructor', 'Instructor'), ('e', 'editor', 'Editor')",
+    );
+    /** Who has which record after "next" took over from the owner, "import". */
+    const after = async (...credits: [user: string, type: string, active?: boolean][]) => {
+      const id = await lesson({});
+      for (const [index, [user, type, active = true]] of credits.entries())
+        await pool.query(
+          "INSERT INTO egghead_ContentContribution (id, userId, contentId, contributionTypeId, active) VALUES (?, ?, ?, ?, ?)",
+          [`${id}-${index}`, user, id, type, active],
+        );
+      await db.transaction((tx) =>
+        changeTeacher(tx, { id, createdById: "import" }, "next", "a"),
+      );
+      const [rows] = await pool.query<mysql.RowDataPacket[]>(
+        "SELECT CONCAT(userId, ' ', contributionTypeId) AS credit FROM egghead_ContentContribution WHERE contentId = ? ORDER BY credit",
+        [id],
+      );
+      const [[row]] = await pool.query<mysql.RowDataPacket[]>(
+        "SELECT createdById FROM egghead_ContentResource WHERE id = ?",
+        [id],
+      );
+      expect(row?.["createdById"]).toBe("next");
+      return rows.map(({ credit }) => credit);
+    };
+    expect(await after()).toEqual(["next a"]);
+    expect(await after(["import", "a"], ["import", "e"])).toEqual(["import e", "next a"]);
+    expect(await after(["old", "i"], ["else", "e"])).toEqual(["else e", "next i"]);
+    expect(await after(["old", "i", false])).toEqual(["next a", "old i"]);
+    expect(await after(["one", "i"], ["two", "a"])).toEqual(["next a", "one i", "two a"]);
+    expect(await after(["import", "a"], ["next", "i"])).toEqual(["next i"]);
+  });
 
   it("a course without a kind of its own stays a course", async () => {
     await insert("imported-course", "course", { eggheadPlaylistId: 99, accessState: "pro" });

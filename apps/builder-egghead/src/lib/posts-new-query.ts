@@ -109,6 +109,10 @@ export async function requireAuthor(tx: Transaction, userId: string) {
 	) {
 		throw new PostWriteRefusal('Ineligible post author', 403)
 	}
+	return authorTypeId(tx)
+}
+
+export async function authorTypeId(tx: Transaction) {
 	const type = await tx.query.contributionTypes.findFirst({
 		where: and(
 			eq(contributionTypes.slug, 'author'),
