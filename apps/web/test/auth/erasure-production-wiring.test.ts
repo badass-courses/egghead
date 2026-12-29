@@ -1,7 +1,8 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import type { ResponseCookie } from "next/dist/compiled/@edge-runtime/cookies";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
+import { mapInOrder } from "../../src/subscriptions/grants/in-order";
 
 // Only external platform/transport boundaries are replaced. In particular the
 // form action, NextAuth, app adapter, suppression checker and sender are REAL.
@@ -466,6 +467,12 @@ it("the real Stripe ownership read uses only the offline HTTP boundary", async (
   expect(fetchEmail).not.toHaveBeenCalled();
 });
 
+const minutesAgo = (minutes?: number | null) =>
+  minutes ? new Date(Date.now() - minutes * 60_000) : null;
+/** Who a mail to Postmark is for. */
+const recipient = (body: unknown): unknown =>
+  typeof body === "string" ? Reflect.get(Object(JSON.parse(body)), "To") : null;
+
 it.skipIf(!mysqlUrl)(
   "the actual invite action reaches its real sender but refuses an erased recipient",
   async () => {
@@ -499,12 +506,92 @@ it.skipIf(!mysqlUrl)(
     expect(stripeReads.length).toBeGreaterThan(0);
     expect(fetchEmail).not.toHaveBeenCalled();
     expect(await tokenCount()).toBe(0);
+
+    // The owner reads the same for everybody. Only a lifted address that has an account
+    // here gets its invitation.
+    const { getEggheadMysqlPool } = await import("../../src/db/local-docker");
+    const people = [
+      { who: "unlisted", account: true, listed: false, sent: 1 },
+      { who: "stranger", account: false, listed: false, sent: 1 },
+      { who: "blocked", account: true, lifted: null, sent: 0 },
+      { who: "blocked-stranger", account: false, lifted: null, sent: 0 },
+      { who: "lifted", account: true, lifted: 5, sent: 1 },
+      { who: "lifted-later", account: true, lifted: 5, erasedAgain: 9, sent: 1 },
+      { who: "lifted-stranger", account: false, lifted: 5, sent: 0 },
+      { who: "erased-again", account: true, lifted: 5, erasedAgain: 1, sent: 0 },
+      {
+        who: "never-contact",
+        account: true,
+        lifted: 5,
+        source: "support_do_not_contact",
+        sent: 0,
+      },
+    ];
+    const answers = await mapInOrder(people, async (person) => {
+      const email = `invite-${person.who}@example.test`;
+      if (person.account)
+        await getEggheadMysqlPool().query("INSERT INTO egghead_User (id, email) VALUES (?, ?)", [
+          `invite-${person.who}`,
+          email,
+        ]);
+      if (person.listed !== false)
+        await getEggheadMysqlPool().query(
+          "INSERT INTO egghead_ErasureSuppression (hmac, source, liftedAt, reErasedAt) VALUES (?, ?, ?, ?)",
+          [
+            await suppressionHmac(email, KEY),
+            person.source ?? "wiring_fixture",
+            minutesAgo(person.lifted),
+            minutesAgo(person.erasedAgain),
+          ],
+        );
+      fetchEmail.mockClear();
+      const answer = await invite(email);
+      const mails = fetchEmail.mock.calls.map(([, request]) => recipient(request?.body));
+      expect(mails, person.who).toEqual(person.sent ? [email] : []);
+      return answer;
+    });
+    expect(answers[0]?.target).toBe("/team?notice=invite-sent");
+    for (const answer of answers) expect(answer).toEqual(answers[0]);
+    // However the owner types it.
+    fetchEmail.mockClear();
+    expect(await invite(" Invite-Lifted@Example.test ")).toEqual(answers[0]);
+    expect(fetchEmail.mock.calls.map(([, request]) => recipient(request?.body))).toEqual([
+      "invite-lifted@example.test",
+    ]);
+
+    // When the look for their account fails, nothing goes, and the owner reads what they read
+    // for any email that failed.
+    const failed = async (email: string) => {
+      fetchEmail.mockClear();
+      return invite(email);
+    };
+    fetchEmail.mockRejectedValue(new Error("the mail service is down"));
+    const down = await failed("invite-unlisted@example.test");
+    expect(down.target).toBe("/team?error=invite-email-failed");
+    expect(fetchEmail).toHaveBeenCalledOnce();
+    fetchEmail.mockImplementation(async () => Response.json({ MessageID: "synthetic" }));
+    const pool = getEggheadMysqlPool();
+    const query = pool.query.bind(pool);
+    let looks = 0;
+    const spy = vi.spyOn(pool, "query").mockImplementation((...input: unknown[]) => {
+      const sql: unknown = Reflect.get(Object(input[0]), "sql");
+      if (sql === "SELECT email FROM egghead_User WHERE email = ? LIMIT 1") {
+        looks += 1;
+        throw new Error("synthetic");
+      }
+      return Reflect.apply(query, pool, input);
+    });
+    onTestFinished(() => spy.mockRestore());
+    expect(await failed("invite-lifted@example.test")).toEqual(down);
+    expect(looks).toBe(1);
+    expect(fetchEmail).not.toHaveBeenCalled();
+    expect(await tokenCount()).toBe(0);
   },
 );
 
 // Someone deleted a spare account, then moved the account they pay with onto its
 // address. The lift lets that account in. It must not hand it anything of the
-// spare's, or turn any mail back on.
+// spare's, or turn any mail back on that they don't ask for, but a team owner's invitation.
 it.skipIf(!mysqlUrl)(
   "a lifted kept account signs in with its own access, and nothing of the deleted account comes back",
   async () => {
@@ -585,7 +672,7 @@ it.skipIf(!mysqlUrl)(
         expect.objectContaining({ sourceType: "rails_account_subscription" }),
       ]);
 
-      // Ordinary mail and team invites still refuse the address.
+      // Ordinary mail still refuses the address. An invitation reaches it.
       fetchEmail.mockClear();
       expect(
         await sendEmail(
@@ -602,7 +689,7 @@ it.skipIf(!mysqlUrl)(
       form.set("subscriptionId", "synthetic-subscription");
       form.set("email", KEPT_EMAIL);
       await actionResponse(() => inviteTeamMember(form));
-      expect(fetchEmail).not.toHaveBeenCalled();
+      expect(fetchEmail).toHaveBeenCalledOnce();
       expect((await kept.everything()).get("CommunicationPreference")).toEqual(
         start.get("CommunicationPreference"),
       );

@@ -4,7 +4,7 @@ import {
   deferLoginOnlyToken,
   withLoginOnlyDeferredWork,
 } from "../coursebuilder/login-only-deferred-work";
-import { sendEmail } from "../coursebuilder/email-delivery";
+import { sendAccountEmail, sendEmail } from "../coursebuilder/email-delivery";
 import { getAuthMysqlPool } from "../db/auth-database";
 import { getEnv } from "../env";
 import { existingUserId, issueSignInLink } from "../signup/signin-link";
@@ -134,10 +134,13 @@ export async function planTeamInviteSignIn(
 
 export type TeamInviteSignInSend = (plan: TeamInviteSignInPlan, to: string) => Promise<void>;
 
-/** Postmark through the shared delivery path, which re-checks suppression. */
+/** Postmark through the shared delivery path, which re-checks suppression. All but the first
+ * link for somebody new also reach a lifted address: its route finds the account first, or
+ * there is no email. */
 export const sendTeamInviteSignInEmail: TeamInviteSignInSend = async (plan, to) => {
   const from = getEnv("POSTMARK_FROM_EMAIL") ?? "egghead <no-reply@egghead.local>";
-  await sendEmail(signupEmail({ ...plan, to, from }), { apiKey: getEnv("POSTMARK_API_KEY") });
+  const send = plan.kind === "team_invite_join" ? sendEmail : sendAccountEmail;
+  await send(signupEmail({ ...plan, to, from }), { apiKey: getEnv("POSTMARK_API_KEY") });
 };
 
 /**

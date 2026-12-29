@@ -655,6 +655,9 @@ it("lets a new buyer sign up from an old classic link on the apex", async () => 
 
 it("tells everyone who asked for a link where to write if nothing comes", () => {
   const html = renderToStaticMarkup(<CheckEmailPage />);
+  expect(html).toContain(
+    "We limit how often we send these emails. If you’ve asked more than once, wait 15 minutes and try again.",
+  );
   expect(html).toContain("Nothing after a few minutes? Email");
   expect(html).toContain('href="mailto:support@egghead.io"');
 });

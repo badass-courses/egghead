@@ -76,8 +76,9 @@ export async function sendEmail(email: OutboundEmail, options: SendEmailOptions)
   });
 }
 
-/** Mail that someone with an account here just asked for. It alone also reaches an address
- * whose suppression was lifted. Never use it for anything they didn't ask for. */
+/** Mail that someone with an account here just asked for, and the invitation a team owner
+ * sends them. It alone also reaches an address whose suppression was lifted. Never use it
+ * for anything else. */
 export async function sendAccountEmail(
   email: OutboundEmail,
   options: Omit<SendEmailOptions, "isSuppressed">,
