@@ -20,7 +20,7 @@ import {
 
 /** The two block lists are different ones: an account's emails also reach a lifted address. */
 const blocked = vi.hoisted(() => ({
-  answers: new Array<boolean | "unreadable">(),
+  answers: new Array<boolean | "unreadable" | { readonly free: true; readonly ms: number }>(),
   asked: new Array<string>(),
 }));
 vi.mock("../../src/access/erasure-suppression", () => {
@@ -28,7 +28,9 @@ vi.mock("../../src/access/erasure-suppression", () => {
     blocked.asked.push(name);
     const answer = blocked.answers.shift() ?? false;
     if (answer === "unreadable") throw new Error("synthetic");
-    return answer;
+    if (typeof answer === "boolean") return answer;
+    await new Promise((resolve) => globalThis.setTimeout(resolve, answer.ms));
+    return false;
   };
   return {
     runtimeSuppressionCheck: list("everybody"),
@@ -309,13 +311,16 @@ it("work that started late stops trying while there is still time to say so", as
   expect(tries).toEqual([0, 0, 1, 3, 7, 15, 30]);
 });
 
-it("somebody who waits for the answer waits a few seconds at most", async () => {
+it("no try starts later than four seconds after the lift when somebody waits for the answer", async () => {
   const quick = slowPostmark(2_700);
   expect(await requested(quick.fetchEmail)).toEqual({ status: "sent" });
   expect(quick.tries).toEqual([0, 0, 1, 3]);
   const slow = slowPostmark(5_000);
+  const start = performance.now();
   await expect(requested(slow.fetchEmail)).rejects.toThrow(new Error("held-lifted"));
   expect(slow.tries).toEqual([0, 0, 1, 3]);
+  // They hear of it then, and don't wait for a try that can't come.
+  expect(performance.now() - start).toBe(3_000);
 });
 
 it("everybody else's email goes out while two wait for Postmark", async () => {
@@ -342,6 +347,51 @@ it("somebody put on our block list during the wait gets nothing", async () => {
   expect(await outcomeOf(deferred(fetchEmail))).toEqual({ status: "erased" });
   expect(tries).toEqual([0, 0, 1, 3]);
   expect(went).toEqual([]);
+});
+
+// Before the first send, before the lift, and before the try right after it.
+const READ_BEFORE = [false, false, false];
+it.each([
+  {
+    what: "deferred",
+    ms: 30_000,
+    send: (fetchEmail: typeof fetch) =>
+      outcomeOf(deferred(fetchEmail, { latestStartAt: performance.now() + 1 })),
+  },
+  { what: "on the page", ms: 3_500, send: (fetchEmail: typeof fetch) => requested(fetchEmail) },
+])("$what: when reading our block list takes past the end, nothing goes", async ({ ms, send }) => {
+  const { tries, fetchEmail } = slowPostmark(500);
+  blocked.answers.push(...READ_BEFORE, { free: true, ms });
+  await expect(send(fetchEmail)).rejects.toThrow(new Error("held-lifted"));
+  expect(tries).toEqual([0, 0]);
+});
+
+it("reading our block list slowly, but in time, costs nothing but that time", async () => {
+  const { went, fetchEmail } = slowPostmark(500);
+  blocked.answers.push(...READ_BEFORE, { free: true, ms: 18_000 });
+  expect(await outcomeOf(deferred(fetchEmail))).toEqual({ status: "sent" });
+  expect(went).toEqual([19]);
+});
+
+it("when our block list can't be read once, that try is left out and a later one goes", async () => {
+  const { tries, went, fetchEmail } = slowPostmark(500);
+  blocked.answers.push(...READ_BEFORE, "unreadable");
+  expect(await outcomeOf(deferred(fetchEmail))).toEqual({ status: "sent" });
+  expect(tries).toEqual([0, 0, 3]);
+  expect(went).toEqual([3]);
+});
+
+it("when it can't be read any more, nothing goes and that is what ends it", async () => {
+  const { tries, fetchEmail } = slowPostmark(500);
+  blocked.answers.push(...READ_BEFORE, ...Array.from({ length: 6 }, () => "unreadable" as const));
+  await expect(outcomeOf(deferred(fetchEmail))).rejects.toThrow(new Error("other"));
+  expect(tries).toEqual([0, 0]);
+  expect(blocked.answers).toEqual([]);
+  // Read again before the last tries, and still held: then that is why.
+  const later = slowPostmark(600_000);
+  blocked.answers.push(...READ_BEFORE, "unreadable", "unreadable");
+  await expect(outcomeOf(deferred(later.fetchEmail))).rejects.toThrow(new Error("held-lifted"));
+  expect(later.tries).toEqual([0, 0, 7, 15, 30, 45]);
 });
 
 it("no answer to a later try ends it: nobody gets the email twice", async () => {
