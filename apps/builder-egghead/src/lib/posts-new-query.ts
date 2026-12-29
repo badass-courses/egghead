@@ -112,8 +112,8 @@ export async function requireAuthor(tx: Transaction, userId: string) {
 	return authorTypeId(tx)
 }
 
-export async function authorTypeId(tx: Transaction) {
-	const type = await tx.query.contributionTypes.findFirst({
+export async function authorTypeId({ query }: Pick<Transaction, 'query'>) {
+	const type = await query.contributionTypes.findFirst({
 		where: and(
 			eq(contributionTypes.slug, 'author'),
 			eq(contributionTypes.active, true),

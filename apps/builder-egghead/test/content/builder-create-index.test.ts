@@ -499,14 +499,14 @@ describe("Builder creation", () => {
     ]);
   });
 
-  it("hands an imported post's one teacher record over, and keeps several", async () => {
+  it("hands an imported post's one teacher record over, and refuses several", async () => {
     signIn("staff", "admin");
-    const credit = (id: string, userId: string) => ({
+    const credit = (id: string, userId: string, contributionTypeId = "author") => ({
       ...defaults,
       id,
       userId,
       contentId: "post_stable",
-      contributionTypeId: "instructor",
+      contributionTypeId,
     });
     const start = (...credits: Row[]) => {
       store = new Map(tables.map((key) => [key, []]));
@@ -515,9 +515,15 @@ describe("Builder creation", () => {
     };
     const kept = () => rows(contentContributions).map(({ userId }) => userId);
     // "writer" made the row. The record says that somebody else taught it.
-    start(credit("a", "guest"));
+    start(credit("a", "guest", "instructor"));
     await updatePostInstructor("post_stable", "next");
-    expect(rows(contentContributions)).toEqual([credit("a", "next")]);
+    expect(rows(contentContributions)).toEqual([credit("a", "next", "instructor")]);
+    // Several, and one of them imported: nobody can tell which one to replace.
+    start(credit("a", "guest"), credit("b", "next", "instructor"));
+    await expect(updatePostInstructor("post_stable", "next")).rejects.toThrow("several teachers");
+    expect(kept()).toEqual(["guest", "next"]);
+    expect(rows(contentResource)[0]?.createdById).toBe("writer");
+    // Coauthors.
     start(credit("a", "guest"), credit("b", "revoked"));
     await updatePostInstructor("post_stable", "next");
     expect(kept()).toEqual(["guest", "revoked", "next"]);

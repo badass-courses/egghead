@@ -1058,8 +1058,9 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
     expect(await after(["import", "a"], ["import", "e"])).toEqual(["import e", "next a"]);
     expect(await after(["old", "i"], ["else", "e"])).toEqual(["else e", "next i"]);
     expect(await after(["old", "i", false])).toEqual(["next a", "old i"]);
-    expect(await after(["one", "i"], ["two", "a"])).toEqual(["next a", "one i", "two a"]);
-    expect(await after(["import", "a"], ["next", "i"])).toEqual(["next i"]);
+    expect(await after(["one", "a"], ["two", "a"])).toEqual(["next a", "one a", "two a"]);
+    expect(await after(["import", "a"], ["next", "a"])).toEqual(["next a"]);
+    await expect(after(["one", "a"], ["two", "i"])).rejects.toThrow("several teachers");
   });
 
   it("a course without a kind of its own stays a course", async () => {

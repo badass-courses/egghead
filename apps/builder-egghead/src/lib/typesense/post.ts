@@ -241,7 +241,7 @@ async function railsTeacher(userId: string) {
  * posts, and it didn't teach them.
  */
 async function teacherOf(post: Post, entryId?: string) {
-	const [recorded] = teacherCredits(
+	const recorded = teacherCredits(
 		await db.query.contentContributions.findMany({
 			where: and(eq(contentContributions.contentId, post.id), activeCredits()),
 			with: {
@@ -251,21 +251,35 @@ async function teacherOf(post: Post, entryId?: string) {
 		}),
 		post.createdById,
 	)
-	if (recorded) {
-		try {
-			const teacher = await railsTeacher(recorded.userId)
-			if (teacher.instructor_name) return teacher
-		} catch (error) {
-			console.error(`Teacher of post ${post.id} not read from egghead.io`, error)
-		}
-	}
 	const known = await teacherInSearch(post, entryId)
-	if (known && (known.instructor_name || !recorded)) return known
-	if (!recorded) return railsTeacher(post.createdById)
-	// Not in search yet. The site shows this name for them too.
-	const name = recorded.user?.name && normalizeInstructorDisplayName(recorded.user.name)
-	if (!name) throw new Error(`Post ${post.id} has a teacher without a name`)
-	return { instructor_name: name, instructor: { name } }
+	const inSearch = known?.instructor_name && instructorMatchKey(known.instructor_name)
+	const isInSearch = (credit: (typeof recorded)[number]) =>
+		Boolean(credit.user?.name && instructorMatchKey(credit.user.name) === inSearch)
+
+	const [first] = recorded
+	if (!first) return known ?? railsTeacher(post.createdById)
+	// Several, and none of them owns the post: the order of the ids says nothing
+	// about who leads it. Search may know.
+	const teacher =
+		first.userId === post.createdById
+			? first
+			: (recorded.find(isInSearch) ?? first)
+	try {
+		const found = await railsTeacher(teacher.userId)
+		if (found.instructor_name) return found
+	} catch (error) {
+		console.error(`Teacher of post ${post.id} not read from egghead.io`, error)
+	}
+	// Never someone else than the record says. The site shows this name too.
+	if (known && isInSearch(teacher)) return known
+	const name =
+		teacher.user?.name && normalizeInstructorDisplayName(teacher.user.name)
+	if (name) return { instructor_name: name, instructor: { name } }
+	if (!known) throw new Error(`Post ${post.id} has a teacher without a name`)
+	console.error(
+		`Post ${post.id}: the recorded teacher ${teacher.userId} has no name, search keeps "${known.instructor_name}"`,
+	)
+	return known
 }
 
 /** Takes a post's entries out, but not `kept`. An index that is down is no reason to fail. */

@@ -24,7 +24,7 @@ export function teacherCredits<
 		userId: string
 		contributionType: { slug: string | null } | null
 	},
->(credits: T[], ownerId: string) {
+>(credits: T[], ownerId?: string) {
 	return credits
 		.filter(({ contributionType }) =>
 			['author', 'instructor'].includes(contributionType?.slug ?? ''),
@@ -37,6 +37,28 @@ export function teacherCredits<
 }
 
 /**
+ * The records to hand over when a post gets another teacher. Refuses several
+ * teachers that were imported: nobody can tell which of them to replace.
+ */
+export async function creditsToMove(
+	{ query }: Pick<Transaction, 'query'>,
+	postId: string,
+) {
+	const credits = teacherCredits(
+		await query.contentContributions.findMany({
+			where: and(eq(contentContributions.contentId, postId), activeCredits()),
+			with: { contributionType: { columns: { slug: true } } },
+		}),
+	)
+	if (
+		new Set(credits.map(({ userId }) => userId)).size > 1 &&
+		credits.some(({ contributionType }) => contributionType?.slug === 'instructor')
+	)
+		throw new Error(`Post ${postId} has several teachers. Change it by hand.`)
+	return credits
+}
+
+/**
  * Hands the teacher's record of a post over to someone. Coauthors and credits
  * such as editor or producer stay.
  */
@@ -46,16 +68,10 @@ export async function moveTeacherCredit(
 	userId: string,
 	authorTypeId: string,
 ) {
-	const credits = teacherCredits(
-		await tx.query.contentContributions.findMany({
-			where: and(eq(contentContributions.contentId, post.id), activeCredits()),
-			with: { contributionType: { columns: { slug: true } } },
-		}),
-		post.createdById,
-	)
+	const credits = await creditsToMove(tx, post.id)
 	const owned = credits.filter((credit) => credit.userId === post.createdById)
 	// An imported row belongs to whoever ran the import. Its one teacher is the
-	// one to replace. Among several we can't tell, so they all stay.
+	// one to replace. Coauthors stay.
 	const previous = owned.length || credits.length > 1 ? owned : credits
 	const theirs = () =>
 		inArray(

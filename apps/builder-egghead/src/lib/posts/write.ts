@@ -48,7 +48,7 @@ import {
 	trustedPostUpdate,
 	type ClientPostUpdate,
 } from './client-update'
-import { moveTeacherCredit } from './credits'
+import { creditsToMove, moveTeacherCredit } from './credits'
 import { getPost } from './read'
 import { refreshWeb } from './refresh-web'
 import {
@@ -360,20 +360,24 @@ export async function updatePostInstructor(postId: string, userId: string) {
 
 	requirePostCreationOpen()
 	const native = usesCourseBuilderPosts()
+	let typeId: string | undefined
 	if (!native) {
-		// egghead.io goes first. When it refuses, nothing here has changed yet.
+		// egghead.io goes before us. When it refuses, nothing here has changed yet.
+		// So whatever would stop us has to do that before we ask.
+		typeId = await authorTypeId(db)
+		await creditsToMove(db, postId)
 		try {
 			await syncEggheadResourceInstructor(postId, userId)
 		} catch (error) {
 			console.error(
-				`Error syncing egghead resource instructor with id ${userId} for post ${postId}, nothing changed`,
+				`Instructor ${userId} for post ${postId}: nothing changed here, egghead.io may have`,
 				error,
 			)
 			return
 		}
 	}
 
-	await db.transaction(async (tx) => {
+	const change = db.transaction(async (tx) => {
 		const [post] = await tx
 			.select()
 			.from(contentResource)
@@ -386,22 +390,31 @@ export async function updatePostInstructor(postId: string, userId: string) {
 			)
 			.for('update')
 		if (!post || post.id !== postId) throw new Error('Post unavailable')
-		const typeId = native
-			? await requireAuthor(tx, userId)
-			: await authorTypeId(tx)
+		typeId ??= await requireAuthor(tx, userId)
 		await moveTeacherCredit(tx, post, userId, typeId)
 		await tx
 			.update(contentResource)
 			.set({ createdById: userId })
 			.where(eq(contentResource.id, postId))
 	})
+	try {
+		await change
+	} catch (error) {
+		if (!native)
+			console.error(
+				`Post ${postId}: egghead.io names ${userId} as the instructor. Our row, record and search still name the one before.`,
+				error,
+			)
+		throw error
+	}
 	if (native) revalidateTag('posts', 'max')
 	refreshWeb([postId])
 	if (native) return refreshPostInTypeSense(postId)
 
 	try {
 		const post = await getPost(postId)
-		if (post) await upsertPostToTypeSense(post, 'save')
+		if (!post) throw new Error('Post unavailable')
+		await upsertPostToTypeSense(post, 'save')
 	} catch (error) {
 		console.error(`Post ${postId} has a new instructor, but not in search`, error)
 	}

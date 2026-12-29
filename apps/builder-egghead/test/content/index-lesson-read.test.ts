@@ -235,11 +235,19 @@ describe("the teacher in search", () => {
     expect(mocks.profile.mock.calls).toEqual([["teacher"]]);
   });
 
-  it("is the owner when they're one of several, else the first by id", async () => {
-    credits = [credit("teacher"), credit("owner", { id: "z" })];
+  it("among several is the owner, else whoever search names, else the first by id", async () => {
+    const two = [credit("nobody", { id: "b" }), credit("teacher", { id: "a" })];
+    credits = [...two, credit("owner", { id: "z" })];
+    inSearch("10", "lesson", { instructor_name: "teacher in our records" });
     expect(await save()).toMatchObject({ instructor_name: "Post Owner" });
-    credits = [credit("nobody", { id: "b" }), credit("teacher", { id: "a" })];
+    credits = two;
+    inSearch("10", "lesson");
     expect(await save()).toMatchObject({ instructor_name: "Real Teacher" });
+    // Rails doesn't know them, so their entry stays as it is.
+    const second = { ...KNOWN, instructor_name: "Nobody in  our RECORDS" };
+    inSearch("10", "lesson", second);
+    expect(await save()).toEqual({ id: "10", ...second });
+    expect(mocks.profile.mock.lastCall).toEqual(["nobody"]);
   });
 
   it.each([
@@ -301,32 +309,47 @@ describe("the teacher in search", () => {
     expect(mocks.upsert).not.toHaveBeenCalled();
   });
 
-  it.each([
+  describe.each([
     ["can't be read", () => mocks.profile.mockRejectedValue(new Error("token-expired"))],
     ["has no teacher's name", () => mocks.profile.mockResolvedValue({ id: 9, full_name: "Else" })],
-  ])("stays when the recorded person's profile %s", async (_, broken) => {
-    broken();
-    credits = [credit("teacher")];
-    inSearch("10", "lesson");
-    expect(await save()).toEqual({ id: "10", ...KNOWN });
-    expect(mocks.profile.mock.calls).toEqual([["teacher"]]);
-  });
+  ])("when the recorded person's profile %s", (_, broken) => {
+    const NAME = "Matías Hernández";
+    const named = { instructor_name: NAME, instructor: { name: NAME } };
+    beforeEach(() => {
+      broken();
+      // As the import stored some of them.
+      credits = [credit("teacher", { user: { name: "MatÃ\u00adas HernÃ¡ndez" } })];
+    });
 
-  it.each([[[]], [[["10", {}]]]] as [string, Teacher][][][])(
-    "then is their name in our records when search has none: %j",
-    async (entries) => {
-      mocks.profile.mockRejectedValue(new Error("token-expired"));
-      for (const [id, teacher] of entries) inSearch(id, "lesson", teacher);
-      credits = [credit("teacher")];
-      const name = "teacher in our records";
-      expect(await save()).toEqual({ id: "10", instructor_name: name, instructor: { name } });
+    it("stays as it is if that's who search names", async () => {
+      const same = { ...KNOWN, instructor_name: "matias hernandez" };
+      inSearch("10", "lesson", same);
+      expect(await save()).toEqual({ id: "10", ...same });
+      expect(mocks.profile.mock.calls).toEqual([["teacher"]]);
+    });
+
+    it.each([
+      ["somebody else", KNOWN],
+      ["nobody", {}],
+      ["nothing yet", null],
+    ])("is their name in our records if search has %s", async (_what, entry) => {
+      if (entry) inSearch("10", "lesson", entry);
+      expect(await save()).toEqual({ id: "10", ...named });
+    });
+
+    it("stays, and the log says so, if we don't know their name either", async () => {
+      credits = [credit("teacher", { user: { name: null } })];
+      inSearch("10", "lesson");
+      expect(await save()).toEqual({ id: "10", ...KNOWN });
+      expect(log).toHaveBeenLastCalledWith(
+        'Post post_1: the recorded teacher teacher has no name, search keeps "Known Teacher"',
+      );
       index.clear();
       mocks.upsert.mockClear();
-      credits = [credit("teacher", { user: { name: null } })];
       await expect(save()).rejects.toThrow("without a name");
       expect(mocks.upsert).not.toHaveBeenCalled();
-    },
-  );
+    });
+  });
 
   it("writes nothing when search or the records can't be read", async () => {
     inSearch("10", "lesson");
