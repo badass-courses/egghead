@@ -10,7 +10,7 @@ const legacy = [
 	'tells egghead.io, in the old mode',
 	'tells egghead.io about a save although Rails failed',
 	'tells egghead.io nothing when Rails refuses',
-	'reads all tag types without a filter before cutover',
+	'reads all tag types except hidden tags before cutover',
 	'keeps the Rails-only topic',
 	'offers only local tags while writes are paused even when Rails',
 	'keeps the provider byline',
