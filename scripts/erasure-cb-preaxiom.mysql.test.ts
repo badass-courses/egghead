@@ -87,6 +87,7 @@ void test("native bounded closure classifies binding, every activity table, impo
     const match = discovery.matches.get("synthetic");
     assert.ok(match);
     const snapshot = await targeted({
+      marketingKey: undefined,
       db,
       columns,
       id: "synthetic",
@@ -131,6 +132,7 @@ void test("native bounded closure classifies binding, every activity table, impo
   let escaped: Awaited<ReturnType<typeof targeted>> | undefined;
   await assert.rejects(async () => {
     escaped = await targeted({
+      marketingKey: undefined,
       db,
       columns,
       id: "synthetic",
@@ -405,7 +407,15 @@ void test("native independent subscription status sources cannot mask a hold", a
           const discovery = await discover(db, columns, key),
             match = discovery.matches.get(id);
           assert.ok(match);
-          const snapshot = await targeted({ db, columns, id, match, discovery, lock: false });
+          const snapshot = await targeted({
+            marketingKey: undefined,
+            db,
+            columns,
+            id,
+            match,
+            discovery,
+            lock: false,
+          });
           const user = snapshot["egghead_User"]?.find((row) => row["id"] === id),
             row = snapshot["egghead_Subscription"]?.find(
               (value) => value["id"] === "paired-subscription",

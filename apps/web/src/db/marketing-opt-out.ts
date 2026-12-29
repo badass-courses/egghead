@@ -7,7 +7,10 @@ export const marketingOptOut = mysqlTable(
   {
     id: char("id", { length: 36 }).primaryKey(),
     eventKey: char("eventKey", { length: 64 }).notNull(),
-    kind: varchar("kind", { length: 16, enum: ["user", "contact", "cio", "address"] }).notNull(),
+    kind: varchar("kind", {
+      length: 16,
+      enum: ["user", "contact", "cio", "address", "key"],
+    }).notNull(),
     identifier: varchar("identifier", { length: 255 }).notNull(),
     source: varchar("source", { length: 64 }).notNull(),
     refusedAt: datetime("refusedAt", { fsp: 3 }).notNull(),
