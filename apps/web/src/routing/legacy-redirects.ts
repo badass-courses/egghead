@@ -35,6 +35,11 @@ import { FEED_RSS_SUFFIX_REWRITES } from "../feeds/rewrites";
 import contentGaps from "./content-gap-redirects.json";
 import { COURSE_HOME_LINKS } from "./course-home-links";
 import { formerInstructorSlugPattern } from "./former-instructor-slugs";
+import {
+  LOOK_ALIKE_COURSE_PATTERN,
+  LOOK_ALIKE_PATH_PATTERN,
+  lookAlikeDestination,
+} from "./look-alike-courses";
 
 // Both hosts send these links straight to the same page. Only the public site
 // carries the reader's query along.
@@ -90,11 +95,15 @@ for (const [slug, suffix] of suffixedLessons) {
 const forwardPaths = [...contentForwards.keys()].map((path) => path.slice(1));
 const forwardedPlaylists = forwardPaths
   .filter((path) => path.startsWith("playlists/"))
-  .map((path) => path.slice("playlists/".length));
+  .map((path) => path.slice("playlists/".length))
+  .concat(LOOK_ALIKE_COURSE_PATTERN);
 
-export function contentForward(pathname: string) {
+export function contentForward(pathname: string): ContentForward | undefined {
   const path = pathname.endsWith("/") ? pathname.slice(0, -1) : pathname;
-  return contentForwards.get(path.toLowerCase());
+  const forward = contentForwards.get(path.toLowerCase());
+  if (forward) return forward;
+  const full = lookAlikeDestination(path);
+  return full ? { destination: full, status: 308 } : undefined;
 }
 
 // Finite public content gaps captured from the live sitemaps and 720h request
@@ -757,6 +766,7 @@ export function oldMailDestination(pathname: string, search: string) {
 const proxySlashPaths = [
   "forever",
   ...forwardPaths,
+  LOOK_ALIKE_PATH_PATTERN,
   ...oldMailPages,
   ...Array.from(movedPages.keys(), (path) =>
     path.slice(1).replaceAll(".", "\\.").replaceAll("~", "(?:~|%7E)"),

@@ -4,6 +4,7 @@ import { cacheLife, cacheTag } from "next/cache";
 
 import { createLocalMysqlConnection } from "../db/local-docker";
 import { contentResourceSlugSql } from "./resource-slug";
+import { contentForward } from "../routing/legacy-redirects";
 import { replacedLessonDestination } from "../routing/replaced-lessons";
 import {
   listedResourceSql,
@@ -117,6 +118,8 @@ function uniqueEntries(entries: SitemapEntry[]) {
 
   for (const entry of entries) {
     if (seen.has(entry.url)) continue;
+    // An address that only leads to another one. The other one is listed itself.
+    if (contentForward(new URL(entry.url).pathname)) continue;
     seen.add(entry.url);
     result.push(entry);
   }
@@ -167,6 +170,7 @@ async function collectionLessonRows(
          ${routeableLessonResourceSql("lesson")}
          ${notUnlistedSql("lesson")}
         WHERE ${courseResourceCondition("course")}
+          AND directLink.deletedAt IS NULL
           AND ${lessonResourceCondition("lesson")}
           AND ${courseSlugSql} IS NOT NULL
           AND ${courseSlugSql} != ''
@@ -195,6 +199,8 @@ async function collectionLessonRows(
          ${routeableLessonResourceSql("lesson")}
          ${notUnlistedSql("lesson")}
         WHERE ${courseResourceCondition("course")}
+          AND sectionLink.deletedAt IS NULL
+          AND lessonLink.deletedAt IS NULL
           AND section.type = 'section'
           AND ${lessonResourceCondition("lesson")}
           AND ${courseSlugSql} IS NOT NULL
@@ -212,6 +218,10 @@ async function collectionLessonRows(
     .map((row) => sitemapEntry(row.path ?? "", row.updatedAt, 0.7));
 }
 
+/**
+ * Lessons outside every course. A removed link still counts here, as it does on the
+ * lesson's own page: that sends the reader to the course, where the lesson no longer is.
+ */
 async function standaloneLessonRows(
   connection: Awaited<ReturnType<typeof createLocalMysqlConnection>>,
 ) {

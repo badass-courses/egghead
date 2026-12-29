@@ -6,6 +6,7 @@ import { test } from "node:test";
 import names from "../../src/routing/former-names.json";
 import { formerNameDestination, type RenamedKind } from "../../src/routing/former-names";
 import {
+  contentForward,
   contentGapDestination,
   courseHomeDestination,
   movedPageDestination,
@@ -20,6 +21,7 @@ const goesTo = (kind: RenamedKind, name: string) => formerNameDestination(kind, 
 /** What the Next config or the proxy does with an address before a page sees it. */
 const inFront = (path: string) =>
   firstMatch(redirects, path)?.destination ??
+  contentForward(path)?.destination ??
   courseHomeDestination(path) ??
   movedPageDestination(path) ??
   replacedLessonDestination(path) ??
