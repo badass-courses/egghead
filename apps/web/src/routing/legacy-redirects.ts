@@ -36,6 +36,78 @@ import contentGaps from "./content-gap-redirects.json";
 import { COURSE_HOME_LINKS } from "./course-home-links";
 import { formerInstructorSlugPattern } from "./former-instructor-slugs";
 
+const LAST_MISSING_PLAYLIST_SLUGS = [
+  "manage-styles-in-react-with-styled-components",
+  "build-an-elm-application-with-style-elements",
+  "build-an-app-with-the-aws-cloud-development-kit",
+  "getting-started-with-eleventy-53c2",
+  "use-webpack-2-for-production-javascript-applications",
+  "use-typescript-to-develop-react-applications",
+] as const;
+
+const lastMissingLessonForwards = [
+  [
+    "combine-deep-seek-r1-reasoning-with-gpt-3-5-turbo-for-the-cheapest-fastest-and-best-ai",
+    "24oy1",
+  ],
+  ["configure-a-vite-react-type-script-application-on-a-basic-nitro-server", "17qxf"],
+  ["let-ai-watch-your-screen-build-next-js-pages-with-ai-studios-stream-realtime", "5fcvt"],
+  ["karabiner-rethinking-right-click-as-a-macro-command-center", "targ7"],
+  ["easy-mcp-server-setup-in-cursor-ide-with-bundled-executables", "zrhl5"],
+  [
+    "automate-creating-a-local-react-project-git-hub-repository-and-live-hosted-demo-in-a-single-command",
+    "e9esz",
+  ],
+  ["build-mcp-tools-using-project-context-for-custom-cursor-ide-automation", "ites0"],
+] as const;
+
+const lastMissingForwardRows = [
+  ["/courses/manage-styles-in-react-with-styled-components", "/q?q=styled+components", 307],
+  ["/playlists/manage-styles-in-react-with-styled-components", "/q?q=styled+components", 307],
+  ["/courses/build-an-elm-application-with-style-elements", "/q/elm", 307],
+  ["/playlists/build-an-elm-application-with-style-elements", "/q/elm", 307],
+  ["/playlists/getting-started-with-eleventy-53c2", "/q/eleventy", 307],
+  ["/courses/use-webpack-2-for-production-javascript-applications", "/q/webpack", 307],
+  ["/playlists/use-webpack-2-for-production-javascript-applications", "/q/webpack", 307],
+  ["/courses/use-typescript-to-develop-react-applications", "/q/typescript", 307],
+  ["/playlists/use-typescript-to-develop-react-applications", "/q/typescript", 307],
+  [
+    "/courses/build-an-app-with-the-aws-cloud-development-kit",
+    "/full-stack-typescript-with-aws-cloud-development-kit-v2-2daa5cf1",
+    308,
+  ],
+  [
+    "/playlists/build-an-app-with-the-aws-cloud-development-kit",
+    "/full-stack-typescript-with-aws-cloud-development-kit-v2-2daa5cf1",
+    308,
+  ],
+  [
+    "/lessons/react-creating-a-d3-force-layout-in-react",
+    "/creating-a-d3-force-layout-in-react-eba76101",
+    308,
+  ],
+  ...lastMissingLessonForwards.flatMap(([slug, suffix]) => [
+    [`/${slug}`, `/${slug}~${suffix}`, 308] as const,
+    [`/lessons/${slug}`, `/${slug}~${suffix}`, 308] as const,
+  ]),
+] as const;
+
+type LastMissingForward = {
+  readonly destination: string;
+  readonly status: 307 | 308;
+};
+
+const lastMissingForwards = new Map<string, LastMissingForward>(
+  lastMissingForwardRows.map(([source, destination, status]) => [source, { destination, status }]),
+);
+
+export const LAST_MISSING_FORWARD_PATHS = lastMissingForwardRows.map(([source]) => source);
+
+export function lastMissingForward(pathname: string): LastMissingForward | undefined {
+  const normalized = pathname.endsWith("/") ? pathname.slice(0, -1) : pathname;
+  return lastMissingForwards.get(normalized);
+}
+
 // Finite public content gaps captured from the live sitemaps and 720h request
 // paths on 2026-11-30. The public proxy uses this lookup after Next's existing
 // redirects, but before generic content pages can return a 404. Keeping the
@@ -343,7 +415,12 @@ export const LEGACY_REDIRECTS = [
 
   // Rails playlists and collections were course aliases in egghead-next.
   // /playlists/new is retired below, so the alias skips it.
-  { id: "playlist", source: "/playlists/:slug((?!new$)[^/]+)", destination: "/courses/:slug" },
+  {
+    id: "playlist",
+    source:
+      "/playlists/:slug((?!(?:new|" + LAST_MISSING_PLAYLIST_SLUGS.join("|") + ")(?:/)?$)[^/]+)",
+    destination: "/courses/:slug",
+  },
   { id: "collection", source: "/collections/:slug", destination: "/courses/:slug" },
   { id: "series", source: "/series/:slug", destination: "/courses/:slug" },
   { id: "rails-article-index", source: "/articles", destination: "/blog" },
@@ -700,6 +777,9 @@ export function oldMailDestination(pathname: string, search: string) {
 // Next matches case-insensitively, so the proxy normalizes case siblings too.
 const proxySlashPaths = [
   "forever",
+  ...LAST_MISSING_FORWARD_PATHS.map((path) =>
+    path.slice(1).replaceAll(".", "\\.").replaceAll("~", "(?:~|%7E)"),
+  ),
   ...oldMailPages,
   ...Array.from(movedPages.keys(), (path) =>
     path.slice(1).replaceAll(".", "\\.").replaceAll("~", "(?:~|%7E)"),

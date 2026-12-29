@@ -413,11 +413,183 @@ function sampleRequest(path: string) {
   return `GET\t${path}\t1\t1`;
 }
 
+void test("the old host forwards podcast pages but leaves edits and other subpages alone", () => {
+  const path = "/podcasts/example-episode";
+  assert.deepEqual(railsHostRoute("/podcasts"), {
+    kind: "redirect",
+    location: "https://egghead.io/podcasts",
+    status: 307,
+  });
+  for (const method of ["GET", "HEAD"]) {
+    const response = proxy(request(`${path}/?discard=yes`, method));
+    assert.equal(response.status, 307);
+    assert.equal(response.headers.get("location"), `https://egghead.io${path}`);
+  }
+  assert.equal(proxy(request(path, "POST")).status, 405);
+  assert.equal(proxy(request(path, "GET", currentHost)).headers.get("location"), null);
+  for (const suffix of ["/edit", "/other", "%2Fedit", ".json"]) {
+    assert.equal(proxy(request(path + suffix)).status, 404);
+  }
+});
+
+const publicForwards = [
+  ["/courses/manage-styles-in-react-with-styled-components", "/q?q=styled+components", 307],
+  ["/playlists/manage-styles-in-react-with-styled-components", "/q?q=styled+components", 307],
+  ["/courses/build-an-elm-application-with-style-elements", "/q/elm", 307],
+  ["/playlists/build-an-elm-application-with-style-elements", "/q/elm", 307],
+  ["/playlists/getting-started-with-eleventy-53c2", "/q/eleventy", 307],
+  ["/courses/use-webpack-2-for-production-javascript-applications", "/q/webpack", 307],
+  ["/playlists/use-webpack-2-for-production-javascript-applications", "/q/webpack", 307],
+  ["/courses/use-typescript-to-develop-react-applications", "/q/typescript", 307],
+  ["/playlists/use-typescript-to-develop-react-applications", "/q/typescript", 307],
+  [
+    "/courses/build-an-app-with-the-aws-cloud-development-kit",
+    "/full-stack-typescript-with-aws-cloud-development-kit-v2-2daa5cf1",
+    308,
+  ],
+  [
+    "/playlists/build-an-app-with-the-aws-cloud-development-kit",
+    "/full-stack-typescript-with-aws-cloud-development-kit-v2-2daa5cf1",
+    308,
+  ],
+  [
+    "/lessons/react-creating-a-d3-force-layout-in-react",
+    "/creating-a-d3-force-layout-in-react-eba76101",
+    308,
+  ],
+  [
+    "/combine-deep-seek-r1-reasoning-with-gpt-3-5-turbo-for-the-cheapest-fastest-and-best-ai",
+    "/combine-deep-seek-r1-reasoning-with-gpt-3-5-turbo-for-the-cheapest-fastest-and-best-ai~24oy1",
+    308,
+  ],
+  [
+    "/lessons/combine-deep-seek-r1-reasoning-with-gpt-3-5-turbo-for-the-cheapest-fastest-and-best-ai",
+    "/combine-deep-seek-r1-reasoning-with-gpt-3-5-turbo-for-the-cheapest-fastest-and-best-ai~24oy1",
+    308,
+  ],
+  [
+    "/configure-a-vite-react-type-script-application-on-a-basic-nitro-server",
+    "/configure-a-vite-react-type-script-application-on-a-basic-nitro-server~17qxf",
+    308,
+  ],
+  [
+    "/lessons/configure-a-vite-react-type-script-application-on-a-basic-nitro-server",
+    "/configure-a-vite-react-type-script-application-on-a-basic-nitro-server~17qxf",
+    308,
+  ],
+  [
+    "/let-ai-watch-your-screen-build-next-js-pages-with-ai-studios-stream-realtime",
+    "/let-ai-watch-your-screen-build-next-js-pages-with-ai-studios-stream-realtime~5fcvt",
+    308,
+  ],
+  [
+    "/lessons/let-ai-watch-your-screen-build-next-js-pages-with-ai-studios-stream-realtime",
+    "/let-ai-watch-your-screen-build-next-js-pages-with-ai-studios-stream-realtime~5fcvt",
+    308,
+  ],
+  [
+    "/karabiner-rethinking-right-click-as-a-macro-command-center",
+    "/karabiner-rethinking-right-click-as-a-macro-command-center~targ7",
+    308,
+  ],
+  [
+    "/lessons/karabiner-rethinking-right-click-as-a-macro-command-center",
+    "/karabiner-rethinking-right-click-as-a-macro-command-center~targ7",
+    308,
+  ],
+  [
+    "/easy-mcp-server-setup-in-cursor-ide-with-bundled-executables",
+    "/easy-mcp-server-setup-in-cursor-ide-with-bundled-executables~zrhl5",
+    308,
+  ],
+  [
+    "/lessons/easy-mcp-server-setup-in-cursor-ide-with-bundled-executables",
+    "/easy-mcp-server-setup-in-cursor-ide-with-bundled-executables~zrhl5",
+    308,
+  ],
+  [
+    "/automate-creating-a-local-react-project-git-hub-repository-and-live-hosted-demo-in-a-single-command",
+    "/automate-creating-a-local-react-project-git-hub-repository-and-live-hosted-demo-in-a-single-command~e9esz",
+    308,
+  ],
+  [
+    "/lessons/automate-creating-a-local-react-project-git-hub-repository-and-live-hosted-demo-in-a-single-command",
+    "/automate-creating-a-local-react-project-git-hub-repository-and-live-hosted-demo-in-a-single-command~e9esz",
+    308,
+  ],
+  [
+    "/build-mcp-tools-using-project-context-for-custom-cursor-ide-automation",
+    "/build-mcp-tools-using-project-context-for-custom-cursor-ide-automation~ites0",
+    308,
+  ],
+  [
+    "/lessons/build-mcp-tools-using-project-context-for-custom-cursor-ide-automation",
+    "/build-mcp-tools-using-project-context-for-custom-cursor-ide-automation~ites0",
+    308,
+  ],
+] as const;
+
+void describe("the last missing public forwards", () => {
+  for (const [from, to, status] of publicForwards) {
+    void test(`${from} goes to ${to} in one hop`, () => {
+      const query = "ref=a%2Bb&ref=two&empty=";
+      for (const path of [from, `${from}/`]) {
+        assert.equal(firstMatch(redirects, path), undefined, "Next must leave this to the proxy");
+        for (const method of ["GET", "HEAD"]) {
+          const response = proxy(request(`${path}?${query}`, method, currentHost));
+          assert.equal(response.status, status);
+          const location = new URL(response.headers.get("location") ?? "");
+          assert.equal(location.origin, "https://egghead.io");
+          assert.equal(location.pathname, to.split("?")[0]);
+          assert.equal(location.searchParams.getAll("ref").join(","), "a+b,two");
+          assert.equal(location.searchParams.get("empty"), "");
+          if (to.includes("?q=")) assert.equal(location.searchParams.get("q"), "styled components");
+        }
+      }
+      assert.equal(proxy(request(from, "POST", currentHost)).headers.get("location"), null);
+      assert.ok(resolveAppRoute(to));
+    });
+  }
+
+  void test("a playlist alias skips the generic course redirect for named forwards", () => {
+    for (const [source] of publicForwards.filter(([path]) => path.startsWith("/playlists/"))) {
+      assert.equal(firstMatch(redirects, source), undefined, source);
+      assert.equal(firstMatch(redirects, `${source}/`), undefined, `${source}/`);
+    }
+    assert.equal(
+      firstMatch(redirects, "/playlists/another-course")?.destination,
+      "/courses/another-course",
+    );
+  });
+
+  void test("the query named by a search forward wins over an incoming q", () => {
+    const response = proxy(
+      request(
+        "/courses/manage-styles-in-react-with-styled-components?ref=mail&q=old&q=older",
+        "GET",
+        currentHost,
+      ),
+    );
+    const location = new URL(response.headers.get("location") ?? "");
+    assert.deepEqual(location.searchParams.getAll("q"), ["styled components"]);
+    assert.equal(location.searchParams.get("ref"), "mail");
+  });
+});
 function redirect(location: string, status = 302) {
   return new Response(null, { status, headers: { location } });
 }
 
 void describe("legacy address replay", () => {
+  void test("reports podcast forwards offline", async () => {
+    const path = "/podcasts/example-episode";
+    const result = await replay(sampleRequest(path));
+    assert.equal(result.rows[0]?.method, "GET");
+    assert.equal(result.rows[0]?.path, path);
+    assert.equal(result.rows[0]?.kind, "redirect");
+    assert.equal(result.rows[0]?.status, 307);
+    assert.equal(result.rows[0]?.target, `https://egghead.io${path}`);
+  });
+
   for (const [path, kind] of [
     ["/gifts/sample-code", "redirect"],
     ["/Gifts/sample-code", "no rule"],

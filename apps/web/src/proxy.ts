@@ -5,6 +5,7 @@ import {
   contentGapDestination,
   courseHomeDestination,
   legacyPricingDestination,
+  lastMissingForward,
   movedPageDestination,
   oldMailDestination,
   recoveryDestination,
@@ -65,12 +66,23 @@ export function proxy(request: NextRequest) {
         });
     }
     const permanent =
+      lastMissingForward(pathname) ??
       courseHomeDestination(pathname) ??
       movedPageDestination(pathname) ??
       replacedLessonDestination(pathname);
     if (permanent && publicRead) {
-      return NextResponse.redirect(new URL(permanent, EGGHEAD_ORIGIN), {
-        status: 308,
+      const destination = new URL(
+        typeof permanent === "string" ? permanent : permanent.destination,
+        EGGHEAD_ORIGIN,
+      );
+      if (typeof permanent !== "string") {
+        const fixedKeys = new Set(destination.searchParams.keys());
+        for (const [key, value] of request.nextUrl.searchParams) {
+          if (!fixedKeys.has(key)) destination.searchParams.append(key, value);
+        }
+      }
+      return NextResponse.redirect(destination, {
+        status: typeof permanent === "string" ? 308 : permanent.status,
         headers: PRIVATE_HEADERS,
       });
     }

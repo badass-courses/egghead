@@ -11,7 +11,11 @@ import { z } from "zod";
 
 import nextConfig from "../../next.config";
 import { config, proxy } from "../../src/proxy";
-import { CONTENT_GAP_REDIRECTS, contentGapDestination } from "../../src/routing/legacy-redirects";
+import {
+  CONTENT_GAP_REDIRECTS,
+  contentGapDestination,
+  lastMissingForward,
+} from "../../src/routing/legacy-redirects";
 import { EGGHEAD_ORIGIN } from "../../src/routing/rails-host";
 import { firstMatch, redirects, resolveAppRoute } from "./route-table";
 import { readNativeRedirectGraph } from "./content-gap-native-graph";
@@ -204,8 +208,15 @@ void test("every finite gap is safe, matched, temporary, and non-looping", () =>
     assert.equal(unstable_doesMiddlewareMatch({ config, nextConfig, url }), true, source);
     for (const suffix of ["", "/"]) {
       const response = proxy(new NextRequest(`${url}${suffix}?token=discard-this`));
-      assert.equal(response.status, 307, source);
-      assert.equal(response.headers.get("location"), `https://egghead.io${destination}`);
+      const direct = lastMissingForward(source);
+      const expected = new URL(direct?.destination ?? destination, "https://egghead.io");
+      if (direct) {
+        for (const [key, value] of new URL(`${url}${suffix}?token=discard-this`).searchParams) {
+          if (!expected.searchParams.has(key)) expected.searchParams.append(key, value);
+        }
+      }
+      assert.equal(response.status, direct?.status ?? 307, source);
+      assert.equal(response.headers.get("location"), expected.href);
       assert.equal(response.headers.get("cache-control"), "no-store");
     }
   }

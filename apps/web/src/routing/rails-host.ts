@@ -52,6 +52,7 @@ const OLD_MAIL = /^\/(?:mailkick\/subscriptions\/|unsubscribed$|confirm\/)/;
 const PROFILE = /^\/users\/\d+$/;
 const CONTENT_PAGE =
   /^\/(?:courses|playlists|series|lessons|instructors|articles)\/[a-z0-9][a-z0-9_~-]*$/i;
+const PODCAST_PAGE = /^\/podcasts\/[a-z0-9][a-z0-9_~-]*$/i;
 const LESSON_EMBED = /^\/lessons\/[a-z0-9][a-z0-9_~-]*\/embed$/i;
 const BROWSE = /^\/browse\/[a-z0-9_-]+(?:\/([a-z0-9][a-z0-9_-]*(?:\.[a-z0-9_-]+)*))?$/i;
 
@@ -80,6 +81,9 @@ export function railsHostRoute(pathname: string): RailsHostRoute {
     return { kind: "redirect", location: `${EGGHEAD_ORIGIN}/gifts/claim`, status: 307 };
   }
   if (PUBLIC_FEEDS.has(path)) return { kind: "serve-feed", path };
+  if (path === "/podcasts" || PODCAST_PAGE.test(path)) {
+    return { kind: "redirect", location: EGGHEAD_ORIGIN + path, status: 307 };
+  }
 
   const target = canonicalPath(path);
   // No query-string relay, wildcard origin, or fallback to an app handler.
