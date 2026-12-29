@@ -195,10 +195,18 @@ export async function updateTranscriptForCaller(rawId: unknown, rawResponse: unk
 	await saveTranscript(ability, id.data, rawResponse)
 }
 
+function renderTranscript(results: DeepgramResults) {
+	return {
+		srt: srtFromTranscriptResult(results),
+		wordLevelSrt: wordLevelSrtFromTranscriptResult(results),
+		transcript: transcriptAsParagraphsWithTimestamps(results),
+	}
+}
+
 /** The editor and the device use the same words for the transcript and both caption formats. */
 export async function saveTranscript(
 	ability: AppAbility,
-	videoResourceId: string,
+	requestedId: string,
 	input: unknown,
 	edit?: Edit,
 ) {
@@ -208,31 +216,33 @@ export async function saveTranscript(
 		throw new Error('Invalid transcript update')
 	}
 	const { deepgramResults } = parsed.data
-	const srt = srtFromTranscriptResult(deepgramResults)
-	const wordLevelSrt = wordLevelSrtFromTranscriptResult(deepgramResults)
-	const transcript = transcriptAsParagraphsWithTimestamps(deepgramResults)
-	const fields = { transcript, srt, wordLevelSrt }
-	if (edit || headlessPublishingEnabled()) {
-		await db.transaction(async (tx) => {
-			const { video, posts, raw, current } = await currentTranscript(tx, ability, videoResourceId)
-			if (edit && current.version !== edit.version)
-				throw new ContentFailure({ code: 'Conflict', message: 'Transcript changed. Read get_transcript again.' })
-			if (!transcript.trim() || !srt.trim() || !wordLevelSrt.trim()) throw invalidTranscript()
-			checkTimes(deepgramResults, video.fields?.duration)
-			await storeFields(tx, raw, { deepgramResults })
-			await storeFields(tx, video, fields)
-			await auditPosts(tx, posts, edit?.audit)
-		})
-	} else {
-		const video = await findStoredVideo(videoResourceId)
+	async function save() {
+		if (edit || headlessPublishingEnabled()) {
+			return db.transaction(async (tx) => {
+				const { video, posts, raw, current } = await currentTranscript(tx, ability, requestedId)
+				if (edit && current.version !== edit.version)
+					throw new ContentFailure({ code: 'Conflict', message: 'Transcript changed. Read get_transcript again.' })
+				const fields = renderTranscript(deepgramResults)
+				if (!fields.transcript.trim() || !fields.srt.trim() || !fields.wordLevelSrt.trim()) throw invalidTranscript()
+				checkTimes(deepgramResults, video.fields?.duration)
+				await storeFields(tx, raw, { deepgramResults })
+				await storeFields(tx, video, fields)
+				await auditPosts(tx, posts, edit?.audit)
+				return { videoResourceId: video.id, ...fields }
+			})
+		}
+		const video = await findStoredVideo(requestedId)
 		if (!video) throw new Error('Video resource not found.')
 		if (!canEditVideoThroughPosts(ability, await findStoredParentPosts(video.id)))
 			throw new Error('Unauthorized')
+		const fields = renderTranscript(deepgramResults)
 		await courseBuilderAdapter.updateContentResourceFields({
 			id: `raw-transcript-${video.id}`, fields: { deepgramResults },
 		})
 		await courseBuilderAdapter.updateContentResourceFields({ id: video.id, fields })
+		return { videoResourceId: video.id, ...fields }
 	}
+	const { videoResourceId, transcript, srt, wordLevelSrt } = await save()
 	try {
 		await inngest.send({ name: VIDEO_TRANSCRIPT_READY_EVENT, data: { videoResourceId } })
 		if (srt && wordLevelSrt)
