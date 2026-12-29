@@ -19,6 +19,9 @@ import {
   setCourseLessonsContract,
   setTagsContract,
   setAuthorContract,
+  getTranscriptContract,
+  setTranscriptContract,
+  redoTranscriptContract,
   publishPostContract,
   unpublishPostContract,
   updateDraftContract,
@@ -69,6 +72,17 @@ export class ContentStore extends Context.Tag("egghead/ContentStore")<
         audit: ContentAudit,
       ) => Effect.Effect<typeof setCourseLessonsContract.output.Type, ContentFailure>;
       listTags: () => Effect.Effect<typeof listTagsContract.output.Type, ContentFailure>;
+      getTranscript: (
+        input: typeof getTranscriptContract.input.Type,
+      ) => Effect.Effect<typeof getTranscriptContract.output.Type, ContentFailure>;
+      setTranscript: (
+        input: typeof setTranscriptContract.input.Type,
+        audit: ContentAudit,
+      ) => Effect.Effect<typeof setTranscriptContract.output.Type, ContentFailure>;
+      redoTranscript: (
+        input: typeof redoTranscriptContract.input.Type,
+        audit: ContentAudit,
+      ) => Effect.Effect<typeof redoTranscriptContract.output.Type, ContentFailure>;
       setAuthor: (
         input: typeof setAuthorContract.input.Type,
         audit: ContentAudit,
@@ -211,6 +225,22 @@ export const archivePost = implement(archivePostContract, ({ id }) =>
   change(id, { action: "archive" }),
 );
 
+export const getTranscript = implement(getTranscriptContract, (input) =>
+  Effect.gen(function* () {
+    return yield* (yield* publisher).getTranscript(input);
+  }),
+);
+export const setTranscript = implement(setTranscriptContract, (input) =>
+  Effect.gen(function* () {
+    return yield* (yield* publisher).setTranscript(input, auditOf(yield* ContentActor));
+  }),
+);
+export const redoTranscript = implement(redoTranscriptContract, (input) =>
+  Effect.gen(function* () {
+    return yield* (yield* publisher).redoTranscript(input, auditOf(yield* ContentActor));
+  }),
+);
+
 export const setAuthor = implement(setAuthorContract, (input) =>
   Effect.gen(function* () {
     const actor = yield* ContentActor;
@@ -269,6 +299,9 @@ export const publishingCapabilities = [
   getCourse,
   setCourseLessons,
   setAuthor,
+  getTranscript,
+  setTranscript,
+  redoTranscript,
 ] as const;
 export type ContentCapability =
   | (typeof contentCapabilities)[number]

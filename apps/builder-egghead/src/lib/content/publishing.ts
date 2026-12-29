@@ -39,6 +39,7 @@ import {
   PostUpdateIncomplete,
   writePostUpdateToDatabase,
 } from "@/lib/posts/write-internal";
+import { readTranscript, restartTranscript, saveTranscript } from "@/lib/transcript-query";
 import { writePostInstructor } from "@/lib/posts/write-instructor";
 import { UnsupportedCredits } from "@/lib/posts/credits";
 import { siteAccess, type LessonAccessChange } from "@/lib/posts/site-access";
@@ -84,6 +85,8 @@ async function savedIncomplete({ id, operation, warnings }: PostUpdateIncomplete
 }
 
 const unavailable = {
+  transcript: "Check get_transcript before deciding whether to save the correction again.",
+  restart: "The transcription request may have been queued. Check the video before requesting another.",
   read: "We couldn't read the requested content. Try again.",
   create: "We couldn't tell whether the post was created. Repeat the same call with the same idempotencyKey.",
   delete:
@@ -400,6 +403,12 @@ export function publishingStore(ability: AppAbility): PublishingStore {
             ),
           };
         }),
+      getTranscript: ({ videoResourceId, timestamps }) =>
+        run("read", () => readTranscript(ability, videoResourceId, timestamps)),
+      setTranscript: ({ videoResourceId, version, deepgramResults }, audit) =>
+        run("transcript", () => saveTranscript(ability, videoResourceId, { deepgramResults }, { version, audit })),
+      redoTranscript: ({ videoResourceId }, audit) =>
+        run("restart", () => restartTranscript(ability, videoResourceId, audit.userId, audit)),
       setAuthor: ({ id, userId }, audit) =>
         run("save", async () => {
           requireLocal();

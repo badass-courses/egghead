@@ -122,6 +122,9 @@ const writes = [
   "get_course",
   "set_course_lessons",
   "set_author",
+  "get_transcript",
+  "set_transcript",
+  "redo_transcript",
 ];
 
 const settings = [

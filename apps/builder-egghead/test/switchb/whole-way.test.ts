@@ -1805,6 +1805,117 @@ it.skipIf(!mysqlUrl)(
 		expect(await mcp('get_post', { id: guest.id })).toMatchObject({
 			createdById: author.id, fields: { state: 'published' },
 		})
+		const video = { videoResourceId }
+		const rawId = 'raw-transcript-' + videoResourceId
+		const timed = (text: string) => {
+			const word = { word: text, punctuated_word: text, start: 0, end: 1, confidence: 1 }
+			return {
+				channels: [{ alternatives: [{ transcript: text, words: [word] }] }],
+				utterances: [{ id: 'line', channel: 0, transcript: text, words: [word], start: 0, end: 1, confidence: 1 }],
+			}
+		}
+		const originalWords = timed('Before')
+		await pool.query(
+			"INSERT INTO egghead_ContentResource (id,type,createdById,fields) VALUES (?,'raw-transcript','admin',?)",
+			[rawId, JSON.stringify({ deepgramResults: originalWords })],
+		)
+		await pool.query(
+			"UPDATE egghead_ContentResource SET fields=JSON_SET(fields,'$.transcript','Before','$.duration',3) WHERE id=?",
+			[videoResourceId],
+		)
+		const transcriptRead = await mcp('get_transcript', video)
+		expect(transcriptRead).toEqual({ ...video, version: expect.any(String), transcript: 'Before' })
+		expect(await mcp('get_transcript', { ...video, timestamps: true }, admin)).toEqual({
+			...transcriptRead, deepgramResults: originalWords,
+		})
+		const fix = { ...video, version: transcriptRead.version, deepgramResults: timed('After') }
+		const media = async () => [await stored(videoResourceId), await stored(rawId), await stored(guest.id)]
+		const initialMedia = await media()
+		const jobCount = wires.job.mock.calls.length
+		for (const [name, input] of [
+			['get_transcript', video], ['set_transcript', fix], ['redo_transcript', video],
+		] as const) expect(await refusal(name, input, other)).toMatchObject({ code: 'Unauthorized' })
+		expect(await refusal('set_transcript', { ...video, deepgramResults: originalWords })).toMatchObject({
+			code: 'InvalidInput',
+		})
+		const backwards = timed('Bad')
+		backwards.channels[0]!.alternatives[0]!.words[0]!.start = 2
+		const tooLong = timed('Long')
+		tooLong.utterances[0]!.end = 30
+		const noCaption = timed('Missing')
+		noCaption.channels[0]!.alternatives[0]!.words[0]!.punctuated_word = ' '
+		for (const deepgramResults of [{}, timed(''), { channels: [], utterances: [] }, backwards, tooLong, noCaption]) {
+			expect(await refusal('set_transcript', { ...fix, deepgramResults })).toMatchObject({
+				code: 'InvalidTranscript',
+			})
+		}
+		expect(await media()).toEqual(initialMedia)
+		expect(wires.job.mock.calls).toHaveLength(jobCount)
+		// Both caption formats and the editable words change together or not at all.
+		await pool.query(
+			"CREATE TRIGGER reject_captions BEFORE UPDATE ON egghead_ContentResource FOR EACH ROW BEGIN IF NEW.id='guest-video' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Caption write interrupted'; END IF; END",
+		)
+		try {
+			expect(await refusal('set_transcript', fix)).toMatchObject({ code: 'StoreUnavailable' })
+		} finally {
+			await pool.query('DROP TRIGGER reject_captions')
+		}
+		expect(await media()).toEqual(initialMedia)
+		expect(wires.job.mock.calls).toHaveLength(jobCount)
+		const corrected = await mcp('set_transcript', fix)
+		expect(corrected.transcript).toContain('After')
+		expect(corrected.version).not.toBe(transcriptRead.version)
+		const savedMedia = await media()
+		expect(savedMedia[0]?.post?.fields).toMatchObject({
+			srt: expect.stringContaining('After'), wordLevelSrt: expect.stringContaining('After'),
+		})
+		expect(savedMedia[0]?.post?.fields).not.toHaveProperty('contentMcpAudit')
+		expect(savedMedia[1]?.post?.fields).toMatchObject({ deepgramResults: fix.deepgramResults })
+		expect(savedMedia[2]?.post?.fields.contentMcpAudit.at(-1)).toMatchObject({ userId: author.id })
+		expect(wires.job.mock.calls).toHaveLength(jobCount + 2)
+		expect(await refusal('set_transcript', { ...fix, deepgramResults: originalWords }, admin)).toMatchObject({
+			code: 'Conflict',
+		})
+		expect(await media()).toEqual(savedMedia)
+		expect(wires.job.mock.calls).toHaveLength(jobCount + 2)
+		const byAdmin = await mcp('set_transcript', {
+			...video, version: corrected.version, deepgramResults: timed('Corrected'),
+		}, admin)
+		expect(await mcp('get_transcript', video)).toEqual(byAdmin)
+		expect(byAdmin.transcript).toContain('Corrected')
+		expect(await mcp('get_post', { id: guest.id })).toMatchObject({ createdById: author.id })
+		const concurrentEdits = await Promise.all(['First', 'Second'].map(async (text) => {
+			const args = { ...video, version: byAdmin.version, deepgramResults: timed(text) }
+			const reply = (await (await call('set_transcript', args)).json()).result
+			return reply.isError ? JSON.parse(reply.content[0].text) : reply.structuredContent
+		}))
+		const winner = await mcp('get_transcript', video)
+		expect(concurrentEdits).toEqual(expect.arrayContaining([winner, expect.objectContaining({ code: 'Conflict' })]))
+		expect(winner.transcript).toMatch(/First|Second/)
+		const restarts = wires.job.mock.calls.length
+		await pool.query(
+			"INSERT INTO egghead_ContentResourceResource (resourceOfId,resourceId) VALUES (?,?)",
+			[series.id, videoResourceId],
+		)
+		const { reprocessTranscript } = await import('@/app/(content)/posts/[slug]/edit/actions')
+		wires.headers = owner.headers()
+		await expect(reprocessTranscript(video)).rejects.toThrow(/one post/i)
+		expect(await refusal('redo_transcript', video, admin)).toMatchObject({
+			code: 'VideoParentConflict', message: expect.stringMatching(/one post/i),
+		})
+		await pool.query("DELETE FROM egghead_ContentResourceResource WHERE resourceId=?", [videoResourceId])
+		expect(await refusal('redo_transcript', video, admin)).toMatchObject({
+			code: 'VideoParentConflict', message: expect.stringMatching(/no post/i),
+		})
+		expect(wires.job.mock.calls).toHaveLength(restarts)
+		await pool.query(
+			"INSERT INTO egghead_ContentResourceResource (resourceOfId,resourceId) VALUES (?,?)",
+			[guest.id, videoResourceId],
+		)
+		expect(await mcp('redo_transcript', video)).toMatchObject({ ...video, queued: true })
+		expect(await mcp('redo_transcript', video, admin)).toMatchObject({ ...video, queued: true })
+		expect(wires.job.mock.calls).toHaveLength(restarts + 2)
+		expect((await stored(guest.id)).post?.fields.contentMcpAudit.at(-1)).toMatchObject({ userId: 'admin' })
 		await mcp('unpublish_post', { id: series.id })
 		await mcp('unpublish_post', { id: guest.id })
 		await Promise.all(wires.later)

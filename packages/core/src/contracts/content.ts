@@ -14,6 +14,10 @@ export class ContentFailure extends Schema.TaggedError<ContentFailure>()("Conten
     "UnsupportedPost",
     "UnsupportedCredits",
     "AuthorUnavailable",
+    "InvalidTranscript",
+    "TranscriptUnavailable",
+    "VideoParentConflict",
+    "TranscriptSavedIncomplete",
     "UnsupportedCourse",
     "StructurePaused",
     "LessonAccessChange",
@@ -185,6 +189,32 @@ export const updatePostContract = defineContract("update_post", {
   input: Schema.Struct({ id, fields: Schema.optional(UpdateFields), version: Schema.optional(id) }),
   output: ContentPost,
   annotations: write,
+});
+const videoInput = { videoResourceId: id };
+const timedWords = Schema.Record({ key: Schema.String, value: Schema.Unknown });
+const transcript = Schema.Struct({ ...videoInput, transcript: Schema.String, version: id });
+export const getTranscriptContract = defineContract("get_transcript", {
+  ...common,
+  description:
+    "Read a video transcript and its version. Set timestamps to true for the editable Deepgram results.",
+  input: Schema.Struct({ ...videoInput, timestamps: Schema.optional(Schema.Boolean) }),
+  output: Schema.Struct({ ...transcript.fields, deepgramResults: Schema.optional(timedWords) }),
+  annotations: read,
+});
+export const setTranscriptContract = defineContract("set_transcript", {
+  ...common,
+  description:
+    "Save the corrected deepgramResults and regenerate captions. Send the version from get_transcript.",
+  input: Schema.Struct({ ...videoInput, version: id, deepgramResults: timedWords }),
+  output: transcript,
+  annotations: write,
+});
+export const redoTranscriptContract = defineContract("redo_transcript", {
+  ...common,
+  description: "Queue transcription again. The video must belong to one post you manage.",
+  input: Schema.Struct(videoInput),
+  output: Schema.Struct({ ...videoInput, queued: Schema.Boolean }),
+  annotations: { ...write, openWorld: true },
 });
 export const setAuthorContract = defineContract("set_author", {
   ...common,
