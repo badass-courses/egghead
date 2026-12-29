@@ -539,14 +539,23 @@ export function applyNativeRequests(input: {
     if (!input.candidates.has(request.hmac)) refuse("NATIVE_REQUEST_SUBJECT_NOT_DISCOVERED");
     const at = requestedAtMs(request);
     if (!Number.isFinite(at) || at > input.asOf) refuse("NATIVE_REQUEST_DATE_INVALID");
-    refuseUnproven(request, input.rails.get(request.hmac), input.addressesAt(request.hmac));
+    const addresses = input.addressesAt(request.hmac);
+    refuseUnproven(request, input.rails.get(request.hmac), addresses);
     const rail = railsFactsOf(request, {
       rails: input.rails,
       moved: input.moved ?? [],
       deleted: input.deleted ?? new Set(),
       listed: input.listed ?? new Map(),
     });
-    if (!rail) {
+    // The facts can be somebody else's than the ones at this address: a member an operator
+    // moved here has their own under the address they left. So the address has to be the
+    // one of the account whose facts these are.
+    const theirs =
+      request.provenBy !== DELETED_IN_RAILS ||
+      addresses.every((address) =>
+        isRailsScrubbedEmailOf(address, rail?.resolvedRailsUserId ?? ""),
+      );
+    if (!rail || !theirs) {
       findings.set(request.hmac, [NATIVE_REQUEST_INELIGIBLE]);
       continue;
     }

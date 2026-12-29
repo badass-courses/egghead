@@ -33,7 +33,7 @@ import {
   identityTokenIdentifiers,
   isSendWindowRow,
 } from "../apps/web/src/signup/native-signup-identifiers";
-import { isRailsScrubbedEmail } from "../apps/web/src/access/blocked-people";
+import { isRailsScrubbedEmailOf } from "../apps/web/src/access/blocked-people";
 import { date } from "./erasure-cb-date";
 import {
   earlierPaymentOnly,
@@ -829,7 +829,7 @@ export async function buildPlan(input: {
     let returned = !native && sessions.length > 0;
     // Nobody asked for this one: Rails had deleted them before they came here. So nobody
     // can have signed in, and somebody who did is using the account.
-    const goneBeforeImport = native && isRailsScrubbedEmail(email);
+    const goneBeforeImport = native && isRailsScrubbedEmailOf(email, boundRailsId(user) ?? "");
     if (
       goneBeforeImport &&
       ["Session", "Account", "PersonalAccessToken", "DeviceAccessToken"].some((table) =>
