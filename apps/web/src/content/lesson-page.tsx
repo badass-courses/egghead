@@ -1,3 +1,4 @@
+import { SkeletonBox } from "skullet/react";
 import { headers } from "next/headers";
 import { freeModeLessonAccess, isEggheadFreeMode } from "../free-mode";
 import Link from "next/link";
@@ -57,7 +58,20 @@ function LessonVideoPlaceholder({
         lesson.videoPosterUrl ? { backgroundImage: `url(${lesson.videoPosterUrl})` } : undefined
       }
     >
-      {children}
+      {videoState === "pending" ? (
+        <output className="flex h-full items-end bg-linear-to-t from-black/70 to-transparent p-4 [--skullet-base:rgb(255_255_255/0.28)]">
+          <span className="sr-only">Loading lesson video…</span>
+          <span aria-hidden className="flex w-full items-center gap-3">
+            <SkeletonBox width={16} height={16} />
+            <SkeletonBox width={44} height={10} />
+            <SkeletonBox className="flex-1" height={4} />
+            <SkeletonBox width={16} height={16} />
+            <SkeletonBox width={16} height={16} />
+          </span>
+        </output>
+      ) : (
+        children
+      )}
     </div>
   );
 }
@@ -419,6 +433,14 @@ export async function CourseLessonPageStatic({
                         description={lesson.description}
                         eyebrow="Course lesson"
                         title={lesson.title}
+                        titleLeading={
+                          <span
+                            aria-hidden
+                            className="-mx-2 inline-grid size-11 shrink-0 place-items-center"
+                          >
+                            <SkeletonBox width={28} height={28} radius="50%" />
+                          </span>
+                        }
                       />
                     }
                     navigation={

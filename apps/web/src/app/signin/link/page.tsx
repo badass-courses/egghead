@@ -1,3 +1,4 @@
+import { PendingAction } from "../../loading-states";
 import Link from "next/link";
 import { Suspense } from "react";
 import { Container } from "@egghead/ui/container";
@@ -48,7 +49,7 @@ export default function SignInLinkPage({ searchParams }: Props) {
     <Container as="main" className="content-center py-[clamp(2.5rem,8vh,6rem)]" size="narrow">
       <section className="mx-auto grid w-full max-w-[32rem] gap-4 text-center">
         <h1 className="text-balance text-3xl font-black tracking-tight">Sign in to egghead</h1>
-        <Suspense fallback={<p className="font-semibold text-muted-foreground">Loading…</p>}>
+        <Suspense fallback={<PendingAction label="Checking your sign-in link" />}>
           <SignInLinkAction searchParams={searchParams} />
         </Suspense>
       </section>

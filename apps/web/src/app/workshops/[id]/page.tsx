@@ -1,3 +1,4 @@
+import { WorkshopLoading } from "../workshop-loading";
 import type { Metadata } from "next";
 import { cache, Suspense } from "react";
 import { isEggheadFreeMode } from "../../../free-mode";
@@ -52,7 +53,7 @@ async function PublishedWorkshopPage({ params }: WorkshopProps) {
 }
 export default function WorkshopPage(props: WorkshopProps) {
   return (
-    <Suspense fallback={<output>Loading workshop…</output>}>
+    <Suspense fallback={<WorkshopLoading />}>
       <PublishedWorkshopPage {...props} />
     </Suspense>
   );

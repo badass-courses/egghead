@@ -1,3 +1,5 @@
+import { SkeletonBox } from "skullet/react";
+import { ProfileRows } from "../profile-loading";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { redirect } from "next/navigation";
@@ -71,10 +73,15 @@ function ProgressFallback() {
   return (
     <main>
       <Container as="div" className="gap-y-6 sm:gap-y-8" size="wide">
-        <div className="h-52 animate-pulse rounded-2xl bg-well shadow-well motion-reduce:animate-none" />
+        <output className="grid gap-5 rounded-2xl bg-surface-grad p-5 shadow-card sm:p-8">
+          <span className="sr-only">Loading your learning progress</span>
+          <SkeletonBox width="7rem" height="1rem" />
+          <SkeletonBox width="65%" height="3rem" />
+          <SkeletonBox width="80%" height="1rem" />
+        </output>
         <div className="grid gap-6 lg:grid-cols-[18rem_minmax(0,1fr)]">
-          <div className="h-80 animate-pulse rounded-2xl bg-well shadow-well motion-reduce:animate-none" />
-          <div className="h-[32rem] animate-pulse rounded-2xl bg-well shadow-well motion-reduce:animate-none" />
+          <ProfileRows />
+          <ProfileRows />
         </div>
       </Container>
     </main>

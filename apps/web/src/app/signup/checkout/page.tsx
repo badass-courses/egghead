@@ -1,4 +1,5 @@
 import { contentReturnPath } from "@egghead/core/content-return";
+import { PendingDetails } from "../../loading-states";
 import { getMembershipDatabase } from "../../../subscriptions/database";
 import { discountCountry, displayDiscount } from "../../../subscriptions/discount-pricing";
 import { resolveDiscount } from "@egghead/discounts/catalog";
@@ -208,7 +209,7 @@ export default function SignupCheckoutPage({ searchParams }: Props) {
   if (isEggheadFreeMode()) redirect("/courses");
   return (
     <Panel>
-      <Suspense fallback={<p className="font-semibold text-muted-foreground">Loading…</p>}>
+      <Suspense fallback={<PendingDetails label="Loading checkout details" />}>
         <SignupCheckoutBody searchParams={searchParams} />
       </Suspense>
     </Panel>
