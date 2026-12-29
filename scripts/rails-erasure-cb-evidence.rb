@@ -38,6 +38,9 @@ begin
   optout_bindings = Hash.new { |h, k| h[k] = [] }
   unresolved_bindings = Hash.new(0)
   hashed_opt_outs = Hash.new { |h, k| h[k] = [] }
+  # A gift, or a plan made by hand, has a made-up id with underscores (StandInStripeId).
+  # Stripe never had it, and one of them would make the whole evidence unreadable.
+  at_stripe = ->(id) { id.to_s.match?(/\Asub_[A-Za-z0-9]+\z/) }
   live_users = Hash.new { |h, k| h[k] = [] }
   unhashed_bindings = Hash.new { |h, k| h[k] = [] }
   # Whose address it was, if the log still named both. Custody receipts don't say, so
@@ -190,7 +193,7 @@ begin
         ErasureCbSupport.fact_family('subscriptions')
         Subscription.where(user_id: user.id).find_each do |sub|
           customers << sub.stripe_id if sub.stripe_id.to_s.start_with?('cus_')
-          subscription_ids << sub.stripe_subscription_id if sub.stripe_subscription_id.to_s.start_with?('sub_')
+          subscription_ids << sub.stripe_subscription_id if at_stripe.call(sub.stripe_subscription_id)
           live_subscription_count += 1 if sub.cancelled_on.nil? && sub.state.to_s != 'canceled'
           complete = false if sub.created_at.nil?
           subscriptions << { createdAt: iso.call(sub.created_at), live: sub.cancelled_on.nil? && sub.state.to_s != 'canceled' } if sub.created_at
@@ -201,7 +204,7 @@ begin
           customers << account.stripe_customer_id
           ErasureCbSupport.fact_family('account_subscriptions')
           AccountSubscription.where(account_id: account.id).find_each do |subscription|
-            subscription_ids << subscription.stripe_subscription_id if subscription.stripe_subscription_id.to_s.start_with?('sub_')
+            subscription_ids << subscription.stripe_subscription_id if at_stripe.call(subscription.stripe_subscription_id)
             live_subscription_count += 1 unless %w[canceled cancelled incomplete_expired].include?(subscription.status.to_s)
             complete = false if subscription.created_at.nil?
             subscriptions << { createdAt: iso.call(subscription.created_at), live: !%w[canceled cancelled incomplete_expired].include?(subscription.status.to_s) } if subscription.created_at
