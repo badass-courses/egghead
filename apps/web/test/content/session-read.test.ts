@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
 import {
+  keepUnreadSession,
   noteSessionReadFailed,
   sessionReadFailed,
   watchSessionRead,
@@ -36,6 +37,14 @@ it("keeps two reads apart that run at the same time, whichever began first", asy
 it("a failure outside the watched call isn't its own", async () => {
   noteSessionReadFailed();
   expect(await watchSessionRead(async () => null)).toEqual({ value: null, failed: false });
+});
+
+it.each([400, 429, 500])("a refusal keeps its status after a failed read: %s", async (status) => {
+  const ask = keepUnreadSession(async (_request: string) => {
+    noteSessionReadFailed();
+    return Response.json(null, { status });
+  });
+  expect((await ask("session")).status).toBe(status);
 });
 
 it("a console that can't write stops nothing, and the failure is still noted", async () => {
