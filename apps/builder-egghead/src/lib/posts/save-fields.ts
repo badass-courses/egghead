@@ -25,9 +25,12 @@ function isDeadlock(error: unknown) {
 export async function savePostFields(
 	id: string,
 	fields: Record<string, unknown>,
-	publicationFields?: (
-		row: typeof contentResource.$inferSelect,
-	) => Record<string, unknown>,
+	local?: {
+		updatedById: string
+		publicationFields: (
+			row: typeof contentResource.$inferSelect,
+		) => Record<string, unknown>
+	},
 ) {
 	const save = async (tx: Transaction) => {
 		const [row] = await tx
@@ -37,15 +40,28 @@ export async function savePostFields(
 			.for('update')
 		if (!row) throw new Error(`Post with id ${id} not found.`)
 		// Decide what can be published while we still hold the row lock.
-		const publication = publicationFields?.(row)
-		// Keep the original text and its first edit together. A refused
-		// publish must leave the version history alone.
-		if (publicationFields && !row.currentVersionId)
-			await createNewPostVersion(PostSchema.parse(row), row.createdById, tx)
+		const publication = local?.publicationFields(row)
+		const merged = { ...row.fields, ...fields, ...publication }
+		let parentVersionId = row.currentVersionId
+		if (local && !parentVersionId) {
+			const original = PostSchema.parse(row)
+			await createNewPostVersion(original, row.createdById, tx)
+			if (!original.currentVersionId) throw new Error('Missing original post version')
+			parentVersionId = original.currentVersionId
+		}
 		await tx
 			.update(contentResource)
-			.set({ fields: { ...row.fields, ...fields, ...publication } })
+			.set({ fields: merged })
 			.where(eq(contentResource.id, id))
+		// After commit another save may already have replaced this text.
+		if (local) {
+			const edit = PostSchema.parse({
+				...row,
+				fields: merged,
+				currentVersionId: parentVersionId,
+			})
+			await createNewPostVersion(edit, local.updatedById, tx)
+		}
 	}
 
 	try {
@@ -53,7 +69,7 @@ export async function savePostFields(
 	} catch (error) {
 		// A first read can lock the version before the post. If MySQL
 		// rolls our save back, take a fresh lock and check publication again.
-		if (!publicationFields || !isDeadlock(error)) throw error
+		if (!local || !isDeadlock(error)) throw error
 		await db.transaction(save)
 	}
 }

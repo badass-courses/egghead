@@ -33,6 +33,7 @@ export async function createNewPostVersion(
 	const connection = tx ?? db
 	const contentHash = generateContentHash(post)
 	const versionId = `version~${contentHash}`
+	if (tx && post.currentVersionId === versionId) return post
 
 	// Check if this version already exists
 	const existingVersion = await connection.query.contentResourceVersion.findFirst({
@@ -45,6 +46,7 @@ export async function createNewPostVersion(
 			.update(contentResource)
 			.set({ currentVersionId: versionId })
 			.where(eq(contentResource.id, post.id))
+		post.currentVersionId = versionId
 		return post
 	}
 
