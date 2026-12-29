@@ -31,7 +31,7 @@ beforeEach(() => {
   db.query.mockResolvedValue([[]]);
   db.end.mockResolvedValue(undefined);
   db.execute.mockImplementation(async (sql: string) => {
-    if (sql.includes("creator.name AS creatorName")) {
+    if (sql.includes("FROM egghead_ContentResource course")) {
       return [
         [{ id: "synthetic-course", fields: { slug: "synthetic-course", state: "published" } }],
       ];
@@ -40,6 +40,7 @@ beforeEach(() => {
       expect(sql).toContain("AND link.deletedAt IS NULL");
       return [direct.filter((row) => !row.linkDeleted)];
     }
+    if (sql.includes("FROM egghead_ContentContribution contribution")) return [[]];
     throw new Error("Unexpected synthetic reader query");
   });
 });

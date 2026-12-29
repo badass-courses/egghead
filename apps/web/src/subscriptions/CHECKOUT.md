@@ -32,6 +32,70 @@ bun tools/me.ts subscriptions checkout-holds --reference "$CHECKOUT_REFERENCE" -
 
 The report contains the reference, reason and time. A reference only locates a receipt. Support must verify the person, payment, ownership and current access independently before a repair. Keep erased accounts on hold for individual review. Do not restore email consent or reassign a subscription based on a matching address. Production lookup and repairs require separate authorization.
 
+## A payment the bank took back
+
+When a dispute's money is withdrawn, every running egghead plan of that customer
+ends at once: no refund, no credit, no final invoice, no email. Plans of other
+sites run on. Customers Rails still bills are left to Rails.
+
+Web finds the plans. Builder ends them, one signed request for each, after it has
+checked the dispute in Stripe itself. Its answers, its log line and the Stripe
+rights it needs are in `apps/builder-egghead/docs/membership-dispute-cancel.md`.
+Pausing sales doesn't stop this.
+
+Each plan gets five tries within 4 to 10 minutes, whatever the reason for the refusal,
+and also when another plan fails. Then the run is over, the alert comes, and nothing
+asks builder again until a person does.
+
+- `receipt=dispute-cancel`: the plan ended, or was over already.
+- **`alert=dispute-money-returned`:** the dispute was won, so the plan runs on.
+  There is nothing to cancel. Have a look at the dispute.
+- **`alert=retries-exhausted` with "A plan wasn't ended after a dispute":** act now.
+  Builder refused or didn't answer, or Stripe couldn't be read, several times. Follow
+  the steps by hand below. If builder's log says `newer-plan`, that plan was bought after
+  the bank took the money.
+  The alert names the disputed plan. `warning=dispute-plan-not-ended` names each plan
+  an attempt failed for, also one that ended on a later try, so look at its status
+  now. `warning=dispute-plan-unread` and `-status-unread` say why Stripe couldn't be
+  read.
+- **`alert=dispute-cancel-writes-blocked`:** the dispute came while membership changes
+  were off. It counts as handled, so nothing tries again, and nobody has looked at whose
+  payment it was. Follow the steps by hand below. If it has only an event id, the
+  customer may be one that Rails still bills; then Rails handles it.
+- `alert=dispute-cancel-disputed-unresolved`, `-siblings-skipped` or
+  `-siblings-unlisted`: we couldn't tell whose plan it is, or list the others.
+  Check the customer's plans in Stripe.
+
+**By hand,** after either alert:
+
+1. First check that the disputed payment was for an egghead plan. If it wasn't, cancel
+   nothing: our Stripe account takes payments for other sites too.
+2. Look up the event's dispute in Stripe. If the money is back, cancel nothing.
+3. If the money is still gone, cancel all the customer's running egghead plans: at once,
+   no credit, no final invoice. Leave plans of other sites alone, and ask before you
+   cancel a plan bought after the bank took the money.
+
+That's enough.
+
+**Starting the job again** is for `retries-exhausted` only. Handle blocked disputes by
+hand. It's worth it only when many plans are waiting on one cause. Check these first, for
+each dispute:
+
+1. In Stripe, the money is still gone.
+2. Nobody has settled it with the member. If they keep their plan, don't start the job:
+   it would end that plan.
+3. The cause is fixed. Builder's `[dispute] No plan ended` line has the reason. After
+   `newer-plan` the job refuses again, so a person decides about that plan.
+
+Then rerun the failed run from the start in Inngest. It reads the dispute and the
+customer's plans again, so a plan that's over already does no harm. Don't resend the
+event from Stripe: for 24 hours that starts nothing, though it answers 200 ("Resend a
+delivery"). It worked when `receipt=dispute-cancel` comes for each plan and Stripe shows
+them ended. If no new run starts, cancel by hand.
+
+The same person can't buy again on their own after a dispute ("Buying again after
+a plan bought here has ended").
+
 ## Local proof
 
 Run `pnpm check` and `pnpm subscription:mysql-test` from the app repository. The second command requires a disposable UTC MySQL database in `SUBSCRIPTION_MYSQL_URL`, applies the local schema and uses the existing erasure suppression fixture. It exercises signed deliveries, the published CourseBuilder transport, the app’s handlers and the lesson access query. Stripe network calls and Inngest delivery use fixtures. See [subscription behaviors](../../tests/behaviors/subscriptions.md) for database requirements.
@@ -669,7 +733,9 @@ counts again if the member moves back. If that can't be read, sign-up is held li
 unread index (`signup-index-unavailable`, `lookup_failed`). The same happens at such an
 address if the account of the member who left was deleted by hand: the pass removes the row
 and the record of the move with the account, and by hand they stay. Never delete an account
-by hand.
+by hand. If it has happened, remove the deleted member's index row first, then the record of
+the move. Never only the record: the row would count again, and whoever has the address now
+would be taken for the old member.
 
 **The mark "still paying on the old site" becomes a question.** The mark never changes again
 after the last load, so for a marked address we ask each time:
@@ -694,9 +760,12 @@ with a mark can buy: see `plans-unreadable` under "Why a buyer was refused".
 
 **`alert=old-plan-missing`** is no failed read: our import names a plan or a customer that
 Stripe says it doesn't have. Trying again would never help, so it counts as a yes. The buyer
-is refused, and an order that is already paid goes to Support. Look at once whether somebody
-has paid, then find out why the import names it. If it comes for many people, Stripe's key is
-for the wrong account.
+is refused, and an order that is already paid goes to Support. A signed-in checkout asks the
+same about the buyer's own account, with the seal or without it, and sends them to Support
+(`old-plan-missing`).
+
+Look at once whether somebody has paid, then find out why the import names it. If it comes
+for many people, Stripe's key is for the wrong account.
 
 ### What fulfilment does
 
@@ -1564,6 +1633,7 @@ one sent back because their individual checkout is still pending
 | `ambiguous_index`, `rails_id_already_linked`, `former_address`, `account_not_found`, `address_unsupported` | The account has no Rails id, and its address points to more than one person, someone else, or no account.                                                                                                         |
 | `index_unavailable`                                                                                        | The account has no Rails id and the index can't be trusted now. See `alert=signup-index-unavailable`.                                                                                                             |
 | `old-site-unread`                                                                                          | The old-site check failed. They are asked to try again. See also `old-plan-unreadable`.                                                                                                                           |
+| `old-plan-missing`                                                                                         | The import names a plan or a customer for this account that Stripe doesn't have. Trying again won't help, so they are sent to Support. See `alert=old-plan-missing`.                                              |
 | `stripe-history`                                                                                           | Stripe shows a plan under the address that isn't over. Or routing didn't clear a past old-site plan. Or the address has too many customers to read, so there may be no such plan.                                 |
 | `unmatched-plan`                                                                                           | Every plan under the address is over, but one on their own customer here doesn't name them: it was someone else's, or it has no name on it. If it was theirs, we refused them by mistake. Support looks.          |
 | `owes`                                                                                                     | Every plan under the address is over, but a Stripe customer still has an open, draft or uncollectible invoice or a balance. A deleted customer counts too, so there may be nothing to settle. Support looks.      |

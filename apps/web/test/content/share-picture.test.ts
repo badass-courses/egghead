@@ -76,7 +76,7 @@ const page = (title: string, more: object = {}) => ({
   canonicalPath: `/${title}`,
   imageUrl: "https://image.mux.com/PAID/thumbnail.jpg",
   videoPosterUrl: "https://image.mux.com/PAID/thumbnail.jpg",
-  creatorImage: "https://example.invalid/PAID.jpg",
+  instructors: [{ name: "Somebody", image: "https://example.invalid/PAID.jpg" }],
   unlisted: false,
   ...more,
 });

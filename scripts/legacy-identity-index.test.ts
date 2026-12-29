@@ -55,6 +55,7 @@ import {
 import { EndedPlanUnreadError } from "../apps/web/src/subscriptions/pilot";
 import { connectionTarget, databaseTarget } from "./legacy-identity-index";
 import {
+  deletedPeople,
   judgeSeal,
   readSealFacts,
   sealReport,
@@ -807,6 +808,8 @@ const WHOLE: SealFacts = {
   marked: 40,
   erasures: 3,
   foreignErasures: 0,
+  deletedPeople: 0,
+  deletedRows: 0,
   leftOut: 0,
   leftOutSinceLastLoad: 0,
   newerRuns: 0,
@@ -835,6 +838,7 @@ void test("check-seal: what may seal, with every missing row and person confirme
   assert.deepEqual(sealing({ run: { ...LOAD, completed: false } }), ["run_not_completed"]);
   assert.deepEqual(sealing({ run: { ...LOAD, keyMatches: false } }), ["key_mismatch"]);
   assert.deepEqual(sealing({ foreignErasures: 1 }), ["erasure_key_mismatch"]);
+  assert.deepEqual(sealing({ deletedRows: 1 }), ["deleted_people_back"]);
   // Deletions are no excuse here: the load says how many rows it withheld.
   assert.deepEqual(sealing({ rows: 999, erasures: 500 }), ["rows_missing"]);
   assert.deepEqual(sealing({ rows: 975 }, { missing: 25 }), []);
@@ -876,6 +880,8 @@ void test("check-seal: what a sealed index may lose is one row and one mark for 
   assert.deepEqual(daily({ rows: 998, erasures: 4 }), ["rows_missing"]);
   assert.deepEqual(daily({ rows: 0, erasures: 9999 }), ["rows_missing"]);
   assert.deepEqual(daily({ erasures: 2 }), ["erasures_missing"]);
+  // A restored copy: the counts can fit, and deleted people are in it again.
+  assert.deepEqual(daily({ erasures: 4, deletedRows: 1 }), ["deleted_people_back"]);
   // The row is still there, and says that they never paid on the old site.
   assert.deepEqual(daily({ marked: 39 }), ["marks_missing"]);
   assert.deepEqual(daily({ rows: 999, marked: 39, erasures: 4 }), []);
@@ -911,6 +917,7 @@ void test("check-seal: what a sealed index may lose is one row and one mark for 
   );
   // With no newer load to explain it, or one that never finished, a lost mark is a loss.
   assert.deepEqual(trial({ marked: 39 }), [["marks_missing"], []]);
+  assert.deepEqual(trial({ deletedRows: 1 }), [["deleted_people_back"], []]);
   assert.deepEqual(trial({ newerRuns: 1, marked: 39 }), [["marks_missing"], ["newer_run"]]);
   assert.deepEqual(trial({ newerRuns: 1, newerCompletedRuns: 1, rows: 999 }), [
     ["rows_missing"],
@@ -939,27 +946,88 @@ void test("check-seal: the setting and the daily check come only with a clean bi
   assert.ok(!("setting" in bad) && !("daily" in bad));
 });
 
-void test("check-seal reads in a transaction that can't write, and always ends it", async () => {
+void test("check-seal reads in transactions that can't write, and always ends them", async () => {
   const runId = "lii-20261228T120000Z-0123abcd";
+  const key = await legacyIdentityKey(env);
+  const mark = await legacyRailsIdMarker("7", key);
   const read = async (failsAt: number | null) => {
     const asked: string[] = [];
     const client: SqlQueryClient = {
       query: async (sql) => {
         if (asked.push(sql) - 1 === failsAt) throw driverError();
+        if (sql.startsWith("SELECT railsIdHmac")) return [[{ railsIdHmac: mark }], []];
+        if (sql.includes("AS person")) return [[{ railsUserId: "7", total: "2" }], []];
         return [sql.includes("AS total") ? [{ total: "0", part: "0" }] : [], []];
       },
     };
-    const facts = readSealFacts(client, runId, KEY_FINGERPRINT);
-    if (failsAt === null) assert.equal((await facts).run, null);
-    else
+    const facts = readSealFacts(client, runId, key);
+    if (failsAt === null) {
+      const { run, deletedPeople: people, deletedRows } = await facts;
+      assert.deepEqual([run, people, deletedRows], [null, 1, 2]);
+    } else
       await assert.rejects(facts, (error) =>
         assertValueFree(error, LegacyIdentityStoreFailed, "index_run_read_failed"),
       );
-    assert.equal(asked[0], "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY");
-    assert.equal(asked.at(-1), "ROLLBACK");
-    for (const sql of asked.slice(1, -1)) assert.match(sql, /^SELECT [^;]*$/);
+    // Between START and ROLLBACK stands nothing but a SELECT.
+    const text = asked
+      .map((sql) => sql.replace(/^SELECT [^;]*$/, "SELECT"))
+      .join(" ")
+      .replaceAll("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY", "START");
+    assert.match(text, /^(START( SELECT)* ROLLBACK ?)+$/);
+    return asked.length;
   };
-  await Promise.all([null, 1, 2, 5, 6].map((failsAt) => read(failsAt)));
+  const all = await read(null);
+  assert.ok(all > 10);
+  // Every SELECT once: a START that fails has nothing to end.
+  await Promise.all(
+    [...Array(all).keys()].filter((at) => at % 3 === 1).map((failsAt) => read(failsAt)),
+  );
+});
+
+void test("everybody with a deletion mark is found, on every page of a large table", async () => {
+  const key = await legacyIdentityKey(env);
+  const people = 20_000;
+  const marked = new Set(["1", "20000", "20001"]);
+  const marks = await Promise.all([...marked].map((id) => legacyRailsIdMarker(id, key)));
+  const asked: unknown[] = [];
+  const client = (stored: readonly string[]): SqlQueryClient => ({
+    query: async (sql, values) => {
+      if (sql.startsWith("SELECT railsIdHmac"))
+        return [stored.map((railsIdHmac) => ({ railsIdHmac })), []];
+      if (!sql.includes("AS person")) return [[], []];
+      asked.push(values?.[0]);
+      const after = Number(values?.[0]);
+      const page = Array.from({ length: after === 0 ? people : 1 }, (_, index) => ({
+        railsUserId: String(after + index + 1),
+        total: "1",
+      }));
+      return [page, []];
+    },
+  });
+  const found = await deletedPeople(client(marks), key);
+  assert.deepEqual([found.railsUserIds.map(String), found.rows], [[...marked], 3]);
+  assert.deepEqual(asked, ["0", "20000"]);
+  // Without a mark there is nobody to look for.
+  assert.deepEqual(await deletedPeople(client([]), key), { railsUserIds: [], rows: 0 });
+  assert.equal(asked.length, 2);
+});
+
+void test("somebody deleted while the check looks is no finding", async () => {
+  const key = await legacyIdentityKey(env);
+  const mark = await legacyRailsIdMarker("7", key);
+  // The deletion lands after the first look, whichever that is: rows out, mark in.
+  let looks = 0;
+  const client: SqlQueryClient = {
+    query: async (sql) => {
+      if (!sql.startsWith("SELECT")) return [[], []];
+      const deleted = looks++ > 0;
+      if (sql.startsWith("SELECT railsIdHmac"))
+        return [[{ railsIdHmac: "0".repeat(64) }, ...(deleted ? [{ railsIdHmac: mark }] : [])], []];
+      return [deleted ? [] : [{ railsUserId: "7", total: "1" }], []];
+    },
+  };
+  assert.deepEqual(await deletedPeople(client, key), { railsUserIds: [], rows: 0 });
+  assert.equal(looks, 2);
 });
 
 void test("loader CLI: a bad seal check is refused before it connects, and a sealed index keeps its key", () => {
@@ -1012,6 +1080,21 @@ void test("loader CLI: a bad seal check is refused before it connects, and a sea
     [[...rotation, "--sealed-run", runId], {}, "index_sealed"],
     [[...rotation, "--sealed-run", ""], {}, "index_sealed"],
     [[...rotation, "--sealed-run", "none"], { [LEGACY_INDEX_SEAL_ENV]: runId }, "index_sealed"],
+    // The one mode that deletes needs the number, the approval and the target.
+    [["--delete-deleted-rows", "0"], {}, "deleted_rows_count_invalid"],
+    [["--delete-deleted-rows", "all"], {}, "deleted_rows_count_invalid"],
+    [["--delete-deleted-rows", "2", "--apply"], {}, "mode_conflict"],
+    [[...check, "--delete-deleted-rows", "2"], {}, "mode_conflict"],
+    [
+      ["--delete-deleted-rows", "2"],
+      { EGGHEAD_LEGACY_IDENTITY_LOAD_APPROVED: "" },
+      "approval_missing",
+    ],
+    [
+      ["--delete-deleted-rows", "2"],
+      { EGGHEAD_LEGACY_IDENTITY_LOAD_APPROVED: "true" },
+      "target_unconfirmed",
+    ],
   ];
   for (const [args, extra, code] of cases) {
     const run = runLoader(args, { ...base, ...extra });
@@ -1126,6 +1209,7 @@ async function storeCases(client: SqlQueryClient) {
       "index_upsert_failed",
     ],
     [writer.countRun(started), "index_count_failed"],
+    [writer.deleteRowsOf([parseRailsUserId(1)], 1, KEY_FINGERPRINT), "index_deleted_rows_failed"],
     [writer.completeRun(started, KEY_FINGERPRINT, NOW), "index_run_complete_failed"],
     [writer.abandonRun(runId, NOW), "index_run_abandon_failed"],
   ];

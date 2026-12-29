@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, test } from "node:test";
+import { fileURLToPath } from "node:url";
 
 import {
   unstable_doesMiddlewareMatch,
@@ -8,10 +13,13 @@ import {
 import { NextRequest } from "next/server";
 
 import nextConfig from "../../next.config";
+import { describeResponse, replay } from "../../scripts/rails-host-replay";
 import { config, proxy } from "../../src/proxy";
+import { LEGACY_REDIRECTS } from "../../src/routing/legacy-redirects";
 import { serveLegacyShortLink } from "../../src/routing/legacy-short-links";
 import { railsHostRoute } from "../../src/routing/rails-host";
-import { firstMatch, redirects, resolveAppRoute } from "./route-table";
+import { ROUTE_INVENTORY } from "../../src/routing/route-inventory";
+import { firstMatch, redirectIdFor, redirects, resolveAppRoute } from "./route-table";
 
 const legacyHost = "app.egghead.io";
 const currentHost = "egghead.io";
@@ -48,7 +56,8 @@ void test("legacy page redirects go straight to a real canonical route without c
     ["/lessons/example-lesson", "/lessons/example-lesson"],
     ["/playlists/example-course", "/playlists/example-course"],
     ["/series/example-course", "/series/example-course"],
-    ["/articles/example-article", "/blog/example-article"],
+    ["/articles", "/blog"],
+    ["/articles/example-article", "/articles/example-article"],
     ["/browse/lessons/javascript", "/q/javascript"],
     ["/search", "/q"],
   ] as const;
@@ -59,6 +68,97 @@ void test("legacy page redirects go straight to a real canonical route without c
     assert.ok(resolveAppRoute(to), to);
   }
   assert.equal(proxy(request("/users/sign_in", "POST")).status, 405);
+});
+
+void test("the open source article reaches its new address through the canonical site", () => {
+  const path = "/articles/get-started-contributing-to-javascript-open-source";
+  const location = proxy(request(path)).headers.get("location");
+  assert.equal(location, `https://egghead.io${path}`);
+  assert.equal(
+    firstMatch(redirects, location)?.destination,
+    "/get-started-contributing-to-java-script-open-source~wxufb",
+  );
+});
+
+void test("every named legacy article reaches its own redirect rule", () => {
+  for (const { id, source, destination } of LEGACY_REDIRECTS) {
+    if (!source.startsWith("/articles/") || source.includes(":")) continue;
+    for (const method of ["GET", "HEAD"]) {
+      const response = proxy(request(`${source}/?token=fake`, method));
+      assert.equal(response.status, 301, source);
+      const location = response.headers.get("location");
+      assert.equal(location, `https://egghead.io${source}`, source);
+      const match = firstMatch(redirects, location);
+      assert.ok(match, source);
+      assert.equal(redirectIdFor(match.rule), id, source);
+      assert.equal(match.destination, destination, source);
+    }
+  }
+});
+
+for (const [from, to, status] of [
+  ["/gifts", "/gifts/claim", 307],
+  ["/gifts/sample", "/gifts/claim", 307],
+  ["/gifts/claim/sample", "/gifts/claim", 307],
+  ["/instructors", "/instructors", 301],
+  ["/instructors/example-name", "/instructors/example-name", 301],
+  ["/browse", "/q", 301],
+  ["/browse/lessons", "/q", 301],
+  ["/browse/lessons/Vue.js", "/q/Vue.js", 301],
+  ["/playlists", "/courses", 301],
+  ["/users/edit", "/profile", 301],
+  ["/about", "/", 301],
+] as const) {
+  void test(`legacy ${from} sends only GET and HEAD to ${to}`, () => {
+    for (const method of ["GET", "HEAD"]) {
+      const response = proxy(request(`${from}/?discard=yes`, method));
+      assert.equal(response.status, status);
+      assert.equal(response.headers.get("location"), `https://egghead.io${to}`);
+      assert.equal(response.headers.get("cache-control"), "no-store");
+      assert.equal(response.headers.get("referrer-policy"), "no-referrer");
+    }
+    const post = proxy(request(from, "POST"));
+    assert.equal(post.status, 405);
+    assert.equal(post.headers.get("location"), null);
+  });
+}
+
+void test("gift details stay out of headers, bodies, logs and the replay report", async (t) => {
+  const log = (["log", "info", "warn", "error", "debug"] as const).map(
+    (level) => t.mock.method(console, level, () => {}).mock,
+  );
+  for (const path of ["/gifts/sample-code", "/gifts/claim/sample-code"]) {
+    for (const method of ["GET", "HEAD", "POST"]) {
+      const response = proxy(request(`${path}?code=sample-code`, method));
+      assert.doesNotMatch(JSON.stringify([...response.headers]), /sample-code/);
+      assert.equal(response.body, null);
+    }
+  }
+  const report = await replay(sampleRequest("/gifts/claim/sample-code"));
+  assert.doesNotMatch(JSON.stringify(report), /sample-code/);
+  assert.ok(log.every((entry) => entry.callCount() === 0));
+});
+
+void test("browse accepts dots only inside a tag and leaves unrelated paths unmapped", () => {
+  for (const tag of [".", "..", ".vue", "vue.", "vue..js", "..%2fadmin", "one%2Ftwo", "%2e%2e"]) {
+    assert.equal(railsHostRoute(`/browse/x/${tag}`).kind, "unmapped");
+  }
+  for (const path of [
+    "/browse/x/..%2fadmin",
+    "/browse/x/one%2Ftwo",
+    "/admin",
+    "/admin/example",
+    "/tags",
+    "/tags/example",
+    "/downloads",
+    "/users/auth/example",
+    "/gifts-other",
+  ]) {
+    const response = proxy(request(path));
+    assert.equal(response.status, 404, path);
+    assert.equal(response.headers.get("location"), null);
+  }
+  assert.equal(proxy(request("/instructors/example/feed")).status, 410);
 });
 
 void test("password reset redirects discard reset tokens and the entire query", () => {
@@ -100,6 +200,10 @@ void test("public RSS aliases serve the existing CourseBuilder feed on the legac
     assert.ok(["/feed", "/lessons/feed"].includes(resolveAppRoute(path) ?? ""), path);
     assert.equal(
       proxy(request(`${path}/`)).headers.get("x-middleware-rewrite"),
+      `https://${legacyHost}${path}`,
+    );
+    assert.equal(
+      proxy(request(`${path}?discard=yes`)).headers.get("x-middleware-rewrite"),
       `https://${legacyHost}${path}`,
     );
   }
@@ -230,14 +334,57 @@ void test("the short-link lookup stays on the legacy host and treats store outag
   assert.equal(calls, 1);
 });
 
-void test("SAML stays pending; no permanent retirement or login substitute is shipped", () => {
-  for (const path of ["/saml-login", "/saml-consume", "/saml_sessions/123/saml_metadata"]) {
-    assert.deepEqual(railsHostRoute(path), { kind: "pending-saml" });
-    const response = proxy(request(path));
-    assert.equal(response.status, 404);
-    assert.equal(response.headers.get("location"), null);
+void test("company sign-on is gone only on the legacy host", () => {
+  const samples = ROUTE_INVENTORY.filter(
+    ({ disposition }) => disposition.class === "build" && disposition.lane === "saml-sso",
+  ).map(({ sample }) => sample);
+  for (const path of [
+    "/saml-login",
+    "/saml-consume",
+    "/saml-metadata/",
+    "/saml_sessions/example/saml_metadata",
+    ...samples,
+  ]) {
+    assert.deepEqual(railsHostRoute(path), { kind: "retire", reason: "saml" });
+    for (const method of ["GET", "HEAD", "POST"]) {
+      const response = proxy(request(`${path}?discard=yes`, method));
+      assert.equal(response.status, 410, path);
+      assert.equal(response.headers.get("cache-control"), "no-store");
+      assert.equal(response.headers.get("referrer-policy"), "no-referrer");
+      assert.equal(response.headers.get("location"), null);
+      if (method === "HEAD") assert.equal(response.body, null);
+      assert.equal(proxy(request(path, method, currentHost)).headers.get("x-middleware-next"), "1");
+    }
   }
+  assert.equal(proxy(request("/saml-login-other")).status, 404);
 });
+
+for (const path of [
+  "/stripe_events",
+  "/stripe_events.json",
+  "/webhooks/stripe",
+  "/cio_events/unsubscribe",
+  "/kit/webhook",
+  "/convertkit_events/example",
+  "/kcd_convertkit_events/example",
+]) {
+  void test(`the legacy host asks senders to retry ${path} without redirecting`, async () => {
+    const before = await unstable_getResponseFromNextConfig({
+      url: `https://${legacyHost}${path}/`,
+      headers: { host: legacyHost },
+      nextConfig,
+    });
+    assert.equal(before.headers.get("location"), null);
+    for (const method of ["GET", "POST"]) {
+      const response = proxy(request(`${path}/?discard=yes`, method));
+      assert.equal(response.status, 503, path);
+      assert.equal(response.headers.get("retry-after"), "300");
+      assert.equal(response.headers.get("location"), null);
+      assert.equal(response.headers.get("cache-control"), "no-store");
+      assert.equal(proxy(request(path, method, currentHost)).headers.get("x-middleware-next"), "1");
+    }
+  });
+}
 
 void test("Rails tokens and APIs never fall through to CourseBuilder", async () => {
   await Promise.all(
@@ -250,11 +397,360 @@ void test("Rails tokens and APIs never fall through to CourseBuilder", async () 
       },
     ),
   );
-  for (const path of ["/stripe_events", "/api/auth/session", "/lessons/%2f%2fexample.test"]) {
+  for (const path of [
+    "/stripe_events/other",
+    "/kit/webhook-other",
+    "/api/auth/session",
+    "/lessons/%2f%2fexample.test",
+  ]) {
     const response = proxy(request(path));
     assert.equal(response.status, 404, path);
     assert.equal(response.headers.get("location"), null);
   }
+});
+
+function sampleRequest(path: string) {
+  return `GET\t${path}\t1\t1`;
+}
+
+function redirect(location: string, status = 302) {
+  return new Response(null, { status, headers: { location } });
+}
+
+void describe("legacy address replay", () => {
+  for (const [path, kind] of [
+    ["/gifts/sample-code", "redirect"],
+    ["/Gifts/sample-code", "no rule"],
+    ["/gifts%2Fsample-code", "no rule"],
+  ] as const) {
+    void test(`masks ${path} in the report without changing its route`, async () => {
+      const result = await replay(sampleRequest(path));
+      assert.equal(result.rows[0]?.kind, kind);
+      assert.equal(result.rows[0]?.path, "/gifts");
+      assert.doesNotMatch(JSON.stringify(result), /sample-code/);
+    });
+  }
+
+  for (const [line, kind] of [
+    ["GET\t/missing.txt\t1\t1", "no rule"],
+    ["POST\t/login\t1\t1", "no rule"],
+    ["POST\t/stripe_events.json\t1\t1", "retry"],
+    ["GET\t/s/sample\t1\t1", "not checked"],
+  ] as const) {
+    void test(`${line} requires review even with a single caller`, async (t) => {
+      const get = t.mock.method(globalThis, "fetch", async () => new Response());
+      const result = await replay(line, "https://example.test");
+      assert.equal(result.rows[0]?.kind, kind);
+      assert.equal(result.exitCode, 2);
+      assert.equal(result.complete, false);
+      assert.equal(get.mock.callCount(), 0);
+    });
+  }
+
+  void test("only a checked replay can pass", async (t) => {
+    const get = t.mock.method(globalThis, "fetch", async () => new Response());
+    const input = sampleRequest("/courses/sample");
+    const offline = await replay(input);
+    assert.equal(offline.complete, false);
+    assert.equal(offline.exitCode, 1);
+    assert.equal(get.mock.callCount(), 0);
+    const checked = await replay(input, "https://example.test");
+    assert.equal(checked.complete, true);
+    assert.equal(checked.exitCode, 0);
+    assert.equal(get.mock.callCount(), 1);
+  });
+
+  void test("refuses the legacy origin before sending any requests", async (t) => {
+    const get = t.mock.method(globalThis, "fetch", async () => new Response());
+    await Promise.all(
+      ["https://app.egghead.io", "http://APP.egghead.io.:8080"].map((origin) =>
+        assert.rejects(replay("GET\t/login\t1\t1", origin)),
+      ),
+    );
+    assert.equal(get.mock.callCount(), 0);
+  });
+
+  void test("runs the command through a symlinked checkout", () => {
+    const dir = mkdtempSync(join(tmpdir(), "replay-"));
+    try {
+      symlinkSync(fileURLToPath(new URL("../../", import.meta.url)), join(dir, "web"));
+      const file = join(dir, "sample.tsv");
+      writeFileSync(file, "GET\t/missing.txt\t1\t1\n");
+      const script = join(dir, "web/scripts/rails-host-replay.ts");
+      const result = spawnSync(
+        process.execPath,
+        ["--import", import.meta.resolve("tsx"), script, file],
+        { encoding: "utf8" },
+      );
+      assert.equal(result.status, 2, result.stderr);
+      assert.match(result.stdout, /"complete": false/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  void test("runs the proxy offline in request order and preserves method differences", async (t) => {
+    const get = t.mock.method(globalThis, "fetch", async () => new Response());
+    const result = await replay(
+      [
+        "POST\t/users/sign_in\t2\t1",
+        "GET\t/unknown.txt\t9\t1",
+        "HEAD\t/users/sign_in\t5\t2",
+        "GET\t/lessons/feed.rss\t4\t1",
+        "GET\t/s/sample\t3\t2",
+        "POST\t/stripe_events.json\t1\t1",
+      ].join("\r\n"),
+    );
+    assert.equal(get.mock.callCount(), 0);
+    assert.equal(result.checkedTargets, 0);
+    assert.equal(result.exitCode, 2);
+    assert.deepEqual(
+      result.rows.map(({ kind, status }) => [kind, status]),
+      [
+        ["no rule", 404],
+        ["redirect", 301],
+        ["feed", 200],
+        ["not checked", 410],
+        ["no rule", 405],
+        ["retry", 503],
+      ],
+    );
+    assert.deepEqual(result.rows[1], {
+      method: "HEAD",
+      path: "/users/sign_in",
+      requests: 5,
+      callersAtLeast: 2,
+      kind: "redirect",
+      status: 301,
+      target: "https://egghead.io/login",
+    });
+  });
+
+  void test("a page passed through the proxy still needs its target checked", () => {
+    assert.deepEqual(describeResponse("/example", new Response()), {
+      kind: "page",
+      status: 200,
+      target: "/example",
+    });
+  });
+
+  void test("checks the feed path selected by the proxy after removing the trailing slash", async (t) => {
+    const calls: string[] = [];
+    t.mock.method(globalThis, "fetch", async (url: URL) => {
+      calls.push(url.pathname);
+      return new Response();
+    });
+    const result = await replay(sampleRequest("/lessons/feed.rss/"), "https://example.test");
+    assert.deepEqual(calls, ["/lessons/feed.rss"]);
+    assert.equal(result.complete, true);
+  });
+
+  void test("a feed passed through the proxy can fail at the origin", async (t) => {
+    const get = t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 404 }));
+    const result = await replay("HEAD\t/lessons/feed.rss\t1\t1", "https://example.test");
+    assert.equal(get.mock.callCount(), 1);
+    assert.deepEqual(result.failedTargets, [
+      { target: "https://example.test/lessons/feed.rss", status: 404 },
+    ]);
+    assert.equal(result.complete, false);
+    assert.equal(result.exitCode, 1);
+  });
+
+  void test("reports every row and flags a missing rule with multiple callers", async () => {
+    const result = await replay(
+      "GET\t/missing/ADDRESS\t3\t2\nPOST\t/saml-consume\t2\t2\nGET\t/token/TOKEN\t1\t1\n",
+    );
+    assert.equal(result.exitCode, 2);
+    assert.deepEqual(
+      result.rows.map(({ kind }) => kind),
+      ["no rule", "gone", "gone"],
+    );
+  });
+
+  void test("stops before any checks and reports only the bad line number", async (t) => {
+    const get = t.mock.method(globalThis, "fetch", async () => new Response());
+    const invalidLines = [
+      "",
+      "GET\t/test\t2",
+      "GET\t/test\t2\t1\textra",
+      "GET\t/test?discard=yes\t1\t1",
+      "GET\t//example.test/x\t1\t1",
+      "GET\t/test#fragment\t1\t1",
+      sampleRequest("/browse/x/."),
+      sampleRequest("/browse/x/.."),
+      sampleRequest("/browse/x/%2e%2e"),
+      "GET\ttest\t1\t1",
+      "get\t/test\t1\t1",
+      "GET\t/test\t0\t0",
+      "GET\t/test\t1\t2",
+      "GET\t/test\t3.5\t2",
+      "GET\t/test\t9007199254740992\t1",
+      "GET\t/test\t1\t-1",
+    ];
+    await Promise.all(
+      invalidLines.map((line) =>
+        assert.rejects(replay(`GET\t/\t1\t1\n${line}\n`, "https://example.test"), {
+          message: "Invalid input at line 2.",
+        }),
+      ),
+    );
+    assert.equal(get.mock.callCount(), 0);
+  });
+
+  const origin = "https://example.test";
+  const start = "/courses/sample";
+  const target = origin + start;
+
+  void test("follows up to three same-origin redirects by GET without queries or fragments", async (t) => {
+    const calls: string[] = [];
+    const answers = [
+      redirect("next?discard=yes", 301),
+      redirect("/second#part", 303),
+      redirect(origin + "/final", 308),
+      new Response(),
+    ];
+    t.mock.method(globalThis, "fetch", async (url: URL, options: RequestInit) => {
+      assert.equal(options.method, "GET");
+      assert.equal(options.redirect, "manual");
+      calls.push(url.href);
+      return answers.shift();
+    });
+    const result = await replay(sampleRequest(start), origin);
+    assert.deepEqual(calls, [
+      target,
+      origin + "/courses/next",
+      origin + "/second",
+      origin + "/final",
+    ]);
+    assert.deepEqual(result.followedRedirects, [{ target, finalPath: "/final" }]);
+    assert.equal(result.complete, true);
+  });
+
+  void test("masks gift codes in the final path of a redirect", async (t) => {
+    t.mock.method(globalThis, "fetch", async (url: URL) =>
+      url.pathname === start ? redirect("/Gifts%2fsample-code?discard=yes") : new Response(),
+    );
+    const result = await replay(sampleRequest(start), origin);
+    assert.deepEqual(result.followedRedirects, [{ target, finalPath: "/gifts" }]);
+    assert.doesNotMatch(JSON.stringify(result), /sample-code|discard/);
+    assert.equal(result.exitCode, 0);
+  });
+
+  for (const [name, steps, reason] of [
+    ["another host", ["//other.test/login"], "off-origin"],
+    ["another port", ["https://example.test:8080/next"], "off-origin"],
+    ["another scheme", ["http://example.test/next"], "off-origin"],
+    ["a loop", ["/next", start + "?again=yes"], "loop"],
+    ["a fourth redirect", ["/first", "/second", "/third", "/fourth"], "redirect limit"],
+  ] as const) {
+    void test(`reports ${name} without following it`, async (t) => {
+      const calls: string[] = [];
+      const locations = [...steps];
+      t.mock.method(globalThis, "fetch", async (url: URL) => {
+        calls.push(url.pathname);
+        return redirect(locations.shift() ?? "/unexpected");
+      });
+      const result = await replay(sampleRequest(start), origin);
+      assert.deepEqual(calls, [start, ...steps.slice(0, -1)]);
+      assert.deepEqual(result.failedTargets, [{ target, status: 302, reason }]);
+      assert.equal(result.exitCode, 1);
+    });
+  }
+
+  void test("keeps the final status with the original target", async (t) => {
+    t.mock.method(globalThis, "fetch", async (url: URL) =>
+      url.pathname === start ? redirect("/final") : new Response(null, { status: 404 }),
+    );
+    const result = await replay(sampleRequest(start), origin);
+    assert.deepEqual(result.failedTargets, [{ target, status: 404 }]);
+    assert.deepEqual(result.followedRedirects, [{ target, finalPath: "/final" }]);
+  });
+
+  for (const [name, path, answers, status] of [
+    ["unauthorized feed", "/feed", [new Response(null, { status: 401 })], 401],
+    ["course redirect to login", start, [redirect("/login?discard=yes")], 302],
+    [
+      "login after two redirects",
+      start,
+      [redirect("/next"), redirect("/profile"), redirect("/login/")],
+      302,
+    ],
+  ] as const) {
+    void test(`reports an unexpected sign-in as a failure for ${name}`, async (t) => {
+      const pending = [...answers];
+      t.mock.method(globalThis, "fetch", async () => pending.shift());
+      const result = await replay(sampleRequest(path), origin);
+      assert.deepEqual(result.signInRequired, []);
+      assert.deepEqual(result.failedTargets, [
+        { target: origin + path, status, reason: "sign-in-required" },
+      ]);
+      assert.equal(result.complete, false);
+      assert.equal(result.exitCode, 1);
+    });
+  }
+
+  void test("403 remains a failure even for the profile", async (t) => {
+    t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 403 }));
+    const result = await replay(sampleRequest("/profile"), origin);
+    assert.deepEqual(result.failedTargets, [{ target: origin + "/profile", status: 403 }]);
+    assert.deepEqual(result.signInRequired, []);
+    assert.deepEqual(result.followedRedirects, []);
+    assert.equal(result.exitCode, 1);
+  });
+
+  for (const status of [307, 401]) {
+    void test(`lists sign-in separately for ${status}`, async (t) => {
+      const calls: string[] = [];
+      t.mock.method(globalThis, "fetch", async (url: URL) => {
+        calls.push(url.pathname);
+        return status === 401
+          ? new Response(null, { status })
+          : redirect("/login?callbackUrl=discard", status);
+      });
+      const result = await replay(sampleRequest("/profile"), origin);
+      assert.deepEqual(calls, ["/profile"]);
+      assert.deepEqual(result.signInRequired, [{ target: origin + "/profile", status }]);
+      assert.deepEqual(result.failedTargets, []);
+      assert.equal(result.exitCode, 0);
+    });
+  }
+
+  void test("checks each target once by GET and retains failures alongside missing rules", async (t) => {
+    const calls: string[] = [];
+    t.mock.method(globalThis, "fetch", async (url: URL, options: RequestInit) => {
+      assert.equal(options.method, "GET");
+      assert.equal(options.redirect, "manual");
+      calls.push(url.href);
+      if (url.pathname === "/courses/sample") throw new Error("offline");
+      return new Response(null, { status: url.pathname === "/login" ? 200 : 302 });
+    });
+    const input = [
+      "GET\t/login\t5\t1",
+      "HEAD\t/users/sign_in\t4\t1",
+      "GET\t/courses/sample\t3\t1",
+      "GET\t/articles/example\t2\t1",
+      "POST\t/lessons/sample\t1\t1",
+      "GET\t/feed\t1\t1",
+    ].join("\n");
+    const invalidOrigins = ["file:///", "https://example.test/?x=y", "https://example.test/sub"];
+    await Promise.all(invalidOrigins.map((invalid) => assert.rejects(replay(input, invalid))));
+    assert.deepEqual(calls, []);
+    const result = await replay(input, "https://example.test");
+    assert.equal(result.checkedTargets, 4);
+    assert.equal(result.exitCode, 2);
+    assert.equal(result.complete, false);
+    assert.deepEqual(calls, [
+      "https://example.test/login",
+      "https://example.test/courses/sample",
+      "https://example.test/articles/example",
+      "https://example.test/feed",
+    ]);
+    assert.deepEqual(result.failedTargets, [
+      { target: "https://example.test/courses/sample", status: "unavailable" },
+      { target: "https://example.test/articles/example", status: 302 },
+      { target: "https://example.test/feed", status: 302 },
+    ]);
+  });
 });
 
 const OLD_MAIL_PAGES = ["/unsubscribed", "/confirmed"];
@@ -275,6 +771,32 @@ const askOldMail = (path: string, method = "GET", host = "egghead.io") => {
 };
 
 void describe("links in mail sent before the move", () => {
+  for (const path of [
+    "/mailkick/subscriptions/TOKEN/unsubscribe",
+    "/unsubscribed",
+    "/confirm/TOKEN",
+  ]) {
+    void test(`legacy ${path} leads only readers to contact without the original details`, async () => {
+      for (const method of ["GET", "HEAD"]) {
+        const response = askOldMail(`${path}/?discard=yes`, method, legacyHost);
+        assert.equal(response.status, 307);
+        assert.equal(response.headers.get("location"), "https://egghead.io/contact");
+        assert.equal(response.headers.get("cache-control"), "no-store");
+        assert.equal(response.headers.get("referrer-policy"), "no-referrer");
+      }
+      for (const method of ["POST", "PUT", "DELETE"]) {
+        const response = askOldMail(path, method, legacyHost);
+        assert.equal(response.status, 405);
+        assert.equal(response.headers.get("location"), null);
+      }
+      const result = await replay(`GET\t${path}\t1\t1`);
+      assert.deepEqual(
+        result.rows.map((row) => row.kind === "redirect" && row.target),
+        ["https://egghead.io/contact"],
+      );
+    });
+  }
+
   void test("go to the old app with the query exactly as it came", async () => {
     const queries = [
       "",
@@ -354,7 +876,12 @@ void describe("links in mail sent before the move", () => {
     for (const path of ["/confirm", "/confirm/membership"]) {
       assert.equal(firstMatch(redirects, path)?.destination, "/profile", path);
     }
-    for (const page of OLD_MAIL_PAGES) {
+    for (const page of [
+      "/confirmed",
+      "/confirm-other",
+      "/unsubscribed/other",
+      "/mailkick/subscriptions-other",
+    ]) {
       const response = askOldMail(`${page}?cio_id=0a1b2c3d4e5f`, "GET", "app.egghead.io");
       assert.equal(response.status, 404, page);
       assert.equal(response.headers.get("location"), null);
@@ -373,54 +900,85 @@ void describe("links in mail sent before the move", () => {
   });
 });
 
-const OLD_INVOICES = [
-  "/workshop/invoice",
-  "/workshop/claude-code/invoice",
-  "/workshop/cursor/invoice",
-];
+const INVOICES = ["/workshop/invoice", "/workshop/claude-code/invoice", "/workshop/cursor/invoice"];
 
-void describe("old links to a workshop invoice", () => {
-  void test("go to the same invoice on the old app, in one hop and without the query", async () => {
+void describe("links to a workshop invoice", () => {
+  void test("reach the invoice's page here, in at most one hop and without the query", async () => {
     await Promise.all(
-      OLD_INVOICES.flatMap((page) =>
+      INVOICES.flatMap((page) =>
         OLD_MAIL_HOSTS.flatMap((host) =>
           ["ch_1AbC", "py_1AbC"].map(async (id) => {
-            const capitals = page.toUpperCase();
+            const own = `${page}/${id}`;
+            assert.equal(resolveAppRoute(own), `${page}/[chargeId]`);
+            for (const method of ["GET", "HEAD"]) {
+              const response = askOldMail(own, method, host);
+              assert.equal(response.headers.get("x-middleware-next"), "1", own);
+              assert.equal(response.headers.get("location"), null);
+            }
             for (const path of [
-              `${page}/${id}`,
-              `${page}/${id}/`,
-              `${page}/${id}?utm_source=test&token=synthetic`,
-              `${capitals}/${id}`,
+              `${own}/`,
+              `${own}?utm_source=test&token=synthetic`,
+              `${own}?_rsc=1`,
+              `${page.toUpperCase()}/${id}`,
             ]) {
               assert.equal(firstMatch(redirects, path), undefined, path);
               for (const method of ["GET", "HEAD"]) {
                 const response = askOldMail(path, method, host);
                 assert.equal(response.status, 307, path);
-                // The old app shows exactly this address. It would send any other back here.
-                assert.equal(
-                  response.headers.get("location"),
-                  `https://beta.egghead.io${page}/${id}`,
-                );
+                assert.equal(response.headers.get("location"), `https://egghead.io${own}`);
                 assert.equal(response.headers.get("cache-control"), "no-store");
                 assert.equal(response.headers.get("referrer-policy"), "no-referrer");
                 assert.equal(response.headers.get("x-robots-tag"), "noindex, nofollow");
                 assert.equal(response.body, null);
               }
             }
-            const url = `https://${host}${page}/${id}`;
             const before = await unstable_getResponseFromNextConfig({
-              url,
+              url: `https://${host}${own}`,
               headers: { host },
               nextConfig,
             });
             assert.equal(before.headers.get("location"), null, "a Next redirect runs first");
+            // Whatever the page then says: not kept, not indexed, not passed on.
+            assert.equal(before.headers.get("cache-control"), "private, no-store");
+            assert.equal(before.headers.get("x-robots-tag"), "noindex, nofollow");
+            assert.equal(before.headers.get("referrer-policy"), "strict-origin");
           }),
         ),
       ),
     );
   });
 
-  void test("go to /invoices when the old app wouldn't take the ID", () => {
+  void test("stay on the site they were opened on", () => {
+    const before = process.env["NEXT_PUBLIC_APP_URL"];
+    process.env["NEXT_PUBLIC_APP_URL"] = "https://preview.example.invalid";
+    try {
+      const response = askOldMail("/Workshop/invoice/ch_1AbC/?utm_source=test");
+      assert.equal(response.status, 307);
+      assert.equal(
+        response.headers.get("location"),
+        "https://preview.example.invalid/workshop/invoice/ch_1AbC",
+      );
+    } finally {
+      if (before === undefined) delete process.env["NEXT_PUBLIC_APP_URL"];
+      else process.env["NEXT_PUBLIC_APP_URL"] = before;
+    }
+  });
+
+  void test("let Next's own request for the page through", () => {
+    for (const [query, status] of [
+      ["_rsc=1", 200],
+      ["_rsc=1&token=synthetic", 307],
+    ] as const) {
+      const response = proxy(
+        new NextRequest(`https://egghead.io/workshop/invoice/ch_1AbC?${query}`, {
+          headers: { host: "egghead.io", rsc: "1" },
+        }),
+      );
+      assert.equal(response.status, status, query);
+    }
+  });
+
+  void test("go to /invoices with any other form of ID", () => {
     const ids = [
       "abc123",
       "ch_",
@@ -433,14 +991,14 @@ void describe("old links to a workshop invoice", () => {
       "ch_1AbC%0A",
       "ch_1AbC%3Fx",
     ];
-    for (const page of OLD_INVOICES) {
+    for (const page of INVOICES) {
       for (const id of ids) {
         const response = askOldMail(`${page}/${id}`);
         assert.equal(response.status, 307, id);
         assert.equal(response.headers.get("location"), "https://egghead.io/invoices", id);
       }
     }
-    // Memberships had their own invoice pages, which the old app doesn't show.
+    // Memberships had their own invoice pages. They aren't here.
     assert.equal(
       askOldMail("/invoices/ch_1AbC").headers.get("location"),
       "https://egghead.io/invoices",
@@ -448,7 +1006,7 @@ void describe("old links to a workshop invoice", () => {
   });
 
   void test("answer reads only, and leave other paths and app.egghead.io alone", () => {
-    for (const page of OLD_INVOICES) {
+    for (const page of INVOICES) {
       for (const method of ["POST", "PUT", "PATCH", "DELETE", "OPTIONS"]) {
         const response = askOldMail(`${page}/ch_1AbC`, method);
         assert.equal(response.status, 405, method);

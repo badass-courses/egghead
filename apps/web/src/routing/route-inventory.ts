@@ -745,7 +745,7 @@ export const ROUTE_INVENTORY: readonly RouteInventoryRow[] = [
     "/workshop/claude-code/invoice/[merchantChargeId]",
     "workshop/claude-code/invoice/[merchantChargeId].tsx",
     "/workshop/claude-code/invoice/ch_1AbC",
-    oldMail("/workshop/claude-code/invoice/ch_1AbC"),
+    served("/workshop/claude-code/invoice/[chargeId]"),
   ),
   page(
     "/workshop/codex",
@@ -763,7 +763,7 @@ export const ROUTE_INVENTORY: readonly RouteInventoryRow[] = [
     "/workshop/cursor/invoice/[merchantChargeId]",
     "workshop/cursor/invoice/[merchantChargeId].tsx",
     "/workshop/cursor/invoice/ch_1AbC",
-    oldMail("/workshop/cursor/invoice/ch_1AbC"),
+    served("/workshop/cursor/invoice/[chargeId]"),
   ),
   page(
     "/workshop/cursor/team",
@@ -781,7 +781,7 @@ export const ROUTE_INVENTORY: readonly RouteInventoryRow[] = [
     "/workshop/invoice/[merchantChargeId]",
     "workshop/invoice/[merchantChargeId].tsx",
     "/workshop/invoice/ch_1AbC",
-    oldMail("/workshop/invoice/ch_1AbC"),
+    served("/workshop/invoice/[chargeId]"),
   ),
   page(
     "/workshop/software-factory",
@@ -1342,25 +1342,25 @@ export const ROUTE_INVENTORY: readonly RouteInventoryRow[] = [
     "/saml-consume/:all*",
     "teamRoutes",
     "/saml-consume/acme",
-    build("saml-sso", "SAML assertion consumer; a handful of logins."),
+    build("saml-sso", "On app.egghead.io the SAML assertion consumer is retired (410)."),
   ),
   nextRedirect(
     "/saml-login/:all*",
     "teamRoutes",
     "/saml-login/acme",
-    build("saml-sso", "SAML login start."),
+    build("saml-sso", "On app.egghead.io SAML login is retired (410)."),
   ),
   nextRedirect(
     "/saml-metadata/:all*",
     "teamRoutes",
     "/saml-metadata/acme",
-    build("saml-sso", "SAML service-provider metadata."),
+    build("saml-sso", "On app.egghead.io SAML metadata is retired (410)."),
   ),
   nextRedirect(
     "/saml_certificates/:all*",
     "teamRoutes",
     "/saml_certificates/acme",
-    build("saml-sso", "SAML certificates."),
+    build("saml-sso", "On app.egghead.io SAML certificates are retired (410)."),
   ),
 
   // rssRoutes.

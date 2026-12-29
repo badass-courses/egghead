@@ -1,6 +1,6 @@
 import { reportSubscriptionAlert, reportSubscriptionWarning } from "../alerts";
 import { mapInOrder } from "../grants/in-order";
-import { chicagoDay, chicagoDayOffset, renewalRunDays, type RenewalCandidate } from "./policy";
+import { chicagoDay, renewalDays, renewalRunDays, type RenewalCandidate } from "./policy";
 import type { RenewalBacklog } from "./journal";
 
 export type RenewalAlert = {
@@ -12,7 +12,7 @@ export type RenewalAlert = {
 };
 export type RenewalBatchResult = {
   day: string | null;
-  status: "disabled" | "failed" | "before-cutover" | "complete";
+  status: "disabled" | "failed" | "before-cutover" | "handed-back" | "complete";
   counts: Record<string, number>;
   ownerMismatches: string[];
   activationBlocked: boolean;
@@ -21,7 +21,9 @@ export type RenewalBatchResult = {
   alerts: RenewalAlert[];
 };
 export type RenewalBatchInput = {
+  /** The first notice day that's ours, and the first one that Rails sends again. */
   firstDay: string | undefined;
+  untilDay: string | undefined;
   baselineTotal: number;
   enabled(): boolean;
   discover(day: string): Promise<RenewalCandidate[]>;
@@ -50,80 +52,87 @@ function failed(day: string | null, code: string) {
 
 /** Pure collection, not emission: Inngest emits these from one memoized end step.
  * Final candidate failure -> failed receipt -> next candidate. Existing rows are
- * never reclaimed. The three calendar windows never cross the Rails cutover.
+ * never reclaimed. A run looks at three calendar days, and only at the ones that are ours:
+ * none before the first, none from the day Rails sends again. So the two runs after our
+ * last day still make up for it, because Rails never looks back.
+ * Rails is silent on our days whether we send or not, so a day of ours in a run without
+ * sending is an alarm, and so are days nobody can read.
  */
 export async function runRenewalBatch(input: RenewalBatchInput & { day: string }) {
-  if (!input.enabled()) return result(input.day, "disabled");
-  let firstDay: string;
-  try {
-    firstDay = chicagoDayOffset(input.firstDay ?? "", 0);
-  } catch {
-    return failed(input.day, "renewal-cutover-day-invalid");
-  }
-  if (input.day < firstDay) {
-    const output = result(input.day, "before-cutover");
+  const days = renewalDays(input);
+  const enabled = input.enabled();
+  if (days.state === "unset" && !enabled) return result(input.day, "disabled");
+  if (days.state !== "set") return failed(input.day, "renewal-cutover-day-invalid");
+  const { firstDay, untilDay } = days;
+  const ourDays = renewalRunDays(input.day).filter(
+    (day) => day >= firstDay && (untilDay === null || day < untilDay),
+  );
+  if (!enabled)
+    return ourDays.length === 0
+      ? result(input.day, "disabled")
+      : failed(input.day, "renewal-day-not-sent");
+  if (ourDays.length === 0) {
+    const status = input.day < firstDay ? "before-cutover" : "handed-back";
+    const output = result(input.day, status);
     output.activationBlocked = true;
-    output.alerts.push({ code: "renewal-before-cutover", level: "warning", day: input.day });
+    output.alerts.push({ code: `renewal-${status}`, level: "warning", day: input.day });
     return output;
   }
   const output = result(input.day, "complete");
   const count = (status: string) => {
     output.counts[status] = (output.counts[status] ?? 0) + 1;
   };
-  await mapInOrder(
-    renewalRunDays(input.day).filter((day) => day >= firstDay),
-    async (day) => {
-      // Run-scoped machine: closed -- provider-error --> open. No reset in this run.
-      if (output.providerCircuit === "open") return;
-      let candidates: RenewalCandidate[];
-      try {
-        candidates = await input.discover(day);
-      } catch {
-        count("failed");
-        output.alerts.push({ code: "renewal-discovery-failed", level: "error", day });
+  await mapInOrder(ourDays, async (day) => {
+    // Run-scoped machine: closed -- provider-error --> open. No reset in this run.
+    if (output.providerCircuit === "open") return;
+    let candidates: RenewalCandidate[];
+    try {
+      candidates = await input.discover(day);
+    } catch {
+      count("failed");
+      output.alerts.push({ code: "renewal-discovery-failed", level: "error", day });
+      return;
+    }
+    if (day === input.day && candidates.length === 0 && input.baselineTotal > 0) {
+      // Cohort activity, not a claim that a delivery was historically made.
+      output.alerts.push({
+        code: "renewal-unexpected-empty",
+        level: "error",
+        day,
+        baselineTotal: input.baselineTotal,
+      });
+      output.activationBlocked = true;
+    }
+    if (input.baselineTotal > 0 && candidates.length < 2)
+      output.alerts.push({ code: "renewal-low-count", level: "warning", day });
+    await mapInOrder(candidates, async (candidate) => {
+      if (output.providerCircuit === "open") {
+        count("provider-deferred");
         return;
       }
-      if (day === input.day && candidates.length === 0 && input.baselineTotal > 0) {
-        // Cohort activity, not a claim that a delivery was historically made.
-        output.alerts.push({
-          code: "renewal-unexpected-empty",
-          level: "error",
-          day,
-          baselineTotal: input.baselineTotal,
-        });
-        output.activationBlocked = true;
+      let status: string;
+      try {
+        status = await input.attempt(candidate, day);
+      } catch {
+        status = "failed";
       }
-      if (input.baselineTotal > 0 && candidates.length < 2)
-        output.alerts.push({ code: "renewal-low-count", level: "warning", day });
-      await mapInOrder(candidates, async (candidate) => {
-        if (output.providerCircuit === "open") {
-          count("provider-deferred");
-          return;
-        }
-        let status: string;
-        try {
-          status = await input.attempt(candidate, day);
-        } catch {
-          status = "failed";
-        }
-        count(status);
-        if (status === "provider-error") output.providerCircuit = "open";
-        const suffix = candidate.subscriptionId.slice(-8);
-        if (status === "owner-mismatch") output.ownerMismatches.push(suffix);
-        if (
-          [
-            "failed",
-            "owner-mismatch",
-            "ambiguous",
-            "stuck-claimed",
-            "rejected",
-            "provider-error",
-          ].includes(status)
-        )
-          output.alerts.push({ code: `renewal-${status}`, level: "error", suffix });
-      });
-    },
-  );
+      count(status);
+      if (status === "provider-error") output.providerCircuit = "open";
+      const suffix = candidate.subscriptionId.slice(-8);
+      if (status === "owner-mismatch") output.ownerMismatches.push(suffix);
+      if (
+        [
+          "failed",
+          "owner-mismatch",
+          "ambiguous",
+          "stuck-claimed",
+          "rejected",
+          "provider-error",
+        ].includes(status)
+      )
+        output.alerts.push({ code: `renewal-${status}`, level: "error", suffix });
+    });
+  });
   try {
     // Old unresolved claims remain visible even outside the discovery horizon.
     for (const row of await input.backlog()) {
@@ -153,12 +162,12 @@ export async function runScheduledRenewals(
     report(output: RenewalBatchResult): Promise<void>;
   },
 ) {
-  if (!input.enabled()) return result(null, "disabled");
+  if (!input.enabled() && renewalDays(input).state === "unset") return result(null, "disabled");
   const output =
     input.timestamp === undefined || !Number.isFinite(input.timestamp)
       ? failed(null, "renewal-schedule-clock-invalid")
       : await runRenewalBatch({ ...input, day: chicagoDay(new Date(input.timestamp)) });
-  await input.report(output);
+  if (output.status !== "disabled") await input.report(output);
   return output;
 }
 export function emitRenewalReport(output: RenewalBatchResult) {

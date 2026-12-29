@@ -29,9 +29,10 @@ export interface RenewalDeps extends RenewalReadDeps {
 export async function renewalCandidates(
   deps: Pick<RenewalDeps, "subscriptions" | "catalogue">,
   day: string,
+  pick = renewalCandidate,
 ) {
   const rows = await deps.subscriptions(day);
-  const candidates = rows.map((raw) => renewalCandidate(raw, day, deps.catalogue));
+  const candidates = rows.map((raw) => pick(raw, day, deps.catalogue));
   return [
     ...new Map(
       candidates.filter((value) => value !== null).map((value) => [value.subscriptionId, value]),
