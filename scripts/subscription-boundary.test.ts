@@ -805,12 +805,20 @@ await test("the receipt for a plan Rails still bills goes out here from the agre
   assert.deepEqual(published, []);
   assert.equal(await dispatch("1970-01-01T00:08:20Z"), "old-plan-receipt");
   assert.equal(errors.mock.callCount(), 1);
-  // Not the billing event: the plan itself stays with Rails.
-  const sent = z.object({ name: z.string(), data: z.object({ signal: z.unknown() }) });
-  assert.deepEqual(z.array(sent).parse(published), [
+  // Not the billing event: the plan itself stays with Rails. The job gets the plan, the
+  // customer, the time and the owner from here and never asks again.
+  assert.deepEqual(published, [
     {
       name: "egghead/stripe-old-plan-receipt",
-      data: { signal: { type: "invoice.payment_succeeded", objectId: "ch_1" } },
+      data: {
+        stripeEvent: {
+          id: "evt_signal",
+          created: 500,
+          data: { object: { id: "sub_1", customer: "cus_1" } },
+        },
+        routing: await routedDeletion("rails")(),
+        signal: { type: "invoice.payment_succeeded", objectId: "ch_1" },
+      },
     },
   ]);
 });

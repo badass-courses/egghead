@@ -101,6 +101,7 @@ void test("it reads every suite the workflows run, not an empty list", () => {
     // From the include list of its own config, in single quotes.
     "apps/builder-egghead/test/switchb/machine-routes.test.ts",
     "apps/builder-egghead/test/switchb/outage-rehearsal.test.ts",
+    "apps/builder-egghead/test/switchb/whole-way.test.ts",
     "apps/builder-egghead/test/workshops-mysql/actor.test.ts",
     "apps/builder-egghead/test/workshops-mysql/content-store.test.ts",
     "apps/builder-egghead/test/workshops-mysql/store.test.ts",

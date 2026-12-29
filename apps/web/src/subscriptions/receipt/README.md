@@ -32,7 +32,8 @@ Six synthetic receipts are compared byte for byte, HTML and text, including Prem
 - Amount and date are the invoice's `amount_paid` and `status_transitions.paid_at`
   (Rails: the balance transaction's amount and time). USD only; anything else alerts.
 - An invoice somebody marked as paid by hand gets no receipt (`receipt-paid-by-hand`).
-  Stripe took no money, so there is nothing to receipt.
+  Stripe took no money, so there is nothing to receipt. This goes for our own plans too,
+  whatever the settings below say. Rails sends none either.
 
 Same as Rails: the renewal subject names the Stripe price's `interval` only. Rails stored
 `plan.interval` and never read `interval_count`, so quarterly Pro (a month price with
@@ -65,7 +66,8 @@ the event. A plan Rails still bills is in [its own section](#plans-rails-still-b
    - a 5xx, a network error or an unreadable reply may have been accepted: `ambiguous`,
      never resent;
    - any other row (`sent`, `erased`, `disabled`, `rejected`, `ambiguous`, or `claimed`
-     after a crash) means this invoice is never mailed again.
+     after a crash) means this invoice is never mailed again. A run that finds one says
+     what became of the receipt, with the same line as the run that wrote it.
 
 Logs: `receipt=subscription.receipt_sent` with the event, invoice, subscription and
 customer ids. A run that finds the row already `sent` (it mailed but lost its step
@@ -110,15 +112,29 @@ nobody sends: Rails sends as before, we don't, and
   but the receipt job hears. The plan, its access and everything else stay with Rails.
 - An invoice without a plan isn't part of this. Rails keeps sending those.
 - Rails is silent from our moment on whether we send or not. So for these plans every
-  reason not to send is an alarm: `alert=receipt-not-sent` when sending or membership
-  changes are off, and `alert=receipt-not-egghead` for a plan our catalogue doesn't know.
-  While membership changes are off, nobody looks up whose plan it is, so that alarm can
-  name an invoice of another site.
+  reason the job finds not to send is an alarm: `alert=receipt-not-sent` when sending or
+  membership changes are off, and `alert=receipt-not-egghead` when the catalogue no longer
+  knows a plan that the webhook still did.
+  An invoice for zero raises none. While membership changes are off, nobody looks up
+  whose plan it is, so that alarm can name a payment of another site.
 
-**Before setting a moment,** run `pnpm receipt:dry-run`. It asks Stripe for every running
-plan and looks up who would get the receipt. It prints counts and the ids of the plans
-whose receipt wouldn't go out, and ends with 2 if there are any. It reads only, with the
-settings of `pnpm renewal:dry-run`. That list has to be empty.
+**Before setting a moment:**
+
+1. Sending and membership changes are both on in production, and both have been read back
+   there. The best proof is a receipt for one of our own plans. If one of them is off when
+   the moment comes, Rails is silent, we only raise alarms, and nothing sends those
+   receipts later.
+2. Run `pnpm receipt:dry-run`. It asks Stripe for every plan that hasn't ended, also the
+   ones that wait for a payment, and looks up who would get the receipt. It reads only,
+   with the settings of `pnpm renewal:dry-run`, and prints:
+   - counts, and in `problems` the ids of the plans whose receipt wouldn't go out. It ends
+     with 2 if there are any. That list has to be empty. A plan whose first payment
+     hasn't gone through can be in there without an owner. Look again a day later: by
+     then it's paid or over.
+   - `otherSitePrices`: every price of the plans it counts as another site's. A person has
+     to look at each one. A price of ours that's missing from the catalogue shows here and
+     nowhere else: the webhook turns its payments away as another site's, without an
+     alarm, and nobody would send those receipts.
 
 **A new moment counts only once both sides have been read back with the same value.** A
 setting changes nothing until that side has been deployed again, so pick a moment at least
@@ -135,12 +151,15 @@ hurry. Set the moments in production only.
 **The way back:** set `EGGHEAD_RECEIPT_OLD_PLANS_UNTIL` on both sides, at least an hour
 ahead. Leave sending on until that moment has passed, the last receipts before it are out
 and Rails' log shows that it sends again. Taking the first setting away instead moves the
-past too: a late event for a payment we have already receipted would then get a second one
-from Rails.
+past too. Rails sends only when it records a payment for the first time, and it records
+them while we send as well, so an event that comes twice still gets no second receipt. But
+one that reaches Rails for the first time after that would get one from both.
 
-**To come back to us,** set the new, later first moment first, or change both settings in
-one deploy, on both sides. Never remove the second one first: with the old first moment
-alone, a late event for a payment Rails has receipted gets a second receipt from us.
+**To come back to us,** set the new, later first moment and take the second one away in one
+deploy, on both sides. Never one after the other. With the old first moment alone, a late
+event for a payment Rails has receipted gets a second receipt from us. With the new first
+moment and the old second one, nobody can read the pair, and every payment raises an alarm
+until the second is gone.
 
 ## The daily check
 

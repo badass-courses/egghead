@@ -9,14 +9,18 @@ import {
 } from "../coursebuilder/stripe-provider";
 import {
   DISPUTE_CANCEL_OUTCOMES,
+  DISPUTE_WRITES_BLOCKED,
+  notRead,
   reportDisputeCancel,
   type DisputeCancelPlan,
   type DisputeCancelOutcome,
+  type DisputeCancelRequest,
 } from "../subscriptions/dispute-cancel";
 import {
   reportSubscriptionAlert,
   reportSubscriptionSkip,
   reportSubscriptionReceipt,
+  reportSubscriptionWarning,
   safeFixedErrorMessage,
   SUBSCRIPTION_DATA_ERROR_CODES,
   SubscriptionDataError,
@@ -89,8 +93,8 @@ export type SubscriptionBillingDeps = {
   ) => Promise<ReconcileResult>;
   /** Whether CB owns the customer now, by its live timeline (not by the event's time). */
   ownsCustomerNow: LiveCustomerOwnership;
-  /** Cancel a disputed subscription at once, idempotently (subscriptions/dispute-cancel.ts). */
-  cancelDisputedSubscription: (stripeSubscriptionId: string) => Promise<DisputeCancelOutcome>;
+  /** End a disputed subscription at once, idempotently (subscriptions/dispute-cancel.ts). */
+  cancelDisputedSubscription: (request: DisputeCancelRequest) => Promise<DisputeCancelOutcome>;
   /** The dispute's id and every live egghead subscription on the customer to cancel. */
   planDisputeCancel: (input: {
     stripeEventId: string;
@@ -160,10 +164,10 @@ export const defaultSubscriptionBillingDeps: SubscriptionBillingDeps = {
   },
   ownsCustomerNow: courseBuilderOwnsCustomerNow,
   checkoutHeldSince: (stripeSubscriptionId) => heldCheckoutSince(stripeSubscriptionId),
-  cancelDisputedSubscription: (stripeSubscriptionId) => {
+  cancelDisputedSubscription: (request) => {
     const provider = getMembershipStripeProvider();
     if (!provider) throw new Error("Stripe is not configured");
-    return cancelDisputedStripeSubscription(provider, stripeSubscriptionId);
+    return cancelDisputedStripeSubscription(provider, request);
   },
   planDisputeCancel: (input) => {
     const provider = getMembershipStripeProvider();
@@ -221,9 +225,11 @@ async function disputeCancelSteps(
   };
   const plan = disputePlanStepSchema.parse(
     await run("plan dispute cancel", async () => {
-      const blocked = skipBlockedWrites(deps.writesAllowed, detail);
+      const blocked = skipBlockedDispute(deps.writesAllowed, detail);
       if (blocked) return blocked;
-      const planned = await deps.planDisputeCancel(input);
+      const planned = await deps
+        .planDisputeCancel(input)
+        .catch((error: unknown) => notRead("dispute-plan-unread", error, detail));
       const planDetail = { ...detail, disputeId: planned.disputeId };
       if (!planned.customerConsidered)
         reportSubscriptionReceipt("dispute-cancel-no-customer", {
@@ -278,32 +284,51 @@ async function disputeCancelSteps(
     }),
   );
   if (plan.status === "skipped") return plan;
-  const outcomes = await Promise.all(
+  // Every plan gets all its tries, also when another one is out of them.
+  const failures: unknown[] = [];
+  const settled = await Promise.allSettled(
     plan.subscriptionIds.map(async (stripeSubscriptionId) => ({
       stripeSubscriptionId,
       ...disputeCancelStepSchema.parse(
         await run(`cancel disputed subscription ${stripeSubscriptionId}`, async () => {
           // Each blocked step logs its own skip, so the record survives even if a
           // sibling step later exhausts its retries.
-          const blocked = skipBlockedWrites(deps.writesAllowed, {
+          const blocked = skipBlockedDispute(deps.writesAllowed, {
             stripeEventId: input.stripeEventId,
             disputeId: plan.disputeId,
             stripeSubscriptionId,
           });
           if (blocked) return blocked;
-          const outcome = await deps.cancelDisputedSubscription(stripeSubscriptionId);
-          reportDisputeCancel({
-            stripeEventId: input.stripeEventId,
+          const request = {
             disputeId: plan.disputeId,
-            stripeSubscriptionId,
             stripeCustomerId: input.stripeCustomerId,
-            outcome,
+            stripeSubscriptionId,
+          };
+          const outcome = await deps.cancelDisputedSubscription(request).catch((error: unknown) => {
+            // The alert at the end names the disputed plan. This may be another one.
+            reportSubscriptionWarning("dispute-plan-not-ended", {
+              stripeEventId: input.stripeEventId,
+              ...request,
+            });
+            throw error;
           });
+          reportDisputeCancel({ stripeEventId: input.stripeEventId, ...request, outcome });
           return { status: outcome };
+        }).catch((error: unknown) => {
+          failures.push(error);
+          throw error;
         }),
       ),
     })),
   );
+  // The last failure, not the first. Inngest ends a run at once only for the step error
+  // it handed over last. For any other one it tries the whole run again, and the alarm
+  // would wait for that.
+  if (failures.length > 0) throw failures.at(-1);
+  const outcomes = settled.map((result) => {
+    if (result.status === "rejected") throw result.reason;
+    return result.value;
+  });
   // A block that lands between the plan and the cancels stops the whole run.
   if (outcomes.some((outcome) => outcome.status === "skipped"))
     return { status: "skipped", reason: "writes-blocked" } as const;
@@ -346,6 +371,17 @@ export function skipBlockedWrites(writesAllowed: () => boolean, detail: Detail) 
   if (writesAllowed()) return null;
   reportSubscriptionSkip("writes-blocked", detail);
   return { status: "skipped", reason: "writes-blocked" } as const;
+}
+
+/** A skipped dispute counts as handled, so nothing would try again: a person has to know. */
+function skipBlockedDispute(writesAllowed: () => boolean, detail: Detail) {
+  const blocked = skipBlockedWrites(writesAllowed, detail);
+  if (blocked)
+    reportSubscriptionAlert("dispute-cancel-writes-blocked", {
+      ...detail,
+      message: DISPUTE_WRITES_BLOCKED,
+    });
+  return blocked;
 }
 
 /** Decide ownership once in a memoized step; the stored stamp answers every retry. */
@@ -614,10 +650,14 @@ export async function handleSubscriptionBillingEvent(
   const stripeEvent = event.data.stripeEvent;
   const stripeSubscriptionId = stripeEvent.data.object.id;
   const detail = { stripeEventId: stripeEvent.id, stripeSubscriptionId };
-  const blocked = skipBlockedWrites(deps.writesAllowed, detail);
+  const signal = event.name === membershipTopic(BILLING_SIGNAL_EVENT);
+  const skipBlocked =
+    signal && event.data.signal?.type === DISPUTE_CANCEL_SIGNAL
+      ? skipBlockedDispute
+      : skipBlockedWrites;
+  const blocked = skipBlocked(deps.writesAllowed, detail);
   if (blocked) return blocked;
   const deleted = event.name === membershipTopic(SUBSCRIPTION_DELETED_EVENT);
-  const signal = event.name === membershipTopic(BILLING_SIGNAL_EVENT);
   // Deletions were routed at receipt; updates come from CourseBuilder's handler,
   // so they are routed here, once, in a memoized step.
   const carried = routedEventSchema.safeParse(event.data.routing);

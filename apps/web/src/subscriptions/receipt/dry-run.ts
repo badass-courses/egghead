@@ -8,13 +8,15 @@ const planSchema = z.object({
   id: z.string().min(1),
   created: z.number().int().positive(),
   metadata: z.record(z.string(), z.string()).default({}),
+  /** The one it is charged in. A price can have several. */
+  currency: z.string(),
   customer: z.object({ id: z.string().min(1), metadata: z.unknown() }),
   items: z.object({
     data: z
       .array(
         z.object({
           price: z.object({
-            currency: z.string(),
+            id: z.string().min(1),
             recurring: z.object({ interval: z.string() }),
           }),
         }),
@@ -42,8 +44,10 @@ type ReceiptPlan = {
 };
 const FINE = new Set<ReceiptPlanStatus>(["would-send", "erased", "other-site"]);
 
-/** Who would get the receipt if every running plan were paid now? Reads only, and only the
- * ids of plans with a problem come out. Before Rails goes silent, that list has to be empty. */
+/** Who would get the receipt if every plan that can be paid were paid now? Reads only, and
+ * only the ids of plans with a problem come out. Before Rails goes silent, that list has to
+ * be empty. A plan that neither our catalogue nor our records know counts as another
+ * site's, so a person has to look at the prices of those. */
 export async function dryRunReceipts(
   deps: {
     running(): Promise<unknown[]>;
@@ -53,6 +57,7 @@ export async function dryRunReceipts(
   },
   now: number,
 ) {
+  const otherSitePrices = new Set<string>();
   const plans = await mapInOrder(await deps.running(), async (raw): Promise<ReceiptPlan> => {
     const parsed = planSchema.safeParse(raw);
     if (!parsed.success)
@@ -73,12 +78,15 @@ export async function dryRunReceipts(
     } catch {
       return row("owner-unavailable");
     }
-    if (!ours) return row(owner ? "not-recognised" : "other-site");
+    if (!ours) {
+      if (owner) return row("not-recognised");
+      for (const { price } of plan.items.data) otherSitePrices.add(price.id);
+      return row("other-site");
+    }
     if (!owner) return row("owner-missing");
     if (erased) return row("erased");
-    const prices = plan.items.data.map((item) => item.price);
-    if (prices.some((price) => price.currency !== "usd")) return row("other-currency");
-    if (new Set(prices.map((price) => price.recurring.interval)).size > 1)
+    if (plan.currency !== "usd") return row("other-currency");
+    if (new Set(plan.items.data.map((item) => item.price.recurring.interval)).size > 1)
       return row("mixed-interval");
     return row("would-send");
   });
@@ -87,5 +95,9 @@ export async function dryRunReceipts(
     const side = (counts[billedBy] ??= {});
     side[status] = (side[status] ?? 0) + 1;
   }
-  return { counts, problems: plans.filter((plan) => !FINE.has(plan.status)) };
+  return {
+    counts,
+    problems: plans.filter((plan) => !FINE.has(plan.status)),
+    otherSitePrices: [...otherSitePrices].toSorted((a, b) => a.localeCompare(b)),
+  };
 }
