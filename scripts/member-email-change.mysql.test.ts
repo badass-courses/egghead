@@ -2739,6 +2739,76 @@ void test("sealed: a member who comes back to a released address, and leaves it 
   });
 });
 
+void test("sealed: two members left a released address, and only the one who is back has a row there", async () => {
+  const fake = fakeStripe();
+  const back = await member({ railsUserId: "9281" });
+  const away = await member({ railsUserId: "9282" });
+  const never = await member();
+  await sealed(async () => {
+    await inIndex(back.oldEmail, "9281", 1);
+    await inIndex(back.oldEmail, "9282", 1);
+    const at = await hash(back.oldEmail);
+    await mapInOrder([back, away, never], (who) =>
+      db.query(...recordedChange(randomUUID(), who.userId, at, "released")),
+    );
+    const move = (email: string) =>
+      db.query("UPDATE egghead_User SET email = ? WHERE id = ?", [email, back.userId]);
+    // All three are away. One never was on the old site, and stands in nobody's way.
+    await move(back.newEmail);
+    assert.deepEqual(await routeSealed(back.oldEmail, true), { kind: "cb_new" });
+    // Back, however the account spells it: their row counts, the other one still doesn't.
+    await mapInOrder([back.oldEmail, back.oldEmail.toUpperCase()], async (email) => {
+      await move(email);
+      const readers = mysqlSignupRouteReaders(db);
+      assert.deepEqual(
+        [...((await readers.seal?.releasedRailsIds(back.oldEmail)) ?? [])],
+        ["9282"],
+      );
+      assert.deepEqual(await routeSealed(back.oldEmail, true), LIVE_ROUTE);
+    });
+  });
+  assert.deepEqual(fake.state.updates, []);
+});
+
+void test("sealed: who left can't be read, or was deleted by hand: sign-up is held, never a new account", async (t) => {
+  const log = t.mock.method(console, "error", () => {});
+  const HELD = { kind: "rails", reason: "index_unavailable" };
+  const who = await member({ railsUserId: "9285" });
+  await sealed(async () => {
+    await inIndex(who.oldEmail, "9285");
+    const at = await hash(who.oldEmail);
+    await db.query(...recordedChange(randomUUID(), who.userId, at, "released"));
+    await db.query("UPDATE egghead_User SET email = ? WHERE id = ?", [who.newEmail, who.userId]);
+    assert.deepEqual(await routeSealed(who.oldEmail), { kind: "cb_new" });
+    // The read of the releases fails, and only that one.
+    let failed = 0;
+    const readers = mysqlSignupRouteReaders({
+      query: async (sql: string, values?: unknown[]) => {
+        if (sql.includes("c.state = 'released'")) {
+          failed++;
+          throw new Error(`no answer about ${who.oldEmail}`);
+        }
+        return db.query(sql, values);
+      },
+    });
+    assert.deepEqual(
+      await resolvePaidSignupRoute({ emailNormalized: who.oldEmail, now: Date.now() }, readers),
+      HELD,
+    );
+    assert.equal(failed, 1);
+    // Their account is gone, and the record of the move and the row stayed.
+    await db.query("DELETE FROM egghead_User WHERE id = ?", [who.userId]);
+    assert.deepEqual(await routeSealed(who.oldEmail), HELD);
+    assert.deepEqual(
+      log.mock.calls.map((call) => call.arguments),
+      Array.from({ length: 2 }, () => [
+        '[egghead-subscriptions] alert=signup-index-unavailable {"cause":"lookup_failed"}',
+      ]),
+    );
+  });
+  await db.query("DELETE FROM egghead_MemberEmailChange WHERE userId = ?", [who.userId]);
+});
+
 void test("sealed: a release takes the rows of everyone it releases, and stops at anybody else's", async () => {
   const fake = fakeStripe();
   const who = await member({ railsUserId: "9241" });

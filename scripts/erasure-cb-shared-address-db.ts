@@ -112,7 +112,12 @@ export async function readNeighbours(input: {
                     },
                     address,
                     key,
-                  ),
+                  ).catch((error: unknown) => {
+                    // Somebody who left was deleted by hand, so nobody can say whose
+                    // the row is. It holds this person, not the whole run.
+                    if (error instanceof z.ZodError) return new Set<string>();
+                    throw error;
+                  }),
                 ] as const,
             ),
         )

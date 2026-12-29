@@ -521,6 +521,25 @@ void test("a former address that wasn't released is nobody's to delete by", () =
     await held(w, ["NATIVE_REQUEST_INELIGIBLE"]);
   }));
 
+void test("the old member was deleted by hand and their row stayed: the new owner holds, and nobody else", () =>
+  inWorld(async (w) => {
+    await releasedAddress(w);
+    await w.person("other", "other@example.invalid");
+    await w.db.execute("DELETE FROM egghead_User WHERE id = 'old'");
+    const requests = [await w.newOwner(FORMER, "new"), await w.request("other@example.invalid")];
+    await w.block(requests);
+    await w.given({ requests }, [
+      [FORMER, nobody],
+      ["other@example.invalid", nobody],
+    ]);
+    const plan = await w.dry();
+    assert.equal(plan.expectedDeleteCount, 1);
+    assert.deepEqual(
+      plan.targets.flatMap((target) => target.blockers),
+      ["SHARED_ADDRESS_UNANSWERED"],
+    );
+  }));
+
 for (const first of ["old", "new"] as const)
   void test(`both people of a released address go, the ${first} one first, and the check stays quiet`, () =>
     inWorld(async (w) => {
