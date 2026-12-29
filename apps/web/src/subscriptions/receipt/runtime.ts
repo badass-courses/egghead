@@ -2,17 +2,18 @@ import mysql from "mysql2/promise";
 import { grantDatabaseOptions } from "../grants/mysql-store";
 import { renewalRecipient } from "../renewal/recipient";
 import { createShadowStripeReader } from "../shadow/stripe-reader";
+import { decideEventOwnership } from "../ownership-seam";
 import { membershipDeliveryAllowed } from "../write-policy";
 import { prepareStripeReceipt, receiptSendingEnabled } from "./delivery";
 import type { ReceiptDeps, ReceiptPorts } from "./handler";
+import type { ReceiptCheckDeps } from "./daily-check";
 import { createReceiptJournal } from "./journal";
+import { RECEIPT_SIGNAL } from "./old-plans";
 
 /** The renewal job's database user, with the receipt claim table granted to it. */
-async function receiptPorts(env: Record<string, string | undefined>): Promise<ReceiptPorts> {
+async function receiptConnection(env: Record<string, string | undefined>, setup: string) {
   const raw = env["RENEWAL_DATABASE_URL"];
   if (!raw) throw new Error("Receipt database configuration missing");
-  if (!env["POSTMARK_API_KEY"] || !env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"])
-    throw new Error("Receipt delivery configuration missing");
   const url = new URL(raw);
   const db = await mysql.createConnection(
     grantDatabaseOptions(
@@ -22,12 +23,23 @@ async function receiptPorts(env: Record<string, string | undefined>): Promise<Re
     ),
   );
   try {
-    // Explicit autocommit: the claim INSERT is durable before the provider call.
-    await db.execute("SET autocommit = 1");
+    await db.execute(setup);
   } catch (error) {
     await db.end();
     throw error;
   }
+  return db;
+}
+function stripeReader(env: Record<string, string | undefined>) {
+  const key = env["STRIPE_SECRET_TOKEN"];
+  if (!key) throw new Error("Receipt Stripe configuration missing");
+  return createShadowStripeReader(key);
+}
+async function receiptPorts(env: Record<string, string | undefined>): Promise<ReceiptPorts> {
+  if (!env["POSTMARK_API_KEY"] || !env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"])
+    throw new Error("Receipt delivery configuration missing");
+  // Explicit autocommit: the claim INSERT is durable before the provider call.
+  const db = await receiptConnection(env, "SET autocommit = 1");
   return {
     journal: createReceiptJournal(db),
     recipient: (subscriptionId, customerId) => renewalRecipient(db, subscriptionId, customerId),
@@ -50,17 +62,37 @@ export function receiptDependencies(
   sleep: ReceiptDeps["sleep"],
   env: Record<string, string | undefined> = process.env,
 ): ReceiptDeps {
-  const reader = () => {
-    const key = env["STRIPE_SECRET_TOKEN"];
-    if (!key) throw new Error("Receipt Stripe configuration missing");
-    return createShadowStripeReader(key);
-  };
   return {
     writesAllowed: membershipDeliveryAllowed,
     enabled: () => receiptSendingEnabled(env),
-    invoice: (id) => reader().retrieve("invoices", id),
-    subscription: (id) => reader().retrieve("subscriptions", id),
+    invoice: (id) => stripeReader(env).retrieve("invoices", id),
+    subscription: (id) => stripeReader(env).retrieve("subscriptions", id),
     open: () => receiptPorts(env),
     sleep,
+  };
+}
+
+/** Read capability for the daily check: no sender, no claim and no raw connection. */
+export async function receiptCheckDependencies(
+  env: Record<string, string | undefined> = process.env,
+): Promise<ReceiptCheckDeps & { close(): Promise<void> }> {
+  const stripe = stripeReader(env);
+  const db = await receiptConnection(env, "SET SESSION TRANSACTION READ ONLY");
+  const journal = createReceiptJournal(db);
+  return {
+    payments: (from, to) => stripe.events(from, to, RECEIPT_SIGNAL),
+    invoice: (id) => stripe.retrieve("invoices", id),
+    subscription: (id) => stripe.retrieve("subscriptions", id),
+    owner: async ({ id, created, customerId }) =>
+      (
+        await decideEventOwnership({
+          eventId: id,
+          eventCreated: created,
+          stripeCustomerId: customerId,
+        })
+      ).stamp.owner,
+    state: (invoiceId) => journal.state(invoiceId),
+    env,
+    close: () => db.end(),
   };
 }

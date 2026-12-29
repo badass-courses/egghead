@@ -494,6 +494,20 @@ export function alertOnRetriesExhausted({ error, event }: { error: unknown; even
   });
 }
 
+/** The same for a job on a timer. Its event names the timer, so the job names itself. */
+export function alertScheduledOnRetriesExhausted(functionId: string) {
+  return ({ error, event }: { error: unknown; event: unknown }) =>
+    alertOnRetriesExhausted({
+      error,
+      event: {
+        data: {
+          error: objectField(objectField(event, "data"), "error"),
+          event: { name: functionId },
+        },
+      },
+    });
+}
+
 type ReconcileStepResult = Awaited<ReturnType<typeof reconcileStep>>;
 type HandedOverWait =
   | { readonly kind: "reconciled"; readonly result: ReconcileStepResult }

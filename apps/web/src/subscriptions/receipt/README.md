@@ -142,6 +142,29 @@ from Rails.
 one deploy, on both sides. Never remove the second one first: with the old first moment
 alone, a late event for a payment Rails has receipted gets a second receipt from us.
 
+## The daily check
+
+`egghead-subscription-receipt-check` runs at 8:00 in the morning, Los Angeles time. It takes
+the paid invoices of two days from Stripe, up to two hours before the run, and looks for
+each one's row. It reads only.
+
+- **`receipt=receipt-check`:** every payment that needed a receipt from us got one, or its
+  owner is erased.
+- **`alert=receipt-missing`:** at least one didn't. The line names the invoices, each with
+  the reason: `no-row`, `unread` (Stripe or the owner couldn't be read), or the state of its
+  row. It names 40 at most; `missing` is the full count.
+- **`alert=retries-exhausted` with that function's name:** nobody has looked. Run it again.
+
+Each payment is looked at on two mornings, so a missing receipt is named twice, and a run
+that didn't happen loses nothing. It runs while sending is on, and as soon as a first moment
+for the plans Rails still bills is set. On the first two mornings after switching sending on,
+it also names payments from before that: they had no receipt from us either.
+
+A `no-row` or `released` invoice can still get its receipt. Fix the cause, then rerun the
+failed run in Inngest, or send the Stripe event again if there is none ("Resend a delivery"
+in [CHECKOUT.md](../CHECKOUT.md); within 24 hours of the first delivery that can start
+nothing). The other states are final.
+
 ## Switching it on
 
 1. Apply `migrations/0001-subscription-receipt-claim.sql` and grant the renewal job's
