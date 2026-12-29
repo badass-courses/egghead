@@ -1,5 +1,6 @@
 import type { RowDataPacket } from "mysql2";
 import { cacheLife, cacheTag } from "next/cache";
+import { instructorMatchKey } from "@egghead/core/instructor-encoding";
 
 import { createLocalMysqlConnection } from "../db/local-docker";
 import {
@@ -19,6 +20,7 @@ import {
 } from "./publication";
 import { courseAccessFromFields, type CourseAccess } from "./course-access";
 import { collapseCourseCurriculumRows } from "./course-curriculum";
+import { recordedInstructors, type RecordedInstructor } from "./instructors";
 import { lessonFreeForeverFromFields } from "./lesson-access";
 import { contentResourceSlugSql } from "./resource-slug";
 import { HOT_LESSON_STATIC_PARAMS } from "./hot-lesson-static-params";
@@ -30,11 +32,6 @@ type ContentResourceRow = RowDataPacket & {
   fields: unknown;
   createdAt: Date;
   updatedAt: Date;
-};
-
-type CourseResourceRow = ContentResourceRow & {
-  creatorName: string | null;
-  creatorImage: string | null;
 };
 
 type LinkedResourceRow = ContentResourceRow & {
@@ -73,8 +70,8 @@ export type CourseForPage = {
   visibilityState: string | null;
   unlisted: boolean;
   access: CourseAccess;
-  instructorName: string | null;
-  instructorImage: string | null;
+  /** Empty when nobody is recorded: the page then says nothing. */
+  instructors: RecordedInstructor[];
   legacyRailsPlaylistId: number | null;
   lessonCount: number;
   canonicalPath: string;
@@ -119,6 +116,28 @@ function instructorImage(fields: Record<string, unknown>): string | null {
     stringField(instructor, "avatarUrl") ??
     stringField(instructor, "avatar_url")
   );
+}
+
+/**
+ * What the course says itself, otherwise who is recorded for it, otherwise nobody.
+ * Not who created the row, which says nothing about who taught the course. A
+ * picture only stands beside the name it belongs to.
+ */
+async function courseInstructors(
+  connection: Awaited<ReturnType<typeof createLocalMysqlConnection>>,
+  courseId: string,
+  fields: Record<string, unknown>,
+): Promise<RecordedInstructor[]> {
+  const name = instructorName(fields);
+  const image = instructorImage(fields);
+  if (name && image) return [{ name, image }];
+
+  const recorded = (await recordedInstructors(connection, [courseId])).get(courseId) ?? [];
+  if (!name) return recorded;
+
+  const key = instructorMatchKey(name);
+  const same = recorded.find((person) => instructorMatchKey(person.name) === key);
+  return [{ name, image: same?.image ?? null }];
 }
 
 function lessonResourceCondition(alias: string) {
@@ -236,18 +255,15 @@ export async function readCourseBySlug(slug: string): Promise<CourseForPage | nu
 
   try {
     const courseSlugSql = await contentResourceSlugSql(connection, "course");
-    const [courseRows] = await connection.execute<CourseResourceRow[]>(
+    const [courseRows] = await connection.execute<ContentResourceRow[]>(
       `
         SELECT
           course.id,
           course.type,
           course.fields,
           course.createdAt,
-          course.updatedAt,
-          creator.name AS creatorName,
-          creator.image AS creatorImage
+          course.updatedAt
         FROM egghead_ContentResource course
-        LEFT JOIN egghead_User creator ON creator.id = course.createdById
         WHERE course.deletedAt IS NULL
           ${publishedResourceSql("course")}
           AND ${courseSlugSql} = ?
@@ -323,8 +339,7 @@ export async function readCourseBySlug(slug: string): Promise<CourseForPage | nu
       visibilityState: stringField(fields, "visibilityState"),
       unlisted: isUnlisted(fields),
       access: courseAccessFromFields(fields),
-      instructorName: instructorName(fields) ?? course.creatorName,
-      instructorImage: instructorImage(fields) ?? course.creatorImage,
+      instructors: await courseInstructors(connection, course.id, fields),
       legacyRailsPlaylistId: numberField(fields, "legacyRailsPlaylistId"),
       lessonCount: numberField(fields, "lessonCount") ?? lessons.length,
       canonicalPath: collectionPath(courseSlug),
