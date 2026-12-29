@@ -233,7 +233,8 @@ export function getStripeProvider() {
   return configuredProvider(getEnv("STRIPE_SECRET_TOKEN"), getEnv("STRIPE_WEBHOOK_SECRET"));
 }
 
-/** Keep the live membership key out of generic checkout and workshop handlers. */
+/** Keep the live membership key out of generic checkout and workshop sales. Only a sold
+ * workshop's invoice reads with it, through its own reader (workshops/invoice-reader.ts). */
 export function getMembershipStripeProvider() {
   if (!productionWriterRequested()) return getStripeProvider();
   subscriptionWriterOptions();

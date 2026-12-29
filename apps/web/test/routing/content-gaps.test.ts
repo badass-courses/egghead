@@ -71,6 +71,8 @@ const publicContentFamilies = new Set([
   "campaigns",
   "case-studies",
   "success-stories",
+  // Old public guides. The invoices beside them stay protected by their own routes below.
+  "workshop",
   "workshops",
   "playlists",
   "collections",

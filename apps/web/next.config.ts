@@ -58,6 +58,17 @@ const nextConfig: NextConfig = {
           { key: "X-Robots-Tag", value: "noindex, nofollow" },
         ],
       },
+      // A workshop's invoice, in the same way, and never kept.
+      ...["/workshop/invoice/:id", "/workshop/:course(claude-code|cursor)/invoice/:id"].map(
+        (source) => ({
+          source,
+          headers: [
+            { key: "Cache-Control", value: "private, no-store" },
+            { key: "Referrer-Policy", value: "strict-origin" },
+            { key: "X-Robots-Tag", value: "noindex, nofollow" },
+          ],
+        }),
+      ),
       // An invitee's join link carries its single-use secret in ?t=.
       // strict-origin sends only the origin as Referer, never the path or
       // query, and keeps a real Origin on the join form's same-origin POST.
