@@ -170,11 +170,20 @@ it("raises an alarm for a receipt nobody sends while the writer is off", async (
   expect(errors).not.toHaveBeenCalled();
   vi.stubEnv("EGGHEAD_RECEIPT_OLD_PLANS_FROM", "1970-01-01T00:02:03Z");
   await post(invoice);
+  // Rails still sends for an invoice without a plan, and nobody does for zero.
+  const about = (object: Record<string, unknown>) =>
+    post({ ...paid, data: { object: { id: "in_paid", customer: "cus_test", ...object } } });
+  await about({ parent: null, amount_paid: 2500 });
+  await about({ parent: { subscription_details: null }, amount_paid: 2500 });
+  await about({ subscription: "sub_test", amount_paid: 0 });
   expect(errors).not.toHaveBeenCalled();
   await post(paid);
-  expect(errors.mock.calls).toEqual([
-    [expect.stringMatching(/alert=receipt-not-sent .*"reason":"writes-blocked"/)],
-  ]);
+  const newer = { parent: { subscription_details: { subscription: "sub_test" } } };
+  await about({ ...newer, amount_paid: 2500 });
+  // An invoice nobody can read is never left out.
+  await about({ customer: 7 });
+  const alarm = [expect.stringMatching(/alert=receipt-not-sent .*"reason":"writes-blocked"/)];
+  expect(errors.mock.calls).toEqual([alarm, alarm, alarm]);
   expect(deps.publish).not.toHaveBeenCalled();
 });
 const dispute = (type: string) => ({

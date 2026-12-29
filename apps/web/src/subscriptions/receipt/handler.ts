@@ -137,7 +137,6 @@ export async function planReceipt(
   if (paid.amount_paid <= 0) return skip("receipt-zero-amount", false);
   // Somebody marked it as paid by hand: Stripe took no money, so Rails has no charge either.
   if (paid.paid_out_of_band) return skip("receipt-paid-by-hand", false);
-  if (paid.currency !== "usd") return skip("receipt-currency-unsupported");
   const raw = await deps.subscription(subscriptionId);
   const subscription = subscriptionSchema.safeParse(raw);
   if (
@@ -148,6 +147,8 @@ export async function planReceipt(
     return skip("receipt-subscription-mismatch");
   if (!isEggheadSubscription(raw, subscription.data.metadata, deps.catalogue))
     return skip("receipt-not-egghead", false);
+  // Only now: another site may charge in any currency.
+  if (paid.currency !== "usd") return skip("receipt-currency-unsupported");
   const intervals = new Set(
     subscription.data.items.data.map((item) => item.price.recurring.interval),
   );
@@ -181,12 +182,13 @@ const outcomeSchema = z.enum([
 ]);
 export type ReceiptOutcome = z.infer<typeof outcomeSchema>;
 
-/** An existing journal row's outcome. Only a released row may be claimed again. */
+/** An existing journal row's outcome. Only a released row may be claimed again. The others
+ * keep their own name: a run that lost its step result hasn't told anybody yet. */
 function existingOutcome(state: ReceiptJournalState): ReceiptOutcome | null {
   if (state === "released") return null;
   // A run that mailed but lost its step result: the receipt went, say so again.
   if (state === "sent") return "sent-replay";
-  return state === "claimed" ? "stuck-claimed" : "duplicate";
+  return state === "claimed" ? "stuck-claimed" : state;
 }
 
 async function record(

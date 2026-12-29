@@ -71,6 +71,27 @@ it("dry-run dependencies expose no sender, journal, raw database or writer/provi
   }
   expect(mocks.end).toHaveBeenCalledTimes(1);
 });
+it("asks for every plan that can still be paid, whatever its state", async () => {
+  const asked: (string | null)[] = [];
+  const network = vi.fn(async (input: unknown) => {
+    const url = new URL(String(input));
+    asked.push(url.searchParams.get("status"));
+    expect(url.searchParams.get("expand[]")).toBe("data.customer");
+    return Response.json({ data: [{ id: `sub_${asked.at(-1)}` }], has_more: false });
+  });
+  vi.stubGlobal("fetch", network);
+  const runtime = await renewalReadDependencies({
+    RENEWAL_READER_DATABASE_URL: readerUrl,
+    STRIPE_SECRET_TOKEN: "sk_test_synthetic_reader",
+  });
+  try {
+    expect(await runtime.running()).toHaveLength(6);
+  } finally {
+    await runtime.close();
+  }
+  const states = ["active", "incomplete", "past_due", "paused", "trialing", "unpaid"];
+  expect(asked.toSorted((a, b) => String(a).localeCompare(String(b)))).toEqual(states);
+});
 it("the dry run asks about the plan's owner, not only their address", async () => {
   const runtime = await renewalReadDependencies({
     RENEWAL_READER_DATABASE_URL: readerUrl,

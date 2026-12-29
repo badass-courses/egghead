@@ -255,14 +255,20 @@ describe("CB payment receipt", () => {
     });
     expect(send).not.toHaveBeenCalled();
   });
-  it("a subscription outside the egghead catalogue sends nothing", async () => {
+  it("another site's plan sends nothing and raises no alarm, whatever its currency", async () => {
+    captureLogs();
     const { deps, send } = world({
+      invoice: invoice({ currency: "eur" }),
       subscription: subscription({
         items: { data: [{ price: { id: "price_other", recurring: { interval: "year" } } }] },
       }),
     });
-    expect((await handleReceiptEvent(event(), memo().run, deps)).status).toBe("skipped");
+    expect(await handleReceiptEvent(event(), memo().run, deps)).toEqual({
+      status: "skipped",
+      reason: "receipt-not-egghead",
+    });
     expect(send).not.toHaveBeenCalled();
+    expect(logs.some((line) => line.includes("alert="))).toBe(false);
   });
   it.each([
     ["writes blocked", { writesAllowed: () => false }],
@@ -315,7 +321,7 @@ describe("CB payment receipt", () => {
     send.mockRejectedValueOnce(new Error("network"));
     expect(await handleReceiptEvent(event(), memo().run, deps)).toEqual({ status: "ambiguous" });
     expect(states.get("in_synthetic")).toBe("ambiguous");
-    expect(await handleReceiptEvent(event(), memo().run, deps)).toEqual({ status: "duplicate" });
+    expect(await handleReceiptEvent(event(), memo().run, deps)).toEqual({ status: "ambiguous" });
     expect(send).toHaveBeenCalledTimes(1);
     expect(logs.some((line) => line.includes("alert=receipt-ambiguous"))).toBe(true);
   });
@@ -423,10 +429,10 @@ describe("CB payment receipt", () => {
   });
   it.each([
     ["sent", "sent-replay"],
-    ["erased", "duplicate"],
-    ["disabled", "duplicate"],
-    ["rejected", "duplicate"],
-    ["ambiguous", "duplicate"],
+    ["erased", "erased"],
+    ["disabled", "disabled"],
+    ["rejected", "rejected"],
+    ["ambiguous", "ambiguous"],
     ["claimed", "stuck-claimed"],
   ] as const)(
     "a %s journal row answers before any owner or suppression read: %s",
@@ -510,6 +516,23 @@ describe("the receipt for a plan Rails still bills", () => {
     });
     expect(logs).toEqual([alarm("disabled")]);
   });
+  it.each([
+    ["disabled", ["receipt=receipt-disabled"], ["alert=receipt-not-sent"]],
+    ["rejected", ["alert=receipt-rejected"], ["alert=receipt-rejected"]],
+    ["ambiguous", ["alert=receipt-ambiguous"], ["alert=receipt-ambiguous"]],
+    ["erased", ["receipt=receipt-erased"], ["receipt=receipt-erased"]],
+  ] as const)(
+    "says what became of a receipt whose first run ended before it could: %s",
+    async (state, ours, old) => {
+      captureLogs();
+      const { deps, send, states } = world();
+      states.set("in_synthetic", state);
+      await handleReceiptEvent(event(), memo().run, deps);
+      await handleReceiptEvent(oldPlanEvent(), memo().run, deps);
+      expect(send).not.toHaveBeenCalled();
+      expect(logs).toEqual([...ours, ...old].map((line) => expect.stringContaining(line)));
+    },
+  );
   it("raises an alarm for a plan our catalogue doesn't know, and only then", async () => {
     captureLogs();
     const other = { data: [{ price: { id: "price_other", recurring: { interval: "year" } } }] };

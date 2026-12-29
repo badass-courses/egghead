@@ -17,7 +17,7 @@ import { z } from "zod";
 import { getMembershipStripeProvider } from "../coursebuilder/stripe-provider";
 import { inngest } from "../inngest/client";
 import { getEggheadRuntime, isReadOnlyBeta } from "../runtime";
-import { isBillingSignal } from "./billing-signals";
+import { invoiceWithoutPlan, isBillingSignal } from "./billing-signals";
 import { productionWriterRequested } from "./production";
 import { oldPlanReceiptSender, RECEIPT_SIGNAL } from "./receipt/old-plans";
 import { verifyShadowSignature } from "./shadow/handler";
@@ -117,14 +117,17 @@ async function publishMembership(event: z.infer<typeof delivery>) {
   return received();
 }
 
-/** Rails is silent from our moment on, so a receipt nobody sends is an alarm. Nobody has
- * looked up whose plan it is, so this can also be an invoice of another site. */
+/** Rails is silent from our moment on, so a receipt nobody sends is an alarm. Not without a
+ * plan, because Rails still sends those, and not for zero, because nobody does. While
+ * writes are off nobody looks up whose plan it is: this can be another site's payment. */
 function reportUnsentReceipt(event: z.infer<typeof delivery>) {
   const created = z.number().safeParse(event["created"]);
   if (
     event.type === RECEIPT_SIGNAL &&
     created.success &&
-    oldPlanReceiptSender(created.data) === "web"
+    oldPlanReceiptSender(created.data) === "web" &&
+    !invoiceWithoutPlan(event.data.object) &&
+    event.data.object["amount_paid"] !== 0
   )
     reportSubscriptionAlert("receipt-not-sent", {
       stripeEventId: event.id,

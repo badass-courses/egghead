@@ -9,6 +9,8 @@ import type { RenewalDeps, RenewalReadDeps } from "./handler";
 
 export { renewalSendingEnabled };
 
+const PAYABLE = ["active", "trialing", "past_due", "unpaid", "incomplete", "paused"];
+
 async function renewalConnection(raw: string) {
   const url = new URL(raw);
   return mysql.createConnection(
@@ -41,11 +43,11 @@ export async function renewalReadDependencies(
     await db.execute("SET SESSION TRANSACTION READ ONLY");
     return {
       deps: renewalReadPorts(db, key),
-      /** Every plan that can still be charged, each with its customer. */
+      /** Every plan that hasn't ended, each with its customer. All of them can be paid. */
       running: async () =>
         (
           await Promise.all(
-            ["active", "trialing", "past_due"].map((status) =>
+            PAYABLE.map((status) =>
               createShadowStripeReader(key).subscriptions(undefined, {
                 status,
                 expand: "data.customer",
