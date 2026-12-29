@@ -120,11 +120,14 @@ export function entitlementGrantsAccess(
 ) {
   if (BROAD_GRANTING_ENTITLEMENT_TYPES.has(row.entitlementType)) return true;
 
-  const playlistIds = [input.legacyRailsPlaylistId, ...(input.otherPlaylistIds ?? [])];
+  // Rails counts from 1, so 0 stands for no course.
+  const playlistIds = [input.legacyRailsPlaylistId, ...(input.otherPlaylistIds ?? [])].filter(
+    (id) => Number(id ?? 0) > 0,
+  );
   if (
     row.entitlementType !== PLAYLIST_ENTITLEMENT_TYPE ||
     row.sellableType !== "Playlist" ||
-    !playlistIds.some((id) => id != null && row.sellableId === String(id))
+    !playlistIds.some((id) => row.sellableId === String(id))
   ) {
     return false;
   }
