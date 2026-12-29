@@ -1555,7 +1555,19 @@ void test("sealed: a typo, a load that never finished, an abandoned one or anoth
   const known = confirming({ leftOut: await onlyOlder(load.seq) });
   const beside = () => checkSeal(["--check-seal", load.runId, ...known]).problems;
   assert.deepEqual(beside(), ["newer_run"]);
+  // Only a finished load may take marks away in a trial. This one didn't finish.
+  const day = checkSeal(["--check-seal", load.runId, ...known, "--trial"]);
+  const oneMarkGone = (day.daily ?? "").replace(
+    `--expect-marked ${day.marked}`,
+    `--expect-marked ${day.marked + 1}`,
+  );
+  const inTrial = () => {
+    const { problems, warnings } = checkSeal(oneMarkGone.split(" "));
+    return [problems, warnings];
+  };
+  assert.deepEqual(inTrial(), [["marks_missing"], ["newer_run"]]);
   abandonViaCli(unfinished);
+  assert.deepEqual(inTrial(), [["marks_missing"], ["newer_run"]]);
   assert.deepEqual(beside(), ["newer_run"]);
   await refused([unfinished]);
   // The right load, under a key the web app doesn't have.
