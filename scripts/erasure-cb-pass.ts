@@ -24,12 +24,16 @@ import {
   type LegacyIndexSubject,
 } from "./erasure-cb-legacy-index";
 import {
+  deletedRailsIds,
   legacyIndexAccess,
   legacyIndexMarkersPresent,
   legacyIndexRemaining,
   recordLegacyIndexErasure,
   recordLegacyIndexSuppressionKey,
 } from "./erasure-cb-legacy-index-db";
+import { readFormerHashes, readMovedMembers } from "./erasure-cb-moved-members";
+import type { Neighbour } from "./erasure-cb-shared-address";
+import { listedRailsIds, readNeighbours } from "./erasure-cb-shared-address-db";
 import { parseArgs } from "node:util";
 import {
   creationExceptionsSchema,
@@ -39,6 +43,7 @@ import {
 import {
   NATIVE_REQUEST_SOURCE,
   applyNativeRequests,
+  railsIdOfFacts,
   readNativeRequests,
   refuseWrongAccount,
 } from "./erasure-cb-native-request";
@@ -290,29 +295,38 @@ function billing(
   data: Snapshot,
   discovery: Discovery,
   rails: Map<string, RailsFacts>,
+  neighbours: ReadonlyMap<string, readonly Neighbour[]>,
   asOf: number,
 ): BillingIdentity[] {
   return [...discovery.matches].map(([id, match]) => {
     const user = data["egghead_User"]?.find((r) => r["id"] === id);
-    const customers = (data["egghead_MerchantCustomer"] ?? [])
-      .filter((r) => r["userId"] === id)
-      .flatMap((r) =>
-        typeof r["identifier"] === "string" && r["identifier"].startsWith("cus_")
-          ? [r["identifier"]]
-          : [],
-      );
+    // Another old account that goes with them mustn't have a running plan either.
+    const others = neighbours.get(id) ?? [];
+    const customers = [
+      ...(data["egghead_MerchantCustomer"] ?? [])
+        .filter((r) => r["userId"] === id)
+        .flatMap((r) =>
+          typeof r["identifier"] === "string" && r["identifier"].startsWith("cus_")
+            ? [r["identifier"]]
+            : [],
+        ),
+      ...others.flatMap((other) => other.customerIds),
+    ];
     const ownCustomerIds = new Set(
       (data["egghead_MerchantCustomer"] ?? [])
         .filter((row) => row["userId"] === id)
         .map((row) => row["id"]),
     );
-    const subscriptionIds = (data["egghead_MerchantSubscription"] ?? [])
-      .filter((row) => ownCustomerIds.has(row["merchantCustomerId"]))
-      .flatMap((row) =>
-        typeof row["identifier"] === "string" && row["identifier"].startsWith("sub_")
-          ? [row["identifier"]]
-          : [],
-      );
+    const subscriptionIds = [
+      ...(data["egghead_MerchantSubscription"] ?? [])
+        .filter((row) => ownCustomerIds.has(row["merchantCustomerId"]))
+        .flatMap((row) =>
+          typeof row["identifier"] === "string" && row["identifier"].startsWith("sub_")
+            ? [row["identifier"]]
+            : [],
+        ),
+      ...others.flatMap((other) => other.subscriptionIds),
+    ];
     return {
       id,
       hmac: match.hmac,
@@ -709,13 +723,6 @@ export async function runCli(
     if (age < 0 || age > (args.apply || recordKey ? 15 * 60000 : 86400000))
       refuse("RAILS_EVIDENCE_EXPIRED");
   }
-  const references = new Map<string, Set<string>>();
-  for (const row of railsFile?.facts ?? [])
-    for (const id of [...row.evidence.customerIds, ...row.evidence.subscriptionIds]) {
-      const owners = references.get(id) ?? new Set<string>();
-      owners.add(row.hmac);
-      references.set(id, owners);
-    }
   const exceptionBytes =
     args["creation-exceptions"] || args["creation-exceptions-sha"]
       ? await pinnedFile(
@@ -902,8 +909,56 @@ export async function runCli(
             ],
           }
         : snapshot;
+    const tables = new Set(columns.map((column) => column.table));
+    // Rails has a moved member under the address they left, so the evidence has to
+    // cover that one too.
+    const formerHashes = await readFormerHashes(
+      db,
+      tables,
+      (nativeRequests?.file.requests ?? []).flatMap((request) =>
+        request.oldMember ? [request.hmac] : [],
+      ),
+    );
+    const moved = await readMovedMembers(
+      db,
+      tables,
+      key,
+      (railsFile?.facts ?? []).map((row) => row.hmac),
+    );
+    const requestedHashes = new Set(nativeRequests?.file.requests.map((request) => request.hmac));
+    const marked = await deletedRailsIds(
+      db,
+      legacyIndex,
+      (railsFile?.facts ?? []).flatMap(({ evidence }) => railsIdOfFacts(evidence) ?? []),
+    );
+    const deleted = new Set(
+      (railsFile?.facts ?? []).flatMap(({ hmac, evidence }) => {
+        const railsUserId = railsIdOfFacts(evidence);
+        return railsUserId !== null && requestedHashes.has(hmac) && marked.has(railsUserId)
+          ? [railsUserId]
+          : [];
+      }),
+    );
+    const leftRailsIds = new Set([...marked, ...moved.map((member) => member.railsUserId)]);
+    // Whose customers and plans Rails means: a moved member's are theirs, never
+    // whoever's has the address now.
+    const references = new Map<string, Set<string>>();
+    for (const { hmac, evidence } of railsFile?.facts ?? []) {
+      const railsUserId = railsIdOfFacts(evidence);
+      const member = moved.find(
+        (entry) => entry.former === hmac && entry.railsUserId === railsUserId,
+      );
+      // Nobody's any more: they are deleted, and only their address is left in Rails.
+      if (railsUserId !== null && deleted.has(railsUserId)) continue;
+      for (const id of [...evidence.customerIds, ...evidence.subscriptionIds]) {
+        const owners = references.get(id) ?? new Set<string>();
+        owners.add(member?.now ?? hmac);
+        references.set(id, owners);
+      }
+    }
     const discovery = await discover(db, columns, key, {
       requiredHashes: [...provisional],
+      alsoInCandidates: formerHashes,
       onReadTimeout: async (error) => {
         emit({ event: "discovery_read_held", code: errorCode(error) });
         await reconnect();
@@ -914,7 +969,10 @@ export async function runCli(
     });
     const scannedMs = monotonicNow() - began;
     const findings = findingsFor(discovery);
-    const fullHmacs = new Set([...discovery.matches.values()].map((match) => match.hmac));
+    const fullHmacs = new Set([
+      ...[...discovery.matches.values()].map((match) => match.hmac),
+      ...formerHashes,
+    ]);
     const fullCandidateBytes =
       JSON.stringify({ version: 2, hmacs: [...fullHmacs].toSorted() }) + "\n";
     // A request naming an address its member has since left has no candidate, or
@@ -947,11 +1005,25 @@ export async function runCli(
     // An eligible native request supplies its subject's erasure time; an
     // ineligible one holds that subject only. Resolve it before the pre-Axiom
     // guard, so a native subject's request time counts there (Macroscope M1).
+    const evidenceAt = new Map(railsFile?.facts.map((row) => [row.hmac, row.evidence]));
+    const listed = await listedRailsIds(
+      db,
+      legacyIndex,
+      [...matches.values()].flatMap((match) => {
+        const railsUserId = evidenceAt.get(match.hmac)?.resolvedRailsUserId;
+        return requestedHashes.has(match.hmac) && railsUserId
+          ? [{ hmac: match.hmac, emails: match.rawEmails, railsUserId }]
+          : [];
+      }),
+    );
     const native = railsFile
       ? applyNativeRequests({
           requests: nativeRequests?.file.requests ?? [],
-          rails: new Map(railsFile.facts.map((row) => [row.hmac, row.evidence])),
+          rails: evidenceAt,
           candidates: new Set([...matches.values()].map((match) => match.hmac)),
+          moved,
+          deleted,
+          listed,
           asOf,
         })
       : null;
@@ -992,7 +1064,9 @@ export async function runCli(
       return 2;
     }
     if (!railsFile || !railsBytes || !native) refuse("RAILS_EVIDENCE_PIN_REQUIRED");
-    const rails = native.rails;
+    // An address only somebody's evidence stands under is nobody to plan for.
+    const found = new Set([...discovery.matches.values()].map((match) => match.hmac));
+    const rails = new Map([...native.rails].filter(([hmac]) => found.has(hmac)));
     for (const [hmac, codes] of native.findings)
       findings.set(hmac, [...(findings.get(hmac) ?? []), ...codes]);
     const exceptionFailure = reviewedExceptionFailure({
@@ -1014,6 +1088,24 @@ export async function runCli(
     const readBudget = Math.min(10000, deps.readBudgetMs ?? 10000);
     // Reads against the final scan, as the resumed readback does. The first scan can
     // name rows a writer has since removed, which would read as drift every time.
+    const neighboursNow = (on: Db, id: string, match: Match, deadlineAt: number) =>
+      readNeighbours({
+        db: on,
+        tables,
+        key,
+        access: legacyIndex,
+        id,
+        match,
+        rail: rails.get(match.hmac),
+        factsAt: (hmac) => evidenceAt.get(hmac),
+        deadlineAt,
+      });
+    const neighbours = new Map<string, readonly Neighbour[]>();
+    const indexInput = (id: string, match: Match) => ({
+      access: legacyIndex,
+      rail: rails.get(match.hmac),
+      neighbours: neighbours.get(id) ?? [],
+    });
     const heldRead = async (id: string, match: Match, scan: Discovery) => {
       const deadlineAt = performance.now() + readBudget;
       await deps.beforeRead?.("held-readback", id, db);
@@ -1025,7 +1117,7 @@ export async function runCli(
         match,
         discovery: scan,
         deadlineAt,
-        legacyIndex: { access: legacyIndex, rail: rails.get(match.hmac) },
+        legacyIndex: indexInput(id, match),
       });
     };
     const anchors = async (id: string, hmac: string): Promise<Snapshot> =>
@@ -1058,6 +1150,7 @@ export async function runCli(
       try {
         const deadlineAt = performance.now() + readBudget;
         await deps.beforeRead?.("initial", id, db);
+        neighbours.set(id, await neighboursNow(db, id, match, deadlineAt));
         data = withProvisional(
           await targeted({
             marketingKey,
@@ -1067,7 +1160,7 @@ export async function runCli(
             match,
             discovery,
             deadlineAt,
-            legacyIndex: { access: legacyIndex, rail: rails.get(match.hmac) },
+            legacyIndex: indexInput(id, match),
             onLocks: (cost) => {
               lockedRows += cost.rows;
               lockingRoundTrips += cost.roundTrips;
@@ -1136,7 +1229,7 @@ export async function runCli(
       ...(deps.http ? { http: deps.http } : {}),
       ...(deps.wait ? { wait: deps.wait } : {}),
     };
-    const identities = billing(data, { ...discovery, matches }, rails, asOf);
+    const identities = billing(data, { ...discovery, matches }, rails, neighbours, asOf);
     for (const identity of identities)
       if (slowSubjects.has(identity.id))
         identity.coverageGaps = [
@@ -1169,6 +1262,8 @@ export async function runCli(
           reviewedBlockerExceptions,
           payloadMatches: discovery.hits.filter((hit) => hit.hmac === match.hmac),
           legacyIndex,
+          neighbours,
+          leftRailsIds,
         }),
       );
     });
@@ -1249,6 +1344,22 @@ export async function runCli(
       auxiliarySentinel === "absent",
     );
     const baseReceipt = publicReceipt({ plan, key, source, schema, asOf });
+    // Every other old account at somebody's address, and what becomes of it: whoever
+    // approves the plan has to see one that goes along. Private, like the candidates.
+    const accounts = plan.candidates.flatMap(({ id, hmac, group, blockers }) =>
+      (neighbours.get(id) ?? []).map((other) => ({
+        hmac,
+        personGoes: group === "delete" && !blockers.length,
+        railsUserId: other.railsUserId,
+        goes: other.goes,
+        code: other.hold ?? null,
+        hasAccountHere: other.hasAccountHere,
+        paysOnOldSite: other.paysOnOldSite,
+      })),
+    );
+    const sharedBytes = JSON.stringify({ version: 2, accounts }) + "\n";
+    if (!args.apply && accounts.length)
+      await writeFile(`${out}.shared-addresses.json`, sharedBytes, { mode: 0o600, flag: "wx" });
     const remainingApplyMs = plan.candidates
       .filter((candidate) => candidate.group === "delete")
       .reduce(
@@ -1311,6 +1422,10 @@ export async function runCli(
       nativeRequests: nativeRequests?.file.requests.length ?? 0,
       ignoredTables: ignoredTableNames,
       legacyIdentityIndex: legacyIndex.kind,
+      sharedAddresses: {
+        accounts: accounts.length,
+        sha256: accounts.length ? sha(sharedBytes) : null,
+      },
       retainedWriterPolicies: Object.fromEntries(retainedWriterPolicies),
       stripeMs,
       discoveryMs: scannedMs,
@@ -1502,7 +1617,7 @@ export async function runCli(
           match,
           discovery,
           deadlineAt,
-          legacyIndex: { access: legacyIndex, rail: rails.get(match.hmac) },
+          legacyIndex: indexInput(candidate.id, match),
           onLocks: (cost) => {
             count += cost.roundTrips;
             if (count > maxLockRoundTrips) refuse("TOO_LARGE_FOR_ONE_TRANSACTION");
@@ -1664,6 +1779,9 @@ export async function runCli(
           state = "open";
           const match = discovery.matches.get(candidate.id);
           if (!match) refuse("TARGET_MATCH_MISSING");
+          // Asked again: a mark or an account can be new since the plan.
+          const others = await neighboursNow(db, candidate.id, match, start + 10000);
+          neighbours.set(candidate.id, others);
           let transactionLockRoundTrips = 0;
           const fresh = await targeted({
             marketingKey,
@@ -1674,7 +1792,7 @@ export async function runCli(
             discovery,
             lock: true,
             deadlineAt: start + 10000,
-            legacyIndex: { access: legacyIndex, rail: rails.get(match.hmac) },
+            legacyIndex: indexInput(candidate.id, match),
             onLocks: (cost) => {
               transactionLockRoundTrips += cost.roundTrips;
               if (transactionLockRoundTrips > maxLockRoundTrips)
@@ -1694,6 +1812,8 @@ export async function runCli(
             reviewedBlockerExceptions,
             payloadMatches: discovery.hits,
             legacyIndex,
+            neighbours,
+            leftRailsIds,
           });
           // Kept for the zero-row readback: the user row is gone after commit.
           indexSubjects.set(
@@ -1702,6 +1822,7 @@ export async function runCli(
               user: (fresh["egghead_User"] ?? []).find((row) => row["id"] === candidate.id),
               rawEmails: match.rawEmails,
               rail: rails.get(match.hmac),
+              neighbours: neighbours.get(candidate.id) ?? [],
             }),
           );
           const observed = current.candidates.find((c) => c.id === candidate.id);
@@ -1740,10 +1861,12 @@ export async function runCli(
           // What still gets past: a row added to a table between this read of that table
           // and COMMIT, or a copy in a column only the full scan covers. The final scan
           // looks for both.
-          const moved = await commitCheck.compare(
+          let othersNow: readonly Neighbour[] = [];
+          const changed = await commitCheck.compare(
             fresh,
             async (witness) => {
               await deps.beforeRead?.("commit-check", candidate.id, witness);
+              othersNow = await neighboursNow(witness, candidate.id, match, start + 18000);
               return targeted({
                 marketingKey,
                 db: witness,
@@ -1752,7 +1875,7 @@ export async function runCli(
                 match,
                 discovery,
                 deadlineAt: start + 18000,
-                legacyIndex: { access: legacyIndex, rail: rails.get(match.hmac) },
+                legacyIndex: indexInput(candidate.id, match),
               });
             },
             (cause) =>
@@ -1762,11 +1885,19 @@ export async function runCli(
                 cause,
               }),
           );
-          if (moved.length) {
+          if (changed.length) {
             await journal({
               event: "rows_changed_before_commit",
               subject: keyed(candidate.id, key).slice(0, 16),
-              tables: moved,
+              tables: changed,
+            });
+            refuse("ROWS_CHANGED_BEFORE_COMMIT");
+          }
+          // Their account, mark or release is in tables this person has no row in.
+          if (sha(othersNow) !== sha(others)) {
+            await journal({
+              event: "other_accounts_changed_before_commit",
+              subject: keyed(candidate.id, key).slice(0, 16),
             });
             refuse("ROWS_CHANGED_BEFORE_COMMIT");
           }

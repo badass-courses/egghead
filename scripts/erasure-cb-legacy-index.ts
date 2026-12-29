@@ -11,6 +11,7 @@ import {
 } from "../apps/web/src/signup/legacy-identity-hmac";
 import type { RailsFacts, Row } from "./erasure-cb-model";
 import { boundRailsId } from "./erasure-cb-preaxiom";
+import type { Neighbour } from "./erasure-cb-shared-address";
 
 export const LEGACY_INDEX_TABLE = "egghead_LegacyIdentityIndex";
 export const LEGACY_INDEX_RUN_TABLE = "egghead_LegacyIdentityIndexRun";
@@ -54,6 +55,8 @@ export type LegacyIndexAccess =
 export type LegacyIndexSubject = {
   readonly railsUserIds: readonly string[];
   readonly emailHmacs: readonly string[];
+  /** Other accounts whose rows at these addresses stay (erasure-cb-shared-address.ts). */
+  readonly stays: readonly string[];
 };
 
 /** The subject's erased-Rails-id markers, one per Rails id, sorted. */
@@ -75,10 +78,17 @@ const RAILS_ID = /^[1-9][0-9]{0,19}$/;
  * (AUTHORITY_SOURCE_CONFLICT), so both are safe to delete by.
  * Emails (keyed only): the CB user's address and every raw address the census
  * matched, each digested under the index key with the index normaliser.
+ * Neighbours: another old account of the same person adds its Rails id. One that
+ * isn't theirs keeps its rows.
  */
 export async function legacyIndexSubject(
   access: LegacyIndexAccess,
-  input: { user: Row | undefined; rawEmails: readonly string[]; rail: RailsFacts | undefined },
+  input: {
+    user: Row | undefined;
+    rawEmails: readonly string[];
+    rail: RailsFacts | undefined;
+    neighbours?: readonly Neighbour[];
+  },
 ): Promise<LegacyIndexSubject> {
   // Rails ids need no key, so they are sealed even with the index absent. If the
   // DDL lands mid-pass the readback refuses rather than trusting them alone.
@@ -88,7 +98,10 @@ export async function legacyIndexSubject(
   const resolved = input.rail?.resolvedRailsUserId;
   if (typeof resolved === "string" && RAILS_ID.test(resolved)) railsUserIds.add(resolved);
   if (access.kind !== "keyed")
-    return { railsUserIds: [...railsUserIds].toSorted(), emailHmacs: [] };
+    return { railsUserIds: [...railsUserIds].toSorted(), emailHmacs: [], stays: [] };
+  const neighbours = input.neighbours ?? [];
+  for (const { goes, railsUserId } of neighbours)
+    if (goes === "account") railsUserIds.add(railsUserId);
   const emails = new Set<string>();
   const userEmail = input.user?.["email"];
   for (const raw of [typeof userEmail === "string" ? userEmail : "", ...input.rawEmails]) {
@@ -101,16 +114,28 @@ export async function legacyIndexSubject(
   return {
     railsUserIds: [...railsUserIds].toSorted(),
     emailHmacs: [...new Set(emailHmacs)].toSorted(),
+    stays: neighbours
+      .filter(({ goes }) => goes === "nothing")
+      .map(({ railsUserId }) => railsUserId)
+      .toSorted(),
   };
 }
 
-/** A stored index row belongs to the subject by Rails id or by index-key email HMAC. */
+/** A stored row's Rails id: the driver gives a big number as text or as a number. */
+export const railsIdOf = (row: Row) => {
+  const id = row["railsUserId"];
+  return typeof id === "string" ? id : typeof id === "number" ? `${id}` : "";
+};
+
+/** A stored index row goes with the subject by Rails id, or by index-key email HMAC
+ * unless it is another account's that stays. */
 export function legacyIndexRowMatches(row: Row, subject: LegacyIndexSubject): boolean {
-  const railsUserId = row["railsUserId"];
+  const railsUserId = railsIdOf(row);
   const emailHmac = row["emailHmac"];
   return (
-    ((typeof railsUserId === "string" || typeof railsUserId === "number") &&
-      subject.railsUserIds.includes(String(railsUserId))) ||
-    (typeof emailHmac === "string" && subject.emailHmacs.includes(emailHmac))
+    subject.railsUserIds.includes(railsUserId) ||
+    (typeof emailHmac === "string" &&
+      subject.emailHmacs.includes(emailHmac) &&
+      !subject.stays.includes(railsUserId))
   );
 }
