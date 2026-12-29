@@ -17,6 +17,7 @@ import {
 	PostSchema,
 	PostState,
 	PostStateSchema,
+	postVersion,
 	PostUpdate,
 	updatePostSlug,
 } from '@/lib/posts'
@@ -87,9 +88,19 @@ export function invalidatePosts(ids: Iterable<string>, slugs: string[] = []) {
 	for (const slug of new Set(slugs)) revalidatePath(`/${slug}`)
 }
 
-async function replaceCourseBuilderTags(postId: string, tags: EggheadTag[]) {
+export class UnknownTag extends Error {
+	constructor(readonly id: string) {
+		super('Unknown tag')
+	}
+}
+
+export async function replaceCourseBuilderTags(
+	postId: string,
+	ids: string[],
+	device?: { ownerId: string; primaryTagId: string | null; audit: ContentAudit },
+) {
+	requirePublishingOpen()
 	requireStagedIndex()
-	const ids = [...new Set(tags.map(({ id }) => id))]
 	await db.transaction(async (tx) => {
 		const [post] = await tx
 			.select()
@@ -102,15 +113,19 @@ async function replaceCourseBuilderTags(postId: string, tags: EggheadTag[]) {
 				),
 			)
 			.for('update')
+		if (device && (!post || post.fields?.state === 'deleted'))
+			throw new PostStateConflict('deleted')
 		if (!post || post.id !== postId) throw new Error('Post unavailable')
 
+		if (device && post.createdById !== device.ownerId)
+			throw new PostOwnerConflict('Post unavailable')
 		if (ids.length) {
 			const found = await tx.query.tag.findMany({
 				where: and(inArray(tag.id, ids), isNull(tag.deletedAt)),
 				columns: { id: true },
 			})
 			const known = new Set(found.map(({ id }) => id))
-			if (ids.some((id) => !known.has(id))) throw new Error('Unknown tag')
+			for (const id of ids) if (!known.has(id)) throw new UnknownTag(id)
 		}
 		await tx
 			.delete(contentResourceTagTable)
@@ -127,15 +142,22 @@ async function replaceCourseBuilderTags(postId: string, tags: EggheadTag[]) {
 				)
 		}
 		const primary = post.fields?.primaryTagId
-		const primaryTagId = ids.includes(primary) ? primary : (ids[0] ?? null)
+		const primaryTagId = device
+			? device.primaryTagId
+			: ids.includes(primary) ? primary : (ids[0] ?? null)
 		await tx
 			.update(contentResource)
-			.set({ fields: { ...post.fields, primaryTagId } })
+			.set({ fields: { ...post.fields, primaryTagId, ...recordPostWrite(post.fields, device?.audit) } })
 			.where(eq(contentResource.id, postId))
 	})
-	invalidatePosts([postId])
-	refreshWeb([postId])
-	await refreshPostInTypeSense(postId)
+	try {
+		invalidatePosts([postId])
+		refreshWeb([postId])
+		await refreshPostInTypeSense(postId)
+	} catch (error) {
+		if (!device) throw error
+		throw new PostUpdateIncomplete(error, postId)
+	}
 }
 
 /**
@@ -143,7 +165,8 @@ async function replaceCourseBuilderTags(postId: string, tags: EggheadTag[]) {
  */
 export async function updatePostTags(postId: string, tags: EggheadTag[]) {
 	requirePublishingOpen()
-	if (usesCourseBuilderPosts()) return replaceCourseBuilderTags(postId, tags)
+	if (usesCourseBuilderPosts())
+		return replaceCourseBuilderTags(postId, [...new Set(tags.map(({ id }) => id))])
 	await db
 		.transaction(async (trx) => {
 			await trx
@@ -178,6 +201,7 @@ export async function writePostUpdateToDatabase(input: {
 		audit: ContentAudit
 		draftOnly?: boolean
 		titleSupplied: boolean
+		version?: string
 		videoResourceId?: string
 	}
 }) {
@@ -245,7 +269,7 @@ export async function writePostUpdateToDatabase(input: {
 	// A partial edit leaves a concurrent title and its address together.
 	const keepTitle = input.device && !input.device.titleSupplied
 	if (keepTitle) delete patch.title
-	const savedState = await savePostFields(
+	await savePostFields(
 		currentPost.id,
 		{
 			...patch,
@@ -257,6 +281,7 @@ export async function writePostUpdateToDatabase(input: {
 					updatedById,
 					audit: input.device?.audit,
 					videoResourceId: input.device?.videoResourceId,
+					publishing: action === 'publish',
 					publicationFields: (row) =>
 						publicationFields(
 							row,
@@ -265,13 +290,14 @@ export async function writePostUpdateToDatabase(input: {
 							action,
 							lastKnownState,
 							input.device?.draftOnly,
+							input.device?.version,
 						),
 				}
 			: undefined,
 	)
 
 	if (local)
-		return finishCourseBuilderUpdate(currentPost, postSlug, action, input.device && savedState)
+		return finishCourseBuilderUpdate(currentPost, postSlug, action, !!input.device)
 
 	refreshWeb([currentPost.id], [currentPost.fields.slug])
 	const updatedPost = await getPost(currentPost.id)
@@ -313,7 +339,7 @@ export class PostUpdateIncomplete extends Error {
 	constructor(
 		cause: unknown,
 		readonly id: string,
-		readonly currentState: PostState,
+		readonly operation: 'save' | 'delete' = 'save',
 	) {
 		super('Your changes were saved, but finishing the update failed.', { cause })
 	}
@@ -323,10 +349,9 @@ async function finishCourseBuilderUpdate(
 	current: Post,
 	slug: string,
 	action: PostAction,
-	deviceState?: PostState,
+	device: boolean,
 ) {
 	const { id } = current
-	let state = deviceState ?? current.fields.state
 	try {
 		invalidatePosts([id], [current.fields.slug, slug])
 		refreshWeb([id], [current.fields.slug])
@@ -344,7 +369,6 @@ async function finishCourseBuilderUpdate(
 				)
 		}
 		if (!post || post.id !== id) throw new Error('Post unavailable')
-		state = post.fields.state
 		await upsertPostToTypeSense(post, action)
 		return post
 	} catch (error) {
@@ -354,11 +378,8 @@ async function finishCourseBuilderUpdate(
 		} catch {
 			// The indexer logs its own failure. Keep the original result for the caller.
 		}
-		if (error instanceof PostStateConflict) {
-			if (!deviceState) throw error
-			state = error.currentState
-		}
-		throw new PostUpdateIncomplete(error, id, state)
+		if (!device && error instanceof PostStateConflict) throw error
+		throw new PostUpdateIncomplete(error, id)
 	}
 }
 
@@ -506,6 +527,12 @@ export async function linkedCourses(id: string) {
 
 export class PostOwnerConflict extends Error {}
 
+export class PostVersionConflict extends Error {
+	constructor(readonly currentVersion: string) {
+		super('The post changed. Read the latest version before saving.')
+	}
+}
+
 export class PostStateConflict extends Error {
 	constructor(
 		readonly currentState: PostState,
@@ -522,12 +549,17 @@ function publicationFields(
 	action: PostAction,
 	lastKnownState = current.fields.state,
 	draftOnly = false,
+	version?: string,
 ) {
 	if (row.id !== current.id || row.type !== 'post') throw new Error('Post unavailable')
 	if (row.createdById !== current.createdById) throw new PostOwnerConflict('Post unavailable')
 	const stored = row.fields ?? {}
 	if (row.deletedAt || stored.state === 'deleted')
 		throw new PostStateConflict('deleted')
+	if (version !== undefined) {
+		const currentVersion = postVersion(PostSchema.parse(row))
+		if (currentVersion !== version) throw new PostVersionConflict(currentVersion)
+	}
 	const storedState = PostStateSchema.parse(stored.state ?? 'draft')
 	// Only publishing depends on what the caller saw. A save keeps the text
 	// and the publication state we read under the lock.
@@ -570,7 +602,7 @@ function publicationFields(
  */
 export async function deletePostFromDatabase(
 	id: string,
-	device?: { audit: ContentAudit; post: Post },
+	device?: { audit: ContentAudit; post: Post; wasDeleted: boolean },
 ) {
 	requirePublishingOpen()
 	if (device && !usesCourseBuilderPosts()) throw new Error('CourseBuilder posts required')
@@ -587,7 +619,7 @@ export async function deletePostFromDatabase(
 			id,
 			'post',
 			post.fields.slug,
-			device && { audit: device.audit, ownerId: post.createdById },
+			device && { audit: device.audit, ownerId: post.createdById, wasDeleted: device.wasDeleted },
 		)
 		return true
 	}
@@ -626,7 +658,7 @@ export async function deleteCourseBuilderResource(
 	id: string,
 	type: 'post' | 'section',
 	slug?: string,
-	device?: { audit: ContentAudit; ownerId: string },
+	device?: { audit: ContentAudit; ownerId: string; wasDeleted: boolean },
 ) {
 	requireStagedIndex()
 	const row = await db.transaction(async (tx) => {
@@ -645,7 +677,12 @@ export async function deleteCourseBuilderResource(
 		if (device && resource.createdById !== device.ownerId)
 			throw new PostOwnerConflict('Post unavailable')
 		// A second authorized delete still finishes the index and page refresh.
-		if (resource.deletedAt) return resource
+		if (resource.deletedAt || (device && resource.fields?.state === 'deleted')) return resource
+		if (device?.wasDeleted)
+			throw new PostStateConflict(
+				PostStateSchema.parse(resource.fields?.state ?? 'draft'),
+				'This post was restored. It was not deleted.',
+			)
 		await tx
 			.update(contentResource)
 			.set({
@@ -670,7 +707,7 @@ export async function deleteCourseBuilderResource(
 		])
 	} catch (error) {
 		if (!device) throw error
-		throw new PostUpdateIncomplete(error, id, 'deleted')
+		throw new PostUpdateIncomplete(error, id, 'delete')
 	}
 }
 

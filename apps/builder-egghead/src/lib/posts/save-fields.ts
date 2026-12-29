@@ -32,6 +32,7 @@ export async function savePostFields(
 		updatedById: string
 		audit?: ContentAudit
 		videoResourceId?: string
+		publishing: boolean
 		publicationFields: (
 			row: typeof contentResource.$inferSelect,
 		) => Record<string, unknown>
@@ -61,7 +62,12 @@ export async function savePostFields(
 			delete merged.currentVideoDashUrl
 			delete merged.videoUrl
 		}
-		if (local?.audit && merged.state === 'published' && (merged.postType ?? 'lesson') === 'lesson')
+		if (
+			local?.audit &&
+			(local.publishing || local.videoResourceId) &&
+			merged.state === 'published' &&
+			(merged.postType ?? 'lesson') === 'lesson'
+		)
 			await requireLessonVideo(tx, id, merged.muxPlaybackId)
 		let parentVersionId = row.currentVersionId
 		if (local) {
@@ -82,7 +88,6 @@ export async function savePostFields(
 				currentVersionId: parentVersionId,
 			})
 			await createNewPostVersion(edit, local.updatedById, tx)
-			return edit.fields.state
 		}
 	}
 

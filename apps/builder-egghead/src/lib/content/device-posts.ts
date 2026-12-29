@@ -17,6 +17,7 @@ import {
 const update = z.strictObject({
   id: z.string().min(1).max(200),
   fields: z.unknown().optional(),
+  version: z.string().min(1).max(200).optional(),
   videoResourceId: z.string().min(1).max(200).optional(),
   lastKnownState: PostStateSchema.optional(),
 });
@@ -62,11 +63,11 @@ export async function devicePostRequest(
     const action = PostActionSchema.safeParse(params.get("action") ?? "save");
     const parsed = update.safeParse(body);
     if (!parsed.success || !action.success) return invalid();
-    const { id, fields = {}, videoResourceId, lastKnownState } = parsed.data;
-    if (action.data === "publish" && !lastKnownState)
-      return respond({ error: "lastKnownState is required" }, 400);
+    const { id, fields = {}, videoResourceId, lastKnownState, version } = parsed.data;
+    if (action.data === "publish" && (!lastKnownState || !version))
+      return respond({ error: "lastKnownState and version are required" }, 400);
     const decoded = Schema.decodeUnknownEither(updatePostContract.input)(
-      { id, fields },
+      { id, fields, version },
       { onExcessProperty: "error" },
     );
     if (Either.isLeft(decoded)) return invalid();
@@ -77,13 +78,17 @@ export async function devicePostRequest(
     );
     return respond(action.data === "publish" ? { ...post, warnings: publishWarnings } : post);
   } catch (error) {
-    const failure = publicationError(error);
+    const operation = request.method === "GET" ? "read" : request.method === "DELETE" ? "delete" : "save";
+    const failure = await publicationError(error, operation);
     const [status, code] = (
       {
         NotFound: [404, "NotFound"],
         Unauthorized: [403, "Unauthorized"],
         Conflict: [409, failure.currentState ? "post_state_conflict" : "Conflict"],
         UnsupportedPost: [422, "unsupported_post"],
+        UnsupportedCourse: [422, "unsupported_course"],
+        StructurePaused: [503, "structure_paused"],
+        LessonAccessChange: [409, "lesson_access_change"],
         VersionCollision: [409, "post_version_collision"],
         StoreUnavailable: [503, "StoreUnavailable"],
         SavedIncomplete: [500, "post_saved_update_incomplete"],
@@ -95,6 +100,8 @@ export async function devicePostRequest(
         code,
         id: failure.id,
         currentState: failure.currentState,
+        currentVersion: failure.currentVersion,
+        changes: failure.changes,
         fields: failure.fields,
       },
       status,

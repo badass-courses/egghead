@@ -117,6 +117,10 @@ const writes = [
   "publish_post",
   "unpublish_post",
   "archive_post",
+  "list_tags",
+  "set_tags",
+  "get_course",
+  "set_course_lessons",
 ];
 
 const settings = [

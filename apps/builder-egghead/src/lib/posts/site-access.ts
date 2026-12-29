@@ -14,6 +14,7 @@ import { and, eq, inArray, isNull, or, sql } from 'drizzle-orm'
 
 import type { PostAccess } from './types'
 
+type Reader = Pick<typeof db, 'query' | 'select'>
 type Fields = Record<string, unknown>
 type Kind = { type: string; fields: Fields | null }
 type Stored = Kind & { id: string }
@@ -39,7 +40,7 @@ const isLiveCourse = (row: (Kind & { deletedAt: Date | null }) | null) =>
  *
  * Articles and podcasts are open to everyone whatever they say, so they're left out.
  */
-export async function siteAccess(rows: Stored[]) {
+export async function siteAccess(rows: Stored[], reader: Reader = db) {
 	const access = new Map<string, PostAccess>()
 	const open: Stored[] = []
 	for (const row of rows) {
@@ -52,8 +53,8 @@ export async function siteAccess(rows: Stored[]) {
 	}
 	if (!open.length) return access
 
-	const inCourse = await lessonsInCourse(open.map(({ id }) => id))
-	const twins = await railsTwins(open.filter(({ id }) => inCourse.has(id)))
+	const inCourse = await lessonsInCourse(open.map(({ id }) => id), reader)
+	const twins = await railsTwins(open.filter(({ id }) => inCourse.has(id)), reader)
 	for (const { id, fields: stored } of open) {
 		const fields = stored ?? {}
 		const locked = lessonRequiresAccess({
@@ -73,8 +74,8 @@ const shownBy = { type: true, deletedAt: true, fields: true } as const
  * Which of these egghead.io shows in a course: one that is out, directly or by a
  * section. Like egghead.io, it also counts a link that was removed.
  */
-async function lessonsInCourse(ids: string[]) {
-	const links = await db.query.contentResourceResource.findMany({
+async function lessonsInCourse(ids: string[], reader: Reader) {
+	const links = await reader.query.contentResourceResource.findMany({
 		where: inArray(contentResourceResource.resourceId, ids),
 		columns: { resourceId: true },
 		with: {
@@ -119,7 +120,7 @@ const json = (field: string) =>
  * said. In a course, egghead.io follows that row: true is free. An author's own
  * "free" stands without it.
  */
-async function railsTwins(lessons: Stored[]) {
+async function railsTwins(lessons: Stored[], reader: Reader) {
 	const free = new Map<string, boolean>()
 	const asking = lessons.flatMap(({ id, fields }) => {
 		const authorFree =
@@ -133,7 +134,7 @@ async function railsTwins(lessons: Stored[]) {
 	if (!asking.length) return free
 
 	// Only what decides it: a row's fields can hold a long text.
-	const rows = await db
+	const rows = await reader
 		.select({
 			id: contentResource.id,
 			slug: text('slug'),

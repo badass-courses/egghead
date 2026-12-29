@@ -12,6 +12,9 @@ export class ContentFailure extends Schema.TaggedError<ContentFailure>()("Conten
     "Unauthorized",
     "Conflict",
     "UnsupportedPost",
+    "UnsupportedCourse",
+    "StructurePaused",
+    "LessonAccessChange",
     "VersionCollision",
     "SavedIncomplete",
     "StoreUnavailable",
@@ -19,6 +22,18 @@ export class ContentFailure extends Schema.TaggedError<ContentFailure>()("Conten
   message: Schema.String,
   id: Schema.optional(id),
   currentState: Schema.optional(Schema.String),
+  currentVersion: Schema.optional(id),
+  failedIds: Schema.optional(Schema.Array(id)),
+  changes: Schema.optional(
+    Schema.Array(
+      Schema.Struct({
+        id,
+        before: Schema.Literal("free", "pro"),
+        after: Schema.Literal("free", "pro"),
+        next: Schema.String,
+      }),
+    ),
+  ),
   fields: Schema.optional(Schema.Array(Schema.String)),
 }) {}
 
@@ -58,8 +73,9 @@ const ContentTag = Schema.Struct({ id, name: Schema.String, primary: Schema.Bool
 const ContentVideo = Schema.Struct({ id, state: Schema.String, ready: Schema.Boolean });
 const ContentCourse = Schema.Struct({ id, title: Schema.String, slug: Schema.String });
 
+const VersionedDraft = Schema.Struct({ ...DraftPost.fields, version: Schema.optional(id) });
 export const ContentPost = Schema.Struct({
-  ...DraftPost.fields,
+  ...VersionedDraft.fields,
   fields: Schema.Struct({
     ...DraftPost.fields.fields.fields,
     access: Schema.optional(Schema.String),
@@ -121,9 +137,19 @@ export const updateDraftContract = defineContract("update_draft", {
   annotations: write,
 });
 
+export const listVersionedPostsContract = {
+  ...listPostsContract,
+  output: Schema.Struct({ ...ContentPage.fields, posts: Schema.Array(VersionedDraft) }),
+};
+export const createVersionedDraftContract = { ...createDraftContract, output: VersionedDraft };
+export const updateVersionedDraftContract = { ...updateDraftContract, output: VersionedDraft };
+const versionScope =
+  " Version covers title, body, description and address only. Access, visibility, tags and video can change independently.";
 export const readPostContract = defineContract("get_post", {
   ...common,
-  description: "Read publication details, tags, video readiness, courses and the egghead.io URL.",
+  description:
+    "Read publication details, tags, video readiness, courses and the egghead.io URL." +
+    versionScope,
   input: Schema.Struct({ id }),
   output: ContentPost,
   annotations: read,
@@ -145,8 +171,8 @@ export const createPostContract = defineContract("create_post", {
 });
 export const updatePostContract = defineContract("update_post", {
   ...common,
-  description: "Update only the supplied post fields without changing its state.",
-  input: Schema.Struct({ id, fields: Schema.optional(UpdateFields) }),
+  description: "Update only supplied fields. Optionally check the version read." + versionScope,
+  input: Schema.Struct({ id, fields: Schema.optional(UpdateFields), version: Schema.optional(id) }),
   output: ContentPost,
   annotations: write,
 });
@@ -159,9 +185,10 @@ export const attachVideoContract = defineContract("attach_video", {
 });
 export const publishPostContract = defineContract("publish_post", {
   ...common,
-  description: "Publish a post after checking the state that was read.",
+  description: "Publish using the required state and version from get_post." + versionScope,
   input: Schema.Struct({
     id,
+    version: id,
     lastKnownState: Schema.Literal("draft", "published", "archived", "deleted"),
   }),
   output: Schema.Struct({ post: ContentPost, warnings: Schema.Array(Schema.String) }),
@@ -180,4 +207,62 @@ export const archivePostContract = defineContract("archive_post", {
   input: Schema.Struct({ id }),
   output: ContentPost,
   annotations: write,
+});
+
+export const listTagsContract = defineContract("list_tags", {
+  ...common,
+  description: "List available tags by ID and name.",
+  input: Schema.Struct({}),
+  output: Schema.Struct({ tags: Schema.Array(Schema.Struct({ id, name: Schema.String })) }),
+  annotations: read,
+});
+export const setTagsContract = defineContract("set_tags", {
+  ...common,
+  description: "Replace all tags in order. Give one primary ID, or null for an empty list.",
+  input: Schema.Struct({ id, tagIds: Schema.Array(id), primaryTagId: Schema.NullOr(id) }),
+  output: ContentPost,
+  annotations: write,
+});
+
+const CourseOrder = Schema.Array(
+  Schema.Struct({ id, lessonIds: Schema.optional(Schema.Array(id)) }),
+);
+export type CourseOrder = typeof CourseOrder.Type;
+const detail = {
+  id,
+  title: Schema.String,
+  slug: Schema.NullOr(Schema.String),
+  state: Schema.String,
+  access: Schema.NullOr(Schema.Literal("free", "pro")),
+};
+const lesson = Schema.Union(
+  Schema.Struct({ ...detail, kind: Schema.Literal("lesson") }),
+  Schema.Struct({ id, kind: Schema.Literal("lesson") }),
+);
+const outline = {
+  ...detail,
+  version: id,
+  order: CourseOrder,
+  items: Schema.Array(
+    Schema.Union(
+      lesson,
+      Schema.Struct({ ...detail, kind: Schema.Literal("section"), lessons: Schema.Array(lesson) }),
+    ),
+  ),
+};
+export const getCourseContract = defineContract("get_course", {
+  ...common,
+  description:
+    "Read the course and its ordered sections and lessons. A linked lesson you cannot read shows only its ID and kind. Keep order for the next change.",
+  input: Schema.Struct({ id }),
+  output: Schema.Struct(outline),
+  annotations: read,
+});
+export const setCourseLessonsContract = defineContract("set_course_lessons", {
+  ...common,
+  description:
+    "Replace all course links. Send the order you read as lastKnown and the full new order. Use {id} for a lesson or {id,lessonIds} for an existing section. Omitted lessons leave this course.",
+  input: Schema.Struct({ id, lastKnown: CourseOrder, order: CourseOrder }),
+  output: Schema.Struct({ ...outline, removedLessonIds: Schema.Array(id) }),
+  annotations: { ...write, destructive: true },
 });
