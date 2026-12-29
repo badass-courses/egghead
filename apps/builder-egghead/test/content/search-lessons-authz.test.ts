@@ -47,6 +47,25 @@ describe("searchLessons, the one post reader still exposed as an action, checks 
     expect(mocks.findMany).not.toHaveBeenCalled();
   });
 
+  it("leaves device audit records out of browser results", async () => {
+    signIn("editor", "contributor");
+    mocks.findMany.mockResolvedValue([
+      {
+        id: "lesson",
+        type: "post",
+        createdById: "editor",
+        fields: { title: "Lesson", contentMcpAudit: [{ actorLabel: "local" }] },
+        createdAt: null,
+        updatedAt: null,
+        deletedAt: null,
+        organizationId: null,
+        createdByOrganizationMembershipId: null,
+      },
+    ]);
+    const [post] = await searchLessons("lesson");
+    expect(post?.fields).toEqual({ title: "Lesson" });
+  });
+
   it("lets a contributor and an admin search", async () => {
     signIn("alice", "contributor");
     await searchLessons("react");

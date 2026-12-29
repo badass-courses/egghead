@@ -1,9 +1,11 @@
+import { headlessPublishingEnabled } from "./headless";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { Effect, Layer, Schema } from "effect";
 import { Approval, CapabilityFailure } from "@egghead/core/capability";
 import {
   contentCapabilities,
+  publishingCapabilities,
   ContentActor,
   ContentStore,
   type ContentCapability,
@@ -13,12 +15,16 @@ import type { ContentFailure } from "@egghead/core/contracts/content";
 export function buildContentMcpServer(
   services: Layer.Layer<ContentActor | ContentStore, ContentFailure>,
 ) {
+  const headless = headlessPublishingEnabled();
+  const capabilities: readonly ContentCapability[] = headless
+    ? publishingCapabilities
+    : contentCapabilities;
   const server = new Server(
     { name: "egghead-content", version: "0.1.0" },
     { capabilities: { tools: {} } },
   );
   server.setRequestHandler(ListToolsRequestSchema, () => ({
-    tools: contentCapabilities.map(({ contract, inputJsonSchema, outputJsonSchema }) => ({
+    tools: capabilities.map(({ contract, inputJsonSchema, outputJsonSchema }) => ({
       name: contract.name,
       description: contract.description,
       inputSchema: { ...inputJsonSchema, type: "object" as const },
@@ -32,7 +38,7 @@ export function buildContentMcpServer(
     })),
   }));
   server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
-    const capability = contentCapabilities.find(({ contract }) => contract.name === params.name);
+    const capability = capabilities.find(({ contract }) => contract.name === params.name);
     if (!capability)
       return { isError: true, content: [{ type: "text", text: "Unknown content capability" }] };
     const result = await Effect.runPromise(

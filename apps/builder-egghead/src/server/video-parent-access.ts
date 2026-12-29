@@ -77,9 +77,10 @@ export function canEditVideoThroughPosts(
 export async function canAttachVideo(
 	ability: AppAbility,
 	videoResourceId: string,
+	options?: { requireLive: boolean },
 ) {
 	const video = await findStoredVideo(videoResourceId)
-	if (!video || !canUpdateRow(ability, video)) return false
+	if (!video || (options?.requireLive && video.deletedAt) || !canUpdateRow(ability, video)) return false
 	const parentPosts = await findStoredParentPosts(video.id)
 	return parentPosts.every((post) => canUpdateRow(ability, post))
 }
