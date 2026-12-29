@@ -12,6 +12,7 @@ import {
 import { isLegacyShortLinkPath, legacyShortLinkGone } from "./routing/legacy-short-links";
 import { EGGHEAD_ORIGIN, isRailsHost, railsHostRoute } from "./routing/rails-host";
 import { replacedLessonDestination } from "./routing/replaced-lessons";
+import { workshopInvoicePath } from "./workshops/invoice-address";
 
 const PRIVATE_HEADERS = { "cache-control": "no-store", "referrer-policy": "no-referrer" };
 
@@ -31,6 +32,25 @@ export function proxy(request: NextRequest) {
             status: 405,
             headers: { ...PRIVATE_HEADERS, allow: "GET, HEAD" },
           });
+    }
+    const invoice = workshopInvoicePath(pathname);
+    if (invoice) {
+      if (request.method !== "GET" && request.method !== "HEAD")
+        return new Response(null, {
+          status: 405,
+          headers: { ...PRIVATE_HEADERS, allow: "GET, HEAD" },
+        });
+      const query = request.nextUrl.searchParams;
+      const ownRequest =
+        request.headers.get("rsc") === "1" && query.size === 1 && query.has("_rsc");
+      if (pathname === invoice && (query.size === 0 || ownRequest)) return NextResponse.next();
+      return NextResponse.redirect(
+        new URL(invoice, process.env["NEXT_PUBLIC_APP_URL"] || EGGHEAD_ORIGIN),
+        {
+          status: 307,
+          headers: { ...PRIVATE_HEADERS, "x-robots-tag": "noindex, nofollow" },
+        },
+      );
     }
     const publicRead =
       (request.method === "GET" || request.method === "HEAD") &&
