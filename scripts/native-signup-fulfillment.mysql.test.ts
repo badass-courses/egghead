@@ -3873,6 +3873,14 @@ for (const days of [4, 400])
         { readers: runtimeLapsedReturnerReaders },
       );
     assert.equal(await memberBilling(), "lapsed");
+    // While that plan still ran, signing in sold them no second one.
+    const theirs = books.plans.filter((plan) => plan.customer.endsWith("_member"));
+    assert.equal(theirs.length, 1);
+    const before = { status: "canceled", ended_at: Math.floor(Date.now() / 1000) - 86_400 };
+    for (const plan of theirs) Object.assign(plan, { status: "active", ended_at: null });
+    assert.deepEqual(await memberBilling(), { refused: "stripe-history" });
+    for (const plan of theirs) Object.assign(plan, before);
+    assert.equal(await memberBilling(), "lapsed");
     // Access from the import counts, and only that of the account with this Rails id.
     const grantImported = (userId: string) =>
       pool.query(

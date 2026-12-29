@@ -808,12 +808,24 @@ const WHOLE: SealFacts = {
   erasures: 3,
   foreignErasures: 0,
   leftOut: 0,
+  leftOutSinceLastLoad: 0,
   newerRuns: 0,
   newerCompletedRuns: 0,
 };
-/** The first check, with nothing confirmed. */
-const FIRST: SealTerms = { baseline: null, missing: 0, leftOut: 0, trial: false };
-const DAILY: SealTerms = { ...FIRST, baseline: { rows: 1000, marked: 40, erasures: 3 } };
+/** The first check, with only the marks confirmed. */
+const FIRST: SealTerms = {
+  baseline: null,
+  missing: 0,
+  marked: 40,
+  leftOut: 0,
+  leftOutSinceLastLoad: 0,
+  trial: false,
+};
+const DAILY: SealTerms = {
+  ...FIRST,
+  marked: null,
+  baseline: { rows: 1000, marked: 40, erasures: 3 },
+};
 
 void test("check-seal: what may seal, with every missing row and person confirmed by number", () => {
   const sealing = (facts: Partial<SealFacts>, terms: Partial<SealTerms> = {}) =>
@@ -833,6 +845,22 @@ void test("check-seal: what may seal, with every missing row and person confirme
   assert.deepEqual(sealing({ leftOut: 999_000 }), ["people_left_out"]);
   assert.deepEqual(sealing({ leftOut: 12 }, { leftOut: 12 }), []);
   assert.deepEqual(sealing({ leftOut: 12 }, { leftOut: 13 }), ["people_left_out"]);
+  // 4,000 have left over the years. The total alone hides 150 more that a cut-off export lost.
+  const cutOff = { leftOut: 4150, leftOutSinceLastLoad: 150 };
+  assert.deepEqual(sealing(cutOff, { leftOut: 4150 }), ["people_left_out_since_last_load"]);
+  assert.deepEqual(sealing(cutOff, { ...cutOff, leftOutSinceLastLoad: 149 }), [
+    "people_left_out_since_last_load",
+  ]);
+  assert.deepEqual(sealing(cutOff, cutOff), []);
+  // And after a second such export only the total still shows it.
+  assert.deepEqual(sealing({ leftOut: 4150 }, { leftOut: 4000 }), ["people_left_out"]);
+  // An export that lost its marks is whole in every other way. Nobody said how many there
+  // should be, none included, or the number is another one.
+  assert.deepEqual(sealing({}, { marked: null }), ["marks_unconfirmed"]);
+  assert.deepEqual(sealing({ marked: 0 }, { marked: null }), ["marks_unconfirmed"]);
+  for (const marked of [0, 39, 41])
+    assert.deepEqual(sealing({ marked }), ["marks_unconfirmed"], String(marked));
+  assert.deepEqual(sealing({ marked: 0 }, { trial: true }), ["marks_unconfirmed"]);
   // Finished or not, a later load means that this one isn't the last.
   assert.deepEqual(sealing({ newerRuns: 1 }), ["newer_run"]);
   assert.deepEqual(sealing({ newerRuns: 1, newerCompletedRuns: 1 }), ["newer_run"]);
@@ -862,7 +890,11 @@ void test("check-seal: what a sealed index may lose is one row and one mark for 
   ]);
   assert.deepEqual(daily({ run: null }), ["run_unknown"]);
 
-  // While the daily load still runs, newer loads are expected, and they take marks away.
+  // Whom the load before still had was settled on the day of the seal.
+  assert.deepEqual(daily({ leftOut: 12, leftOutSinceLastLoad: 5 }, { leftOut: 12 }), []);
+
+  // While the daily load still runs, newer loads are expected. Marks they take away are a
+  // plan that ended or an export that lost them: a person looks.
   const trial = (facts: Partial<SealFacts>) => {
     const { problems, warnings } = judged(facts, { trial: true });
     return [problems, warnings];
@@ -870,9 +902,13 @@ void test("check-seal: what a sealed index may lose is one row and one mark for 
   assert.deepEqual(trial({}), [[], []]);
   assert.deepEqual(trial({ newerRuns: 1, newerCompletedRuns: 1 }), [[], ["newer_run"]]);
   assert.deepEqual(trial({ newerRuns: 1, newerCompletedRuns: 1, marked: 39 }), [
-    [],
-    ["newer_run", "marks_changed"],
+    ["marks_changed"],
+    ["newer_run"],
   ]);
+  assert.deepEqual(
+    trial({ newerRuns: 1, newerCompletedRuns: 1, rows: 999, marked: 39, erasures: 4 }),
+    [[], ["newer_run"]],
+  );
   // With no newer load to explain it, or one that never finished, a lost mark is a loss.
   assert.deepEqual(trial({ marked: 39 }), [["marks_missing"], []]);
   assert.deepEqual(trial({ newerRuns: 1, marked: 39 }), [["marks_missing"], ["newer_run"]]);
@@ -886,6 +922,7 @@ void test("check-seal: the setting and the daily check come only with a clean bi
   const runId = "lii-20261228T120000Z-0123abcd";
   const good = sealReport(runId, { ...WHOLE, leftOut: 7 }, { ...FIRST, leftOut: 7 });
   assert.deepEqual([good.ok, good.warnings], [true, []]);
+  assert.equal(good.leftOutSinceLastLoad, 0);
   assert.equal(good.exportTakenAt, "2026-12-28T12:00:00.000Z");
   assert.ok("setting" in good && good.setting === `EGGHEAD_LEGACY_IDENTITY_SEALED_RUN=${runId}`);
   const daily = `--check-seal ${runId} --expect-rows 1000 --expect-marked 40 --expect-erasures 3 --expect-left-out 7`;
@@ -922,7 +959,7 @@ void test("check-seal reads in a transaction that can't write, and always ends i
     assert.equal(asked.at(-1), "ROLLBACK");
     for (const sql of asked.slice(1, -1)) assert.match(sql, /^SELECT [^;]*$/);
   };
-  await Promise.all([null, 1, 2, 5].map((failsAt) => read(failsAt)));
+  await Promise.all([null, 1, 2, 5, 6].map((failsAt) => read(failsAt)));
 });
 
 void test("loader CLI: a bad seal check is refused before it connects, and a sealed index keeps its key", () => {
@@ -944,6 +981,12 @@ void test("loader CLI: a bad seal check is refused before it connects, and a sea
     [[...check, ...day.slice(0, 4), "--expect-left-out", "0"], {}, "seal_baseline_invalid"],
     [[...check, ...day.slice(2), "--expect-left-out", "0"], {}, "seal_baseline_invalid"],
     [[...check, ...day, "--expect-left-out", "x"], {}, "seal_baseline_invalid"],
+    [
+      [...check, ...day, "--expect-left-out", "0", "--expect-left-out-since-last-load", "0"],
+      {},
+      "seal_baseline_invalid",
+    ],
+    [["--expect-left-out-since-last-load", "1"], {}, "seal_baseline_invalid"],
     // Only the first check confirms what the load left out.
     [
       [...check, ...day, "--expect-left-out", "0", "--expect-missing", "0"],
@@ -957,6 +1000,11 @@ void test("loader CLI: a bad seal check is refused before it connects, and a sea
     [["--trial"], {}, "seal_baseline_invalid"],
     [check, {}, "target_unconfirmed"],
     [[...check, "--expect-missing", "1", "--trial"], {}, "target_unconfirmed"],
+    [
+      [...check, "--expect-marked", "1", "--expect-left-out-since-last-load", "0"],
+      {},
+      "target_unconfirmed",
+    ],
     [[...check, ...day, "--expect-left-out", "0"], {}, "target_unconfirmed"],
     [[...check, "--confirm-target", "elsewhere"], {}, "wrong_target"],
     // The setting is on web. Whoever rotates looks there and says that there is none.
