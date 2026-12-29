@@ -646,15 +646,21 @@ void describe("every plan of theirs has to be over", () => {
       check(() => ({}), { entitlements }),
       ["plan_not_over"],
     );
-    // In the export without an account, a plan names nobody.
-    const unowned = Object.assign({}, plan("past_due", at(-900)), {
-      railsAccountId: null,
-      members: [],
-    });
-    const from = railsExport([unowned], NOW, people, [PERSON]);
+    // In the export without an account or without any members, a plan names nobody.
+    for (const railsAccountId of [null, ACCOUNT]) {
+      const empty = Object.assign({}, plan("past_due", at(-900)), { railsAccountId, members: [] });
+      const from = railsExport([empty], NOW, people, [PERSON]);
+      assert.deepEqual(
+        check(() => ({}), {}, { from }),
+        ["plan_not_over"],
+        `account ${railsAccountId}`,
+      );
+    }
+    // Somebody on the block list is left out of the import, but the export did name them.
+    const blocked = { ...NOBODY_BLOCKED, railsUserIds: [OTHER] };
     assert.deepEqual(
-      check(() => ({}), {}, { from }),
-      ["plan_not_over"],
+      check(() => ({}), { memberships: closed, blocked }, { from: running }),
+      [],
     );
     // A seat in another team makes nothing theirs.
     assert.deepEqual(

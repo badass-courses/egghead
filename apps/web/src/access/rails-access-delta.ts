@@ -2600,10 +2600,10 @@ function peopleOnWriterPlans(
  * without a seat, and each plan only a grant knows, open or closed. Rails says
  * nothing about how one of those ended. A grant is theirs by the Rails id on it or by
  * its account, also an account that is linked to nobody and only has their address.
- * So is a grant in a team, by a seat of theirs there, when the export doesn't have the
- * plan, or has it without an account and so without its people. A closed seat counts
- * too: it can have closed with the plan, and then nothing else says that they were on
- * it. One too many means at most that somebody isn't given the grant.
+ * So is a grant in a team, by a seat of theirs there, when the export names nobody on the
+ * plan: it doesn't have it, or has it without an account or without any members. A closed
+ * seat counts too: it can have closed with the plan, and then nothing else says that they
+ * were on it. One too many means at most that somebody isn't given the grant.
  */
 function carryPlansOf(
   list: CarryList,
@@ -2611,8 +2611,8 @@ function carryPlansOf(
     readonly snapshot: CbSnapshot;
     readonly plans: WriterPlans;
     readonly subscriptions: ReadonlyMap<string, RailsSubscription>;
-    /** The ones with an account. Only those name their people. */
-    readonly exported: ReadonlyMap<string, RailsSubscription>;
+    /** The plans in the export with somebody on them, also somebody on the block list. */
+    readonly withPeople: ReadonlySet<string>;
     readonly planPeople: ReadonlyMap<string, readonly string[]>;
     /** Every account of theirs here, none of them linked to somebody else. */
     readonly accounts: ReadonlyMap<string, ReadonlySet<string>>;
@@ -2651,7 +2651,7 @@ function carryPlansOf(
     if (plans.isOpen(row)) withOpenGrant.add(row.sourceId);
     addOwner(row.metadata["railsUserId"], row.userId, row.sourceId);
     const team = teamOf(row);
-    if (team === null || input.exported.has(row.sourceId)) continue;
+    if (team === null || input.withPeople.has(row.sourceId)) continue;
     for (const { fields, userId } of membersOf.get(team) ?? []) {
       addOwner(fields["legacyRailsUserId"], userId, row.sourceId);
     }
@@ -2810,7 +2810,11 @@ export function computeDeltaPlan(
       snapshot,
       plans,
       subscriptions: subscriptionsById,
-      exported: exportedPlans,
+      withPeople: new Set(
+        fullExport.subscriptions
+          .filter((sub) => sub.members.length > 0)
+          .map((sub) => sub.railsAccountSubscriptionId),
+      ),
       planPeople,
       accounts: ownAccounts(accountsOf(railsExport, snapshot, new Set(carryList.keys())), snapshot),
       nowMs,
