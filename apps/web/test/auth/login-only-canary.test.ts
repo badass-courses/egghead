@@ -20,6 +20,8 @@ const fixture = vi.hoisted(() => ({
   // identifier, so each is kept under the table's own (identifier, token) key.
   marks: new Map<string, { identifier: string; token: string; expires: Date }>(),
   failMarks: false,
+  /** In use right now. */
+  connections: 0,
   sessions: new Map<string, Record<string, unknown>>(),
   suppressed: new Set<string>(),
   sql: new Array<{
@@ -246,6 +248,7 @@ vi.mock("mysql2/promise", () => ({
         end: async () => {},
         pool: { on: () => {} },
         getConnection: async () => {
+          fixture.connections += 1;
           await dbLatency();
           const saved = new Map(fixture.tokens);
           return {
@@ -257,7 +260,10 @@ vi.mock("mysql2/promise", () => ({
               fixture.tokens.clear();
               for (const [key, value] of saved) fixture.tokens.set(key, value);
             },
-            release: () => {},
+            release: () => {
+              fixture.connections -= 1;
+            },
+            destroy: () => {},
           };
         },
       };
@@ -410,7 +416,8 @@ function median(values: number[]) {
 async function flushAfter() {
   await Promise.all(fixture.afterTasks.splice(0).map((task) => task()));
 }
-/** The same, with the waits after a lift on a made-up clock. */
+/** The same, with the waits after a lift on a made-up clock. It stands still while there is
+ * work to do, however slow the machine is, and then goes straight to the end of the wait. */
 async function flushAfterLift() {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
   try {
@@ -419,9 +426,11 @@ async function flushAfterLift() {
       done = true;
     });
     const pass = async (): Promise<void> => {
-      if (done) return;
-      await vi.advanceTimersByTimeAsync(50);
       await new Promise((resolve) => setImmediate(resolve));
+      if (done) return;
+      // A connection in use has a timer too: its time limit.
+      if (fixture.connections === 0 && vi.getTimerCount() > 0)
+        await vi.advanceTimersToNextTimerAsync();
       return pass();
     };
     await pass();
@@ -1431,10 +1440,8 @@ it.each([-5000, 5000])(
     assertPrivateLogs();
   },
 );
-/** requested-email.test.ts checks the seconds, on a clock that stands still during the work. */
-const WENT_AFTER_LIFT: unknown = expect.stringMatching(
-  /^\[email\] A requested email went after Postmark lifted its hold cause=held-lifted waited=\d+$/,
-);
+const wentAfterLift = (waited: number) =>
+  `[email] A requested email went after Postmark lifted its hold cause=held-lifted waited=${waited}`;
 const HELD_LINE = [
   "[auth] Login-only email delivery failed cause=held alert=signin-email-not-sent",
 ];
@@ -1478,7 +1485,7 @@ for (const entry of ["public", "own form"] as const) {
     expect(hold.asked).toEqual(["send", "lift", "send", "send", "send"]);
     expect(sent).toHaveLength(1);
     expect(marks()).toEqual({ lift: true, links: 1 });
-    expect(logs).toEqual([[WENT_AFTER_LIFT]]);
+    expect(logs).toEqual([[wentAfterLift(3)]]);
     assertPrivateLogs();
     await request(capturedLink());
     expect(await (await request("session")).json()).toMatchObject({ user: { id: "existing" } });
@@ -1498,7 +1505,7 @@ for (const entry of ["public", "own form"] as const) {
     expect(hold.asked).toEqual(["send", "send", "send", "send"]);
     expect(sent).toHaveLength(1);
     expect(marks()).toEqual({ lift: true, links: 1 });
-    expect(logs).toEqual([[WENT_AFTER_LIFT]]);
+    expect(logs).toEqual([[wentAfterLift(7)]]);
     assertPrivateLogs();
     await request(capturedLink());
     expect(await (await request("session")).json()).toMatchObject({ user: { id: "existing" } });
@@ -4088,7 +4095,7 @@ it.each([
       .filter((line) => !line.includes("invite-held"));
     expect(lines).toEqual(
       asked.length === 3
-        ? [WENT_AFTER_LIFT]
+        ? [wentAfterLift(0)]
         : [
             `[email] An email somebody asked for failed cause=${route.kind === "rails" ? "refused" : "held"}`,
             "[team] Invitee sign-in email failed alert=team-invite-email-failed",
