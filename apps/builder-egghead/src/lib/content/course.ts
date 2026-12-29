@@ -271,7 +271,16 @@ async function saveCourseOrder(
     .where(eq(contentResource.id, id));
   return {
     result: { ...describe(outline, order, proposed), removedLessonIds },
-    refresh: [id, ...[...rows.values()].filter((row) => row.type === "post").map((row) => row.id)],
+    // Search has these in the wrong place, so they go first in case the rest is cut off.
+    // Nothing leads from the course to a removed lesson any more.
+    refresh: [
+      ...new Set([
+        ...removedLessonIds,
+        ...added,
+        id,
+        ...[...rows.values()].filter((row) => row.type === "post").map((row) => row.id),
+      ]),
+    ],
   };
 }
 
