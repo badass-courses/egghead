@@ -234,7 +234,7 @@ describe("content contract over an in-memory store", () => {
       );
     },
   );
-  it("MCP advertises exactly four tools and round trips a draft", async () => {
+  it("MCP defaults to four tools and round trips a draft", async () => {
     const { persistence } = memoryPersistence();
     const server = buildContentMcpServer(
       Layer.merge(contentStoreLayer(persistence), Layer.succeed(ContentActor, actor)),

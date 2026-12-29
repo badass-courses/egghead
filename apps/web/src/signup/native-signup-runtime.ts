@@ -10,8 +10,9 @@ import { getMembershipDatabase, getMembershipSqlClient } from "../subscriptions/
 import {
   checkoutSupportReference,
   reportSubscriptionAlert,
-  reportSubscriptionWarning,
   safeErrorSummary,
+  NOT_CONFIGURED,
+  reportUnreadable,
 } from "../subscriptions/alerts";
 import type { SqlQueryClient } from "./legacy-identity-index";
 import { issueSignupCheckoutLink } from "./native-signup-intent-store";
@@ -49,18 +50,8 @@ export async function intentStoreReady(client: SqlQueryClient): Promise<boolean>
  * driver or Stripe error can carry the identity or the session, so only its
  * name, type and code are logged. */
 const checkFailed = () => new Error("Native signup payment check failed");
-const NOT_CONFIGURED = { name: "NotConfigured", type: "not-configured" };
-/** Trying again can't get past these until a person fixes our setup. */
-const SETUP_FAULTS = new Set<string | null>([
-  "StripeAuthenticationError",
-  "StripePermissionError",
-  NOT_CONFIGURED.type,
-]);
-function reportUnreadable(source: "database" | "stripe", error: unknown, reference?: string) {
-  const { name, type, code } = safeErrorSummary(error);
-  const report = SETUP_FAULTS.has(type) ? reportSubscriptionAlert : reportSubscriptionWarning;
-  report("earlier-payment-unreadable", { source, reference, name, type, code });
-}
+const reportPaymentUnread = (source: "database" | "stripe", error: unknown, reference?: string) =>
+  reportUnreadable("earlier-payment-unreadable", error, { source, reference });
 
 const intentPayments = z.array(z.object({ state: z.string(), sessionId: z.string().nullable() }));
 
@@ -85,7 +76,7 @@ export async function hasHeldPayment(
   if ("rows" in read) {
     const rows = intentPayments.safeParse(read.rows);
     if (!rows.success) {
-      reportUnreadable("database", rows.error);
+      reportPaymentUnread("database", rows.error);
       throw checkFailed();
     }
     const [row] = rows.data;
@@ -102,7 +93,7 @@ export async function hasHeldPayment(
   }
   // No table yet, so nobody has paid here.
   if (isMissingTableError(read.error)) return false;
-  reportUnreadable("database", read.error);
+  reportPaymentUnread("database", read.error);
   throw checkFailed();
 }
 
@@ -141,7 +132,7 @@ async function membershipSessionPaid(sessionId: string): Promise<boolean> {
   if ("error" in read) {
     if (safeErrorSummary(read.error).code === "resource_missing")
       reportSubscriptionAlert("earlier-payment-missing", { reference });
-    else reportUnreadable("stripe", read.error, reference);
+    else reportPaymentUnread("stripe", read.error, reference);
     throw checkFailed();
   }
   const { session, live } = read;

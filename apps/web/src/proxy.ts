@@ -2,6 +2,7 @@ import { NextResponse, type NextRequest } from "next/server";
 
 import { retiredMemberFeed } from "./feeds/retired";
 import {
+  contentForward,
   contentGapDestination,
   courseHomeDestination,
   legacyPricingDestination,
@@ -12,6 +13,7 @@ import {
 import { isLegacyShortLinkPath, legacyShortLinkGone } from "./routing/legacy-short-links";
 import { EGGHEAD_ORIGIN, isRailsHost, railsHostRoute } from "./routing/rails-host";
 import { replacedLessonDestination } from "./routing/replaced-lessons";
+import { workshopInvoicePath } from "./workshops/invoice-address";
 
 const PRIVATE_HEADERS = { "cache-control": "no-store", "referrer-policy": "no-referrer" };
 
@@ -31,6 +33,25 @@ export function proxy(request: NextRequest) {
             status: 405,
             headers: { ...PRIVATE_HEADERS, allow: "GET, HEAD" },
           });
+    }
+    const invoice = workshopInvoicePath(pathname);
+    if (invoice) {
+      if (request.method !== "GET" && request.method !== "HEAD")
+        return new Response(null, {
+          status: 405,
+          headers: { ...PRIVATE_HEADERS, allow: "GET, HEAD" },
+        });
+      const query = request.nextUrl.searchParams;
+      const ownRequest =
+        request.headers.get("rsc") === "1" && query.size === 1 && query.has("_rsc");
+      if (pathname === invoice && (query.size === 0 || ownRequest)) return NextResponse.next();
+      return NextResponse.redirect(
+        new URL(invoice, process.env["NEXT_PUBLIC_APP_URL"] || EGGHEAD_ORIGIN),
+        {
+          status: 307,
+          headers: { ...PRIVATE_HEADERS, "x-robots-tag": "noindex, nofollow" },
+        },
+      );
     }
     const publicRead =
       (request.method === "GET" || request.method === "HEAD") &&
@@ -64,6 +85,19 @@ export function proxy(request: NextRequest) {
           headers: PRIVATE_HEADERS,
         });
     }
+    const forward = publicRead && contentForward(pathname);
+    if (forward) {
+      const target = new URL(forward.destination, EGGHEAD_ORIGIN);
+      if (target.search) {
+        const fixedKeys = new Set(target.searchParams.keys());
+        for (const [key, value] of request.nextUrl.searchParams) {
+          if (!fixedKeys.has(key)) target.searchParams.append(key, value);
+        }
+      } else {
+        target.search = request.nextUrl.search;
+      }
+      return NextResponse.redirect(target, { status: forward.status, headers: PRIVATE_HEADERS });
+    }
     const permanent =
       courseHomeDestination(pathname) ??
       movedPageDestination(pathname) ??
@@ -96,7 +130,14 @@ export function proxy(request: NextRequest) {
         : "This legacy egghead endpoint is gone.\n";
     return new Response(isHead ? null : message, { status: 410, headers: PRIVATE_HEADERS });
   }
-  if (route.kind === "pending-saml" || route.kind === "unmapped") {
+  if (route.kind === "retry-webhook") {
+    // This host never processes deliveries. Ask the sender to retry.
+    return new Response(null, {
+      status: 503,
+      headers: { ...PRIVATE_HEADERS, "retry-after": "300" },
+    });
+  }
+  if (route.kind === "unmapped") {
     // The private edge resolver owns hits. A short link that reaches origin
     // has no approved target here; never send it to the homepage.
     if (isLegacyShortLinkPath(request.nextUrl.pathname)) return legacyShortLinkGone();
@@ -109,9 +150,12 @@ export function proxy(request: NextRequest) {
     });
   }
   if (route.kind === "redirect") {
-    return NextResponse.redirect(route.location, { status: 301, headers: PRIVATE_HEADERS });
+    return NextResponse.redirect(route.location, {
+      status: route.status,
+      headers: PRIVATE_HEADERS,
+    });
   }
-  return route.path === request.nextUrl.pathname
+  return route.path === request.nextUrl.pathname && !request.nextUrl.search
     ? NextResponse.next()
     : NextResponse.rewrite(new URL(route.path, request.url));
 }

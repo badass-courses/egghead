@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useId, useRef, useState } from "react";
+import { SkeletonBox } from "skullet/react";
 import { useRouter } from "next/navigation";
 
 import type { SearchInstructor } from "../../../content/instructors";
@@ -220,7 +221,7 @@ export function SearchInstructorFilter({
             {lookupState === "loading" ? (
               INSTRUCTOR_SKELETON_WIDTHS.map((width) => (
                 <li aria-hidden className="egghead-search-filter-skeleton" key={width}>
-                  <span className="egghead-skeleton-block h-4" style={{ width }} />
+                  <SkeletonBox height="1rem" width={width} />
                 </li>
               ))
             ) : lookupState === "error" || matches.length === 0 ? (

@@ -1,3 +1,4 @@
+import { PendingAction } from "../../../../loading-states";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { Suspense } from "react";
@@ -60,7 +61,7 @@ export default function JoinTeamPage(props: Props) {
     <Container as="main" className="content-center py-[clamp(2.5rem,8vh,6rem)]" size="narrow">
       <section className="mx-auto grid w-full max-w-[32rem] gap-4 text-center">
         <h1 className="text-balance text-3xl font-black tracking-tight">Join your egghead team</h1>
-        <Suspense fallback={<p className="font-semibold text-muted-foreground">Loading…</p>}>
+        <Suspense fallback={<PendingAction label="Checking your invitation" />}>
           <JoinTeamAction {...props} />
         </Suspense>
       </section>

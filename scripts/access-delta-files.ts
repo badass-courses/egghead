@@ -2,9 +2,12 @@
 //
 // The undo writes its file first and then reads the cursor; the import writes its cursor
 // first and then looks for that file. Whatever the timing, at least one of them stops.
-import { chmod, rename, stat, writeFile } from "node:fs/promises";
+import { chmod, readFile, rename, stat, writeFile } from "node:fs/promises";
 
-import type { ApplyCursor } from "../apps/web/src/access/rails-access-delta-plan";
+import { type ApplyCursor, parseCursor } from "../apps/web/src/access/rails-access-delta-plan";
+
+const isNoSuchFile = (error: unknown) =>
+  error instanceof Error && Reflect.get(error, "code") === "ENOENT";
 
 /** Whole or not at all, and only for this user. */
 export async function writePrivate(file: string, content: string) {
@@ -22,10 +25,25 @@ export async function undoHasStarted(cursorPath: string) {
   return stat(undoFileOf(cursorPath)).then(
     () => true,
     (error: unknown) => {
-      if (error instanceof Error && Reflect.get(error, "code") === "ENOENT") return false;
+      if (isNoSuchFile(error)) return false;
       throw error;
     },
   );
+}
+
+/**
+ * The cursor of the import in this folder, null when there is none. Only "no such file"
+ * means none. "unreadable" is a cursor that nothing may be written over: it holds the rows
+ * that the undo needs. The error stays out of it, because it can quote the private file.
+ */
+export async function existingImport(
+  cursorPath: string,
+): Promise<ApplyCursor | "unreadable" | null> {
+  try {
+    return parseCursor(await readFile(cursorPath, "utf8"));
+  } catch (error) {
+    return isNoSuchFile(error) ? null : "unreadable";
+  }
 }
 
 /**

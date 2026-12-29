@@ -35,6 +35,7 @@ vi.mock("../../src/subscriptions/checkout-receipts", () => ({ reportCheckoutFail
 import { POST } from "../../src/app/api/stripe/subscriptions/route";
 import { handleSubscriptionDeletion } from "../../src/subscriptions/webhook";
 import { membershipTopic } from "../../src/subscriptions/membership-events";
+import { DISPUTE_WRITES_BLOCKED } from "../../src/subscriptions/dispute-cancel";
 import { NEW_SUBSCRIPTION_CREATED_EVENT } from "@coursebuilder/core/events/commerce";
 
 const secret = "whsec_synthetic_only";
@@ -156,6 +157,55 @@ it("safely stages the endpoint, retries native orders and skips existing billing
   ).toBe(503);
   expect(deps.provider).not.toHaveBeenCalled();
   expect(deps.publish).not.toHaveBeenCalled();
+});
+it("raises an alarm for a receipt nobody sends while the writer is off", async () => {
+  vi.stubEnv("EGGHEAD_SUBSCRIPTION_WRITER_ENABLED", undefined);
+  const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+  const paid = { ...invoice, type: "invoice.payment_succeeded" };
+  const post = async (event: unknown) => expect((await POST(signed(event))).status).toBe(200);
+  await post(paid);
+  // Created at 123: one second before our moment, then in it.
+  vi.stubEnv("EGGHEAD_RECEIPT_OLD_PLANS_FROM", "1970-01-01T00:02:04Z");
+  await post(paid);
+  expect(errors).not.toHaveBeenCalled();
+  vi.stubEnv("EGGHEAD_RECEIPT_OLD_PLANS_FROM", "1970-01-01T00:02:03Z");
+  await post(invoice);
+  // Rails still sends for an invoice without a plan, and nobody does for zero.
+  const about = (object: Record<string, unknown>) =>
+    post({ ...paid, data: { object: { id: "in_paid", customer: "cus_test", ...object } } });
+  await about({ parent: null, amount_paid: 2500 });
+  await about({ parent: { subscription_details: null }, amount_paid: 2500 });
+  await about({ subscription: "sub_test", amount_paid: 0 });
+  expect(errors).not.toHaveBeenCalled();
+  await post(paid);
+  const newer = { parent: { subscription_details: { subscription: "sub_test" } } };
+  await about({ ...newer, amount_paid: 2500 });
+  // An invoice nobody can read is never left out.
+  await about({ customer: 7 });
+  const alarm = [expect.stringMatching(/alert=receipt-not-sent .*"reason":"writes-blocked"/)];
+  expect(errors.mock.calls).toEqual([alarm, alarm, alarm]);
+  expect(deps.publish).not.toHaveBeenCalled();
+});
+const dispute = (type: string) => ({
+  id: "evt_dispute",
+  created: 125,
+  livemode: true,
+  type,
+  data: { object: { id: "dp_test", charge: "ch_test" } },
+});
+it("tells a person about a dispute that comes while membership changes are off", async () => {
+  vi.stubEnv("EGGHEAD_SUBSCRIPTION_WRITER_ENABLED", undefined);
+  expect((await POST(signed(dispute("charge.dispute.created")))).status).toBe(200);
+  expect(console.error).not.toHaveBeenCalled();
+  expect((await POST(signed(dispute("charge.dispute.funds_withdrawn")))).status).toBe(200);
+  expect(vi.mocked(console.error).mock.calls).toEqual([
+    [
+      `[egghead-subscriptions] alert=dispute-cancel-writes-blocked ${JSON.stringify({
+        stripeEventId: "evt_dispute",
+        message: DISPUTE_WRITES_BLOCKED,
+      })}`,
+    ],
+  ]);
 });
 it("refuses a damaged active configuration and never runs the generic receiver with the new credential", async () => {
   deps.check.mockImplementationOnce(() => {

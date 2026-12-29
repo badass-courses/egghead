@@ -34,6 +34,7 @@ const email = "returner@example.invalid";
 function readers(live: boolean, suppressed = false): SignupRouteReaders {
   return {
     isSuppressed: async () => suppressed,
+    isLifted: async () => false,
     cbUserExists: async () => false,
     isFormerAddress: async () => false,
     railsIdHeldByOtherCbUser: async () => false,

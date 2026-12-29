@@ -56,7 +56,11 @@ vi.mock("../../src/content/markdown-content", () => ({ MarkdownContent: vi.fn() 
 
 import type { JsonFields } from "../../src/content/fields";
 import { getLessonById } from "../../src/content/lesson";
-import { LessonFactsExperience, LessonPlayerExperience } from "../../src/content/lesson-page";
+import {
+  LessonEmbedPageStatic,
+  LessonFactsExperience,
+  LessonPlayerExperience,
+} from "../../src/content/lesson-page";
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -72,8 +76,8 @@ beforeEach(() => {
     contentAccess: { granted: false, reason: "denied" },
   });
   mocks.headers.mockResolvedValue(new Headers());
-  // This browser has finished three lessons signed out, as many as it keeps.
-  mocks.cookies.mockResolvedValue({ get: () => ({ value: '["one","two","three"]' }) });
+  // This browser has finished four lessons signed out, as many as it keeps.
+  mocks.cookies.mockResolvedValue({ get: () => ({ value: '["one","two","three","four"]' }) });
 });
 
 afterEach(() => vi.unstubAllGlobals());
@@ -114,15 +118,31 @@ async function playback(fields: JsonFields, courseLinked = false) {
           ]
         : [],
     ])
+    .mockResolvedValueOnce([[]])
+    // Who teaches it: nobody recorded.
     .mockResolvedValueOnce([[]]);
   const lesson = await getLessonById("synthetic-lesson");
   if (!lesson) throw new Error("Expected synthetic lesson");
-  const lessonReads = mocks.execute.mock.calls.length;
+  const lessonReads = mocks.execute.mock.calls.map(([sql]) => String(sql));
   // The player reads sources only after access is granted.
   mocks.execute.mockResolvedValueOnce([[{ fields: lessonRow.fields, videoFields: null }]]);
   const html = renderToStaticMarkup(await LessonPlayerExperience({ lesson }));
   return { html, lesson, lessonReads };
 }
+
+it("shows loading controls only while lesson access is pending", async () => {
+  const { lesson, html } = await playback({ isProContent: true });
+  const Pending = React.lazy(() => new Promise<{ default: () => null }>(() => {}));
+  const pending = renderToStaticMarkup(
+    await LessonEmbedPageStatic({ lesson, accessComponent: React.createElement(Pending) }),
+  );
+
+  expect(pending).toContain('data-video-state="pending"');
+  expect(pending).toContain("Loading lesson video");
+  expect(pending).toContain("<span skullet-bar");
+  expect(pending).not.toContain("https://example.com/video.mp4");
+  expect(html).not.toContain("Loading lesson video");
+});
 
 for (const fields of [
   { isProContent: true },
@@ -179,13 +199,14 @@ for (const viewer of [null, { id: "learner" }, { id: "staff", role: "admin" }]) 
     });
     const { html } = await playback({ state: "draft", isProContent: true });
     expect(html).not.toContain("lesson-video");
-    expect(html).not.toContain("Sign in or subscribe");
+    expect(html).not.toContain("Sign in");
+    expect(html).not.toContain("See membership plans");
     expectNoCommerceOrEntitlementReads();
   });
 }
 
 for (const value of ["1", undefined, "0", "true"]) {
-  it(`flag ${value}: a free lesson plays signed out after three finished lessons`, async () => {
+  it(`flag ${value}: a free lesson plays signed out after four finished lessons`, async () => {
     vi.stubEnv("EGGHEAD_FREE_MODE", value);
     mocks.ready.mockReturnValue(true);
     const { html, lesson } = await playback({ state: "published", isProContent: false });
@@ -266,7 +287,9 @@ it("preserves author-free CB course posts without consulting duplicate Rails row
   expect(lesson.freeForever).toBe(true);
   expect(html).toContain("lesson-video");
   expect(mocks.currentUserFromRequest).not.toHaveBeenCalled();
-  expect(lessonReads).toBe(3);
+  // The lesson, its course, its video and who teaches it.
+  expect(lessonReads).toHaveLength(4);
+  expect(lessonReads.filter((sql) => sql.includes("freeRows"))).toEqual([]);
 });
 
 it("keeps a free-forever course lesson on the free path even with older pro intent", async () => {
@@ -280,7 +303,8 @@ it("keeps a free-forever course lesson on the free path even with older pro inte
 it("offers Pro on the gated lesson only while sales are open, then plays after access is granted", async () => {
   const fields = { isProContent: true };
   const closed = await playback(fields, true);
-  expect(closed.html).toContain('href="/login?callbackUrl=%2Fsynthetic-course%2Fsynthetic-lesson"');
+  // The address that pricing accepts too, so the way to the plans keeps the lesson.
+  expect(closed.html).toContain('href="/login?callbackUrl=%2Flessons%2Fsynthetic-lesson"');
   expect(closed.html).not.toContain("/pricing");
   mocks.ready.mockReturnValue(true);
   const gated = await playback(fields, true);

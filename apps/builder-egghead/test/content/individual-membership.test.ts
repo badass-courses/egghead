@@ -1244,8 +1244,8 @@ it('native signup checkout: a new guest customer and one seat, and the same inte
 	expect(f.createCustomer.mock.calls[1]).toEqual(f.createCustomer.mock.calls[0])
 	expect(f.open.mock.calls[1]).toEqual(f.open.mock.calls[0])
 	expect(f.params.metadata).not.toHaveProperty('userId')
-	// Exactly what a request without an expiry sent before web reserved one.
-	// Web replays those under their own key, and Stripe refuses any difference.
+	// Without an expiry, only the way back differs from what builder has always
+	// sent. checkout-way-back.test.ts covers a replay of one that was opened before.
 	const metadata = {
 		site: 'egghead.io', country: 'US', productId: 'egghead-pro', priceId: 'egghead-pro-annual',
 		stripePriceId: 'price_annual', bulk: 'false', egghead_owner: 'cb', egghead_checkout: 'membership-v1',
@@ -1260,7 +1260,7 @@ it('native signup checkout: a new guest customer and one seat, and the same inte
 		metadata,
 		subscription_data: { metadata },
 		success_url: MEMBERSHIP_ORIGIN + '/signup/thanks?session_id={CHECKOUT_SESSION_ID}',
-		cancel_url: MEMBERSHIP_ORIGIN + '/pricing?checkout=individual&cancelled=1',
+		cancel_url: MEMBERSHIP_ORIGIN + '/pricing?checkout=individual&plan=annual&cancelled=1',
 	})
 	expect(f.params.line_items).toEqual([{ price: 'price_annual', quantity: 1 }])
 	await f.send({ ...signup, attempt: 3 }, signupLive)
@@ -1339,13 +1339,13 @@ it('pins signed-in and guest returns to the configured apex and keeps the portal
 	expect((await f.send({ ...sale, apex: true }, apexLive)).status).toBe(200)
 	expect(f.open.mock.calls[0]?.[0]).toMatchObject({
 		success_url: apex + '/thanks/subscription?session_id={CHECKOUT_SESSION_ID}',
-		cancel_url: apex + '/pricing?checkout=individual&cancelled=1',
+		cancel_url: apex + '/pricing?checkout=individual&plan=annual&cancelled=1',
 	})
 	const guestCheckout = signupFixture()
 	expect((await guestCheckout.send({ ...signup, apex: true }, apexLive)).status).toBe(200)
 	expect(guestCheckout.open.mock.calls[0]?.[0]).toMatchObject({
 		success_url: apex + '/signup/thanks?session_id={CHECKOUT_SESSION_ID}',
-		cancel_url: apex + '/pricing?checkout=individual&cancelled=1',
+		cancel_url: apex + '/pricing?checkout=individual&plan=annual&cancelled=1',
 	})
 	f.plans.mockResolvedValue({ has_more: false, data: [f.plan] })
 	const paused = { ...apexLive, EGGHEAD_MEMBERSHIP_SALES: undefined }
@@ -1696,7 +1696,7 @@ it.each(['annual', 'quarterly', 'monthly'] as const)(
 		expect(open.mock.calls[2]?.[0]).toMatchObject({
 			discounts: [{ coupon: row.coupon }],
 			success_url: apex + '/thanks/subscription?session_id={CHECKOUT_SESSION_ID}',
-			cancel_url: apex + '/pricing?checkout=individual&cancelled=1',
+			cancel_url: `${apex}/pricing?checkout=individual&plan=${interval}&cancelled=1&coupon=SAVE`,
 		})
 	}
 )
@@ -1777,7 +1777,7 @@ it.each([false, true])('accepts individual checkout with returnTo present=%s on 
 		expect((await f.send(request, isApex ? apexLive : live)).status).toBe(200)
 		expect(f.open.mock.calls[0]?.[0]).toMatchObject({
 			success_url: origin + '/thanks/subscription?session_id={CHECKOUT_SESSION_ID}' + suffix,
-			cancel_url: origin + '/pricing?checkout=individual&cancelled=1' + suffix,
+			cancel_url: origin + '/pricing?checkout=individual&plan=annual&cancelled=1' + suffix,
 			metadata: f.order.metadata,
 		})
 	}

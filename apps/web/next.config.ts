@@ -14,6 +14,8 @@ if (noindex !== "" && noindex !== "1") {
 
 const nextConfig: NextConfig = {
   cacheComponents: true,
+  // Keep full prefetching for curriculum links with prefetch={true}.
+  partialPrefetching: false,
   experimental: {
     // Next 16.5 joins every course or podcast that has a prebuilt page into one
     // route pattern when it builds for Vercel. Vercel refuses a pattern over
@@ -56,6 +58,17 @@ const nextConfig: NextConfig = {
           { key: "X-Robots-Tag", value: "noindex, nofollow" },
         ],
       },
+      // A workshop's invoice, in the same way, and never kept.
+      ...["/workshop/invoice/:id", "/workshop/:course(claude-code|cursor)/invoice/:id"].map(
+        (source) => ({
+          source,
+          headers: [
+            { key: "Cache-Control", value: "private, no-store" },
+            { key: "Referrer-Policy", value: "strict-origin" },
+            { key: "X-Robots-Tag", value: "noindex, nofollow" },
+          ],
+        }),
+      ),
       // An invitee's join link carries its single-use secret in ?t=.
       // strict-origin sends only the origin as Referer, never the path or
       // query, and keeps a real Origin on the join form's same-origin POST.

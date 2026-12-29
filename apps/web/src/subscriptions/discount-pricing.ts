@@ -46,6 +46,21 @@ export function displayDiscount(
   }
 }
 
+/** The coupon or regional price an address asks for, to keep in the next one. Only while
+ * it holds for this plan: pricing has no button for one that doesn't, so there the buyer
+ * gets the usual price. A sale is never kept, because pricing finds it by itself.
+ */
+export function keptDiscount(
+  query: Record<string, string | string[] | undefined>,
+  plan: ProInterval | null,
+  country: string,
+  catalog: unknown,
+) {
+  const discount = plan ? displayDiscount(query, plan, country, catalog) : null;
+  if (!discount || discount === "unavailable" || discount.selection === "sale") return undefined;
+  return discount.selection;
+}
+
 /** One plan's price without and with the buyer's regional discount. The regional one
  * is never offered beside a coupon, because the two don't add up, nor when a sale
  * that also lasts forever costs the same or less. A sale for the first payments

@@ -10,6 +10,19 @@ describe("Rails ActionMailer + responsive_email + Premailer as-sent snapshots", 
     expect(html).not.toMatch(/\sid=/);
     expect(rails.sources["config/initializers/premailer.rb"]).toHaveLength(64);
   });
+  it("links only to pages that are there", () => {
+    const email = renewalEmail({
+      userId: "owner",
+      legacyUserId: null,
+      email: "owner@example.invalid",
+      firstName: null,
+    });
+    const pages = new Set(["https://egghead.io/user/subscription", "https://egghead.io/q"]);
+    expect(new Set(email.text.match(/https:\/\/\S+/g))).toEqual(pages);
+    expect(new Set([...email.html.matchAll(/href="([^"]+)"/g)].map((link) => link[1]))).toEqual(
+      pages,
+    );
+  });
   it("preserves nonblank names exactly, including surrounding whitespace", () => {
     const email = renewalEmail({
       userId: "owner",

@@ -13,6 +13,7 @@ import { z } from "zod";
 
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import type { AccessEntitlementRow } from "../apps/web/src/access/evaluate";
+import { blockListKeyMark } from "../apps/web/src/access/blocked-people";
 import { parseRailsAccessExport, type DeltaOp } from "../apps/web/src/access/rails-access-delta";
 import {
   databaseUserSha256,
@@ -38,6 +39,7 @@ import {
   type UndoResult,
   type UndoStep,
 } from "../apps/web/src/access/rails-access-delta-undo";
+import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
 import { FIXTURE_DDL, FIXTURE_TABLES, ids, julyCourseBuilder } from "./access-delta.fixtures";
 import { novemberExportText, NOW_ISO } from "./access-delta.fixtures";
 import { describeError, isRetryable } from "./access-delta-errors";
@@ -418,24 +420,26 @@ void describe(
       return z.array(z.record(z.string(), z.unknown())).catch([]).parse(rows);
     }
 
-    /** Make the tables hold exactly these rows. */
+    /**
+     * Make the tables hold exactly these rows. One after the other within a table: MySQL
+     * is still clearing away the deleted ones, and inserts side by side can deadlock then.
+     */
     async function write(world: World) {
       await Promise.all(
         TABLES.map(async (table) => {
           await query(`DELETE FROM ${table}`);
-          await Promise.all(
-            world[table].map((row) => {
-              const columns = Object.entries(row);
-              return query(
-                `INSERT INTO ${table} (${columns.map(([name]) => name).join(", ")}, createdAt) VALUES (${columns.map(() => "?").join(", ")}, '2025-01-01 00:00:00.000')`,
-                columns.map(([, value]) =>
-                  value !== null && typeof value === "object" && !(value instanceof Date)
-                    ? JSON.stringify(value)
-                    : value,
-                ),
-              );
-            }),
-          );
+          await world[table].reduce(async (previous, row) => {
+            await previous;
+            const columns = Object.entries(row);
+            await query(
+              `INSERT INTO ${table} (${columns.map(([name]) => name).join(", ")}, createdAt) VALUES (${columns.map(() => "?").join(", ")}, '2025-01-01 00:00:00.000')`,
+              columns.map(([, value]) =>
+                value !== null && typeof value === "object" && !(value instanceof Date)
+                  ? JSON.stringify(value)
+                  : value,
+              ),
+            );
+          }, Promise.resolve());
         }),
       );
       // Not the clock: a row that nobody touched must have the same image again.
@@ -2291,6 +2295,225 @@ void describe(
       assert.equal((await access()).get("p1")?.size, 1);
     });
 
+    const liftBlocks = (railsUserId: string) =>
+      query(
+        "UPDATE egghead_ErasureSuppression SET liftedAt = ?, railsReturnedAt = ?, railsReturnedUserId = ?",
+        [PAST, PAST, railsUserId],
+      );
+
+    void test("somebody lifted between a look and its batch keeps their seat in a team in use", async () => {
+      const shared = {
+        egghead_User: [person("p1")],
+        egghead_Organization: [team("t1")],
+      };
+      const closed = seat("s1", "p1", "t1", false);
+      const cases: [string, readonly Row[]][] = [
+        ["the import added the seat", []],
+        ["the import opened it again", [closed]],
+      ];
+      await cases.reduce(async (previous, [what, seats]) => {
+        await previous;
+        await query("DELETE FROM egghead_ErasureSuppression");
+        const rows = await imported(
+          { ...shared, egghead_OrganizationMembership: seats, egghead_Entitlement: [] },
+          {
+            ...shared,
+            egghead_OrganizationMembership: [seat("s1", "p1", "t1")],
+            egghead_Entitlement: [],
+          },
+        );
+        await query(
+          "INSERT INTO egghead_Entitlement (id, entitlementType, organizationId, sourceType, sourceId, metadata) VALUES ('support', 'egghead_all_access_subscription', 't1', 'gift', 'support', '{}')",
+        );
+        await blockAddress("p1@example.test");
+        const { start, progress, end } = await undo.undoImport(db, rows, {
+          now,
+          // The first look is done, and no batch has been written.
+          onProgress: async ({ batches }) => {
+            if (batches.length === 0) await liftBlocks("91");
+          },
+        });
+        assert.deepEqual([start.blockedPeople, start.open.close], [["p1"], 1], what);
+        assert.deepEqual([progress.written, progress.blocked, leftIn(end)], [0, [], ["s1 in_use"]]);
+        assert.equal((await access()).get("p1")?.size, 1, what);
+      }, Promise.resolve());
+    });
+
+    void test("somebody lifted before their batch keeps what the import gave them for what they lost", async () => {
+      const mine = grant("mine", { userId: "p1" });
+      const cases: [string, readonly Row[], Row][] = [
+        ["a grant of their own", [], grant("given", { userId: "p1" })],
+        [
+          "a grant of their team",
+          [seat("s1", "p1", "t1")],
+          grant("given", { organizationId: "t1" }),
+        ],
+      ];
+      await cases.reduce(async (previous, [what, seats, given]) => {
+        await previous;
+        await query("DELETE FROM egghead_ErasureSuppression");
+        const world = (grants: readonly Row[]): World => ({
+          egghead_User: [person("p1")],
+          egghead_Organization: [team("t1")],
+          egghead_OrganizationMembership: seats,
+          egghead_Entitlement: grants,
+        });
+        const rows = await imported(
+          world([mine]),
+          world([{ ...mine, metadata: { seen: true } }, given]),
+        );
+        // Somebody ends their old grant after the import, so the undo leaves it alone.
+        await query("UPDATE egghead_Entitlement SET deletedAt = ? WHERE id = 'mine'", [PAST]);
+        await blockAddress("p1@example.test");
+        const { start, progress, end } = await undo.undoImport(db, rows, {
+          now,
+          onProgress: async ({ batches }) => {
+            if (batches.length === 0) await liftBlocks("91");
+          },
+        });
+        assert.deepEqual(
+          [start.blockedPeople, start.open.remove, start.kept],
+          [["p1"], 1, []],
+          what,
+        );
+        assert.deepEqual(
+          [progress.written, end?.blockedPeople, end?.open.remove],
+          [0, [], 0],
+          what,
+        );
+        assert.deepEqual(
+          end?.kept.map(({ id }) => id),
+          ["given"],
+          what,
+        );
+        assert.equal((await access()).get("p1")?.size, 1, what);
+      }, Promise.resolve());
+    });
+
+    void test("a lift counts for one of several in a batch, after an unrelated batch, and in a swap", async () => {
+      const gift = (id: string, userId: string, more: Record<string, unknown> = {}) =>
+        grant(id, { userId, ...more });
+      const seen = { metadata: { seen: true } };
+      interface LiftCase {
+        readonly what: string;
+        readonly was: readonly Row[];
+        readonly is: readonly Row[];
+        readonly blocked: readonly string[];
+        readonly batchSize: number;
+        /** p1 is lifted after this many batches. */
+        readonly liftAfter: number;
+        readonly written: number;
+        readonly kept: string;
+        /** Whether each one has access at the end. */
+        readonly access: Readonly<Record<string, number>>;
+      }
+      const cases: readonly LiftCase[] = [
+        {
+          what: "somebody else in the batch is still blocked",
+          was: [gift("mine1", "p1"), gift("mine2", "p2")],
+          is: [
+            gift("mine1", "p1", seen),
+            gift("mine2", "p2", seen),
+            gift("given1", "p1"),
+            gift("given2", "p2"),
+          ],
+          blocked: ["p1", "p2"],
+          batchSize: 10,
+          liftAfter: 0,
+          written: 1,
+          kept: "given1",
+          access: { p1: 1, p2: 0 },
+        },
+        {
+          what: "a batch about somebody else came first",
+          was: [gift("mine1", "p1"), gift("theirs", "p2")],
+          is: [
+            gift("mine1", "p1", seen),
+            gift("theirs", "p2", { deletedAt: PAST }),
+            gift("given1", "p1"),
+          ],
+          blocked: ["p1"],
+          batchSize: 1,
+          liftAfter: 1,
+          written: 1,
+          kept: "given1",
+          access: { p1: 1, p2: 1 },
+        },
+        {
+          what: "the import moved somebody else's grant to them",
+          was: [gift("mine1", "p1"), gift("moved", "p2")],
+          is: [gift("mine1", "p1", seen), gift("moved", "p1")],
+          blocked: ["p1"],
+          batchSize: 10,
+          liftAfter: 0,
+          written: 0,
+          kept: "moved",
+          access: { p1: 1, p2: 0 },
+        },
+      ];
+      await mapInOrder(cases, async ({ what, ...one }) => {
+        await query("DELETE FROM egghead_ErasureSuppression");
+        const world = (grants: readonly Row[]): World => ({
+          egghead_User: [person("p1"), person("p2")],
+          egghead_Organization: [],
+          egghead_OrganizationMembership: [],
+          egghead_Entitlement: grants,
+        });
+        const rows = await imported(world(one.was), world(one.is));
+        // Their old grants end after the import, so the undo leaves those alone.
+        await query("UPDATE egghead_Entitlement SET deletedAt = ? WHERE id LIKE 'mine%'", [PAST]);
+        await mapInOrder(one.blocked, (id) => blockAddress(`${id}@example.test`));
+        const { start, progress, end } = await undo.undoImport(db, rows, {
+          now,
+          batchSize: one.batchSize,
+          onProgress: async ({ batches }) => {
+            // The lift is for p1's Rails account alone.
+            if (batches.length === one.liftAfter) await liftBlocks("91");
+          },
+        });
+        assert.deepEqual([start.blockedPeople.toSorted(), start.kept], [one.blocked, []], what);
+        assert.equal(progress.written, one.written, what);
+        assert.deepEqual(end?.open, nothingLeft, what);
+        assert.deepEqual(
+          end?.kept.map(({ id }) => id),
+          [one.kept],
+          what,
+        );
+        const has = await access();
+        assert.deepEqual({ p1: has.get("p1")?.size, p2: has.get("p2")?.size }, one.access, what);
+      });
+    });
+
+    void test("a seat of an account that is gone ends, also in a team in use", async () => {
+      const world = (seats: readonly Row[]): World => ({
+        egghead_User: [person("p1"), person("p2"), person("p3")],
+        egghead_Organization: [team("t1")],
+        egghead_OrganizationMembership: seats,
+        egghead_Entitlement: [],
+      });
+      const seats = [seat("s1", "p1", "t1"), seat("s2", "p2", "t1"), seat("s3", "p3", "t1")];
+      // The batch asks about the account that is gone alone, and together with somebody listed.
+      await [1, 10].reduce(async (previous, batchSize) => {
+        await previous;
+        await query("DELETE FROM egghead_ErasureSuppression");
+        // The import left p1 itself alone, so no row knows an address of theirs.
+        const all = await imported(world([]), world(seats));
+        const rows = all.filter(({ id }) => id !== "p1");
+        await query(
+          "INSERT INTO egghead_Entitlement (id, entitlementType, organizationId, sourceType, sourceId, metadata) VALUES ('support', 'egghead_all_access_subscription', 't1', 'gift', 'support', '{}')",
+        );
+        await query("DELETE FROM egghead_User WHERE id = 'p1'");
+        await blockAddress("p2@example.test");
+        const { start, progress, end } = await undo.undoImport(db, rows, { now, batchSize });
+        assert.deepEqual([start.blockedPeople.toSorted(), start.open.close], [["p1", "p2"], 2]);
+        assert.deepEqual([progress.written, leftIn(end)], [2, ["s3 in_use"]]);
+        const open = await query(
+          "SELECT id FROM egghead_OrganizationMembership WHERE JSON_EXTRACT(fields, '$.hasAccountMemberRole') = TRUE",
+        );
+        assert.deepEqual(open, [{ id: "s3" }], `batches of ${batchSize}`);
+      }, Promise.resolve());
+    });
+
     void test("a row of somebody blocked that stays after all is no longer called put back", async () => {
       const shared = {
         egghead_User: [person("p1")],
@@ -2902,6 +3125,7 @@ void describe(
       readonly applyArgs: readonly string[];
       readonly cli: (
         args: readonly string[],
+        env?: Readonly<Record<string, string>>,
       ) => Promise<{ code: number | null; out: string; err: string }>;
     }
     /** The files of an import that is through, and the real command on them. */
@@ -2914,7 +3138,7 @@ void describe(
       const { hostname, username } = new URL(url);
       const planFile = path.join(dir, "plan.json");
       const applied = path.join(dir, "cursor.json");
-      const cli: CommandLine["cli"] = (args) =>
+      const cli: CommandLine["cli"] = (args, env = {}) =>
         new Promise((resolve, reject) => {
           const child = spawn(
             process.execPath,
@@ -2929,7 +3153,12 @@ void describe(
               ...args,
             ],
             {
-              env: { ...process.env, TZ: "UTC", TSX_TSCONFIG_PATH: "apps/web/tsconfig.json" },
+              env: {
+                ...process.env,
+                TZ: "UTC",
+                TSX_TSCONFIG_PATH: "apps/web/tsconfig.json",
+                ...env,
+              },
               stdio: ["ignore", "pipe", "pipe"],
             },
           );
@@ -2958,6 +3187,9 @@ void describe(
               before: image,
             })),
             runtime: "local",
+            blockListKeyMark: await blockListKeyMark(KEY),
+            // Somebody was found with that key, so it was the right one.
+            blockedRailsUserIds: ["90001"],
           }),
         );
         await writeFile(applied, JSON.stringify(cursor));
@@ -3103,6 +3335,78 @@ void describe(
           { ops: [], planSha256: planSha256([]) },
           /applied cursor belongs to another plan/,
         );
+      });
+    });
+
+    void test("the command refuses a key that nothing shows to be right, unless a person checked it", async () => {
+      const world = (deletedAt: string | null): World => ({
+        ...onlyPerson(person("p1")),
+        egghead_Entitlement: [grant("g1", { userId: "p1", deletedAt })],
+      });
+      const rows = await imported(world(null), world(PAST));
+      await commandLineFor(rows, async ({ dir, applyArgs, undoFile, cli }) => {
+        const untouched = await images();
+        const planFile = path.join(dir, "plan.json");
+        const saved = await readFile(planFile, "utf8");
+        const otherKey = "another-synthetic-key";
+        const other = { EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: otherKey };
+        const [mine, others] = (
+          await Promise.all([KEY, otherKey].map((key) => blockListKeyMark(key)))
+        ).map((mark) => ["--block-list-key-checked", mark]);
+        assert.ok(mine && others);
+        const refusesWith = async (
+          yes: readonly string[],
+          env: Readonly<Record<string, string>>,
+          why: RegExp,
+        ) => {
+          const runs = await Promise.all(
+            [yes, [...yes, ...applyArgs]].map((args) => cli(args, env)),
+          );
+          const right = env === other ? others : mine;
+          for (const refused of runs) {
+            assert.equal(refused.code, 1);
+            assert.match(refused.err, why);
+            assert.match(refused.err, /First compare it with the live site's key .* Only if it is/);
+            assert.ok(refused.err.includes(`pass ${right.join(" ")}`));
+            assert.doesNotMatch(refused.err, /another-synthetic|fixture-key/);
+          }
+        };
+        const refuses = async (env: Readonly<Record<string, string>>, why: RegExp) => {
+          await refusesWith([], env, why);
+          // Compared in one shell, and the command runs in another.
+          const [right, wrong] = env === other ? [others, mine] : [mine, others];
+          await refusesWith(wrong, env, /was given for another EGGHEAD_ERASURE_/);
+          assert.equal((await cli(right, env)).code, 0);
+        };
+        // Also when the import found somebody, and no yes would be needed.
+        await refusesWith(others, {}, /was given for another EGGHEAD_ERASURE_/);
+        await refuses(other, /isn't the key the import looked up the block list with/);
+        // From before the mark: nobody can tell, whichever key it is.
+        await writeFile(planFile, saved.replace(/"blockListKeyMark":"[0-9a-f]{16}"/, '"older":0'));
+        await refuses({}, /the plan doesn't say which key the import/);
+        // The same key, and the import found nobody with it: both can have the wrong one.
+        const foundNobody = saved.replace(
+          '"blockedRailsUserIds":["90001"]',
+          '"blockedRailsUserIds":[]',
+        );
+        assert.notEqual(foundNobody, saved);
+        await writeFile(planFile, foundNobody);
+        await refuses({}, /is the import's key, but the import left nobody alone/);
+        assert.deepEqual(await images(), untouched);
+        await assert.rejects(readFile(undoFile), /ENOENT/);
+        // The switch says the key was compared. It doesn't replace one.
+        const none = await cli(mine, { EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: "" });
+        assert.equal(none.code, 1);
+        assert.match(none.err, /key missing/);
+
+        await writeFile(planFile, foundNobody);
+        const done = await cli([...mine, ...applyArgs]);
+        assert.equal(done.code, 0, done.err);
+        assert.match(done.out, /"written":1/);
+        assert.notDeepEqual(await images(), untouched);
+        // Nothing to compare when the import found somebody with this very key.
+        await writeFile(planFile, saved);
+        assert.equal((await cli(applyArgs)).code, 0);
       });
     });
 

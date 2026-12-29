@@ -1,5 +1,6 @@
 import { verifyPaymentDiscount } from '@egghead/discounts/catalog'
 import { matchesDiscountSession, verifyStripeCoupon } from '@egghead/discounts/stripe'
+import { contentReturnPath } from '@egghead/core/content-return'
 import { canCloseSession } from '@egghead/core/session-billing'
 import {
 	checkSignupCustomer,
@@ -8,10 +9,12 @@ import {
 	type MembershipDestination,
 	NATIVE_SIGNUP_MARK,
 	PRO_PRODUCT,
+	type ProInterval,
 	proSeatCents,
 	signupGuestCustomerMetadata,
 } from '@egghead/core/membership-offer'
 import type { MembershipRequest } from '@egghead/core/membership-request'
+import { openCheckout, type WayBack } from './open-checkout'
 import type { Client, Environment } from './requests'
 import {
 	assertSettled,
@@ -47,6 +50,38 @@ export async function signupCustomer(
 	return customer
 }
 
+/** The way back of the page this attempt already has. The buyer can come from another
+ * lesson the second time, and web keeps no record of the first one: it is only in the
+ * page's own address. The customer is made under this attempt's key, so its one page is
+ * the one the attempt made: an earlier attempt's is on another customer. Anything
+ * unclear is null, and no page is handed out.
+ */
+async function firstWayBack(
+	stripe: Client,
+	customer: string,
+	input: SignupCheckout,
+	interval: ProInterval
+): Promise<WayBack | null> {
+	const pages = await stripe.checkout.sessions.list({ customer, limit: 10 })
+	const [page, ...others] = pages.data
+	if (
+		!page?.cancel_url ||
+		others.length > 0 ||
+		pages.has_more ||
+		!page.livemode ||
+		page.client_reference_id !== input.signupIntentId ||
+		page.metadata?.['signup_intent_id'] !== input.signupIntentId
+	)
+		return null
+	const query = new URL(page.cancel_url).searchParams
+	const coupon = query.get('coupon')
+	return {
+		...(query.get('plan') === interval ? { plan: interval } : {}),
+		chosen: coupon !== null ? 'coupon:' + coupon : query.has('ppp') ? 'ppp' : undefined,
+		returnTo: contentReturnPath(query.get('returnTo')) ?? undefined,
+	}
+}
+
 /** Open one hosted session for a native signup intent: always a new guest
  * customer (never a search or reuse), the same price checks as the signed-in
  * pilot, and no user, organization or database. A retry of the same intent and
@@ -76,22 +111,30 @@ export async function runSignupCheckout(
 		live: true,
 	})
 	if (refusal) return refusal
-	const session = await stripe.checkout.sessions.create(
-		hostedSignupCheckout({
-			// Web reserves an expiry before every create. A request without one comes
-			// from a web release before that and must stay byte-identical on replay:
-			// only a discounted one was stamped with its attempt.
-			...(terms || input.expiresAt !== undefined ? { attempt: input.attempt, expiresAt: input.expiresAt } : {}),
-			...(terms ? { discount: { coupon: terms.coupon, snapshot: JSON.stringify(terms) } } : {}),
-			signupIntentId: input.signupIntentId,
-			productId: PRO_PRODUCT,
-			priceId: input.priceId,
-			country: input.country,
-			stripePriceId: price,
-			customerId: customer.id,
-			origin: destination.origin,
-		}),
-		{ idempotencyKey: `egghead-signup-checkout:${input.signupIntentId}:${input.attempt}` }
+	const open = (back: WayBack) =>
+		stripe.checkout.sessions.create(
+			hostedSignupCheckout({
+				// Web reserves an expiry before every create. A request without one comes
+				// from a web release before that and must stay byte-identical on replay:
+				// only a discounted one was stamped with its attempt.
+				...(terms || input.expiresAt !== undefined ? { attempt: input.attempt, expiresAt: input.expiresAt } : {}),
+				...(terms ? { discount: { coupon: terms.coupon, snapshot: JSON.stringify(terms) } } : {}),
+				signupIntentId: input.signupIntentId,
+				productId: PRO_PRODUCT,
+				priceId: input.priceId,
+				country: input.country,
+				stripePriceId: price,
+				customerId: customer.id,
+				origin: destination.origin,
+				...back,
+			}),
+			{ idempotencyKey: `egghead-signup-checkout:${input.signupIntentId}:${input.attempt}` }
+		)
+	const session = await openCheckout(
+		interval,
+		terms?.selection,
+		(back) => open({ returnTo: input.returnTo, ...back }),
+		() => firstWayBack(stripe, customer.id, input, interval)
 	)
 	if (
 		!session.livemode ||

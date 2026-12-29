@@ -20,8 +20,8 @@ export const ParagraphSchema = z
 		sentences: z.array(SentenceSchema),
 	})
 	.transform((data) => ({
-		...data,
 		text: data.text ?? data.sentences.map((s) => s.text).join(' '),
+		sentences: data.sentences,
 	}))
 
 export const AlternativeSchema = z.object({

@@ -13,13 +13,6 @@ export type ReceiptFacts = {
   interval: string;
 };
 
-/** The template's fixed invoice link, exactly as Rails wrote it. */
-export const RAILS_INVOICES_URL = "https://egghead.io/invoices";
-// Owner ruling (Piston, 2026-12-18, option 3): CourseBuilder has not built /invoices
-// yet, so the link goes to /profile, which needs a log in and shows the latest invoice.
-// Point it back at RAILS_INVOICES_URL once /invoices is built (route-inventory row).
-export const RECEIPT_INVOICES_URL = "https://egghead.io/profile";
-
 /** Rails number_to_currency(cents / 100.0) in en: "$1,234.56". */
 export function railsCurrency(cents: number) {
   if (!Number.isSafeInteger(cents) || cents < 0) throw new Error("Expected whole cents");
@@ -81,26 +74,19 @@ export function premailerFinishText(beforeWrap: string, lineLength = 65) {
   return rubyStrip(text);
 }
 
-function fill(template: string, facts: ReceiptFacts, invoicesUrl: string) {
-  if (template.split(RAILS_INVOICES_URL).length !== 2)
-    throw new Error("Receipt template must link to the invoices page once");
+function fill(template: string, facts: ReceiptFacts) {
   return template
     .replace(amountSlot, () => railsCurrency(facts.amountPaid))
-    .replace(dateSlot, () => railsReceiptDate(facts.paidAt))
-    .replace(RAILS_INVOICES_URL, () => invoicesUrl);
+    .replace(dateSlot, () => railsReceiptDate(facts.paidAt));
 }
 
 /** The receipt Rails sent, for this invoice and owner. Never the Stripe billing email. */
-export function receiptEmail(
-  to: string,
-  facts: ReceiptFacts,
-  invoicesUrl: string = RECEIPT_INVOICES_URL,
-): OutboundEmail {
+export function receiptEmail(to: string, facts: ReceiptFacts): OutboundEmail {
   return {
     from: '"egghead.io" <support@egghead.io>',
     to,
     subject: receiptSubject(facts),
-    html: fill(htmlTemplate, facts, invoicesUrl),
-    text: premailerFinishText(fill(textBeforeWrap, facts, invoicesUrl)),
+    html: fill(htmlTemplate, facts),
+    text: premailerFinishText(fill(textBeforeWrap, facts)),
   };
 }

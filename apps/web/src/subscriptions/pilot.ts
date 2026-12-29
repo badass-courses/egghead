@@ -4,7 +4,7 @@ import type { StripePaymentAdapter } from "@coursebuilder/commerce/stripe-provid
 import { z } from "zod";
 import { builderPortal } from "./builder-payments";
 import { productionWriterRequested } from "./production";
-import { FixedMessageError } from "./alerts";
+import { FixedMessageError, reportSubscriptionAlert, reportUnreadable } from "./alerts";
 import { isEggheadSubscription } from "@egghead/core/egghead-tenant";
 import {
   guestCustomerIntent,
@@ -21,11 +21,24 @@ export function isIndividualSelection(offer: unknown, seats: unknown) {
   return offer === "individual" && seats === 1;
 }
 
+/** Whether a plan is egghead's: by its site, or by what it sells. */
+export function isEggheadPlan(plan: {
+  readonly metadata: Readonly<Record<string, string>>;
+  readonly items: { readonly data: readonly unknown[] };
+}) {
+  return (
+    plan.metadata["site"] === "egghead.io" ||
+    plan.metadata["site"] === "egghead" ||
+    plan.items.data.some((item) => isEggheadSubscription({ items: { data: [item] } }, {}))
+  );
+}
+
 /** What a history read found. `ended` names the customers holding ended plans;
  * `own` is the buyer's own CB customer, if it is one of them. */
 type BillingHistory =
   | { readonly kind: "none" }
   | { readonly kind: "overlap" }
+  | { readonly kind: "unmatched" }
   | {
       readonly kind: "ended";
       readonly customers: ReadonlySet<string>;
@@ -39,6 +52,8 @@ type BillingHistory =
  * - `ended`: only egghead subscriptions that are `canceled` with `ended_at`
  *   set. One on the buyer's own CB customer counts only with `owner`, and only
  *   if it was theirs; without `owner` it is an `overlap`;
+ * - `unmatched`: with `owner`, an ended plan on their own CB customer that doesn't
+ *   name them, and nothing that is an `overlap`. Refused like one;
  * - `none`: no egghead subscription at all.
  *
  * Stripe list is current but case-sensitive. Search additionally finds old
@@ -118,10 +133,13 @@ async function historyOver(
   const histories = await Promise.all(
     Array.from(ids, async (customer) => ({
       customer,
-      page: await stripe.subscriptions.list({ customer, status: "all", limit: 100 }),
+      page: await readEndedPlan("plans", () =>
+        stripe.subscriptions.list({ customer, status: "all", limit: 100 }),
+      ),
     })),
   );
   let foundPurchase = false;
+  let unmatched = false;
   const ended = new Set<string>();
   for (const { customer, page } of histories) {
     if (page.has_more) return overlap;
@@ -144,15 +162,12 @@ async function historyOver(
       // Nor has a card declined on the session this buyer is going back to.
       if (sub.status === "incomplete" && sub.id === triedSubscriptionId) continue;
       if (customer === customerId) {
-        if (!owner || !isOwnPlan(sub.metadata, owner) || !isOver(sub)) return overlap;
-        ended.add(customer);
+        if (!owner || !isOver(sub)) return overlap;
+        if (isOwnPlan(sub.metadata, owner)) ended.add(customer);
+        else unmatched = true;
         continue;
       }
-      if (
-        sub.metadata["site"] === "egghead.io" ||
-        sub.metadata["site"] === "egghead" ||
-        sub.items.data.some((item) => isEggheadSubscription({ items: { data: [item] } }, {}))
-      ) {
+      if (isEggheadPlan(sub)) {
         // Everything that isn't over, including cancel_at_period_end, can
         // still bill or still grants Rails access.
         if (!isOver(sub)) return overlap;
@@ -160,6 +175,7 @@ async function historyOver(
       }
     }
   }
+  if (unmatched) return { kind: "unmatched" };
   // Stripe list can lag a just-completed checkout. Retry the read rather
   // than treating a missing purchase as evidence of no other billing.
   if (paidSubscriptionId && !foundPurchase)
@@ -172,12 +188,50 @@ async function historyOver(
   };
 }
 
-/** A charge that couldn't be read is never a charge without a dispute. */
-export class ChargesUnreadError extends FixedMessageError {
-  constructor(cause: unknown) {
-    super("The customer's charges could not be read");
-    this.name = "ChargesUnreadError";
+const UNREADABLE = {
+  plans: "plans-unreadable",
+  charges: "charges-unreadable",
+  invoices: "invoices-unreadable",
+  owner: "plan-owner-unreadable",
+} as const;
+
+/** A read about a customer's plans failed. That is never a no: not "no plan", not
+ * "no dispute", not "nothing owed", not "somebody else's plan". */
+export class EndedPlanUnreadError extends FixedMessageError {
+  readonly unread: keyof typeof UNREADABLE;
+  constructor(unread: keyof typeof UNREADABLE, cause: unknown) {
+    super("A customer's billing records could not be read");
+    this.name = "EndedPlanUnreadError";
+    this.unread = unread;
     this.cause = cause;
+  }
+}
+
+/** Our rows name a customer that Stripe doesn't have. Asking again won't find it, so
+ * a person has to look. */
+export class MissingCustomerError extends FixedMessageError {
+  constructor() {
+    super("A customer on record is missing at Stripe");
+    this.name = "MissingCustomerError";
+  }
+}
+export const missingAtStripe = (error: unknown) =>
+  error instanceof Error && "code" in error && error.code === "resource_missing";
+
+/** Logged here, so that checkout, delivery and the refund tool all say it. */
+export async function readEndedPlan<T>(
+  what: keyof typeof UNREADABLE,
+  read: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await read();
+  } catch (error) {
+    if (missingAtStripe(error)) {
+      reportSubscriptionAlert("plan-customer-missing", { read: what });
+      throw new MissingCustomerError();
+    }
+    reportUnreadable(UNREADABLE[what], error);
+    throw new EndedPlanUnreadError(what, error);
   }
 }
 
@@ -185,9 +239,7 @@ export class ChargesUnreadError extends FixedMessageError {
  * than one page holds need a person, so they count as disputed, and so
  * does a charge that doesn't say. */
 async function everDisputed(stripe: StripeClient, customer: string): Promise<boolean> {
-  const page = await stripe.charges.list({ customer, limit: 100 }).catch((error: unknown) => {
-    throw new ChargesUnreadError(error);
-  });
+  const page = await readEndedPlan("charges", () => stripe.charges.list({ customer, limit: 100 }));
   return page.has_more || page.data.some((charge) => !Object.is(charge.disputed, false));
 }
 
@@ -195,6 +247,8 @@ async function everDisputed(stripe: StripeClient, customer: string): Promise<boo
  * Billing this email already has with egghead, for an individual
  * fresh-customer checkout only (lapsed-returner.ts):
  * - `overlap`: anything that could still bill or grant (or an incomplete read);
+ * - `unmatched`: only ended subscriptions, but one on the buyer's own CB customer
+ *   isn't provably theirs (see billingHistory);
  * - `owes`: only ended subscriptions, but one of their customers still owes
  *   money or can't be read (see stillOwes);
  * - `disputed`: only ended subscriptions, but a charge on the buyer's own CB
@@ -214,7 +268,7 @@ export async function billingOverlap(
   reached?: ReadonlySet<string>,
   /** Lets this person buy again after a plan on `customerId` has ended. */
   owner?: PlanOwner,
-): Promise<"none" | "ended" | "owes" | "disputed" | "overlap"> {
+): Promise<"none" | "ended" | "owes" | "disputed" | "unmatched" | "overlap"> {
   // No customer yet means the checkout will create one: reserve its slot.
   const history = await billingHistory(
     stripe,
@@ -227,8 +281,8 @@ export async function billingOverlap(
     owner,
   );
   if (history.kind !== "ended") return history.kind;
-  const owing = await Promise.all(
-    Array.from(history.customers, (customer) => stillOwes(stripe, customer)),
+  const owing = await readEndedPlan("invoices", () =>
+    Promise.all(Array.from(history.customers, (customer) => stillOwes(stripe, customer))),
   );
   if (owing.some(Boolean)) return "owes";
   if (history.own !== null) {
@@ -266,7 +320,9 @@ export async function uncoveredBillingOverlap(
 /**
  * What egghead billing the email has, other than incomplete, expired attempts.
  * Team checkout sells only on `none`: `ended` is there so a refusal can say in
- * the log that every earlier plan is over. No invoice is read.
+ * the log that every earlier plan is over. With `owner` that includes the ones they
+ * bought signed in on their customer here. One there that doesn't name them is an
+ * `overlap`. No invoice is read.
  * `triedSubscriptionId` is the unfinished subscription of the open session the
  * buyer is resuming, if a card was tried there.
  */
@@ -276,7 +332,8 @@ export async function strictBilling(
   customerId?: string,
   paidSubscriptionId?: string,
   triedSubscriptionId?: string,
-): Promise<BillingHistory["kind"]> {
+  owner?: PlanOwner,
+): Promise<"none" | "ended" | "overlap"> {
   const history = await billingHistory(
     stripe,
     email,
@@ -285,8 +342,9 @@ export async function strictBilling(
     false,
     undefined,
     triedSubscriptionId,
+    owner,
   );
-  return history.kind;
+  return history.kind === "unmatched" ? "overlap" : history.kind;
 }
 
 /** True when the email has any egghead subscription, ended or not (strictBilling). */

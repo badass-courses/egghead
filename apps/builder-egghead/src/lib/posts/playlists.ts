@@ -17,11 +17,10 @@ import { z } from 'zod'
 import { ContentResource } from '@coursebuilder/core/schemas'
 
 import { getEggheadToken } from '../egghead'
-import { usesCourseBuilderPosts } from '../posts-new-query'
+import { addLink, courseBuilderStructure, moveLink, removeLink } from './course-links'
 import {
 	deleteCourseBuilderResource,
 	invalidatePosts,
-	requireStagedIndex,
 } from './write-internal'
 import {
 	refreshCourseChildren,
@@ -40,14 +39,6 @@ import {
 	requireManagedStructureMoves,
 	requireManagedStructureRows,
 } from './structure-write-access'
-
-function courseBuilderStructure() {
-	if (process.env.BUILDER_STRUCTURE_PAUSED === 'true')
-		throw new Error('Structure writes paused')
-	const local = usesCourseBuilderPosts()
-	if (local) requireStagedIndex()
-	return local
-}
 
 /** `removed` is no longer in any of them, so nothing leads to it from there. */
 async function refreshParents(ids: string[], removed: string[] = []) {
@@ -184,14 +175,7 @@ export const removePostFromCoursePost = async ({
 	const { rows } = await requireManagedStructureRows([resourceOfId, postId])
 	const local = courseBuilderStructure()
 
-	const result = await db
-		.delete(contentResourceResource)
-		.where(
-			and(
-				eq(contentResourceResource.resourceId, postId),
-				eq(contentResourceResource.resourceOfId, resourceOfId),
-			),
-		)
+	const result = await removeLink(db, resourceOfId, postId)
 
 	if (local) {
 		// A removed lesson is no longer discoverable from the parent.
@@ -317,18 +301,7 @@ async function appendResource(parentResourceId: string, childId: string) {
 					link.deletedAt ? next : Math.max(next, link.position + 1),
 				0,
 			)
-			if (existing) {
-				await tx
-					.update(contentResourceResource)
-					.set({ position, deletedAt: null })
-					.where(match)
-			} else {
-				await tx.insert(contentResourceResource).values({
-					resourceOfId: parentResourceId,
-					resourceId: childId,
-					position,
-				})
-			}
+			await addLink(tx, parentResourceId, childId, position, !!existing)
 		}
 		return tx.query.contentResourceResource.findFirst({
 			where: match,
@@ -463,15 +436,9 @@ export const updateResourcePosition = async ({
 		{ currentParentResourceId, parentResourceId, resourceId },
 	])
 
-	const result = await db
-		.update(contentResourceResource)
-		.set({ position, resourceOfId: parentResourceId })
-		.where(
-			and(
-				eq(contentResourceResource.resourceOfId, currentParentResourceId),
-				eq(contentResourceResource.resourceId, resourceId),
-			),
-		)
+	const result = await moveLink(db, {
+		currentParentResourceId, parentResourceId, resourceId, position,
+	})
 
 	if (local) await refreshParents([currentParentResourceId, parentResourceId])
 	else {
@@ -557,22 +524,7 @@ export const updateResourcePositions = async (rawInput: unknown) => {
 		? flattenPositions(input)
 		: input.flatMap((item) => [item, ...(item.children ?? [])])
 	const result = await db.transaction(async (trx) => {
-		for (const {
-			currentParentResourceId,
-			parentResourceId,
-			resourceId,
-			position,
-		} of moves) {
-			await trx
-				.update(contentResourceResource)
-				.set({ position, resourceOfId: parentResourceId })
-				.where(
-					and(
-						eq(contentResourceResource.resourceOfId, currentParentResourceId),
-						eq(contentResourceResource.resourceId, resourceId),
-					),
-				)
-		}
+		for (const move of moves) await moveLink(trx, move)
 		return true
 	})
 

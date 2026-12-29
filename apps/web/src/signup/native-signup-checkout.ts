@@ -24,6 +24,8 @@ export type SignupCheckoutSelection = {
   readonly plan: ProInterval | null;
   readonly origin: string;
   readonly country: string;
+  /** Where Stripe's page leads back to. Not part of the order: see openSignupSession. */
+  readonly returnTo?: string | null | undefined;
 };
 
 export type OpenedSignupSession = {
@@ -79,6 +81,7 @@ export type SignupCheckoutDeps = {
     readonly emailNormalized: string;
     readonly plan: ProInterval;
     readonly quote: SignupQuote;
+    readonly returnTo?: string | null | undefined;
   }) => Promise<"sent" | "refused">;
   /** Slice 1's route, read fresh at the click: an identity can change since start. */
   readonly route: (emailNormalized: string) => Promise<SignupRoute>;
@@ -86,6 +89,7 @@ export type SignupCheckoutDeps = {
   readonly restart: (input: {
     readonly emailNormalized: string;
     readonly plan: ProInterval | null;
+    readonly returnTo?: string | null | undefined;
   }) => Promise<void>;
   /** Opens, reuses or recovers the session and records it (openSignupSession). */
   readonly open: (
@@ -120,6 +124,8 @@ export async function continueSignupCheckout(
     /** The posted offer checked again now (startSignupQuote): its quote,
      * `changed`, or null with no discount posted. */
     readonly offer?: SignupQuote | "changed" | null;
+    /** The lesson or course they came from, for Stripe's page or a new email. */
+    readonly returnTo?: string | null;
   },
   deps: SignupCheckoutDeps,
 ): Promise<SignupCheckoutOutcome> {
@@ -140,10 +146,14 @@ export async function continueSignupCheckout(
     );
   const route = await deps.route(claimed.emailNormalized);
   if (!NATIVE_ROUTES.has(route.kind)) {
-    await deps.restart({ emailNormalized: claimed.emailNormalized, plan: input.selection.plan });
+    await deps.restart({
+      emailNormalized: claimed.emailNormalized,
+      plan: input.selection.plan,
+      returnTo: input.returnTo,
+    });
     return { kind: "check_email" };
   }
-  const opened = await deps.open(claimed, input.selection);
+  const opened = await deps.open(claimed, { ...input.selection, returnTo: input.returnTo });
   if (opened.kind === "refused") return opened;
   return { kind: "redirect", url: opened.session.url };
 }
@@ -169,6 +179,7 @@ async function reissueLostOffer(
     readonly linkToken: unknown;
     readonly selection: SignupCheckoutSelection;
     readonly offer?: SignupQuote | "changed" | null;
+    readonly returnTo?: string | null;
   },
   deps: SignupCheckoutDeps,
 ): Promise<SignupCheckoutOutcome> {
@@ -185,14 +196,15 @@ async function reissueLostOffer(
       ? { kind: "refused", reason: "checkout-retry" }
       : { kind: "refused", reason: "checkout-pending" };
   const sent = await deps
-    .reissue({ emailNormalized, plan, quote: offer })
+    .reissue({ emailNormalized, plan, quote: offer, returnTo: input.returnTo })
     .catch(() => "refused" as const);
   return sent === "sent" ? { kind: "check_email" } : { kind: "refused", reason: "checkout-retry" };
 }
 
 /** A repeat looks this often for the first click's session, */
 export const REPEAT_LOOK_MS = 500;
-/** and in all, reads included, for this long. A database read counts, but isn't cut off. */
+/** and in all, reads included, for this long. In an individual checkout a database read
+ * counts, but isn't cut off. */
 export const REPEAT_WAIT_MS = 8000;
 /** Reading the session at Stripe may take this long, */
 export const REPEAT_READ_MS = 2000;
@@ -451,8 +463,10 @@ const CREATE_SETTLE_SECONDS = 60;
  *   was created under it, so begin a new attempt, but only while it is still
  *   unpinned (r3 p1); otherwise wait. A pinned order is replayed under the
  *   attempt's own idempotency key with its reserved expiry, so Stripe returns
- *   the original session. A changed discount, or an expiry too near for Stripe
- *   to accept a create, looks up the original session instead.
+ *   the original session. Only the lesson to go back to isn't pinned: if this
+ *   click has another one, the builder finds the original page. A changed
+ *   discount, or an expiry too near for Stripe to accept a create, looks up the
+ *   original session instead.
  */
 export async function openSignupSession(
   claimed: ClaimedSignupCheckout,

@@ -1,3 +1,4 @@
+import { SkeletonBox } from "skullet/react";
 import { isMembershipApex } from "../../membership-host";
 import type { Metadata } from "next";
 import { headers } from "next/headers";
@@ -13,7 +14,10 @@ import { getCurrentUserFromRequest } from "../../coursebuilder/current-user";
 import { signIn, signOut } from "../../server/auth";
 import { signInEmailAction } from "../../server/self-service-sign-in";
 import { safeCallbackPath } from "../../server/auth-callback-path";
+import { NavAccountFollows } from "../nav-account-follows";
 import { LoginErrorAlert } from "./login-error";
+import { discountCountry } from "../../subscriptions/discount-pricing";
+import { plansFromSignIn } from "../../subscriptions/pricing-discounts";
 import { membershipLogin } from "../../subscriptions/individual-pricing";
 
 // Server Actions inherit their page duration, including after() work.
@@ -67,15 +71,18 @@ function LoginLoadingState() {
       <h1 className="sr-only" id="auth-loading-title">
         Checking your session
       </h1>
-      <div aria-hidden className="grid animate-pulse gap-3 motion-reduce:animate-none">
-        <span className="h-3 w-24 rounded-full bg-well" />
-        <span className="h-9 w-3/4 rounded-xl bg-well" />
-        <span className="h-5 w-full rounded-lg bg-well" />
+      <div aria-hidden className="grid gap-2.5">
+        <SkeletonBox width="7rem" height="0.875rem" />
+        <SkeletonBox width="72%" height="2.25rem" />
+        <SkeletonBox width="96%" height="1rem" />
+        <SkeletonBox width="62%" height="1rem" />
       </div>
-      <div aria-hidden className="grid animate-pulse gap-4 motion-reduce:animate-none">
-        <span className="h-4 w-28 rounded-full bg-well" />
-        <span className="h-13 w-full rounded-xl bg-well" />
-        <span className="h-13 w-full rounded-xl bg-well" />
+      <div aria-hidden className="grid gap-4">
+        <div className="grid gap-2">
+          <SkeletonBox width="7rem" height="1.25rem" />
+          <SkeletonBox width="100%" height="3.25rem" radius="0.75rem" />
+        </div>
+        <SkeletonBox width="100%" height="3rem" radius="0.75rem" />
       </div>
     </section>
   );
@@ -101,6 +108,31 @@ async function signOutOfEgghead() {
   "use server";
 
   await signOut({ redirectTo: "/" });
+}
+
+/**
+ * Where to go for someone who is signed in and came for no page in particular.
+ * Without access they may still pay for a plan: a team's owner without a seat, or a
+ * member whose card failed. This page can't tell, and their profile can, so it
+ * never offers them another plan here.
+ */
+function NextStep({ hasAccess }: { hasAccess: boolean }) {
+  const account = "View your account and billing";
+  return (
+    <div className="grid gap-4 text-center">
+      <Link
+        className="press inline-flex items-center justify-center rounded-xl border border-yolk-shadow/40 bg-yolk-grad px-7 pt-[15px] pb-[13px] font-extrabold text-yolk-foreground shadow-btn hover:shadow-btn-hover"
+        href={hasAccess ? "/courses" : "/profile"}
+      >
+        {hasAccess ? "Browse courses" : account}
+      </Link>
+      {hasAccess ? (
+        <Link className="underline" href="/profile">
+          {account}
+        </Link>
+      ) : null}
+    </div>
+  );
 }
 
 async function AccountState({
@@ -137,8 +169,11 @@ async function AccountState({
           <a className="text-center font-bold underline" href={callbackUrl}>
             {membership ? "Continue to membership" : "Continue"}
           </a>
-        ) : null}
+        ) : (
+          <NextStep hasAccess={currentUser.user.access.granted} />
+        )}
         <form action={signOutOfEgghead}>
+          <NavAccountFollows signsOut />
           <Button className="w-full" type="submit" variant="ghost">
             Sign out
           </Button>
@@ -197,7 +232,10 @@ async function AccountState({
           {isMembershipApex() ? (
             <p className="text-sm text-muted-foreground">
               We only send a link to an address that has an account. New to egghead?{" "}
-              <Link className="underline" href="/pricing">
+              <Link
+                className="underline"
+                href={await plansFromSignIn(callbackUrl, discountCountry(requestHeaders))}
+              >
                 See membership plans
               </Link>
               .

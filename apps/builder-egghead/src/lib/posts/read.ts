@@ -17,7 +17,7 @@ import {
 	ProductForPostPropsSchema,
 	type ProductForPostProps,
 } from '@/lib/posts'
-import { createNewPostVersion } from '@/lib/posts-version-query'
+import { createNewPostVersion, PostVersionCollisionError } from '@/lib/posts-version-query'
 import { getPricingData } from '@/lib/pricing-query'
 import { EggheadTag, EggheadTagSchema } from '@/lib/tags'
 // Helper functions that need to be imported
@@ -33,6 +33,7 @@ import {
 import { last } from '@coursebuilder/nodash'
 
 import { logger } from '../utils/logger'
+import { withoutPostAudit } from './post-audit'
 import { siteAccess } from './site-access'
 import type { MinimalPost } from './types'
 
@@ -48,16 +49,18 @@ function withLiveChildren<
 	T extends {
 		resources: {
 			deletedAt: Date | null
-			resource: { deletedAt: Date | null } | null
+			resource: { deletedAt: Date | null; fields?: Record<string, unknown> | null } | null
 		}[]
 	},
 >(post: T) {
 	return {
 		...post,
-		resources: post.resources.filter(
-			({ deletedAt, resource }) =>
-				!deletedAt && resource && !resource.deletedAt,
-		),
+		resources: post.resources
+			.filter(({ deletedAt, resource }) => !deletedAt && resource && !resource.deletedAt)
+			.map((edge) => ({
+				...edge,
+				resource: edge.resource && withoutPostAudit(edge.resource),
+			})),
 	}
 }
 
@@ -121,7 +124,7 @@ export async function searchLessons(searchTerm: string) {
 		],
 	})
 
-	return ContentResourceSchema.array().parse(lessons)
+	return ContentResourceSchema.array().parse(lessons.map(withoutPostAudit))
 }
 
 /**
@@ -136,7 +139,10 @@ export const getCachedPost = unstable_cache(
 /**
  * Get a post by slug or ID
  */
-export async function getPost(slug: string): Promise<Post | null> {
+export async function getPost(
+	slug: string,
+	{ initializeVersion = true } = {},
+): Promise<Post | null> {
 	const postData = await db.query.contentResource.findFirst({
 		where: and(
 			isNull(contentResource.deletedAt),
@@ -168,8 +174,8 @@ export async function getPost(slug: string): Promise<Post | null> {
 	if (!parsedPost.success) {
 		console.error(
 			'Error parsing post',
-			parsedPost.error,
-			JSON.stringify(postData),
+			postData.id,
+			parsedPost.error.issues.map(({ path }) => path),
 		)
 		return null
 	}
@@ -179,8 +185,13 @@ export async function getPost(slug: string): Promise<Post | null> {
 		[postData],
 	)
 
-	if (!post.currentVersionId) {
-		await createNewPostVersion(post)
+	if (initializeVersion && !post.currentVersionId) {
+		try {
+			await createNewPostVersion(post)
+		} catch (error) {
+			if (!(error instanceof PostVersionCollisionError)) throw error
+			console.error(error.message, post.id)
+		}
 	}
 
 	return post
@@ -656,7 +667,7 @@ export async function getLatestLessonsForUser(
 		limit,
 	})
 
-	const lessonsParsed = z.array(ContentResourceSchema).safeParse(lessons)
+	const lessonsParsed = z.array(ContentResourceSchema).safeParse(lessons.map(withoutPostAudit))
 	if (!lessonsParsed.success) {
 		console.error('Error parsing latest lessons', lessonsParsed.error)
 		return []

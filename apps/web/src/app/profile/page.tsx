@@ -1,3 +1,4 @@
+import { ProfileLoading } from "./profile-loading";
 import { teamEntryReady } from "../../subscriptions/team-review";
 import { TEAM_PRICING } from "../../subscriptions/team-pricing";
 import type { Metadata } from "next";
@@ -37,6 +38,7 @@ import { MemberGithubControl } from "./member-github-control";
 import { CancelMembershipButton, ManageMembershipButton } from "./manage-membership-button";
 import { ProfileAvatar } from "./profile-avatar";
 import { ShareProfileButton } from "./share-profile-button";
+import { NavAccountFollows } from "../nav-account-follows";
 import { SignOutButton } from "./sign-out-button";
 import { SupportEmail } from "../recovery";
 
@@ -91,32 +93,6 @@ function getPricingHref() {
   ).toString();
 }
 
-function ProfileFallback() {
-  return (
-    <main>
-      <Container as="div" className="gap-y-6" size="wide">
-        <output
-          aria-label="Loading your profile"
-          className={`${profilePanelClassName} animate-pulse p-5 motion-reduce:animate-none sm:p-8`}
-        >
-          <div className="flex items-center gap-4 sm:gap-5">
-            <div className="size-16 rounded-2xl bg-well shadow-well sm:size-20" />
-            <div className="grid flex-1 gap-3">
-              <div className="h-9 w-full max-w-sm rounded-lg bg-well" />
-              <div className="h-3 w-36 rounded-full bg-border-strong" />
-            </div>
-          </div>
-          <span className="sr-only">Loading your profile</span>
-        </output>
-        <div
-          aria-hidden
-          className="h-44 animate-pulse rounded-2xl bg-well shadow-well motion-reduce:animate-none"
-        />
-      </Container>
-    </main>
-  );
-}
-
 type ProfileSearchParams = {
   billing?: string;
   completion?: string;
@@ -131,7 +107,7 @@ export default function ProfilePage({
   searchParams: Promise<ProfileSearchParams>;
 }) {
   return (
-    <Suspense fallback={<ProfileFallback />}>
+    <Suspense fallback={<ProfileLoading label="Loading your profile" />}>
       <ProfileContent searchParams={searchParams} />
     </Suspense>
   );
@@ -625,6 +601,7 @@ async function ProfileContent({ searchParams }: { searchParams: Promise<ProfileS
                 </p>
 
                 <form action={updateProfileName} className="mt-6 grid gap-5">
+                  <NavAccountFollows />
                   <label className="grid gap-2 text-sm font-extrabold" htmlFor="profile-name">
                     Display name
                     <input
@@ -692,6 +669,7 @@ async function ProfileContent({ searchParams }: { searchParams: Promise<ProfileS
                     </p>
                   </div>
                   <form action={signOutOfEgghead}>
+                    <NavAccountFollows signsOut />
                     <SignOutButton />
                   </form>
                 </div>

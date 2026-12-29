@@ -1,0 +1,574 @@
+import * as React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+
+/** Rendering to text keeps no state and runs no effects. This keeps both between
+ * two renders of the same page, in the order the components ask for them. */
+const hooks = vi.hoisted(() => {
+  type Effect = {
+    deps: readonly unknown[] | undefined;
+    run: () => (() => void) | undefined;
+    stop?: (() => void) | undefined;
+  };
+  const kept = { slots: new Array<unknown>(), effects: new Array<Effect>() };
+  const turn = { slot: 0, effect: 0, due: new Array<Effect>() };
+  const slot = (first: unknown) => {
+    const at = turn.slot++;
+    if (at === kept.slots.length)
+      kept.slots.push(typeof first === "function" ? Reflect.apply(first, null, []) : first);
+    return at;
+  };
+  return {
+    kept,
+    turn,
+    useState: (first: unknown) => {
+      const at = slot(first);
+      const set = (next: unknown) => {
+        kept.slots[at] =
+          typeof next === "function" ? Reflect.apply(next, null, [kept.slots[at]]) : next;
+      };
+      return [kept.slots[at], set];
+    },
+    useRef: (first: unknown) => kept.slots[slot({ current: first })],
+    useEffect: (run: Effect["run"], deps?: readonly unknown[]) => {
+      const at = turn.effect++;
+      const before = kept.effects[at];
+      if (before && deps && before.deps?.every((dep, i) => Object.is(dep, deps[i]))) return;
+      const effect: Effect = { deps, run };
+      before?.stop?.();
+      kept.effects[at] = effect;
+      turn.due.push(effect);
+    },
+  };
+});
+vi.mock("react", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("react")>()),
+  useEffect: hooks.useEffect,
+  useRef: hooks.useRef,
+  useState: hooks.useState,
+}));
+const page = vi.hoisted(() => {
+  /** The form on this page, if it has one, and whether it was just sent. */
+  const form: { is: "sign-out" | "name" | null; pending: boolean } = { is: null, pending: false };
+  return { pathname: "/", form, router: { push: vi.fn(), refresh: vi.fn() } };
+});
+vi.mock("react-dom", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("react-dom")>()),
+  useFormStatus: () => ({ pending: page.form.pending }),
+}));
+vi.mock("next/navigation", () => ({
+  usePathname: () => page.pathname,
+  useRouter: () => page.router,
+}));
+vi.mock("next/form", () => ({ default: () => null }));
+vi.mock("next/link", () => ({
+  default: ({ children, href }: { children: React.ReactNode; href: string }) => (
+    <a href={href}>{children}</a>
+  ),
+}));
+
+import { NavAccountFollows } from "../../src/app/nav-account-follows";
+import { SiteNavWithAccount } from "../../src/app/site-nav-with-account";
+
+const MINUTE = 60_000;
+const request = vi.fn<(url: string, init?: RequestInit) => Promise<Response>>();
+const member = () => Response.json({ displayName: "Synthetic", hasProSubscription: true });
+const nobody = () => Response.json({ displayName: null, hasProSubscription: false });
+const failures: [string, () => Promise<Response>][] = [
+  ["a 500", async () => new Response("Internal Server Error", { status: 500 })],
+  // A body that would read as an account, had the status been good.
+  [
+    "a 500 with a body",
+    async () => Response.json({ displayName: null, hasProSubscription: false }, { status: 500 }),
+  ],
+  ["no network", async () => Promise.reject(new TypeError("Failed to fetch"))],
+  ["a body that isn't JSON", async () => new Response("<html></html>")],
+  ["JSON of another shape", async () => Response.json({ message: "Not an account" })],
+];
+
+/** No answer, until the browser gives the request up. */
+const silent = (_url: string, init?: RequestInit) =>
+  new Promise<Response>((_resolve, reject) => {
+    init?.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+  });
+/** A good answer whose body never ends. */
+const endless = async (_url: string, init?: RequestInit) =>
+  new Response(
+    new ReadableStream({
+      start(body) {
+        init?.signal?.addEventListener("abort", () => body.error(init.signal?.reason));
+      },
+    }),
+  );
+
+function header() {
+  hooks.turn.slot = 0;
+  hooks.turn.effect = 0;
+  const html = renderToStaticMarkup(
+    <>
+      <SiteNavWithAccount />
+      {page.form.is ? <NavAccountFollows signsOut={page.form.is === "sign-out"} /> : null}
+    </>,
+  );
+  // What is gone from the page stops after the header's own effects, and before any starts.
+  for (const gone of hooks.kept.effects.splice(hooks.turn.effect)) gone.stop?.();
+  for (const effect of hooks.turn.due.splice(0)) effect.stop = effect.run();
+  return {
+    account: /<a href="\/profile">(.*?)<\/a>/
+      .exec(html)?.[1]
+      ?.replaceAll(/<[^>]+>/g, " ")
+      .trim(),
+    pricing: html.includes('href="/pricing"'),
+  };
+}
+
+/** The header once the check it started has been answered. */
+async function settled(answer: () => Promise<Response> | Response) {
+  const asked = request.mock.calls.length;
+  request.mockImplementationOnce(async () => answer());
+  header();
+  if (request.mock.calls.length === asked) window.dispatchEvent(new Event("focus"));
+  expect(request.mock.calls.length).toBe(asked + 1);
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  return header();
+}
+const later = () => vi.setSystemTime(Date.now() + MINUTE);
+
+const MEMBER = { account: expect.stringMatching(/^Synthetic\s+Pro$/), pricing: false };
+const UNKNOWN = { account: "Account", pricing: false };
+const SIGNED_OUT = { account: "Sign in", pricing: true };
+const FAILED_FIRST = { account: "Sign in", pricing: false };
+
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  hooks.kept.slots.length = 0;
+  hooks.kept.effects.length = 0;
+  hooks.turn.due.length = 0;
+  page.pathname = "/";
+  page.form.is = null;
+  page.form.pending = false;
+  page.router.refresh.mockReset();
+  request.mockReset().mockRejectedValue(new Error("Not expected"));
+  vi.stubGlobal("React", React);
+  vi.stubGlobal("window", new EventTarget());
+  vi.stubGlobal("fetch", request);
+});
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+
+it("claims nothing before the first answer", () => {
+  request.mockReturnValue(new Promise(() => {}));
+  expect(header()).toEqual(UNKNOWN);
+  // Not when it is drawn again either, with the check still open.
+  expect(header()).toEqual(UNKNOWN);
+  expect(request).toHaveBeenCalledOnce();
+});
+
+it("a check cut short by going to another page counts as no answer at all", async () => {
+  request.mockImplementationOnce(silent);
+  header();
+  request.mockReturnValueOnce(new Promise(() => {}));
+  page.pathname = "/courses";
+  header();
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  expect(request.mock.calls.map(([, init]) => init?.signal?.aborted)).toEqual([true, false]);
+  expect(header()).toEqual(UNKNOWN);
+  expect(request).toHaveBeenCalledTimes(2);
+});
+
+it.each(failures)("a member stays a member when a later check fails: %s", async (_how, failed) => {
+  expect(await settled(member)).toEqual(MEMBER);
+  later();
+  expect(await settled(failed)).toEqual(MEMBER);
+  // And again on the next page, which checks once more.
+  later();
+  page.pathname = "/courses";
+  expect(await settled(failed)).toEqual(MEMBER);
+});
+
+it.each(failures)(
+  "a first check that fails offers sign-in and no prices: %s",
+  async (_how, failed) => {
+    expect(await settled(failed)).toEqual(FAILED_FIRST);
+    later();
+    expect(await settled(failed)).toEqual(FAILED_FIRST);
+    later();
+    expect(await settled(nobody)).toEqual(SIGNED_OUT);
+  },
+);
+
+it("somebody whose first check failed is a member again after the next good one", async () => {
+  await settled(async () => new Response(null, { status: 500 }));
+  later();
+  expect(await settled(member)).toEqual(MEMBER);
+});
+
+it("somebody who signed out in another tab is signed out after the next good check", async () => {
+  await settled(member);
+  later();
+  await settled(async () => new Response(null, { status: 500 }));
+  later();
+  expect(await settled(nobody)).toEqual(SIGNED_OUT);
+  // A failure after that doesn't bring the member back.
+  later();
+  expect(await settled(async () => new Response(null, { status: 500 }))).toEqual(SIGNED_OUT);
+});
+
+it("a failed check waits its minute like any other", async () => {
+  await settled(async () => new Response(null, { status: 500 }));
+  window.dispatchEvent(new Event("focus"));
+  expect(request).toHaveBeenCalledOnce();
+});
+
+it.each([
+  ["no answer", silent],
+  ["a body that never ends", endless],
+])("a check that takes longer than ten seconds has failed: %s", async (_how, hanging) => {
+  await settled(member);
+  later();
+  vi.useFakeTimers({ now: Date.now(), toFake: ["Date", "setTimeout", "clearTimeout"] });
+  request.mockImplementationOnce(hanging);
+  window.dispatchEvent(new Event("focus"));
+  await vi.advanceTimersByTimeAsync(9_900);
+  // Still open, so nothing else is asked.
+  window.dispatchEvent(new Event("focus"));
+  expect(request).toHaveBeenCalledTimes(2);
+  expect(request.mock.lastCall?.[1]?.signal?.aborted).toBe(false);
+  await vi.advanceTimersByTimeAsync(200);
+  expect(request.mock.lastCall?.[1]?.signal?.aborted).toBe(true);
+  expect(header()).toEqual(MEMBER);
+  // The minute counts from its start, 10.1 seconds ago, and not from its end.
+  await vi.advanceTimersByTimeAsync(MINUTE - 10_200);
+  window.dispatchEvent(new Event("focus"));
+  expect(request).toHaveBeenCalledTimes(2);
+  // Then the next one goes out, and counts.
+  await vi.advanceTimersByTimeAsync(200);
+  request.mockResolvedValueOnce(nobody());
+  window.dispatchEvent(new Event("focus"));
+  await vi.advanceTimersByTimeAsync(5);
+  expect(request).toHaveBeenCalledTimes(3);
+  expect(header()).toEqual(SIGNED_OUT);
+});
+
+it("a first check that takes too long offers sign-in and no prices", async () => {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  request.mockImplementationOnce(silent);
+  header();
+  await vi.advanceTimersByTimeAsync(9_900);
+  expect(header()).toEqual(UNKNOWN);
+  await vi.advanceTimersByTimeAsync(200);
+  expect(header()).toEqual(FAILED_FIRST);
+});
+
+it("an answered check leaves no timer behind, and its claim has no limit", async () => {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  request.mockResolvedValueOnce(withClaim());
+  let claimed: ((response: Response) => void) | undefined;
+  request.mockReturnValueOnce(new Promise((resolve) => (claimed = resolve)));
+  header();
+  await vi.advanceTimersByTimeAsync(5);
+  expect(vi.getTimerCount()).toBe(0);
+  await vi.advanceTimersByTimeAsync(30_000);
+  expect(page.router.refresh).not.toHaveBeenCalled();
+  claimed?.(new Response(null, { status: 204 }));
+  await vi.advanceTimersByTimeAsync(5);
+  expect(page.router.refresh).toHaveBeenCalledOnce();
+});
+
+const withClaim = () => {
+  const response = member();
+  response.headers.set("X-Egghead-Claim-Lessons", "1");
+  return response;
+};
+const methods = () => request.mock.calls.map(([, init]) => init?.method ?? "GET");
+
+it("still claims watched lessons, a second time when told to, and then refreshes", async () => {
+  const claims = [202, 204].map((status) => new Response(null, { status }));
+  request.mockResolvedValueOnce(withClaim());
+  for (const claim of claims) request.mockResolvedValueOnce(claim);
+  header();
+  await vi.waitFor(() => expect(page.router.refresh).toHaveBeenCalledOnce());
+  expect(methods()).toEqual(["GET", "POST", "POST"]);
+  expect(header()).toEqual(MEMBER);
+});
+
+it("a claim that fails leaves the header alone and refreshes nothing", async () => {
+  request.mockResolvedValueOnce(withClaim()).mockRejectedValueOnce(new TypeError("offline"));
+  header();
+  await vi.waitFor(() => expect(methods()).toEqual(["GET", "POST"]));
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  expect(header()).toEqual(MEMBER);
+  expect(page.router.refresh).not.toHaveBeenCalled();
+});
+
+it("a failed check claims nothing, whatever its body and headers say", async () => {
+  const failed = Response.json(
+    { displayName: "Synthetic", hasProSubscription: true },
+    { status: 500, headers: { "X-Egghead-Claim-Lessons": "1" } },
+  );
+  expect(await settled(() => failed)).toEqual(FAILED_FIRST);
+  expect(methods()).toEqual(["GET"]);
+});
+
+const answered = () => new Promise((resolve) => setTimeout(resolve, 5));
+/** A member on a page with this form. */
+async function memberAt(form: "sign-out" | "name") {
+  page.pathname = "/profile";
+  page.form.is = form;
+  expect(await settled(member)).toEqual(MEMBER);
+  expect(request).toHaveBeenCalledOnce();
+}
+function send() {
+  page.form.pending = true;
+  header();
+  return header();
+}
+/** The action is over and has led home, in the same document. */
+function home() {
+  page.form.is = null;
+  page.form.pending = false;
+  page.pathname = "/";
+  header();
+  return header();
+}
+
+it("signing out takes the name away at once, and asks once more", async () => {
+  await memberAt("sign-out");
+  // Not before the server has answered: until then they are signed in.
+  expect(send()).toEqual(MEMBER);
+  request.mockResolvedValueOnce(nobody());
+  expect(home()).toEqual(FAILED_FIRST);
+  await answered();
+  expect(header()).toEqual(SIGNED_OUT);
+  expect(request).toHaveBeenCalledTimes(2);
+  // The minute counts again from there.
+  page.pathname = "/courses";
+  expect(header()).toEqual(SIGNED_OUT);
+  window.dispatchEvent(new Event("focus"));
+  expect(request).toHaveBeenCalledTimes(2);
+});
+
+it.each([...failures, ["no answer yet", () => new Promise<Response>(() => {})] as const])(
+  "signing out never leaves the name there when the check after it fails: %s",
+  async (_how, failed) => {
+    await memberAt("sign-out");
+    send();
+    request.mockImplementationOnce(failed);
+    expect(home()).toEqual(FAILED_FIRST);
+    await answered();
+    expect(header()).toEqual(FAILED_FIRST);
+    expect(request).toHaveBeenCalledTimes(2);
+  },
+);
+
+it("a check from before signing out can't bring the name back", async () => {
+  await memberAt("sign-out");
+  later();
+  let answer: ((response: Response) => void) | undefined;
+  request.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+  window.dispatchEvent(new Event("focus"));
+  expect(request).toHaveBeenCalledTimes(2);
+  send();
+  request.mockReturnValueOnce(new Promise(() => {}));
+  // The old answer arrives just as the form's page goes, before the header is drawn again.
+  page.form.is = null;
+  header();
+  answer?.(member());
+  await answered();
+  expect(header()).toEqual(FAILED_FIRST);
+  expect(request).toHaveBeenCalledTimes(3);
+});
+
+const LATER = 5_000;
+/** Timers stand still from here, and the header is drawn whenever they have run. */
+const stopTheClock = () =>
+  vi.useFakeTimers({ now: Date.now(), toFake: ["Date", "setTimeout", "clearTimeout"] });
+async function after(ms: number) {
+  await vi.advanceTimersByTimeAsync(ms);
+  header();
+  await vi.advanceTimersByTimeAsync(0);
+  return header();
+}
+const failing = async () => new Response(null, { status: 503 });
+/** Half an hour on the same page. Nothing more may be asked by itself. */
+async function nothingMore(checks: number) {
+  expect(request).toHaveBeenCalledTimes(checks);
+  await after(30 * MINUTE);
+  expect(request).toHaveBeenCalledTimes(checks);
+  expect(vi.getTimerCount()).toBe(0);
+}
+
+it("a page left while the sign-out still runs: the name goes for good with the later check", async () => {
+  await memberAt("sign-out");
+  stopTheClock();
+  send();
+  // The session is still there when the first check comes.
+  request.mockResolvedValueOnce(member()).mockResolvedValueOnce(nobody());
+  expect(home()).toEqual(FAILED_FIRST);
+  expect(await after(5)).toEqual(MEMBER);
+  expect(await after(LATER - 100)).toEqual(MEMBER);
+  expect(request).toHaveBeenCalledTimes(2);
+  expect(await after(200)).toEqual(SIGNED_OUT);
+  await nothingMore(3);
+});
+
+it("a sign-out that didn't get through, and nor did the check: the name is back later", async () => {
+  await memberAt("sign-out");
+  stopTheClock();
+  send();
+  request.mockImplementationOnce(failing).mockResolvedValueOnce(member());
+  page.form.pending = false;
+  header();
+  expect(await after(5)).toEqual(FAILED_FIRST);
+  expect(await after(LATER)).toEqual(MEMBER);
+  await nothingMore(3);
+});
+
+it("a sign-out that is over with the name still there is looked at once more", async () => {
+  await memberAt("sign-out");
+  stopTheClock();
+  send();
+  request.mockResolvedValueOnce(member()).mockResolvedValueOnce(member());
+  page.form.pending = false;
+  header();
+  expect(header()).toEqual(FAILED_FIRST);
+  expect(await after(5)).toEqual(MEMBER);
+  expect(await after(LATER)).toEqual(MEMBER);
+  await nothingMore(3);
+});
+
+it("both checks after a sign-out fail: no third by itself, but the next page asks", async () => {
+  await memberAt("sign-out");
+  stopTheClock();
+  send();
+  request.mockImplementationOnce(failing).mockImplementationOnce(failing);
+  home();
+  await after(5);
+  expect(await after(LATER)).toEqual(FAILED_FIRST);
+  await nothingMore(3);
+  // Neither has used up the minute.
+  request.mockImplementationOnce(failing).mockResolvedValueOnce(member());
+  window.dispatchEvent(new Event("focus"));
+  await after(5);
+  page.pathname = "/courses";
+  header();
+  expect(await after(5)).toEqual(MEMBER);
+  // That was an answer, so the minute counts again.
+  window.dispatchEvent(new Event("focus"));
+  await nothingMore(5);
+});
+
+it("the next page needn't wait for the later check, which goes once the sign-out is certain", async () => {
+  await memberAt("sign-out");
+  stopTheClock();
+  send();
+  request.mockResolvedValueOnce(member()).mockResolvedValueOnce(member());
+  home();
+  await after(5);
+  page.pathname = "/courses";
+  header();
+  // Still the member: this one came too early as well, and the later check stays.
+  expect(await after(5)).toEqual(MEMBER);
+  expect(vi.getTimerCount()).toBe(1);
+  request.mockResolvedValueOnce(nobody());
+  page.pathname = "/lessons";
+  header();
+  expect(await after(5)).toEqual(SIGNED_OUT);
+  await nothingMore(4);
+});
+
+it("a check that hangs is given up first, and then made once more", async () => {
+  await memberAt("sign-out");
+  stopTheClock();
+  send();
+  request.mockImplementationOnce(silent).mockResolvedValueOnce(nobody());
+  home();
+  await after(10_100);
+  expect(request).toHaveBeenCalledTimes(2);
+  expect(await after(LATER)).toEqual(SIGNED_OUT);
+  await nothingMore(3);
+});
+
+it("a new name whose page was left early gets one later check, whatever the first one says", async () => {
+  await memberAt("name");
+  stopTheClock();
+  send();
+  request
+    .mockResolvedValueOnce(member())
+    .mockResolvedValueOnce(Response.json({ displayName: "Renamed", hasProSubscription: true }));
+  expect(home()).toEqual(MEMBER);
+  expect(await after(5)).toEqual(MEMBER);
+  expect((await after(LATER)).account).toMatch(/^Renamed\s+Pro$/);
+  await nothingMore(3);
+});
+
+it("a new name whose check fails is looked at once more", async () => {
+  await memberAt("name");
+  stopTheClock();
+  send();
+  request
+    .mockImplementationOnce(failing)
+    .mockResolvedValueOnce(Response.json({ displayName: "Renamed", hasProSubscription: true }));
+  page.form.pending = false;
+  header();
+  expect(await after(5)).toEqual(MEMBER);
+  expect((await after(LATER)).account).toMatch(/^Renamed\s+Pro$/);
+  await nothingMore(3);
+});
+
+it("no later check once the header itself is gone", async () => {
+  await memberAt("sign-out");
+  stopTheClock();
+  send();
+  request.mockImplementationOnce(failing);
+  home();
+  await after(5);
+  expect(vi.getTimerCount()).toBe(1);
+  for (const effect of hooks.kept.effects.splice(0)) effect.stop?.();
+  expect(vi.getTimerCount()).toBe(0);
+  await vi.advanceTimersByTimeAsync(MINUTE);
+  expect(request).toHaveBeenCalledTimes(2);
+});
+
+it("a second press starts over, with one later check for both", async () => {
+  await memberAt("name");
+  stopTheClock();
+  const press = async (form: "sign-out" | "name") => {
+    page.form.is = form;
+    send();
+    request.mockImplementationOnce(failing);
+    page.form.pending = false;
+    header();
+    return after(5);
+  };
+  expect(await press("name")).toEqual(MEMBER);
+  await after(2_000);
+  expect(await press("sign-out")).toEqual(FAILED_FIRST);
+  expect(vi.getTimerCount()).toBe(1);
+  request.mockResolvedValueOnce(nobody());
+  await after(LATER);
+  expect(header()).toEqual(SIGNED_OUT);
+  await nothingMore(4);
+});
+
+it("a new name is there at once, and the old one stays until then", async () => {
+  await memberAt("name");
+  stopTheClock();
+  send();
+  request.mockResolvedValueOnce(
+    Response.json({ displayName: "Renamed", hasProSubscription: true }),
+  );
+  page.form.pending = false;
+  header();
+  expect(header()).toEqual(MEMBER);
+  expect((await after(5)).account).toMatch(/^Renamed\s+Pro$/);
+  await nothingMore(2);
+});
+
+it("a form nobody sent changes nothing when its page goes", async () => {
+  await memberAt("sign-out");
+  expect(home()).toEqual(MEMBER);
+  expect(request).toHaveBeenCalledOnce();
+});

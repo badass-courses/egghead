@@ -20,6 +20,12 @@ export type CheckoutRefusalCause =
   | "library-access"
   | "old-site-plan"
   | "old-site-unread"
+  | "old-plan-missing"
+  | "customer-missing"
+  | "plans-unread"
+  | "charges-unread"
+  | "invoices-unread"
+  | "owner-unread"
   | UnlinkedRefusal
   | BillingRefusal["refused"]
   | "team-owner"

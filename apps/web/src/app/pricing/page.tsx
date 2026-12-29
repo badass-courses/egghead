@@ -1,11 +1,13 @@
+import { SkeletonBox } from "skullet/react";
 import { contentReturnPath, returnQuery } from "@egghead/core/content-return";
 import { checkoutConfirmation } from "../../subscriptions/confirmation-path";
 import { loadPricingDiscounts } from "../../subscriptions/pricing-discounts";
-import { discountCountry, pricesFor } from "../../subscriptions/discount-pricing";
+import { discountCountry, keptDiscount, pricesFor } from "../../subscriptions/discount-pricing";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { headers } from "next/headers";
 import { SHARE_PICTURE } from "../../content/share-picture";
+import { MembershipPicker } from "./membership-picker";
 import { TEAM_PRICING, TEAM_INQUIRY } from "../../subscriptions/team-pricing";
 import { teamCountry, teamEntryReady, teamRates } from "../../subscriptions/team-review";
 import { isMembershipApex } from "../../membership-host";
@@ -15,6 +17,7 @@ import { redirect } from "next/navigation";
 import { Suspense } from "react";
 import { Container } from "@egghead/ui/container";
 import { getCurrentSubscriptionForUser, hasLibraryAccess } from "../../subscriptions/status";
+import { discountQuery } from "@egghead/core/membership-offer";
 import { individualPlan, individualPricing } from "../../subscriptions/individual-pricing";
 import { getOwnedTeamSubscription } from "../../subscriptions/team";
 import { membershipIntervalLabel } from "../../subscriptions/billing";
@@ -98,10 +101,17 @@ function pricingNotice(
   signupFormError: boolean,
   guestOfferChanged: boolean,
   /** What really stands below the notice: the plans, the email form of a signed-out
-   * buyer, or the link back to pricing. */
-  below: { readonly plans: boolean; readonly email: boolean; readonly startAgain: boolean },
+   * buyer, the link back to pricing, or a payment problem. */
+  below: {
+    readonly plans: boolean;
+    readonly email: boolean;
+    readonly startAgain: boolean;
+    readonly paymentProblem: boolean;
+  },
 ) {
-  const error = query["error"];
+  // With a payment problem there is no checkout to try again. Paying twice is still a risk.
+  const error =
+    below.paymentProblem && !saysBillingElsewhere(query["error"]) ? undefined : query["error"];
   if (team) {
     if (error === "changed")
       return below.plans
@@ -193,6 +203,24 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
   // A failed read withholds the offer. It never falls back to full price.
   const discounts = country === null ? null : await loadPricingDiscounts();
   const teamRegion = team ? teamCountry(await headers()) : "";
+  const hint = query["plan"] ?? query["interval"];
+  const requested = team ? individualPlan(hint) : individual ? individualPlan(query["plan"]) : null;
+  // They had this price and lost their session. It ended before they were back, or it
+  // doesn't hold where they are now: the usual price has a button, this address none.
+  // After a failed read nobody knows, so the address keeps it for the next try.
+  if (
+    query["resume"] !== undefined &&
+    (query["coupon"] ?? query["ppp"]) !== undefined &&
+    requested &&
+    country !== null &&
+    discounts !== null &&
+    pricesFor(query, requested, country, discounts).discount === "unavailable"
+  )
+    redirect(individualPricing(requested, "resume", returnTo));
+  const kept = country === null ? undefined : keptDiscount(query, requested, country, discounts);
+  // Back from Stripe with a discount that ended meanwhile: the usual price, and a button.
+  const ended = query["cancelled"] !== undefined && requested !== null && !kept;
+  const chosen = ended ? { ...query, coupon: undefined, ppp: undefined } : query;
   const options: SubscriptionOption[] = products.flatMap((product) =>
     membershipPrices(product)
       .toSorted((a, b) => (a.fields.offer?.position ?? 0) - (b.fields.offer?.position ?? 0))
@@ -215,7 +243,7 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
           {
             productId: product.id,
             volume,
-            ...(volume && country !== null ? pricesFor(query, volume, country, discounts) : {}),
+            ...(volume && country !== null ? pricesFor(chosen, volume, country, discounts) : {}),
             priceId: price.id,
             name: product.name,
             description: product.fields.description ?? null,
@@ -231,8 +259,6 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
         ];
       }),
   );
-  const hint = query["plan"] ?? query["interval"];
-  const requested = team ? individualPlan(hint) : individual ? individualPlan(query["plan"]) : null;
   const raw =
     query["quantity"] ?? query["seats"] ?? (query["error"] === "invalid-seats" ? "" : "2");
   const seats =
@@ -285,14 +311,21 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
       teamSubscription !== null &&
       teamSubscription.id === currentSubscription?.id &&
       teamSubscription.capacityReviewRequired,
+    // With access of another kind (a gift, lifetime) they have what they came for.
+    paymentProblem: currentSubscription?.status === "past_due" && !libraryAccess,
   });
-  // These three show their own way on, and neither the plans nor the links.
-  const settled = panel === "current" || panel === "over-capacity" || panel === "closed";
+  // These show their own way on, and neither the plans nor the links.
+  const settled =
+    panel === "current" ||
+    panel === "over-capacity" ||
+    panel === "payment-problem" ||
+    panel === "closed";
   const showsPlans = panel === "options" && !checkBilling && !unavailablePlan;
   const notice = pricingNotice(query, team, signupFormError, guestOfferChanged, {
     plans: showsPlans,
     email: showsPlans && nativeSignup && !query["resume"],
     startAgain: startAgain && checkBilling && !settled,
+    paymentProblem: panel === "payment-problem",
   });
 
   return (
@@ -301,19 +334,14 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
         <h1 className="text-balance text-4xl font-black tracking-tight">Membership</h1>
         {/* The team page would only tell a team's owner that they have access. */}
         {showsPlans && teamsOpen && !teamSubscription ? (
-          <p className="font-semibold">
-            {team ? "Just for you? " : "Buying for a team? "}
-            <Link
-              className="underline"
-              href={
-                team
-                  ? individualPricing(requested, "start", returnTo)
-                  : TEAM_PRICING + (requested ? "&plan=" + requested : "") + returnQuery(returnTo)
-              }
-            >
-              {team ? "See individual plans" : "See Team Pro plans"}
-            </Link>
-          </p>
+          <MembershipPicker
+            team={team}
+            otherPlan={
+              team
+                ? individualPricing(requested, "start", returnTo)
+                : TEAM_PRICING + (requested ? "&plan=" + requested : "") + returnQuery(returnTo)
+            }
+          />
         ) : null}
       </header>
       {notice ? (
@@ -353,12 +381,26 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
             Choose who keeps a seat
           </Link>
         </div>
+      ) : panel === "payment-problem" ? (
+        <div className="grid gap-3 rounded-2xl bg-well p-5 text-center shadow-well">
+          <p className="font-extrabold">Your membership has a payment problem.</p>
+          {/* The profile asks Stripe, so it can say how to pay this plan. */}
+          <Link
+            className="press inline-flex items-center justify-center rounded-xl border border-border-strong bg-surface-grad px-7 pt-[15px] pb-[13px] font-extrabold shadow-btn-ghost"
+            href="/profile"
+          >
+            Check your membership
+          </Link>
+        </div>
       ) : panel === "closed" ? (
         <ClosedMembershipPricing />
       ) : checkBilling ? (
         <div className="grid gap-3 text-center">
           {startAgain ? (
-            <Link className="underline" href={individualPricing(requested, "start", returnTo)}>
+            <Link
+              className="underline"
+              href={individualPricing(requested, "start", returnTo) + discountQuery(kept)}
+            >
               Back to pricing
             </Link>
           ) : null}
@@ -426,6 +468,7 @@ export default function PricingPage(props: PricingProps) {
         fallback={
           <section aria-busy="true" className={subscriptionPanelClassName}>
             <p className="text-center font-bold text-muted-foreground">Checking your membership…</p>
+            <SkeletonBox width="100%" height="3rem" radius="0.75rem" />
           </section>
         }
       >

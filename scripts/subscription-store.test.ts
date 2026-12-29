@@ -117,7 +117,11 @@ const mysqlPath = await realpath(
 );
 mock.module(mysqlPath, {
   defaultExport: {
-    createPool: () => ({ query, getConnection: async () => ({ query, release: () => undefined }) }),
+    createPool: () => ({
+      query,
+      getConnection: async () => ({ query, release: () => undefined }),
+      pool: { on: () => {} },
+    }),
   },
 });
 const { getEggheadDatabase } = await import("../apps/web/src/db/adapter");

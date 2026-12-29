@@ -61,6 +61,7 @@ jobs:
           {
             echo "db-tests=$(changed \
               "apps/web/src/progress/**" \
+              "apps/web/src/app/api/nav-account/route.ts" \
               "apps/web/src/db/**" \
               "apps/web/test/auth/**" \
               "apps/web/vitest.auth.config.ts" \
@@ -69,8 +70,11 @@ jobs:
               "scripts/progress-import*" \
               "scripts/sql/rails-progress-export*" \
               "apps/web/src/access/**" \
+              "apps/web/src/marketing/**" \
+              "scripts/marketing-*" \
               "apps/web/src/signup/**" \
               "scripts/legacy-identity-index*" \
+              "scripts/legacy-identity-seal.ts" \
               "scripts/native-signup*.mysql.test.ts" \
               "scripts/team-checkout-fixture.ts" \
               "scripts/close-refunded-order*" \
@@ -87,6 +91,10 @@ jobs:
               "scripts/sql/returned-payer-lift.sql" \
               "scripts/rails-returned-payer-proof.rb" \
               "scripts/erasure-cb-*" \
+              "scripts/erasure-kept-file*" \
+              "scripts/erasure-old-site-only*" \
+              "scripts/rails-kept-file*" \
+              "scripts/sql/rails-kept-file.sql" \
               "packages/core/**" \
               "packages/discounts/**" \
               "packages/ui/**" \
@@ -149,9 +157,12 @@ jobs:
               "packages/workshops/**" \
               "apps/web/src/db/**" \
               "apps/web/src/content/course.ts" \
+              "apps/web/src/content/course-access.ts" \
               "apps/web/src/content/lesson.ts" \
               "apps/web/src/content/lesson-access.ts" \
               "apps/web/src/content/publication.ts" \
+              "apps/web/src/content/search.ts" \
+              "apps/web/src/feeds/instructor-podcast.ts" \
               "packages/core/**" \
               "scripts/mysql-schema-load.ts" \
               "package.json" \

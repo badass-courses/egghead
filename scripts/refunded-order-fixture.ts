@@ -3,10 +3,27 @@
 import assert from "node:assert/strict";
 import { StripePaymentAdapter } from "@coursebuilder/commerce/stripe-provider";
 import { EGGHEAD_STRIPE_CATALOGUE } from "@egghead/core/egghead-catalogue";
+import {
+  membershipCustomerMetadata,
+  signupGuestCustomerMetadata,
+} from "@egghead/core/membership-offer";
 import type { Connection } from "mysql2/promise";
 import { applyClose, planClose } from "./close-refunded-order";
 
 type Metadata = Record<string, string>;
+export type FakeCustomer = {
+  id: string;
+  email: string;
+  metadata: Metadata;
+  balance?: number;
+  livemode?: boolean;
+  deleted?: true;
+};
+/** What checkout wrote on the customer of an order with these tags. */
+const customerOf = (order: Metadata): Metadata =>
+  order["userId"]
+    ? membershipCustomerMetadata(order["userId"])
+    : signupGuestCustomerMetadata(order["signup_intent_id"] ?? "");
 export type FakeSession = {
   id: string;
   customer: string;
@@ -36,14 +53,16 @@ type FakeInvoice = {
   currency: string;
   charge: string | null;
 };
-type FakeCharge = { id: string; amount_captured: number; disputed: boolean };
+type FakeCharge = { id: string; customer: string; amount_captured: number; disputed: boolean };
 type FakeRefund = { id: string; charge: string; status: string; amount: number; currency: string };
 
 export const secondsAgo = (seconds: number) => Math.floor(Date.now() / 1000) - seconds;
 
 export function refundedStripe() {
   const state = {
-    customers: [] as { id: string; email: string }[],
+    /** The mode of the key, and of every customer that says nothing else. */
+    live: false,
+    customers: [] as FakeCustomer[],
     sessions: [] as FakeSession[],
     plans: [] as FakePlan[],
     invoices: [] as FakeInvoice[],
@@ -92,7 +111,22 @@ export function refundedStripe() {
           { limit },
         ),
       ),
-    retrieve: (id: string) => read("customers.retrieve", () => ({ id, balance: 0 })),
+    retrieve: (id: string) =>
+      read("customers.retrieve", () => {
+        const found = state.customers.find((row) => row.id === id);
+        if (!found)
+          throw Object.assign(new Error("no such customer"), {
+            type: "StripeInvalidRequestError",
+            code: "resource_missing",
+            statusCode: 404,
+          });
+        if (found.deleted) return { id, deleted: true };
+        return {
+          ...found,
+          balance: found.balance ?? 0,
+          livemode: found.livemode ?? state.live,
+        };
+      }),
   });
   Object.assign(stripe.checkout.sessions, {
     retrieve: (id: string) =>
@@ -132,11 +166,13 @@ export function refundedStripe() {
       }),
     list: ({ customer, status, ...input }: Page & { customer: string; status: string }) =>
       read("subscriptions.list", () => {
-        // Stripe leaves canceled plans out of anything narrower.
-        assert.equal(status, "all");
+        // Without a status Stripe leaves canceled plans out. The only other list anyone
+        // asks for is of the canceled ones, to find whose they are.
+        assert.ok(["all", "canceled"].includes(status), "a list that hides some plans");
         return page(
           state.plans
             .filter((row) => row.customer === customer)
+            .filter((row) => status === "all" || row.status === status)
             .map((row) =>
               Object.assign(row, {
                 items: {
@@ -163,6 +199,13 @@ export function refundedStripe() {
       ),
   });
   Object.assign(stripe.charges, {
+    list: ({ customer, ...input }: Page & { customer: string }) =>
+      read("charges.list", () =>
+        page(
+          state.charges.filter((charge) => charge.customer === customer),
+          input,
+        ),
+      ),
     retrieve: (id: string) =>
       read("charges.retrieve", () => {
         const found = state.charges.find((row) => row.id === id);
@@ -226,7 +269,12 @@ export function refundedStripe() {
       currency: "usd",
       charge: `ch_${n}`,
     };
-    const charge: FakeCharge = { id: `ch_${n}`, amount_captured: amount, disputed: false };
+    const charge: FakeCharge = {
+      id: `ch_${n}`,
+      customer,
+      amount_captured: amount,
+      disputed: false,
+    };
     const refund: FakeRefund = {
       id: `re_${n}`,
       charge: charge.id,
@@ -235,7 +283,7 @@ export function refundedStripe() {
       currency: "usd",
     };
     if (!state.customers.some((row) => row.id === customer))
-      state.customers.push({ id: customer, email });
+      state.customers.push({ id: customer, email, metadata: customerOf(metadata) });
     state.sessions.push(session);
     state.plans.push(plan);
     state.invoices.push(invoice);

@@ -96,7 +96,7 @@ void test("real MySQL: a send that throws after the claim is ambiguous, and a re
     }),
     receipt,
   );
-  assert.equal(again, "duplicate");
+  assert.equal(again, "ambiguous");
   assert.equal(sends, 1);
 });
 

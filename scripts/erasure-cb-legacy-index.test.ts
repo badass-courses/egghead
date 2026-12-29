@@ -173,6 +173,22 @@ void test("legacy index absent: the pass runs unchanged before the DDL, with no 
     assert.equal(await targetExists(f), 0);
   }));
 
+/** Somebody deleted earlier: nobody has to be asked about a row they still have. */
+const deletedBefore = async (f: IndexFixture, railsUserId: string) => {
+  const marker = await legacyRailsIdMarker(railsUserId, await indexKey(INDEX_KEY_A));
+  const fingerprint = await indexFingerprint(INDEX_KEY_A);
+  await f.db.execute(
+    "INSERT INTO egghead_LegacyIdentityErasure (railsIdHmac, keyFingerprint) VALUES (?, ?)",
+    [marker, fingerprint],
+  );
+  return `${marker}:${fingerprint}`;
+};
+const blockersOf = async (f: IndexFixture) =>
+  z
+    .object({ targets: z.array(z.object({ blockers: z.array(z.string()) })) })
+    .parse(JSON.parse(await readFile(f.out, "utf8")))
+    .targets.flatMap((target) => target.blockers);
+
 void test("legacy index: deletes by Rails id, by index-key HMAC and both; sealed counts; zero-row readback; value-free", async () =>
   fixture(async (f) => {
     await addLegacyIndex(f);
@@ -187,10 +203,11 @@ void test("legacy index: deletes by Rails id, by index-key HMAC and both; sealed
       rows: [
         { emailHmac: current, railsUserId: "777" }, // both
         { emailHmac: old, railsUserId: "777" }, // Rails id only: an old address
-        { emailHmac: current, railsUserId: "888" }, // HMAC only: a Rails id the pass does not know
+        { emailHmac: current, railsUserId: "888" }, // HMAC only: somebody deleted before
         { emailHmac: bystander, railsUserId: "999" }, // someone else: kept
       ],
     });
+    const before = await deletedBefore(f, "888");
     const env = indexEnv(f);
     assert.equal(await dryWith(f, env), 0);
     const receipt = await indexReceipt(f);
@@ -204,7 +221,10 @@ void test("legacy index: deletes by Rails id, by index-key HMAC and both; sealed
     assert.equal(await runCli(apply.argv, env, { http: f.http, emit: f.emit }), 0);
     assert.deepEqual(await indexRows(f), [`999:${bystander}`]);
     const marker = await legacyRailsIdMarker("777", await indexKey(INDEX_KEY_A));
-    assert.deepEqual(await markerRows(f), [`${marker}:${await indexFingerprint(INDEX_KEY_A)}`]);
+    assert.deepEqual(
+      await markerRows(f),
+      [`${marker}:${await indexFingerprint(INDEX_KEY_A)}`, before].toSorted(),
+    );
     const journal = await readFile(path.join(f.dir, "apply.jsonl"), "utf8");
     assert.ok(journal.includes("clean_readback"));
     // Counts only: no digest, key or fingerprint in the receipt or the journal.
@@ -228,6 +248,8 @@ void test("legacy index: with no Rails id known, the HMAC alone still deletes th
         { emailHmac: other, railsUserId: "555" },
       ],
     });
+    // Unmarked, 555 could be anybody and would hold, as in B1 below.
+    const before = await deletedBefore(f, "555");
     const env = indexEnv(f);
     assert.equal(await dryWith(f, env), 0);
     assert.deepEqual((await indexReceipt(f)).tables["egghead_LegacyIdentityIndex"], {
@@ -238,7 +260,7 @@ void test("legacy index: with no Rails id known, the HMAC alone still deletes th
     assert.equal(await runCli(apply.argv, env, { http: f.http, emit: f.emit }), 0);
     // Rails id 555 was never bound to this CB user, so its other address is not this subject's.
     assert.deepEqual(await indexRows(f), [`555:${other}`]);
-    assert.deepEqual(await markerRows(f), []);
+    assert.deepEqual(await markerRows(f), [before]);
   }));
 
 void test("legacy index custody: rows need the key, and the key must match every stored generation", async () =>
@@ -309,6 +331,37 @@ void test("legacy index custody: rows need the key, and the key must match every
     );
   }));
 
+for (const [table, code] of [
+  ["Index", "LEGACY_INDEX_TABLE_MISSING"],
+  ["IndexRun", "LEGACY_INDEX_RUN_TABLE_MISSING"],
+  ["IndexLock", "LEGACY_INDEX_LOCK_TABLE_MISSING"],
+  ["Erasure", "LEGACY_INDEX_MARKER_TABLE_MISSING"],
+] as const)
+  void test(`a lost index table deletes nobody: only egghead_LegacyIdentity${table} is gone`, async () =>
+    fixture(async (f) => {
+      await addLegacyIndex(f);
+      await bindRailsId(f, "777");
+      await f.db.query(`DROP TABLE egghead_LegacyIdentity${table}`);
+      await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
+      await assert.rejects(dryWith(f, indexEnv(f)), { message: code });
+      assert.equal(await targetExists(f), 1);
+    }));
+
+void test("a lost index table deletes nobody: any one table that is left says there was an index", async () => {
+  const all = ["IndexRun", "IndexLock", "Erasure"];
+  await sequence(all, async (left) =>
+    fixture(async (f) => {
+      await addLegacyIndex(f);
+      const gone = ["Index", ...all.filter((table) => table !== left)];
+      await f.db.query(
+        `DROP TABLE ${gone.map((table) => `egghead_LegacyIdentity${table}`).join(", ")}`,
+      );
+      await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
+      await assert.rejects(dryWith(f, indexEnv(f)), { message: "LEGACY_INDEX_TABLE_MISSING" });
+    }),
+  );
+});
+
 void test("legacy index markers: an erasure before any load needs the key, records the Rails id, and a stale export is then withheld", async () =>
   fixture(async (f) => {
     await addLegacyIndex(f);
@@ -367,34 +420,43 @@ void test("legacy index markers: an erasure before any load needs the key, recor
     );
   }));
 
-void test("legacy index: a loader row landing after the dry run refuses apply as drift, deleting nothing", async () =>
-  fixture(async (f) => {
-    await addLegacyIndex(f);
-    await bindRailsId(f, "777");
-    const current = await indexHmac("erase@example.invalid", INDEX_KEY_A);
-    await loadIndexRun(f, {
-      runId: "run-a",
-      keyHex: INDEX_KEY_A,
-      completed: true,
-      rows: [{ emailHmac: current, railsUserId: "777" }],
-    });
-    const env = indexEnv(f);
-    assert.equal(await dryWith(f, env), 0);
-    await loadIndexRun(f, {
-      runId: "run-a2",
-      keyHex: INDEX_KEY_A,
-      completed: false,
-      rows: [{ emailHmac: current, railsUserId: "4242" }],
-    });
-    const before = await indexRows(f);
-    const apply = await f.applyArgs();
-    await assert.rejects(
-      runCli(apply.argv, env, { http: f.http, emit: f.emit }),
-      /^ErasureError: DELETE_SET_DRIFT$/,
-    );
-    assert.equal(await targetExists(f), 1);
-    assert.deepEqual(await indexRows(f), before);
-  }));
+for (const [whose, railsUserId, code] of [
+  ["the person's own", "777", /^ErasureError: DELETE_SET_DRIFT$/],
+  ["another account's", "4242", /^ErasureError: NOTHING_DELETABLE$/],
+] as const)
+  void test(`legacy index: ${whose} loader row landing after the dry run refuses apply, deleting nothing`, async () =>
+    fixture(async (f) => {
+      await addLegacyIndex(f);
+      await bindRailsId(f, "777");
+      const current = await indexHmac("erase@example.invalid", INDEX_KEY_A);
+      await loadIndexRun(f, {
+        runId: "run-a",
+        keyHex: INDEX_KEY_A,
+        completed: true,
+        rows: [{ emailHmac: current, railsUserId: "777" }],
+      });
+      const env = indexEnv(f);
+      assert.equal(await dryWith(f, env), 0);
+      await loadIndexRun(f, {
+        runId: "run-a2",
+        keyHex: INDEX_KEY_A,
+        completed: false,
+        rows: [
+          {
+            emailHmac:
+              railsUserId === "777"
+                ? await indexHmac("old-address@example.invalid", INDEX_KEY_A)
+                : current,
+            railsUserId,
+          },
+        ],
+      });
+      const before = await indexRows(f);
+      const apply = await f.applyArgs();
+      await assert.rejects(runCli(apply.argv, env, { http: f.http, emit: f.emit }), code);
+      assert.equal(await targetExists(f), 1);
+      assert.deepEqual(await indexRows(f), before);
+    }));
 
 void test("legacy index: the apply transaction holds the loader's lock until commit", async () =>
   fixture(async (f) => {
@@ -722,7 +784,7 @@ void test("legacy index markers: a marker missing after commit fails the readbac
     );
   }));
 
-void test("legacy index B1: an erased address removes every Rails id's row for it, counted in the seal; only the subject's Rails id is marked", async () =>
+void test("legacy index B1: another old account at the address holds the person, and nothing is deleted", async () =>
   fixture(async (f) => {
     await addLegacyIndex(f);
     await bindRailsId(f, "777");
@@ -736,19 +798,11 @@ void test("legacy index B1: an erased address removes every Rails id's row for i
         { emailHmac: shared, railsUserId: "888" },
       ],
     });
-    const env = indexEnv(f);
-    assert.equal(await dryWith(f, env), 0);
-    const receipt = await indexReceipt(f);
-    assert.equal(receipt.tables["egghead_LegacyIdentityIndex"]?.delete, 2);
-    assert.equal(receipt.targets[0]?.tables["egghead_LegacyIdentityIndex"]?.delete, 2);
-    const apply = await f.applyArgs();
-    assert.equal(await runCli(apply.argv, env, { http: f.http, emit: f.emit }), 0);
-    assert.deepEqual(await indexRows(f), []);
-    // Rails user 888 is not erased: its address row goes (the address is tombstoned
-    // and can never route), but no marker fences 888's other addresses.
-    assert.deepEqual(await markerRows(f), [
-      `${await legacyRailsIdMarker("777", await indexKey(INDEX_KEY_A))}:${await indexFingerprint(INDEX_KEY_A)}`,
-    ]);
+    // This evidence doesn't say who has the address: erasure-cb-without-rails.mysql.test.ts.
+    assert.equal(await dryWith(f, indexEnv(f)), 3);
+    assert.deepEqual(await blockersOf(f), ["SHARED_ADDRESS_UNCLEAR"]);
+    assert.deepEqual(await indexRows(f), [`777:${shared}`, `888:${shared}`]);
+    assert.deepEqual(await markerRows(f), []);
   }));
 
 void test("legacy index B3: an old address the erasure found only by Rails id never comes back from a stale export", async () =>
@@ -1637,7 +1691,7 @@ void test("a newer Rails account has the address: the old account goes by its ow
     assert.deepEqual(await markerRows(f), [`${marker}:${await indexFingerprint(INDEX_KEY_A)}`]);
   }));
 
-void test("a newer Rails account's index row at the shared address holds the old account", async () =>
+void test("a newer Rails account's index row at the shared address stays when the old account goes", async () =>
   fixture(async (f) => {
     await withNewerRailsAccount(f);
     await loadIndexRun(f, {
@@ -1648,10 +1702,17 @@ void test("a newer Rails account's index row at the shared address holds the old
         { emailHmac: await indexHmac("erase@example.invalid", INDEX_KEY_A), railsUserId: "888" },
       ],
     });
-    assert.equal(await dryNewer(f, indexEnv(f)), 3);
-    const receipt = await newerReceipt(f);
-    assert.equal(receipt.expectedDeleteCount, 0);
-    assert.deepEqual(receipt.holdReasons, { "cb_activity:LegacyIdentityIndex": 1 });
+    const env = indexEnv(f);
+    assert.equal(await dryNewer(f, env), 0);
+    assert.equal((await newerReceipt(f)).expectedDeleteCount, 1);
+    const apply = await f.applyArgs();
+    assert.equal(await runCli(apply.argv, env, { http: emptyHttp, emit: f.emit }), 0);
+    assert.equal(await targetExists(f), 0);
+    assert.deepEqual(await indexRows(f), [
+      `888:${await indexHmac("erase@example.invalid", INDEX_KEY_A)}`,
+    ]);
+    const marker = await legacyRailsIdMarker("777", await indexKey(INDEX_KEY_A));
+    assert.deepEqual(await markerRows(f), [`${marker}:${await indexFingerprint(INDEX_KEY_A)}`]);
   }));
 
 void test("a Rails account from before the deletion holds the old account", async () =>

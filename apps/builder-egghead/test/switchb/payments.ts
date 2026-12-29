@@ -117,7 +117,7 @@ async function exercisePayments() {
 			cancel_url:
 				apex +
 				'/pricing?checkout=' +
-				(team ? 'team&interval=annual&quantity=5' : 'individual') +
+				(team ? 'team&interval=annual&quantity=5' : 'individual&plan=annual') +
 				'&cancelled=1',
 		})
 	}

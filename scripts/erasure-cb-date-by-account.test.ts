@@ -311,6 +311,21 @@ void test("whether any address still leads to the account", async () => {
   });
 });
 
+void test("evidence says whether the account signs in with this address, or only an opt-out leads to it", async () => {
+  const cases: [string, Case, boolean][] = [
+    ["its login has the address", { models: setEmail(address) }, true],
+    ["its login moved on", { models: setEmail("moved@example.invalid") }, false],
+    ["it is erased", {}, false],
+  ];
+  await sequence(cases, async ([name, input, expected]) => {
+    const evidence = await evidenceFor(input);
+    assert.equal(evidence.resolvedRailsUserId, "2", name);
+    assert.equal(evidence.loginAtAddress, expected, name);
+  });
+  // Two accounts: nobody's login speaks for both.
+  assert.equal((await evidenceFor(threeAccounts())).loginAtAddress, false);
+});
+
 // One address, three accounts in a row. The first was deleted years ago, and Rails still
 // has its opt-out. So the deletion of the second made no opt-out for this address: only
 // the log says whose it was. The third is live.

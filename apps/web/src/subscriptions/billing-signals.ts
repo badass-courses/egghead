@@ -85,6 +85,12 @@ function invoiceSubscription(invoice: z.infer<typeof invoiceSchema>) {
   return invoice.subscription ?? invoice.parent?.subscription_details?.subscription ?? null;
 }
 
+/** A Stripe event's invoice that surely has no plan. Nothing is asked of Stripe. */
+export function invoiceWithoutPlan(object: unknown) {
+  const invoice = invoiceSchema.safeParse(object);
+  return invoice.success && invoiceSubscription(invoice.data) === null;
+}
+
 async function subscriptionOfInvoice(invoiceId: string | null, stripe: BillingSignalStripe) {
   if (invoiceId === null) return null;
   return invoiceSubscription(invoiceSchema.parse(await stripe.invoices.retrieve(invoiceId)));

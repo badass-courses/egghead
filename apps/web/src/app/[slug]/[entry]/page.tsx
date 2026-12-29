@@ -9,7 +9,11 @@ import {
 } from "../../../content/course";
 import { CourseLessonProgressExperience } from "../../../content/course-progress-experience";
 import { getLessonById, type LessonForPage } from "../../../content/lesson";
-import { CourseLessonPageStatic, LessonFactsExperience } from "../../../content/lesson-page";
+import {
+  CourseLessonPageStatic,
+  LessonFactsExperience,
+  LessonPlayerExperience,
+} from "../../../content/lesson-page";
 import {
   getPodcastEpisode,
   getPodcastEpisodeStaticParams,
@@ -19,6 +23,9 @@ import { PodcastEpisodePageStatic } from "../../../content/podcast-page";
 import { pageRobots } from "../../../content/publication";
 import { SHARE_PICTURE } from "../../../content/share-picture";
 import { slugParamOrNotFound } from "../../../routing/slug-param";
+
+// Curriculum links intentionally prefetch the full page, including watched state.
+export const instant = false;
 
 type CollectionEntryPageProps = {
   params: Promise<{
@@ -136,7 +143,8 @@ export default async function CollectionEntryPage({ params }: CollectionEntryPag
       <CourseLessonPageStatic
         course={course}
         factsComponent={<LessonFactsExperience lesson={contextualLesson} />}
-        learningComponent={
+        player={<LessonPlayerExperience lesson={contextualLesson} />}
+        progressComponent={
           <CourseLessonProgressExperience course={course} lesson={contextualLesson} />
         }
         lesson={contextualLesson}

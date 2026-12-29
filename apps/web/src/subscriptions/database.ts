@@ -1,6 +1,7 @@
 import mysql from "mysql2/promise";
 import { drizzle, type MySql2Database } from "drizzle-orm/mysql2";
 
+import { createPool } from "../db/create-pool";
 import { getEggheadMysqlPool } from "../db/local-docker";
 import { HANDOVER_WRITER } from "./handover-statements";
 import { membershipConnection } from "./writer-connection";
@@ -23,7 +24,9 @@ let handoverGuarded: mysql.Pool | undefined;
 function primaryPool() {
   if (!primary) {
     const local = getEggheadRuntime() === "local";
-    const pool = local ? getEggheadMysqlPool() : mysql.createPool(subscriptionWriterOptions());
+    const pool = local
+      ? getEggheadMysqlPool()
+      : createPool(subscriptionWriterOptions(), "subscriptions");
     ownsPrimary = !local;
     if (!local)
       pool.pool.on("connection", (connection) => {

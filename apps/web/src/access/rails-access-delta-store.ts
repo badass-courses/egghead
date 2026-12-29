@@ -8,7 +8,7 @@ import { and, asc, eq, getTableName, gt, inArray, isNull, or, sql } from "drizzl
 import { normalizeSuppressionEmail, suppressionHmac } from "@egghead/core/erasure-suppression";
 import { erasureSuppression } from "../db/erasure-suppression";
 import type { getEggheadDatabase } from "../db/adapter";
-import { FORMER_ADDRESS_STATES, memberEmailChanges } from "../db/member-email-changes";
+import { MOVED_OFF_STATES, memberEmailChanges } from "../db/member-email-changes";
 import { isMissingTableError } from "../db/missing-table";
 import {
   entitlements,
@@ -21,8 +21,11 @@ import {
 import { storedLiftOpensFor } from "./account-lift";
 import {
   BLOCK_LIST_NOT_CHECKED,
+  blockListKeyMark,
   blockListLookup,
   findBlocked,
+  isEmptiedAccount,
+  isEmptiedAddress,
   type BlockedPeople,
   type BlockListRow,
 } from "./blocked-people";
@@ -32,6 +35,7 @@ import {
   DELTA_OWNED_SOURCE_TYPES,
   normalizeEmail,
   opPerson,
+  opRow,
   PLAN_END,
   SUBSCRIPTION_SOURCE_TYPE,
   projectionIds,
@@ -279,7 +283,7 @@ async function readMovedOffExportEmail(
   const changes = await reader
     .select({ userId: memberEmailChanges.userId, oldHmac: memberEmailChanges.oldHmac })
     .from(memberEmailChanges)
-    .where(inArray(memberEmailChanges.state, [...FORMER_ADDRESS_STATES]))
+    .where(inArray(memberEmailChanges.state, [...MOVED_OFF_STATES]))
     .catch((error: unknown) => {
       if (isMissingTableError(error)) return [];
       throw error;
@@ -345,7 +349,7 @@ async function readBlocked(
   const ids = new Set(railsExport.users.map((user) => user.railsUserId));
   const accounts = accountsOf(railsExport, matched, ids);
   const emailOf = new Map(matched.users.map((user) => [user.id, user.email]));
-  return findBlocked(
+  const found = await findBlocked(
     railsExport.users.map((user) => ({
       railsUserId: user.railsUserId,
       emails: [
@@ -355,6 +359,212 @@ async function readBlocked(
     })),
     blockListLookup(rows, key, Date.now()),
   );
+  return {
+    ...found,
+    entries: rows.length,
+    keyMark: await blockListKeyMark(key),
+  };
+}
+
+interface Person {
+  readonly userId: string | null;
+  readonly railsUserId: string | null;
+}
+type Account = NonNullable<Awaited<ReturnType<typeof readUser>>>;
+
+function railsIdIn(fields: unknown, name: string) {
+  const value =
+    typeof fields === "object" && fields !== null ? Reflect.get(fields, name) : undefined;
+  return typeof value === "string" ? value : null;
+}
+
+/** Who has the grants and seats these ops change now, by op key. A team's own grant has nobody. */
+async function readRowOwners(
+  db: Reader,
+  ops: readonly DeltaOp[],
+  options: SnapshotReadOptions,
+): Promise<ReadonlyMap<string, Person>> {
+  const idsIn = (table: "entitlement" | "membership") => [
+    ...new Set(
+      ops.flatMap((op) => {
+        const row = opRow(op);
+        return row?.table === table ? [row.id] : [];
+      }),
+    ),
+  ];
+  const grants = await lookupIn(options, idsIn("entitlement"), (ids) =>
+    db
+      .select({ id: entitlements.id, userId: entitlements.userId, metadata: entitlements.metadata })
+      .from(entitlements)
+      .where(inArray(entitlements.id, ids)),
+  );
+  const seats = await lookupIn(options, idsIn("membership"), (ids) =>
+    db
+      .select({
+        id: organizationMemberships.id,
+        userId: organizationMemberships.userId,
+        fields: organizationMemberships.fields,
+      })
+      .from(organizationMemberships)
+      .where(inArray(organizationMemberships.id, ids)),
+  );
+  const owners = new Map<string, Person>([
+    ...grants.map(
+      ({ id, userId, metadata }) =>
+        [`entitlement ${id}`, { userId, railsUserId: railsIdIn(metadata, "railsUserId") }] as const,
+    ),
+    ...seats.map(
+      ({ id, userId, fields }) =>
+        [
+          `membership ${id}`,
+          { userId, railsUserId: railsIdIn(fields, "legacyRailsUserId") },
+        ] as const,
+    ),
+  ]);
+  return new Map(
+    ops.flatMap((op) => {
+      const row = opRow(op);
+      const owner = row === null ? undefined : owners.get(`${row.table} ${row.id}`);
+      return owner === undefined ? [] : [[op.key, owner] as const];
+    }),
+  );
+}
+
+/** Everybody an op is about: whom it writes for, and who has the row it changes. */
+function peopleOf(op: DeltaOp, owner: Person | undefined): readonly Person[] {
+  const written = opPerson(op);
+  return owner === undefined || owner.userId === null || owner.userId === written.userId
+    ? [written]
+    : [written, owner];
+}
+
+/** `blocked`: somebody on the block list. `account`: it is gone, was emptied or has no address. */
+type OpProblem = "blocked" | "account";
+
+/** Ops that only close a row, and so give nobody anything. */
+const CLOSING_KINDS: ReadonlySet<DeltaOp["kind"]> = new Set([
+  "membership_revoke",
+  "entitlement_revoke",
+  "entitlement_expire",
+]);
+
+/** The one rule for the dry run, the check before the first write, and each batch. */
+async function opProblem(
+  op: DeltaOp,
+  owner: Person | undefined,
+  accounts: ReadonlyMap<string, Account>,
+  isBlocked: (email: string, railsUserId: string | null) => Promise<boolean>,
+): Promise<OpProblem | null> {
+  const [written, ...others] = peopleOf(op, owner);
+  const account = accounts.get(written?.userId ?? "");
+  // An erasure deletes the account. Only the op that makes one may find none.
+  if (written?.userId != null && account === undefined && op.kind !== "user_create")
+    return "account";
+  // What is left of a deleted account may be closed, and nothing else.
+  if (!CLOSING_KINDS.has(op.kind) && others.some(({ userId }) => !accounts.has(userId ?? "")))
+    return "account";
+  const theirs = others.flatMap(({ userId, railsUserId }) => {
+    const found = accounts.get(userId ?? "");
+    return found === undefined
+      ? []
+      : [{ account: found, railsUserId: railsUserId ?? found.legacyRailsUserId }];
+  });
+  const touched = [
+    ...(account === undefined ? [] : [account]),
+    ...theirs.map((one) => one.account),
+  ];
+  const writes =
+    op.kind === "user_create"
+      ? [op.user.email]
+      : op.kind === "user_email_update"
+        ? [op.email, op.previousEmail]
+        : [];
+  const addresses = [...writes, ...touched.map(({ email }) => email)];
+  if (
+    touched.some(isEmptiedAccount) ||
+    // No address to look up is never permission.
+    addresses.some((email) => isEmptiedAddress(email) || normalizeSuppressionEmail(email) === "")
+  )
+    return "account";
+  const own = new Set([...writes, ...(account === undefined ? [] : [account.email])]);
+  const verdicts = await Promise.all([
+    ...[...own].map((email) => isBlocked(email, written?.railsUserId ?? null)),
+    ...theirs.map((one) => isBlocked(one.account.email, one.railsUserId)),
+  ]);
+  return verdicts.includes(true) ? "blocked" : null;
+}
+
+/** What the block list has against a plan that holds these people. */
+export interface BlockListRefusals {
+  /** Rails ids on the list whom the plan doesn't hold. */
+  readonly railsUserIds: readonly string[];
+  /** Ops for somebody held, or for an address on the list. */
+  readonly opKeys: readonly string[];
+  /** Ops for an account that is gone, was emptied by an erasure, or has no address. */
+  readonly accountOpKeys: readonly string[];
+}
+
+/** Read-only, and by the same rules as the check in each batch. Null without the key. */
+export async function blockListRefusals(
+  db: EggheadDatabase,
+  railsExport: RailsAccessExport,
+  ops: readonly DeltaOp[],
+  held: ReadonlySet<string>,
+  options: SnapshotReadOptions = DEFAULT_READ_OPTIONS,
+): Promise<BlockListRefusals | null> {
+  const key = process.env[SUPPRESSION_KEY];
+  if (!key) return null;
+  const { matched } = await readMatchedUsers(db, railsExport, options);
+  const blocked = await readBlocked(db, railsExport, matched);
+  const owners = await readRowOwners(db, ops, options);
+  const peopleIn = (op: DeltaOp) => peopleOf(op, owners.get(op.key));
+  const wanted = new Set(ops.flatMap((op) => peopleIn(op).flatMap(({ userId }) => userId ?? [])));
+  const rows = await lookupIn(options, [...wanted], (ids) =>
+    db
+      .select({ id: users.id, email: users.email, legacyRailsUserId: users.legacyRailsUserId })
+      .from(users)
+      .where(inArray(users.id, ids)),
+  );
+  // An account the plan makes has the address it makes it with.
+  const accounts = new Map<string, Account>([
+    ...ops.flatMap((op) =>
+      op.kind === "user_create"
+        ? [
+            [
+              op.user.id,
+              { id: op.user.id, email: op.user.email, legacyRailsUserId: op.railsUserId },
+            ] as const,
+          ]
+        : [],
+    ),
+    ...rows.map((row) => [row.id, row] as const),
+  ]);
+  const lookup = blockListLookup(await readBlockList(db), key, Date.now());
+  const isHeld = (op: DeltaOp) =>
+    peopleIn(op).some(({ userId, railsUserId }) =>
+      [railsUserId, accounts.get(userId ?? "")?.legacyRailsUserId ?? null].some(
+        (id) => id !== null && held.has(id),
+      ),
+    );
+  const problems = await Promise.all(
+    ops.map(async (op) =>
+      isHeld(op)
+        ? "blocked"
+        : opProblem(
+            op,
+            owners.get(op.key),
+            accounts,
+            async (email, railsUserId) => (await lookup(email, railsUserId)) === "blocked",
+          ),
+    ),
+  );
+  const keysWith = (problem: OpProblem) =>
+    ops.filter((_, index) => problems[index] === problem).map((op) => op.key);
+  return {
+    railsUserIds: blocked.railsUserIds.filter((id) => !held.has(id)),
+    opKeys: keysWith("blocked"),
+    accountOpKeys: keysWith("account"),
+  };
 }
 
 /**
@@ -369,39 +579,14 @@ export async function assertBlockedAreHeld(
   held: ReadonlySet<string>,
   options: SnapshotReadOptions = DEFAULT_READ_OPTIONS,
 ) {
-  const key = process.env[SUPPRESSION_KEY];
-  if (!key) {
+  const found = await blockListRefusals(db, railsExport, ops, held, options);
+  if (found === null) {
     throw new Error("Erasure suppression key missing; access import refused before writes");
   }
-  const { matched } = await readMatchedUsers(db, railsExport, options);
-  const blocked = await readBlocked(db, railsExport, matched);
-  const newly = blocked.railsUserIds.filter((id) => !held.has(id));
-  const targets = new Map(
-    ops.flatMap((op) => {
-      const { userId, railsUserId } = opPerson(op);
-      return userId === null ? [] : [[JSON.stringify([userId, railsUserId]), op] as const];
-    }),
-  );
-  const people = [...targets.values()].map(opPerson);
-  const rows = await lookupIn(
-    options,
-    [...new Set(people.flatMap(({ userId }) => (userId === null ? [] : [userId])))],
-    (ids) =>
-      db.select({ id: users.id, email: users.email }).from(users).where(inArray(users.id, ids)),
-  );
-  const emailOf = new Map(rows.map((row) => [row.id, row.email]));
-  const lookup = blockListLookup(await readBlockList(db), key, Date.now());
-  const verdicts = await Promise.all(
-    people.map(async ({ userId, railsUserId }) => {
-      const email = emailOf.get(userId ?? "") ?? "";
-      return normalizeSuppressionEmail(email) === "" ? "clear" : lookup(email, railsUserId);
-    }),
-  );
-  const reached = verdicts.filter((verdict) => verdict === "blocked").length;
-  if (newly.length === 0 && reached === 0) return;
+  if (found.railsUserIds.length + found.opKeys.length + found.accountOpKeys.length === 0) return;
   throw new Error(
-    `Erasure suppression matched: ${newly.length} people in the export are on the block list and the plan doesn't hold them, ` +
-      `and ${reached} accounts it writes for are on it; access import refused before writes. ` +
+    `Erasure suppression matched: ${found.railsUserIds.length} people in the export are on the block list and the plan doesn't hold them, ` +
+      `${found.opKeys.length} ops are for somebody on it, and ${found.accountOpKeys.length} ops are for an account that is gone, was emptied or has no address; access import refused before writes. ` +
       "Dry-run into a NEW --out folder, review it and --apply that plan",
   );
 }
@@ -681,11 +866,12 @@ async function createUser(
   }
 }
 
-async function readUser(writer: Writer, userId: string) {
-  const [row] = await writer
+async function readUser(writer: Writer, userId: string, lock = false) {
+  const query = writer
     .select({ id: users.id, email: users.email, legacyRailsUserId: users.legacyRailsUserId })
     .from(users)
     .where(eq(users.id, userId));
+  const [row] = await (lock ? query.for("share") : query);
   return row;
 }
 
@@ -789,38 +975,40 @@ export async function peopleBlocked(
  * The last look at the block list, inside the transaction that writes. A lift counts
  * only for the op's own Rails account, and an op without one is refused.
  */
-async function assertOpNotSuppressed(writer: Writer, op: DeltaOp) {
+async function assertOpNotSuppressed(writer: Writer, op: DeltaOp, owner: Person | undefined) {
   const key = process.env[SUPPRESSION_KEY];
   // Even organization-only plans must not write when the key is unset.
   if (!key) throw new Error("Erasure suppression key missing; access import refused");
-  const { userId, railsUserId } = opPerson(op);
-  const emails: string[] = [];
-  if (op.kind === "user_create") emails.push(op.user.email);
-  if (op.kind === "user_email_update") emails.push(op.email, op.previousEmail);
-  if (userId !== null) {
-    const row = await readUser(writer, userId);
-    if (row) emails.push(row.email);
-  }
-  const verdicts = await Promise.all(
-    [...new Set(emails)].map(async (email) => {
-      // No address to look up is never permission.
-      if (normalizeSuppressionEmail(email) === "") return true;
-      const hmac = await suppressionHmac(email, key);
-      const read = () =>
-        writer
-          .select(blockListColumns)
-          .from(erasureSuppression)
-          .where(eq(erasureSuppression.hmac, hmac))
-          .limit(1);
-      if ((await read()).length === 0) return false;
-      // An erasure ends the lift before it deletes anything. The shared lock makes it
-      // wait for this transaction, so it then finds whatever was written.
-      const [row] = await read().for("share");
-      return row !== undefined && !storedLiftOpensFor(blockListRow(row), railsUserId, Date.now());
-    }),
-  );
-  if (verdicts.some(Boolean))
+  const accounts = new Map<string, Account>();
+  await inOrder(peopleOf(op, owner), async ({ userId }) => {
+    if (userId === null) return;
+    // With a lock: the account as it is now, not as it was when this transaction began, and
+    // no erasure or new address until it ends. The op that makes the account has none to
+    // lock, and would only hold up other sign-ups.
+    const account = await readUser(writer, userId, op.kind !== "user_create");
+    if (account !== undefined) accounts.set(userId, account);
+  });
+  const problem = await opProblem(op, owner, accounts, async (email, railsUserId) => {
+    const hmac = await suppressionHmac(email, key);
+    // Always with a lock. A plain read shows the list as it was when this transaction
+    // began, and would miss an erasure since. The lock also holds the place of an
+    // address that isn't listed: an erasure has to add or change its row before it
+    // deletes anything, so it waits for this batch and then finds what it wrote.
+    const [row] = await writer
+      .select(blockListColumns)
+      .from(erasureSuppression)
+      .where(eq(erasureSuppression.hmac, hmac))
+      .limit(1)
+      .for("share");
+    return row !== undefined && !storedLiftOpensFor(blockListRow(row), railsUserId, Date.now());
+  });
+  if (problem === "blocked")
     throw new Error("Erasure suppression matched; access batch rolled back");
+  if (problem === "account")
+    throw new Error(
+      "An account this batch is for is gone, was emptied by an erasure or has no address; access batch rolled back. " +
+        "Dry-run into a NEW --out folder, review it and --apply that plan",
+    );
 }
 
 /** The organizations and Rails sources a batch writes into. */
@@ -1069,8 +1257,8 @@ async function assertBatchNotHandedOver(writer: Writer, batch: readonly DeltaOp[
     );
 }
 
-async function writeOp(writer: Writer, op: DeltaOp, now: Date) {
-  await assertOpNotSuppressed(writer, op);
+async function writeOp(writer: Writer, op: DeltaOp, now: Date, owner: Person | undefined) {
+  await assertOpNotSuppressed(writer, op, owner);
   switch (op.kind) {
     case "user_create":
       return createUser(writer, op, now);
@@ -1198,11 +1386,11 @@ export interface ApplyOptions {
 }
 
 /** Run one batch's writes in order inside its transaction. */
-function writeInOrder(writer: Writer, batch: readonly DeltaOp[], now: Date) {
-  return batch.reduce<Promise<void>>(
-    (previous, op) => previous.then(() => writeOp(writer, op, now)),
-    Promise.resolve(),
-  );
+async function writeInOrder(writer: Writer, batch: readonly DeltaOp[], now: Date) {
+  // A plain read will do: the rows are locked and as reviewed by now (checkUndoBaseline),
+  // so none has changed hands since. No two ops of a plan write the same one.
+  const owners = await readRowOwners(writer, batch, DEFAULT_READ_OPTIONS);
+  await inOrder(batch, (op) => writeOp(writer, op, now, owners.get(op.key)));
 }
 
 async function applyBatches(

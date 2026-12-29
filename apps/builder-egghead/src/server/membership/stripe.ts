@@ -16,9 +16,11 @@ import {
 import type { MembershipRequest } from '@egghead/core/membership-request'
 import { isOver, isOwnCustomer, isOwnPlan, isUserOrder, stillOwes } from '@egghead/core/own-plan'
 import { isErasureSentinelUser } from '@egghead/core/erasure-sentinel'
+import { openCheckout } from './open-checkout'
 import type { Client, Environment } from './requests'
 import { teamPayment } from './team-checkout'
 import { adoptedPortal } from './adopted-portal'
+import { disputeCancel } from './dispute-cancel'
 import { railsPortal } from './rails-portal'
 import { guestPortal } from './guest-portal'
 import { checkProfile, openPortalSession, paymentFailed, profileFor, type ChooseProfile, type PortalFlow } from './portal'
@@ -31,6 +33,7 @@ import {
 	closeWithinLimit,
 	readAfterFailedClose,
 	readBilling,
+	reportForbidden,
 } from './session-billing'
 
 function refuse(): never {
@@ -205,6 +208,7 @@ export async function runPayment(
 	}
 	if (input.action === 'signup-checkout') return runSignupCheckout(stripe, input, env, destination)
 	if (input.action === 'signup-expire') return runSignupExpire(stripe, input)
+	if (input.action === 'dispute-cancel') return disputeCancel(stripe, input)
 	// An adopted Rails team's customer carries no CB membership tag: its own checks.
 	if (input.action === 'adopted-portal')
 		return adoptedPortal(stripe, input, requestId, await profiles(stripe, env, destination, input.flow), destination)
@@ -271,7 +275,13 @@ export async function runPayment(
 		return openPortalSession(stripe, input, await choose(plan), destination, 'egghead-pro-portal-' + requestId)
 	}
 	// Web checks this too, and that no charge was ever disputed. Delivery repeats both.
-	if (hadPlan && (await stillOwes(stripe, input.customerId))) refuse()
+	if (hadPlan) {
+		const owes = await stillOwes(stripe, input.customerId).catch((error: unknown) => {
+			reportForbidden('individual', error)
+			throw error
+		})
+		if (owes) refuse()
+	}
 	const { price, interval } = priceFor(input.priceId, env)
 	if (price !== input.stripePriceId) refuse()
 	await verifyPrice(stripe, price, interval, env)
@@ -282,7 +292,7 @@ export async function runPayment(
 		const coupon = await stripe.coupons.retrieve(terms.coupon, { expand: ['applies_to'] })
 		verifyStripeCoupon(coupon, terms, true, env['EGGHEAD_PRO_PRODUCT'] ?? '')
 	}
-	const params = hostedMembershipCheckout({
+	const order = {
 		returnTo: input.returnTo,
 		...(terms ? { discount: { coupon: terms.coupon, snapshot: JSON.stringify(terms) } } : {}),
 		userId: input.userId,
@@ -298,10 +308,12 @@ export async function runPayment(
 		origin: destination.origin,
 		lapsedReturner: input.lapsedReturner === true,
 		expiresAt: input.expiresAt,
-	})
-	const session = await stripe.checkout.sessions.create(params, {
-		idempotencyKey: 'egghead-subscription-checkout:' + input.attempt,
-	})
+	}
+	const session = await openCheckout(interval, terms?.selection, (back) =>
+		stripe.checkout.sessions.create(hostedMembershipCheckout({ ...order, ...back }), {
+			idempotencyKey: 'egghead-subscription-checkout:' + input.attempt,
+		})
+	)
 	if (
 		!session.livemode ||
 		session.status !== 'open' ||

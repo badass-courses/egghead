@@ -5,10 +5,12 @@
 // It pushes the Drizzle schema like the subscription suite, writes only through
 // the membership writer (every statement is checked against its allowlist), and
 // uses run-unique ids and addresses. It deletes nothing.
+import { markerRow } from "../apps/web/src/marketing/marker";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { fileURLToPath } from "node:url";
 import { after, mock, test } from "node:test";
 import { z } from "zod";
@@ -50,6 +52,14 @@ const suppressionDDL = readFileSync(
   "utf8",
 );
 await pool.query(suppressionDDL.replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS "));
+// So does its later change, which a database from an earlier run already has.
+const [liftColumns] = await pool.query(
+  "SHOW COLUMNS FROM egghead_ErasureSuppression LIKE 'reErasedAt'",
+);
+if (Array.isArray(liftColumns) && liftColumns.length === 0) {
+  const liftDDL = readFileSync(new URL("sql/returned-payer-lift.sql", import.meta.url), "utf8");
+  await pool.query(liftDDL.slice(0, liftDDL.indexOf("CREATE TABLE")));
+}
 await pool.query(
   "INSERT IGNORE INTO egghead_MerchantAccount (id, label, identifier, status) VALUES ('it-preview', 'stripe', 'it-preview-stripe', 1)",
 );
@@ -244,6 +254,7 @@ function deps(
 ): import("../apps/web/src/signup/native-signup-fulfillment").NativeFulfillmentDeps {
   const readers: SignupRouteReaders = {
     isSuppressed: async () => options.suppressed ?? false,
+    isLifted: async () => false,
     isFormerAddress: async () => false,
     cbUserExists: async (email) =>
       (await rows("SELECT id FROM egghead_User WHERE email = ?", [email])).length > 0,
@@ -301,9 +312,12 @@ async function rejectsWith(work: Promise<unknown>, code: string) {
   );
 }
 
-void test("fresh buyer: one user, personal org, guest customer and subscription; the intent drops its email", async () => {
+void test("fresh buyer: one user, personal org, guest customer and subscription; the intent drops its email", async (t) => {
+  const warnings = t.mock.method(console, "error", () => {});
+  assert.deepEqual(await rows("SHOW TABLES LIKE 'egghead_MarketingOptOut'"), []);
   const buyer = await guest("fresh");
   const result = await fulfil(buyer);
+  assert.equal(warnings.mock.callCount(), 0);
   const [user] = await usersFor(buyer.email);
   assert.equal(result.userId, user?.["id"]);
   assert.equal(result.signup, "native");
@@ -3075,7 +3089,8 @@ for (const [selection, duration, credit, swap] of [
 // parks with no user, seat or grant, and a retry can't park itself on an
 // account its own first attempt made.
 const { StripePaymentAdapter } = await import("@coursebuilder/commerce/stripe-provider");
-const { checkoutBillingRefused } = await import("../apps/web/src/subscriptions/lapsed-returner");
+const { checkoutBilling, checkoutBillingRefused, runtimeLapsedReturnerReaders } =
+  await import("../apps/web/src/subscriptions/lapsed-returner");
 const { EGGHEAD_STRIPE_CATALOGUE } = await import("../packages/core/src/egghead-catalogue");
 
 /** The same session with every livemode flag set, as a live delivery reads it. */
@@ -3525,3 +3540,544 @@ for (const signedIn of [true, false])
           assert.equal((await getOwnedTeamSubscription(userId))?.usedSeats, 2);
         });
       });
+
+void test("signup copies each open address refusal to its new account once", async (t) => {
+  const buyer = await guest("optout");
+  process.env["EGGHEAD_MARKETING_OPT_OUT"] = "true";
+  process.env["EGGHEAD_MARKETING_HMAC_KEY"] = "synthetic-marketing";
+  await pool.query(
+    readFileSync(
+      new URL("../apps/web/src/marketing/migrations/0001-marketing-opt-out.sql", import.meta.url),
+      "utf8",
+    ),
+  );
+  try {
+    const warn = t.mock.method(console, "error", () => {});
+    await mapInOrder(["missing", "malformed", "different"], async (mode) => {
+      if (mode !== "missing")
+        await pool.query("INSERT INTO egghead_MarketingOptOut SET ?", [
+          { ...markerRow("wrong"), ...(mode === "malformed" ? { identifier: "?" } : {}) },
+        ]);
+      const paid = await guest("key-" + mode);
+      await pool.execute(
+        "INSERT INTO egghead_MarketingOptOut (id,eventKey,kind,identifier,source,refusedAt) VALUES (?,?,'address',?,'test',NOW())",
+        [mode, mode, await suppressionHmac(paid.email, "synthetic-marketing")],
+      );
+      warn.mock.resetCalls();
+      await deliver(paid);
+      const [user] = await usersFor(paid.email);
+      const userId = z.string().parse(user?.["id"]);
+      assert.equal((await subscriptionsFor(userId)).length, 1);
+      assert.equal((await liveSeats(userId)).length, 1);
+      assert.equal(await hasLibraryAccess(userId), true);
+      assert.deepEqual(await rows("SELECT id FROM egghead_MarketingOptOut WHERE kind='user'"), []);
+      assert.deepEqual(
+        warn.mock.calls.map((c) => c.arguments),
+        [["marketing_copy_failed count=1 alert=marketing-copy"]],
+      );
+      await pool.query("DELETE FROM egghead_MarketingOptOut WHERE kind='key'");
+    });
+    await pool.query("INSERT INTO egghead_MarketingOptOut SET ?", [
+      markerRow("synthetic-marketing"),
+    ]);
+    const address = await suppressionHmac(buyer.email, "synthetic-marketing");
+    await pool.execute(
+      "INSERT INTO egghead_MarketingOptOut (id,eventKey,kind,identifier,source,refusedAt,endedAt) VALUES ('one','first','address',?,'test',UTC_TIMESTAMP(3),NULL),('two','second','address',?,'test',UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))",
+      [address, address],
+    );
+    // Hold the copy on its source row, then interrupt just that statement.
+    const holder = await pool.getConnection();
+    const id = randomUUID();
+    const before = await state(buyer);
+    try {
+      await holder.beginTransaction();
+      await holder.query("SELECT id FROM egghead_MarketingOptOut WHERE id='one' FOR UPDATE");
+      const refused = assert.rejects(fulfil(buyer, { ...deps(), newUserId: () => id }));
+      const deadline = Date.now() + 5000;
+      const interrupt = async (): Promise<void> => {
+        const [copy] = await rows(
+          "SELECT id FROM information_schema.processlist WHERE db=database() AND info LIKE 'INSERT INTO egghead_MarketingOptOut %'",
+        );
+        if (copy) {
+          const connection = z.coerce.number().int().positive().parse(copy["id"]);
+          await holder.query("KILL QUERY " + connection);
+          return;
+        }
+        if (Date.now() > deadline) assert.fail("Copy did not start");
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        return interrupt();
+      };
+      await interrupt();
+      await refused;
+    } finally {
+      await holder.rollback();
+      holder.release();
+    }
+    assert.deepEqual(await state(buyer), before);
+    assert.deepEqual(await usersFor(buyer.email), []);
+    assert.deepEqual(await subscriptionsFor(id), []);
+    assert.deepEqual(
+      await rows("SELECT id FROM egghead_OrganizationMembership WHERE userId=?", [id]),
+      [],
+    );
+    assert.deepEqual(await rows("SELECT id FROM egghead_Entitlement WHERE userId=?", [id]), []);
+    const order = await fulfil(buyer);
+    assert.equal((await usersFor(buyer.email)).length, 1);
+    assert.equal((await subscriptionsFor(order.userId)).length, 1);
+    assert.equal(
+      (await rows("SELECT id FROM egghead_OrganizationMembership WHERE userId=?", [order.userId]))
+        .length,
+      1,
+    );
+    await fulfil(buyer);
+    assert.deepEqual(
+      await rows(
+        "SELECT originalId, source FROM egghead_MarketingOptOut WHERE kind='user' AND identifier=?",
+        [order.userId],
+      ),
+      [{ originalId: "one", source: "test" }],
+    );
+
+    const team = await teamFixture(false);
+    await pool.execute(
+      "INSERT INTO egghead_MarketingOptOut (id,eventKey,kind,identifier,source,refusedAt) VALUES ('team','team','address',?,'test',NOW())",
+      [await suppressionHmac(team.email, "synthetic-marketing")],
+    );
+    await pool.query(`CREATE TRIGGER retry_copy BEFORE INSERT ON egghead_MarketingOptOut FOR EACH ROW
+      BEGIN
+        IF NEW.identifier = 'first-attempt' THEN
+          SIGNAL SQLSTATE '40001' SET MYSQL_ERRNO = 1213, MESSAGE_TEXT = 'retry';
+        END IF;
+      END`);
+    let attempts = 0;
+    try {
+      const { userId } = await fulfillTeamCheckout(team.signed, team.snapshot, team.expanded, {
+        ...deps(),
+        newUserId: () => (++attempts === 1 ? "first-attempt" : randomUUID()),
+      });
+      assert.equal(attempts, 2);
+      assert.deepEqual(
+        (await usersFor(team.email)).map((row) => row["id"]),
+        [userId],
+      );
+      assert.equal((await subscriptionsFor(userId)).length, 1);
+      assert.deepEqual(
+        await rows("SELECT identifier FROM egghead_MarketingOptOut WHERE originalId='team'"),
+        [{ identifier: userId }],
+      );
+    } finally {
+      await pool.query("DROP TRIGGER retry_copy");
+    }
+  } finally {
+    delete process.env["EGGHEAD_MARKETING_OPT_OUT"];
+    delete process.env["EGGHEAD_MARKETING_HMAC_KEY"];
+    await pool.query("RENAME TABLE egghead_MarketingOptOut TO signup_test_optouts");
+  }
+});
+
+// The signup index sealed for good: the whole sale through the production ports (the
+// emailed start, the click, the payment's delivery, access), on an index the real loader
+// wrote days ago. Only Stripe is synthetic, so the seal's question to it is a real call.
+const { LEGACY_INDEX_SEAL_ENV } = await import("../apps/web/src/signup/signup-route");
+const { runtimeSignupStartDeps } = await import("../apps/web/src/signup/native-signup-runtime");
+const { runtimeSignupCheckoutDeps } =
+  await import("../apps/web/src/signup/native-signup-checkout-runtime");
+const { legacyIdentityIndexWriter } = await import("../apps/web/src/signup/legacy-identity-index");
+const { legacyIdentityKey, suppressionKeyFingerprint } =
+  await import("../apps/web/src/signup/legacy-identity-hmac");
+const { applyLegacyIdentityLoad, exportFileSha256, planLegacyIdentityLoad } =
+  await import("../apps/web/src/signup/legacy-identity-load");
+const { EndedPlanUnreadError } = await import("../apps/web/src/subscriptions/pilot");
+const DAY_MS = 24 * 60 * 60 * 1000;
+const oldPlanItems = {
+  data: [{ price: { product: EGGHEAD_STRIPE_CATALOGUE.products[0], id: "price_rails" } }],
+  has_more: false,
+};
+const INDEX_TABLES = ["Index", "IndexRun", "IndexLock", "Erasure"] as const;
+
+type BookedCustomer = { id: string; email: string; metadata: Record<string, string> };
+const stripeCustomer = (found: BookedCustomer) => ({
+  ...found,
+  object: "customer",
+  livemode: false,
+  balance: 0,
+});
+/** Every Stripe client of this process reads these books until the test ends. */
+function stripeBooks(
+  services: ReturnType<typeof localServices>,
+  onEnd: (undo: () => void) => void,
+) {
+  const { stripe } = services.payments;
+  const books = {
+    down: false,
+    /** Stripe goes down after this many more answers. */
+    answers: Infinity,
+    searchDown: false,
+    customers: new Array<BookedCustomer>(),
+    plans: new Array<{ customer: string }>(),
+    sessions: new Map<string, { id: string; customer: string }>(),
+  };
+  const page = async (data: readonly unknown[]) => {
+    if (books.down || books.answers-- <= 0) throw new Error("synthetic Stripe outage");
+    return { data, has_more: false };
+  };
+  const byEmail = (matches: (email: string) => boolean) =>
+    page(books.customers.filter(({ email }) => matches(email)).map((each) => stripeCustomer(each)));
+  const stubs: readonly (readonly [object, Record<string, unknown>])[] = [
+    [
+      stripe.customers,
+      {
+        list: ({ email }: { email: string }) => byEmail((each) => each === email),
+        // Unlike the list, it finds other spellings too.
+        search: async ({ query }: { query: string }) => {
+          if (books.searchDown) throw new Error("synthetic search outage");
+          return byEmail((each) => query === `email:${JSON.stringify(each.toLowerCase())}`);
+        },
+        create: async ({ email, metadata }: Pick<BookedCustomer, "email" | "metadata">) => {
+          const made = { id: `cus_${RUN}_${++sequence}`, email, metadata };
+          books.customers.push(made);
+          return stripeCustomer(made);
+        },
+        retrieve: async (id: string) => {
+          const found = books.customers.find((each) => each.id === id);
+          assert.ok(found);
+          return stripeCustomer(found);
+        },
+      },
+    ],
+    [
+      stripe.subscriptions,
+      {
+        list: (query: { customer: string }) =>
+          page(books.plans.filter((plan) => plan.customer === query.customer)),
+      },
+    ],
+    [stripe.invoices, { list: () => page([]) }],
+    [stripe.prices, { retrieve: async () => proFixturePrice("monthly") }],
+    [stripe.products, { retrieve: async () => proFixtureProduct }],
+    [
+      stripe.checkout.sessions,
+      {
+        create: async (body: Record<string, unknown> & { customer: string }) => {
+          const id = `cs_test_${RUN}_${++sequence}`;
+          const session = {
+            client_reference_id: body["client_reference_id"],
+            metadata: body["metadata"],
+            expires_at: body["expires_at"],
+            customer: body.customer,
+            id,
+            url: `https://checkout.stripe.com/${id}`,
+            status: "open",
+            livemode: false,
+            created: Math.floor(Date.now() / 1000),
+            amount_total: proSeatCents("monthly", 1),
+            subscription: null,
+            payment_intent: null,
+          };
+          books.sessions.set(id, session);
+          return session;
+        },
+        retrieve: async (id: string) => books.sessions.get(id),
+        list: (query: { customer: string }) =>
+          page([...books.sessions.values()].filter((each) => each.customer === query.customer)),
+      },
+    ],
+  ];
+  for (const [resource, methods] of stubs) {
+    // Each checkout builds its own client, and they share the resources' methods.
+    const shared = z.instanceof(Object).parse(Object.getPrototypeOf(resource));
+    const saved = Object.getOwnPropertyDescriptors(shared);
+    Object.assign(shared, methods);
+    onEnd(() => {
+      for (const name of Object.keys(methods)) {
+        const before = saved[name];
+        if (before) Object.defineProperty(shared, name, before);
+        else Reflect.deleteProperty(shared, name);
+      }
+    });
+  }
+  return books;
+}
+
+/** What the emailed start sends, by the production route and payment reads. */
+const sealedStart = (email: string) =>
+  planSignupStartEmail(
+    { emailNormalized: email, plan: "monthly", origin: "http://localhost:3008" },
+    {
+      ...runtimeSignupStartDeps(),
+      classicSells: () => false,
+      reserveSend: async () => true,
+      allowEmail: async () => true,
+      existingUserId: (address) => existingUserId(pool, address),
+      issueSignInLink: async () => "s".repeat(43),
+      signInOrigin: async () => "http://localhost:3008",
+    },
+  );
+
+for (const days of [4, 400])
+  void test(`the signup index sealed ${days} days ago: every kind of buyer buys, and an old plan still counts`, async (t) => {
+    const services = localServices((restore) => t.after(restore));
+    const books = stripeBooks(services, (undo) => t.after(undo));
+    const setSeal = (runId: string | null) => {
+      if (runId === null) Reflect.deleteProperty(process.env, LEGACY_INDEX_SEAL_ENV);
+      else process.env[LEGACY_INDEX_SEAL_ENV] = runId;
+    };
+    process.env["EGGHEAD_LEGACY_IDENTITY_HMAC_KEY"] = "c4".repeat(32);
+    const ddl = readFileSync(
+      new URL("../apps/web/src/signup/migrations/0001-legacy-identity-index.sql", import.meta.url),
+      "utf8",
+    )
+      .split("\n")
+      .filter((line) => !line.startsWith("--"))
+      .join("\n")
+      .split(";")
+      .map((statement) => statement.trim())
+      .filter(Boolean);
+    const connection = await pool.getConnection();
+    // Another test here needs a database without them.
+    t.after(async () => {
+      setSeal(null);
+      Reflect.deleteProperty(process.env, "EGGHEAD_LEGACY_IDENTITY_HMAC_KEY");
+      await mapInOrder(INDEX_TABLES, (name) =>
+        connection.query(`DROP TABLE IF EXISTS egghead_LegacyIdentity${name}`),
+      );
+      connection.release();
+    });
+    await mapInOrder(ddl, (statement) => connection.query(statement));
+    const suppressionKey = z.string().parse(process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"]);
+    await connection.query(
+      "UPDATE egghead_LegacyIdentityIndexLock SET suppressionKeyFingerprint = ?, lastErasureAppliedAt = 1, lastErasureRunSha256 = ? WHERE id = 1",
+      [await suppressionKeyFingerprint(suppressionKey), "0".repeat(64)],
+    );
+
+    const person = (label: string) => `${RUN}-seal${days}-${label}@example.invalid`;
+    const oldId = {
+      quiet: railsId(),
+      ended: railsId(),
+      running: railsId(),
+      member: railsId(),
+      spelled: railsId(),
+    };
+    const loadedAt = Date.now() - days * DAY_MS;
+    const loaded = await applyLegacyIdentityLoad(
+      legacyIdentityIndexWriter(connection),
+      await planLegacyIdentityLoad(
+        Object.entries(oldId).map(([label, id]) => ({
+          railsUserId: parseRailsUserId(id),
+          email: person(label),
+          // Rails still has an open plan row for everyone but this one.
+          hasLiveRailsSubscription: label !== "quiet",
+        })),
+        await legacyIdentityKey(process.env),
+        suppressionKey,
+      ),
+      {
+        inputSha256: exportFileSha256(`${RUN}-${days}`),
+        startedAt: loadedAt - 1000,
+        exportCapturedAt: loadedAt - 1000,
+        batchSize: 100,
+        now: () => loadedAt,
+      },
+    );
+    const oldPlan = (
+      label: string,
+      status: string,
+      ended: number | null,
+      email = person(label),
+    ) => {
+      const customer = `cus_${RUN}_seal${days}_${label}`;
+      books.customers.push({ id: customer, email, metadata: {} });
+      const plan = { id: `sub_${customer}`, status, ended_at: ended, metadata: {}, customer };
+      books.plans.push(Object.assign(plan, { items: oldPlanItems }));
+    };
+    oldPlan("ended", "canceled", Math.floor(Date.now() / 1000) - 86_400);
+    oldPlan("running", "active", null);
+    oldPlan("member", "canceled", Math.floor(Date.now() / 1000) - 86_400);
+    oldPlan("spelled", "active", null, person("spelled").toUpperCase());
+
+    // Without the seal this index is too old, and nobody can buy.
+    assert.deepEqual(await sealedStart(person("new")), {
+      kind: "checkout_unavailable",
+      url: "http://localhost:3008/pricing",
+    });
+    setSeal(loaded.runId);
+
+    /** The start's link clicked, paid at Stripe: what the delivery then reads. */
+    const click = async (email: string, meanwhile = () => {}) => {
+      const plan = await sealedStart(email);
+      assert.ok(plan?.kind === "continue_checkout", JSON.stringify(plan?.kind));
+      meanwhile();
+      const restarted: string[] = [];
+      const outcome = await continueSignupCheckout(
+        {
+          linkToken: new URL(plan.url).searchParams.get("t"),
+          selection: {
+            plan: "monthly",
+            country: "US",
+            priceId: "egghead-pro-monthly",
+            origin: "http://localhost:3008",
+            quotedCents: String(proSeatCents("monthly", 1)),
+          },
+        },
+        {
+          ...runtimeSignupCheckoutDeps("http://localhost:3008"),
+          restart: async ({ emailNormalized }) => {
+            restarted.push(emailNormalized);
+          },
+        },
+      );
+      return { outcome, restarted };
+    };
+    const pay = async (email: string): Promise<Guest> => {
+      const { outcome } = await click(email);
+      assert.ok(outcome.kind === "redirect", JSON.stringify(outcome));
+      const identityHmac = await signupIdentityHmac(email);
+      const [intent] = await rows(
+        "SELECT intentId, sessionId FROM egghead_NativeSignupIntent WHERE identityHmac = ?",
+        [identityHmac],
+      );
+      const sessionId = z.string().parse(intent?.["sessionId"]);
+      const session = books.sessions.get(sessionId);
+      assert.ok(session && outcome.url.endsWith(sessionId));
+      const buyer = {
+        email,
+        identityHmac,
+        intentId: z.string().parse(intent?.["intentId"]),
+        sessionId,
+        customerId: session.customer,
+        subscriptionId: `sub_${RUN}_${++sequence}`,
+      };
+      // The plan just bought is at Stripe under this address before we know of it.
+      const { subscription } = expanded(buyer);
+      books.plans.push(Object.assign(subscription, { status: "active", ended_at: null }));
+      return buyer;
+    };
+    const arrives = (buyer: Guest) =>
+      deliver(buyer, expanded(buyer), { deps: fulfilment.runtimeNativeFulfillmentDeps() });
+    const hasAccess = async (buyer: Guest, railsUserId: string | null) => {
+      const { outcome, held } = await arrives(buyer);
+      assert.deepEqual(held, []);
+      assert.ok("subscriptionId" in outcome && outcome.subscriptionId);
+      const [user, ...others] = await rows(
+        "SELECT id, CAST(legacyRailsUserId AS CHAR) AS railsUserId FROM egghead_User WHERE email = ?",
+        [buyer.email],
+      );
+      assert.deepEqual([user?.["railsUserId"], others], [railsUserId, []]);
+      assert.equal(await hasLibraryAccess(z.string().parse(user?.["id"])), true);
+      assert.equal((await state(buyer))?.["state"], "fulfilled");
+    };
+
+    await hasAccess(await pay(person("new")), null);
+    await hasAccess(await pay(person("quiet")), oldId.quiet);
+
+    // The mark says "paying on the old site", and Stripe says that plan is over. Stripe
+    // goes down between the payment and its delivery: the order is delivered again, and
+    // is never parked for Support.
+    const returning = await pay(person("ended"));
+    books.down = true;
+    await assert.rejects(arrives(returning), EndedPlanUnreadError);
+    assert.equal((await state(returning))?.["state"], "session_open");
+    assert.equal((await usersFor(returning.email)).length, 0);
+    books.down = false;
+    // The live delivery's billing check asks the same route again. Whichever of its reads
+    // Stripe doesn't answer, that is an error and never "they have another plan".
+    const billing = () =>
+      fulfilment
+        .runtimeNativeFulfillmentDeps()
+        .billingOverlap(returning.email, returning.customerId, returning.subscriptionId);
+    books.answers = 1000;
+    assert.equal(await billing(), false);
+    const reads = 1000 - books.answers;
+    assert.ok(reads >= 10);
+    await mapInOrder([...Array(reads).keys()], async (answered) => {
+      books.answers = answered;
+      await assert.rejects(billing(), `after ${answered} answers`);
+    });
+    books.answers = Infinity;
+    await hasAccess(returning, oldId.ended);
+
+    // The same past member with an account here signs in to buy again. Checkout's billing
+    // check finds the ended plan and asks the route, which must not refuse them for a row
+    // that Rails never closed.
+    const memberId = randomUUID();
+    await pool.query("INSERT INTO egghead_User (id, email, fields) VALUES (?, ?, ?)", [
+      memberId,
+      person("member"),
+      JSON.stringify({ legacyRailsUserId: oldId.member }),
+    ]);
+    assert.equal((await sealedStart(person("member")))?.kind, "sign_in");
+    const memberBilling = () =>
+      checkoutBilling(
+        services.payments.stripe,
+        person("member"),
+        { kind: "signed-in", userId: memberId },
+        { readers: runtimeLapsedReturnerReaders },
+      );
+    assert.equal(await memberBilling(), "lapsed");
+    // While that plan still ran, signing in sold them no second one.
+    const theirs = books.plans.filter((plan) => plan.customer.endsWith("_member"));
+    assert.equal(theirs.length, 1);
+    const before = { status: "canceled", ended_at: Math.floor(Date.now() / 1000) - 86_400 };
+    for (const plan of theirs) Object.assign(plan, { status: "active", ended_at: null });
+    assert.deepEqual(await memberBilling(), { refused: "stripe-history" });
+    for (const plan of theirs) Object.assign(plan, before);
+    assert.equal(await memberBilling(), "lapsed");
+    // Access from the import counts, and only that of the account with this Rails id.
+    const grantImported = (userId: string) =>
+      pool.query(
+        "INSERT INTO egghead_Entitlement (id, entitlementType, userId, sourceType, sourceId, expiresAt) VALUES (?, 'egghead_all_access_subscription', ?, 'rails_account_subscription', ?, DATE_ADD(NOW(), INTERVAL 1 DAY))",
+        [userId, userId, userId],
+      );
+    const bystanderId = randomUUID();
+    await pool.query("INSERT INTO egghead_User (id, email, fields) VALUES (?, ?, ?)", [
+      bystanderId,
+      person("bystander"),
+      JSON.stringify({ legacyRailsUserId: railsId() }),
+    ]);
+    await grantImported(bystanderId);
+    assert.equal(await memberBilling(), "lapsed");
+    await grantImported(memberId);
+    assert.deepEqual(await memberBilling(), { refused: "stripe-history" });
+
+    // Still paying for the old plan: no second one. The email says so, without a link to buy.
+    // Stripe can have their address in another spelling, which only its search finds.
+    const spelled = person("spelled");
+    assert.equal((await sealedStart(spelled))?.kind, "checkout_help");
+    books.searchDown = true;
+    assert.equal((await sealedStart(spelled))?.kind, "checkout_unavailable");
+    books.searchDown = false;
+    const running = person("running");
+    assert.deepEqual(await sealedStart(running), {
+      kind: "checkout_help",
+      url: "http://localhost:3008/login",
+    });
+    // Stripe can't be asked: they hear that they can try again later.
+    books.down = true;
+    assert.deepEqual(await sealedStart(running), {
+      kind: "checkout_unavailable",
+      url: "http://localhost:3008/pricing",
+    });
+    books.down = false;
+    // The old plan ends, and the same person can buy. No load had to run for it.
+    const setRunning = (runs: boolean) => {
+      const over = { status: "canceled", ended_at: Math.floor(Date.now() / 1000) - 60 };
+      for (const plan of books.plans)
+        if (plan.customer.endsWith("_running"))
+          Object.assign(plan, runs ? { status: "active", ended_at: null } : over);
+    };
+    // The click asks again: a link sent while it was over opens no payment page once the
+    // plan runs again, or while Stripe can't be asked.
+    const sessionsBefore = books.sessions.size;
+    await mapInOrder(["runs", "unread"], async (at) => {
+      setRunning(false);
+      const clicked = await click(running, () => {
+        setRunning(at === "runs");
+        books.down = at === "unread";
+      });
+      books.down = false;
+      assert.deepEqual(clicked, { outcome: { kind: "check_email" }, restarted: [running] }, at);
+    });
+    assert.equal(books.sessions.size, sessionsBefore);
+    setRunning(false);
+    await hasAccess(await pay(running), oldId.running);
+  });

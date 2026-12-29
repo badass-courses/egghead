@@ -1,10 +1,10 @@
 "use server";
 
-import { contentReturnPath } from "@egghead/core/content-return";
 import { teamAction } from "./team-action";
 import { teamEntryReady } from "../../subscriptions/team-review";
 import { startSignupQuote } from "../../signup/signup-discount";
 import { discountCountry } from "../../subscriptions/discount-pricing";
+import { postedDiscount } from "../../subscriptions/pricing-discounts";
 import { headers } from "next/headers";
 import { isEggheadFreeMode } from "../../free-mode";
 import { redirect } from "next/navigation";
@@ -13,10 +13,12 @@ import { safeErrorSummary } from "../../subscriptions/alerts";
 import { createMembershipCheckout } from "../../subscriptions/checkout";
 import { subscriptionCheckoutReady } from "../../subscriptions/configuration";
 import { parseCheckoutSelection } from "../../subscriptions/checkout-selection";
+import { discountQuery } from "@egghead/core/membership-offer";
 import {
   individualPlan,
   individualPricing,
   individualSignIn,
+  postedReturn,
 } from "../../subscriptions/individual-pricing";
 import { ErasureSentinelRefusal } from "@egghead/core/erasure-sentinel";
 import { getSiteUrl } from "../../coursebuilder/stripe-provider";
@@ -35,8 +37,7 @@ export async function startSubscriptionCheckout(formData: FormData) {
   if (formData.has("orderKey") || formData.getAll("checkout").includes("team"))
     await teamAction(formData, "signed");
   const offer = formData.get("checkout");
-  const paths = formData.getAll("returnTo");
-  const returnTo = paths.length === 1 ? contentReturnPath(paths[0]) : null;
+  const returnTo = postedReturn(formData);
   // A submitted form may predate a pause. Refuse the pilot action before
   // auth, data access or a provider call, including on an empty preview.
   if (offer === "individual" && !subscriptionCheckoutReady())
@@ -55,15 +56,20 @@ export async function startSubscriptionCheckout(formData: FormData) {
     typeof priceId === "string" && priceId.startsWith("egghead-pro-")
       ? individualPlan(priceId.slice("egghead-pro-".length))
       : null;
-  const failureUrl =
+  const kept =
+    offer === "individual"
+      ? await postedDiscount(formData, "discountSelection", plan, discountCountry(requestHeaders))
+      : undefined;
+  const pricing =
     offer === "individual" || returnTo
-      ? individualPricing(plan, "start", returnTo) + "&error="
-      : "/pricing?error=";
+      ? individualPricing(plan, "start", returnTo) + discountQuery(kept)
+      : "/pricing";
+  const failureUrl = `${pricing}${pricing.includes("?") ? "&" : "?"}error=`;
   const user = await getCurrentUser();
   if (!user?.id)
     redirect(
       offer === "individual"
-        ? individualSignIn(plan, "resume", returnTo)
+        ? individualSignIn(plan, "resume", returnTo, kept)
         : "/login?callbackUrl=/pricing",
     );
   if (!user.email) redirect(failureUrl + "missing-email");
@@ -102,7 +108,8 @@ export async function startSubscriptionCheckout(formData: FormData) {
   if (result.status === "refused") {
     if (result.reason === "contact-support") redirect("/checkout/support");
     if (result.reason === "already-covered") redirect(returnTo ?? "/courses");
-    if (result.reason === "existing") redirect("/thanks/subscription?existing=true");
+    // The pricing page says what stands in the way: access they have, or a payment problem.
+    if (result.reason === "existing") redirect(pricing);
     redirect(failureUrl + result.reason);
   }
   redirect(result.url);
@@ -117,19 +124,30 @@ export async function startNativeSignup(formData: FormData) {
   if (formData.has("orderKey") || formData.getAll("checkout").includes("team"))
     await teamAction(formData, "email");
   const plan = individualPlan(formData.get("plan"));
-  if (!subscriptionCheckoutReady()) redirect(individualPricing(plan));
-  if (!nativeSignupStartAvailable(process.env)) redirect(individualSignIn(plan));
+  const returnTo = postedReturn(formData);
+  const requestHeaders = await headers();
+  const kept = await postedDiscount(
+    formData,
+    "discountSelection",
+    plan,
+    discountCountry(requestHeaders),
+  );
+  const pricing = individualPricing(plan, "start", returnTo) + discountQuery(kept);
+  if (!subscriptionCheckoutReady()) redirect(pricing);
+  if (!nativeSignupStartAvailable(process.env))
+    redirect(individualSignIn(plan, "start", returnTo, kept));
   const user = await getCurrentUser();
-  if (user?.id) redirect(individualPricing(plan));
+  if (user?.id) redirect(pricing);
   const accepted = acceptSignupStart(formData);
-  if (!accepted.ok) redirect(`${individualPricing(plan)}&error=${accepted.error}`);
-  const quote = await startSignupQuote(formData, plan, await headers());
-  if (quote === "changed") redirect(individualPricing(plan) + "&error=offer-changed");
+  if (!accepted.ok) redirect(`${pricing}&error=${accepted.error}`);
+  const quote = await startSignupQuote(formData, plan, requestHeaders);
+  if (quote === "changed") redirect(pricing + "&error=offer-changed");
   await deferSignupStart(
     {
       emailNormalized: accepted.emailNormalized,
       press: accepted.press,
       plan,
+      returnTo,
       origin: getSiteUrl(),
       ...(quote ? { quote } : {}),
     },

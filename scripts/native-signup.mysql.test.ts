@@ -6,6 +6,7 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { quoteTeam } from "@egghead/core/team-offer";
+import type { SignupStartPlan } from "../apps/web/src/signup/native-signup-start";
 import type {
   PaymentOrder,
   PaymentAttempt,
@@ -58,6 +59,16 @@ await mapInOrder(
   ],
   (statement) => db.query(statement),
 );
+// The live-schema fixture is older than these columns.
+await mapInOrder(
+  fixtureStatements(
+    (await readFile(new URL("./sql/returned-payer-lift.sql", import.meta.url), "utf8")).replace(
+      /^--.*$/gm,
+      "",
+    ),
+  ),
+  (statement) => db.query(statement),
+);
 
 process.env["EGGHEAD_RUNTIME"] = "local";
 process.env["DATABASE_URL"] = schemaUrl.href;
@@ -73,7 +84,7 @@ after(async () => {
 });
 const store = await import("../apps/web/src/signup/native-signup-intent-store");
 const { getMembershipSqlClient } = await import("../apps/web/src/subscriptions/database");
-const { hasHeldPayment, intentStoreReady, signupIdentityHmac } =
+const { hasHeldPayment, intentStoreReady, runtimeSignupStartDeps, signupIdentityHmac } =
   await import("../apps/web/src/signup/native-signup-runtime");
 const { mysqlSignupRouteReaders, resolvePaidSignupRoute, resolveSignupRoute } =
   await import("../apps/web/src/signup/signup-route");
@@ -602,6 +613,273 @@ void test("readiness: the reviewed probe says ready once 0002 is applied, and no
   }
 });
 
+const minutesBefore = (now: number, minutes?: number) =>
+  minutes === undefined ? null : new Date(now - minutes * 60_000);
+
+void test("who the pricing page's form and an invitation's button may email when an address was suppressed", async () => {
+  const previous = { ...process.env };
+  const realFetch = globalThis.fetch;
+  const sent: { to: string; subject: string }[] = [];
+  globalThis.fetch = async (input, init) => {
+    assert.equal(input, "https://api.postmarkapp.com/email");
+    const mail = z
+      .object({ To: z.string(), Subject: z.string() })
+      .parse(JSON.parse(z.string().parse(init?.body)));
+    sent.push({ to: mail.To, subject: mail.Subject });
+    return Response.json({ MessageID: "synthetic" });
+  };
+  Object.assign(process.env, {
+    EGGHEAD_NATIVE_SIGNUP_ENABLED: "1",
+    EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: "synthetic-suppression-key-not-a-real-secret",
+    EGGHEAD_LEGACY_IDENTITY_HMAC_KEY: "a1".repeat(32),
+    SEND_EMAILS: "true",
+    POSTMARK_API_KEY: "synthetic",
+  });
+  try {
+    const { legacyIdentityKey, legacyIdentityKeyFingerprint } =
+      await import("../apps/web/src/signup/legacy-identity-hmac");
+    const { planSignupStartEmail } = await import("../apps/web/src/signup/native-signup-start");
+    const { deliverSignupStartEmail } = await import("../apps/web/src/signup/native-signup-defer");
+    const { sendEmail, sendAccountEmail } =
+      await import("../apps/web/src/coursebuilder/email-delivery");
+    const { existingUserId, issueSignInLink } = await import("../apps/web/src/signup/signin-link");
+    const { planTeamInviteSignIn, sendTeamInviteSignInEmail } =
+      await import("../apps/web/src/subscriptions/team-invite-signin");
+    const readers = mysqlSignupRouteReaders(getMembershipSqlClient());
+    await db.query(
+      "INSERT INTO egghead_LegacyIdentityIndexRun (runId, inputSha256, rowCount, startedAt, startedDbAt, completedAt, keyFingerprint) VALUES ('lii-20261215T110000Z-00000000', ?, 1, ?, UTC_TIMESTAMP(3), ?, ?)",
+      [
+        "0".repeat(64),
+        Date.now() - 1000,
+        Date.now() - 500,
+        await legacyIdentityKeyFingerprint(await legacyIdentityKey(process.env)),
+      ],
+    );
+    /** One start, as the form's deferred work does it: the plan, then its delivery. With
+     * `paid`, there is a payment from this address that Support still has to finish. */
+    const start = async (email: string, paid = false) => {
+      const identityHmac = await signupIdentityHmac(email);
+      if (paid) {
+        await issue(identityHmac, new Date(), email);
+        await db.query(
+          "UPDATE egghead_NativeSignupIntent SET state = 'parked' WHERE identityHmac = ?",
+          [identityHmac],
+        );
+      }
+      const made: string[] = [];
+      sent.length = 0;
+      const live = runtimeSignupStartDeps();
+      const plan = await planSignupStartEmail(
+        { emailNormalized: email, plan: "monthly", origin: "https://egghead.example" },
+        {
+          ...live,
+          // As on egghead.io itself.
+          classicSells: () => false,
+          // The limits have their own suite.
+          reserveSend: async () => true,
+          allowEmail: async () => true,
+          firstRequest: async () => true,
+          emailSent: async () => {},
+          giveBackEmail: async () => {},
+          issueCheckoutLink: (input) => {
+            made.push("checkout");
+            return live.issueCheckoutLink(input);
+          },
+          // Sign-in's own connection opens only behind its login. This one stands in for it.
+          existingUserId: (emailNormalized) => existingUserId(db, emailNormalized),
+          issueSignInLink: (input) => {
+            made.push("sign-in");
+            return issueSignInLink(db, input);
+          },
+          signInOrigin: async () => "https://egghead.example",
+        },
+      );
+      const delivery = plan ? (await deliverSignupStartEmail(plan, email)).status : null;
+      if (paid)
+        await db.query("DELETE FROM egghead_NativeSignupIntent WHERE identityHmac = ?", [
+          identityHmac,
+        ]);
+      return { made, delivery, subjects: sent.map((mail) => mail.subject) };
+    };
+    /** "Email me a link" on a team invitation to this address: what goes out. */
+    const invited = async (email: string, reason?: "index_unavailable" | "former_address") => {
+      sent.length = 0;
+      const plan = await planTeamInviteSignIn(
+        {
+          inviteToken: "synthetic-invite",
+          invite: { subscriptionId: "synthetic-team", email },
+          origin: "https://egghead.example",
+        },
+        {
+          inviteState: async () => "open",
+          // A later answer of the route, once the block list has let the address through.
+          route: async (emailNormalized) => {
+            const route = await resolvePaidSignupRoute(
+              { emailNormalized, now: Date.now() },
+              readers,
+            );
+            const open = route.kind !== "rails" || route.reason !== "suppressed";
+            return open && reason ? { kind: "rails", reason } : route;
+          },
+          existingUserId: (emailNormalized) => existingUserId(db, emailNormalized),
+          holdsSeat: async () => false,
+          issueSignInLink: (input) => issueSignInLink(db, input),
+          issueInviteLink: async () => "synthetic-secret",
+          reserveSend: async () => true,
+          now: () => new Date(),
+        },
+      );
+      if (plan) await sendTeamInviteSignInEmail(plan, email);
+      return [plan?.kind ?? null, sent.length];
+    };
+    const account = (id: string, email: string) =>
+      db.query("INSERT INTO egghead_User (id, email, name) VALUES (?, ?, 'Synthetic')", [
+        id,
+        email,
+      ]);
+    /** A block list row. The times are minutes ago. */
+    const listed = async (
+      email: string,
+      row: { source?: string; lifted?: number; erasedAgain?: number } = {},
+    ) => {
+      // One clock for both, so the same minutes are the same moment.
+      const now = Date.now();
+      await db.query(
+        "INSERT INTO egghead_ErasureSuppression (hmac, source, liftedAt, reErasedAt) VALUES (?, ?, ?, ?)",
+        [
+          await signupIdentityHmac(email),
+          row.source ?? "fixture",
+          minutesBefore(now, row.lifted),
+          minutesBefore(now, row.erasedAgain),
+        ],
+      );
+    };
+    const nothing = { made: [], delivery: null, subjects: [] };
+    const signIn = { made: ["sign-in"], delivery: "sent", subjects: ["Sign in to egghead"] };
+
+    assert.deepEqual(await start("nobody@example.invalid"), {
+      made: ["checkout"],
+      delivery: "sent",
+      subjects: ["Continue to your egghead membership"],
+    });
+    assert.deepEqual(await invited("nobody@example.invalid"), ["team_invite_join", 1]);
+    const open = "lifted-member@example.invalid";
+    await account("lifted-member", open);
+    await listed(open, { lifted: 5 });
+    assert.deepEqual(await start(open), signIn);
+    assert.deepEqual(await invited(open), ["team_invite_sign_in", 1]);
+    // They can't be seated: they hear of it.
+    assert.deepEqual(await invited(open, "former_address"), ["team_invite_help", 1]);
+    assert.deepEqual(await invited(open, "index_unavailable"), ["team_invite_unavailable", 1]);
+    // We have a payment of theirs: they hear of it, and get no link.
+    assert.deepEqual(await start(open, true), {
+      made: [],
+      delivery: "sent",
+      subjects: ["We received your egghead payment"],
+    });
+    const before = "lifted-before@example.invalid";
+    await account("lifted-before", before);
+    await listed(before, { lifted: 5, erasedAgain: 9 });
+    assert.deepEqual(await start(before), signIn);
+
+    const closed: readonly {
+      why: string;
+      member: boolean;
+      row: Parameters<typeof listed>[1];
+    }[] = [
+      { why: "blocked-member", member: true, row: {} },
+      { why: "blocked", member: false, row: {} },
+      { why: "lifted-without-account", member: false, row: { lifted: 5 } },
+      { why: "erased-after-lift", member: true, row: { lifted: 5, erasedAgain: 1 } },
+      { why: "erased-with-lift", member: true, row: { lifted: 5, erasedAgain: 5 } },
+      // What a new erasure leaves: it ends the lift.
+      { why: "erased-again-lift-ended", member: true, row: { erasedAgain: 1 } },
+      {
+        why: "never-contact",
+        member: true,
+        row: { source: "support_do_not_contact", lifted: 5 },
+      },
+    ];
+    await mapInOrder(closed, async ({ why, member, row }) => {
+      const email = `${why}@example.invalid`;
+      if (member) await account(why, email);
+      await listed(email, row);
+      assert.deepEqual(await start(email), nothing, why);
+      assert.deepEqual(await start(email, true), nothing, why);
+      assert.deepEqual(await invited(email), [null, 0], why);
+      assert.deepEqual(await invited(email, "former_address"), [null, 0], why);
+      // The sender asks for itself, whatever was planned. Only the plan knows of accounts.
+      const mail = { from: "f@example.invalid", to: email, subject: "s", text: "t", html: "h" };
+      const { status } = await sendAccountEmail(mail, { apiKey: "synthetic", log: () => {} });
+      assert.equal(status, why === "lifted-without-account" ? "sent" : "erased", why);
+    });
+
+    // Their account was deleted since, with the block or without it.
+    await db.query("DELETE FROM egghead_User WHERE id = 'lifted-before'");
+    assert.deepEqual(await start(before), nothing);
+    assert.deepEqual(await invited(before), [null, 0]);
+
+    // A lift opens those emails and no other, not even another one of the form's, or the
+    // button's link for somebody new.
+    sent.length = 0;
+    const mail = { from: "f@example.invalid", to: open, subject: "s", text: "t", html: "h" };
+    const options = { apiKey: "synthetic", log: () => {} };
+    assert.deepEqual(await sendEmail(mail, options), { status: "erased" });
+    const url = "https://egghead.example/";
+    // Every other kind there is: a new one has to be added here before this compiles.
+    const others: {
+      [Kind in Exclude<SignupStartPlan["kind"], "sign_in" | "payment_received">]: Extract<
+        SignupStartPlan,
+        { url: string }
+      >;
+    } = {
+      continue_checkout: { kind: "continue_checkout", url },
+      rails_checkout: { kind: "rails_checkout", url },
+      team_support: { kind: "team_support", url },
+      checkout_help: { kind: "checkout_help", url },
+      checkout_unavailable: { kind: "checkout_unavailable", url },
+    };
+    await mapInOrder(Object.values(others), async (plan) =>
+      assert.deepEqual(await deliverSignupStartEmail(plan, open), { status: "erased" }, plan.kind),
+    );
+    await sendTeamInviteSignInEmail({ kind: "team_invite_join", url }, open);
+    assert.deepEqual(sent, []);
+    // A block that lands after the plan was made still stops it.
+    await db.query("UPDATE egghead_ErasureSuppression SET liftedAt = NULL WHERE hmac = ?", [
+      await signupIdentityHmac(open),
+    ]);
+    await mapInOrder(
+      [{ kind: "sign_in", url }, { kind: "payment_received" }] as const,
+      async (plan) =>
+        assert.deepEqual(
+          await deliverSignupStartEmail(plan, open),
+          { status: "erased" },
+          plan.kind,
+        ),
+    );
+    await sendTeamInviteSignInEmail({ kind: "team_invite_sign_in", url }, open);
+    await sendTeamInviteSignInEmail({ kind: "team_invite_help" }, open);
+    assert.deepEqual(sent, []);
+    // Without the key nobody can be looked up, so nothing goes.
+    Reflect.deleteProperty(process.env, "EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY");
+    const refused = await deliverSignupStartEmail(
+      { kind: "sign_in", url },
+      "nobody@example.invalid",
+    ).then(
+      ({ status }) => status,
+      () => "threw",
+    );
+    assert.ok(["erased", "threw"].includes(refused), refused);
+    assert.deepEqual(sent, []);
+  } finally {
+    process.env = previous;
+    globalThis.fetch = realFetch;
+    await db.query("DELETE FROM egghead_ErasureSuppression");
+    await db.query("DELETE FROM egghead_LegacyIdentityIndexRun");
+    await db.query("DELETE FROM egghead_User");
+  }
+});
+
 void test("routing reads run on the writer's guarded pool: every slice 1 statement is reviewed, and Rails is never called", async () => {
   const previous = { ...process.env };
   // Sol r2 (pay, unverified): Rails unreachable. Any network call fails the
@@ -696,6 +974,9 @@ void test("routing reads run on the writer's guarded pool: every slice 1 stateme
       await stated(state);
       assert.deepEqual(await route(former), { kind: "cb_new" }, state);
     });
+    // So does Support, once it has confirmed who has the address now.
+    await stated("released");
+    assert.deepEqual(await route(former), { kind: "cb_new" });
     await stated("done");
     await db.query(
       "INSERT INTO egghead_User (id, email, name) VALUES ('cb-user-2', ?, 'Synthetic')",
@@ -1297,6 +1578,18 @@ void test("the fake refuses a new create under 30 minutes from its expiry, but r
   await assert.rejects(create({ ...first, attempt: 2 }, MONTHLY, deadline), /under 30 minutes/);
 });
 
+/** Waits for something another click does. The limit only keeps a broken test from hanging. */
+async function until(
+  done: () => boolean | Promise<boolean>,
+  otherwise: string,
+  end = performance.now() + 30_000,
+): Promise<void> {
+  if (await done()) return;
+  if (performance.now() > end) throw new Error(otherwise);
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  return until(done, otherwise, end);
+}
+
 function click(
   stripe: ReturnType<typeof fakeStripe>,
   at: Date,
@@ -1312,6 +1605,9 @@ function click(
     readonly checks?: (quote?: { readonly key: string }) => Promise<Order | Refused>;
     /** The errors of repeats that ended without an answer. */
     readonly unread?: unknown[];
+    /** Another click is changing the row: a repeat's pause lasts until the row is no
+     * longer what its last look found, however slow the machine is. */
+    readonly rowMoves?: true;
   } = {},
 ) {
   const { retrieve } = stripe;
@@ -1334,11 +1630,17 @@ function click(
         claim: (token, now) => store.claimSignupCheckoutLink(writer, { linkToken: token, now }),
         repeat: (token, selection, now, route) => {
           let waited = 0;
+          let last = "";
+          const look = async () => {
+            const found = await store.repeatedSignupClick(writer, { linkToken: token, now });
+            return { found, saw: found?.state === "open" ? found.sessionId : (found?.state ?? "") };
+          };
           return repeatedSignupCheckout(selection, {
             live: false,
             click: async () => {
-              const found = await store.repeatedSignupClick(writer, { linkToken: token, now });
-              if (found) shown.seen?.push(found.state === "open" ? found.sessionId : found.state);
+              const { found, saw } = await look();
+              last = saw;
+              if (found) shown.seen?.push(saw);
               return found;
             },
             retrieve: shown.reread ?? retrieve,
@@ -1347,7 +1649,8 @@ function click(
             unread: (error) => shown.unread?.push(error),
             pause: async (ms) => {
               waited += ms;
-              await new Promise((resolve) => setTimeout(resolve, 20));
+              if (shown.rowMoves)
+                await until(async () => (await look()).saw !== last, `the row stayed at ${last}`);
             },
             clock: () => waited,
           });
@@ -1658,16 +1961,18 @@ void test("the same click on a discounted link: the discounted page, not one at 
 
 void test("three of the same click at once: one session, and all three get it", async () => {
   const id = hmac(7202);
-  // Longer than the first look, shorter than all of them.
+  const seen: string[] = [];
+  // The session is made only once both repeats have looked and found none.
   const stripe = fakeStripe({
-    beforeCreate: () => new Promise((resolve) => setTimeout(resolve, 120)),
+    beforeCreate: () => until(() => seen.length >= 2, "the repeats never looked"),
   });
   const link = issued(await issue(id));
-  const send = click(stripe, NOW);
+  const send = click(stripe, NOW, { seen, rowMoves: true });
   const answers = await Promise.all([send(link), send(link), send(link)]);
   const page = { kind: "redirect", url: stripe.sessions[0]?.url };
   assert.deepEqual(answers, [page, page, page]);
   assert.equal(stripe.sessions.length, 1);
+  assert.deepEqual(seen, ["opening", "opening", stripe.sessions[0]?.id, stripe.sessions[0]?.id]);
   assert.equal((await attemptOf(id))?.attempt, 1);
 });
 
@@ -1687,12 +1992,8 @@ for (const [name, n, patch, quote] of [
     // The first click goes on only once the repeat has seen the old session, and
     // makes the new one only once the repeat has seen none.
     const hold = { until: "" };
-    const seenBy = async (what: string, looks = 1000): Promise<void> => {
-      if (!hold.until || seen.includes(what)) return;
-      if (looks === 0) throw new Error(`the repeat never saw ${what}`);
-      await new Promise((resolve) => setTimeout(resolve, 5));
-      return seenBy(what, looks - 1);
-    };
+    const seenBy = (what: string) =>
+      until(() => !hold.until || seen.includes(what), `the repeat never saw ${what}`);
     const stripe = fakeStripe({
       beforeRetrieve: () => seenBy(hold.until),
       beforeCreate: () => seenBy("opening"),
@@ -1722,7 +2023,7 @@ for (const [name, n, patch, quote] of [
         ? OFFER_ENDED
         : { ...MONTHLY, ...(offer ? { discountKey: offer.key } : {}) };
     const quotedCents = quote ? "2000" : "2500";
-    const send = click(stripe, minutes(1), { seen, reread, checks, quotedCents });
+    const send = click(stripe, minutes(1), { seen, reread, checks, quotedCents, rowMoves: true });
     const answers = await Promise.all([send(link), send(link)]);
     assert.equal(stripe.sessions.length, 2);
     const page = { kind: "redirect", url: stripe.sessions[1]?.url };
@@ -2047,7 +2348,7 @@ void test("two fresh links, the first create still in flight: both clicks land o
   const stripe = fakeStripe({ beforeCreate: async () => (creates++ === 0 ? gate : undefined) });
   const firstClick = click(stripe, NOW)(issued(await issue(id)));
   // Let the first click claim, pin and reach Stripe before the second start.
-  await new Promise((resolve) => setTimeout(resolve, 50));
+  await until(() => creates > 0, "the first click never reached Stripe");
   const later = new Date(NOW.getTime() + 60_000);
   const second = await click(stripe, later)(issued(await issue(id, later))).finally(release);
   const first = await firstClick;

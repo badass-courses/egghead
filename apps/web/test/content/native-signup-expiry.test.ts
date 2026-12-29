@@ -57,7 +57,7 @@ const claimed: ClaimedSignupCheckout = {
   step: { kind: "open" },
 };
 
-function setup(live: boolean) {
+function setup(live: boolean, returnTo?: string) {
   const { stripe } = new StripePaymentAdapter({
     stripeToken: "sk_test_synthetic",
     stripeWebhookSecret: "synthetic",
@@ -110,7 +110,15 @@ function setup(live: boolean) {
     terms,
     quote,
     ports: {
-      ...signupSessionPorts(services, intentId, "https://egghead.example", store, terms),
+      ...signupSessionPorts(
+        services,
+        intentId,
+        "https://egghead.example",
+        store,
+        terms,
+        undefined,
+        returnTo,
+      ),
       billingElsewhere: async () => false,
     },
   };
@@ -212,6 +220,32 @@ it.each(["full price", "discounted"] as const)(
     });
   },
 );
+
+it("the lesson goes to the builder with the order, and into neither the pin nor a click without one", async () => {
+  const { ports, store } = setup(true, "/lessons/first");
+  io.retrieve.mockResolvedValue(live(EXPIRY));
+  expect((await openSignupSession(claimed, order, ports)).kind).toBe("opened");
+  expect(io.open).toHaveBeenCalledExactlyOnceWith({
+    ...request,
+    expiresAt: EXPIRY,
+    returnTo: "/lessons/first",
+  });
+  // An earlier release refuses a pinned order with a field it doesn't know.
+  expect(store.pin).toHaveBeenCalledExactlyOnceWith(claimed, order);
+  io.open.mockClear();
+  await setup(true).ports.create(claimed, order, EXPIRY);
+  expect(io.open.mock.calls[0]?.[0]).not.toHaveProperty("returnTo");
+});
+
+it("a test-mode page leads back to the lesson from both addresses", async () => {
+  await setup(false, "/lessons/first").ports.create(claimed, order, EXPIRY);
+  expect(io.create.mock.calls[0]?.[0]).toMatchObject({
+    success_url:
+      "https://egghead.example/signup/thanks?session_id={CHECKOUT_SESSION_ID}&returnTo=%2Flessons%2Ffirst",
+    cancel_url:
+      "https://egghead.example/pricing?checkout=individual&cancelled=1&returnTo=%2Flessons%2Ffirst",
+  });
+});
 
 it("a click reserves 35 minutes, pins, then sends that expiry and records the session that has it", async () => {
   const { ports, store } = setup(true);

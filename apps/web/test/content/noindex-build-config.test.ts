@@ -26,6 +26,17 @@ const privateAuthHeaders = [
       { key: "X-Robots-Tag", value: "noindex, nofollow" },
     ],
   },
+  // A workshop's invoice, at each of its three addresses.
+  ...["/workshop/invoice/:id", "/workshop/:course(claude-code|cursor)/invoice/:id"].map(
+    (source) => ({
+      source,
+      headers: [
+        { key: "Cache-Control", value: "private, no-store" },
+        { key: "Referrer-Policy", value: "strict-origin" },
+        { key: "X-Robots-Tag", value: "noindex, nofollow" },
+      ],
+    }),
+  ),
   // The invitee join link carries its single-use secret in ?t=.
   {
     source: "/team/invite/:token/join",

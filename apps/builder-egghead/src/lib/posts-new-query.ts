@@ -1,5 +1,7 @@
 import 'server-only'
 
+import type { ContentAudit } from '@egghead/core/content'
+
 import { courseBuilderAdapter, db } from '@/db'
 import {
 	contentContributions,
@@ -34,6 +36,7 @@ import {
 	PostCreationError,
 } from './errors/post-errors'
 import { getPost } from './posts/read'
+import { recordPostWrite } from './posts/post-audit'
 import { accessMarks } from './posts/site-access'
 import { createNewPostVersion } from './posts-version-query'
 
@@ -96,20 +99,25 @@ type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0]
 
 // The instructor picker lists contributors. A stale role, an admin permission
 // alone or a former assignment does not make someone an eligible author.
-export async function requireAuthor(tx: Transaction, userId: string) {
+export async function requireAuthor(tx: Transaction, userId: string, requireName = false) {
 	const author = await tx.query.users.findFirst({
 		where: eq(users.id, userId),
-		columns: { id: true },
+		columns: { id: true, name: true },
 		with: { roles: { with: { role: true } } },
 	})
 	if (
 		!author ||
 		author.id !== userId ||
+		(requireName && !author.name?.trim()) ||
 		!activeRoles(author.roles).some((role) => role.name === 'contributor')
 	) {
 		throw new PostWriteRefusal('Ineligible post author', 403)
 	}
-	const type = await tx.query.contributionTypes.findFirst({
+	return authorTypeId(tx)
+}
+
+export async function authorTypeId({ query }: Pick<Transaction, 'query'>) {
+	const type = await query.contributionTypes.findFirst({
 		where: and(
 			eq(contributionTypes.slug, 'author'),
 			eq(contributionTypes.active, true),
@@ -120,7 +128,17 @@ export async function requireAuthor(tx: Transaction, userId: string) {
 	return type.id
 }
 
-type NewPostInput = NewPost & { createdById: string }
+type NewPostInput = NewPost & {
+	createdById: string
+	fields?: Partial<
+		Pick<
+			Post['fields'],
+			'body' | 'description' | 'summary' | 'image' | 'ogImage' | 'github' | 'gitpod'
+		>
+	>
+	contentMcpAudit?: ContentAudit
+	postId?: string
+}
 type Video = Awaited<
 	ReturnType<typeof courseBuilderAdapter.getVideoResource>
 > | null
@@ -151,12 +169,16 @@ async function createCourseBuilderDraft({
 	title,
 	postType,
 	videoResourceId,
+	fields: initialFields,
+	contentMcpAudit,
+	postId,
 }: NewPostInput) {
 	return db.transaction(async (tx) => {
 		const contributionTypeId = await requireAuthor(tx, createdById)
 		const suffix = guid()
-		const id = `post_${suffix}`
+		const id = postId ?? `post_${suffix}`
 		const fields = {
+			...initialFields,
 			title,
 			postType,
 			slug: `${slugify(title)}~${suffix}`,
@@ -165,9 +187,12 @@ async function createCourseBuilderDraft({
 			// As in the mode with Rails. Open by mistake is worse than locked.
 			...accessMarks('pro'),
 		}
-		await tx
-			.insert(contentResource)
-			.values({ id, type: 'post', createdById, fields })
+		await tx.insert(contentResource).values({
+			id,
+			type: 'post',
+			createdById,
+			fields: { ...fields, ...recordPostWrite(null, contentMcpAudit) },
+		})
 		await tx.insert(contentContributions).values({
 			id: `cc-${suffix}`,
 			userId: createdById,

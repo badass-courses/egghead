@@ -1,3 +1,4 @@
+import { markerSql } from "../marketing/marker";
 import {
   isSendWindowIdentifier,
   SEND_WINDOW_PURPOSES,
@@ -168,6 +169,7 @@ const membershipStatements = new Set([
   // Slice 1's start-time route reads (signup-route.ts, legacy-identity-index.ts),
   // hand-written and read-only, sent on this primary pool by native signup.
   "SELECT 1 AS present FROM egghead_ErasureSuppression WHERE hmac = ? LIMIT 1",
+  "SELECT 1 AS present FROM egghead_ErasureSuppression WHERE hmac = ? AND source <> ? AND liftedAt IS NOT NULL AND (reErasedAt IS NULL OR reErasedAt < liftedAt) LIMIT 1",
   // PR 172 H3: the address comes back so the caller compares it exactly.
   "SELECT email FROM egghead_User WHERE email = ? LIMIT 1",
   "SELECT email FROM egghead_User WHERE legacyRailsUserId = ? LIMIT 1",
@@ -175,6 +177,8 @@ const membershipStatements = new Set([
   "SELECT CAST(seq AS CHAR) AS seq, CAST(completedAt AS CHAR) AS completedAt, keyFingerprint FROM egghead_LegacyIdentityIndexRun AS run WHERE run.completedAt IS NOT NULL ORDER BY run.seq DESC LIMIT 1",
   // An address an operator moved a member off never starts a second account.
   "SELECT 1 AS present FROM egghead_MemberEmailChange WHERE oldHmac = ? AND state IN ('stripe_pending', 'done') LIMIT 1",
+  // With the index sealed: who left an address that was opened to somebody else since.
+  "SELECT CAST(u.legacyRailsUserId AS CHAR) AS railsUserId, u.email AS email FROM egghead_MemberEmailChange AS c LEFT JOIN egghead_User AS u ON u.id = c.userId WHERE c.oldHmac = ? AND c.state = 'released'",
   // The daily sweep of expired email-limit markers (send-marker-sweep.ts).
   "select `identifier` from `egghead_VerificationToken` where (`egghead_VerificationToken`.`identifier` like ? and `egghead_VerificationToken`.`expires` < ?) limit ?",
   "delete from `egghead_VerificationToken` where (`egghead_VerificationToken`.`identifier` in (?) and `egghead_VerificationToken`.`expires` < ?)",
@@ -183,6 +187,8 @@ const membershipStatements = new Set([
   // A buyer whose payment arrived is never sent to pay again. The session is
   // read too, so Stripe can say whether an open order was paid.
   "SELECT state, sessionId FROM egghead_NativeSignupIntent WHERE identityHmac = ? LIMIT 1",
+  // The one load a sealed legacy index names (signup-route.ts). Read-only.
+  "SELECT CAST(seq AS CHAR) AS seq, CAST(completedAt AS CHAR) AS completedAt, keyFingerprint FROM egghead_LegacyIdentityIndexRun WHERE runId = ? AND completedAt IS NOT NULL LIMIT 1",
 ]);
 
 export function statementTemplate(sql: string) {
@@ -194,7 +200,20 @@ export function statementTemplate(sql: string) {
     );
 }
 
+const digest = (value: unknown) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+const copyMarketing = `INSERT INTO egghead_MarketingOptOut (id,eventKey,kind,identifier,source,refusedAt,originalId)
+      SELECT UUID(),a.eventKey,'user',?,a.source,a.refusedAt,a.id
+      FROM egghead_MarketingOptOut a
+      LEFT JOIN egghead_MarketingOptOut u ON u.eventKey=a.eventKey AND u.kind='user'
+      LEFT JOIN (SELECT BINARY userId AS owner, MAX(createdAt) AS moved
+        FROM egghead_MemberEmailChange WHERE oldHmac=? AND state='released' GROUP BY BINARY userId) c
+        ON c.owner=BINARY u.identifier AND u.identifier<>? AND c.moved<=a.refusedAt
+      WHERE a.kind='address' AND a.identifier=? AND a.endedAt IS NULL
+      GROUP BY a.id,a.eventKey,a.source,a.refusedAt HAVING COUNT(u.id)=COUNT(c.owner)`;
+
 export function allowedMembershipStatement(sql: string) {
+  if (sql === copyMarketing || sql === markerSql)
+    return process.env["EGGHEAD_MARKETING_OPT_OUT"] === "true";
   if (sql.length > 16_384) return false;
   return membershipStatements.has(statementTemplate(sql));
 }
@@ -251,6 +270,18 @@ const tokenIdentifierBinds = new Map<string, (count: number) => readonly number[
  * anything but an email limit's marker.
  */
 export function allowedMembershipBinds(sql: string, values: readonly unknown[]) {
+  if (sql === markerSql) return values.length === 0;
+  if (sql === copyMarketing) {
+    const [id, former, sameId, address] = values;
+    return (
+      values.length === 4 &&
+      typeof id === "string" &&
+      /^[!-?A-~]{1,255}$/.test(id) &&
+      id === sameId &&
+      digest(former) &&
+      digest(address)
+    );
+  }
   const template = statementTemplate(sql);
   const marker = markerIdentifierBinds.get(template);
   if (marker) {

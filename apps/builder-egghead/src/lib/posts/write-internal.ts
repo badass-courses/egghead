@@ -15,6 +15,9 @@ import {
 	PostAccess,
 	PostAction,
 	PostSchema,
+	PostState,
+	PostStateSchema,
+	postVersion,
 	PostUpdate,
 	updatePostSlug,
 } from '@/lib/posts'
@@ -49,10 +52,12 @@ import {
 	upsertPostToTypeSense,
 } from '../typesense/post'
 import type { ClientPostUpdate } from './client-update'
+import type { ContentAudit } from '@egghead/core/content'
+import { recordPostWrite } from './post-audit'
 import { getPost } from './read'
 import { pagesBeforeDelete, refreshWeb } from './refresh-web'
 import { savePostFields } from './save-fields'
-import { accessMarks } from './site-access'
+import { accessMarks, trackCoursePublication, type LessonAccessChange } from './site-access'
 
 /**
  * Unguarded post writers. Server-only, so none of them gets a Next action id.
@@ -83,9 +88,19 @@ export function invalidatePosts(ids: Iterable<string>, slugs: string[] = []) {
 	for (const slug of new Set(slugs)) revalidatePath(`/${slug}`)
 }
 
-async function replaceCourseBuilderTags(postId: string, tags: EggheadTag[]) {
+export class UnknownTag extends Error {
+	constructor(readonly id: string) {
+		super('Unknown tag')
+	}
+}
+
+export async function replaceCourseBuilderTags(
+	postId: string,
+	ids: string[],
+	device?: { ownerId: string; primaryTagId: string | null; audit: ContentAudit },
+) {
+	requirePublishingOpen()
 	requireStagedIndex()
-	const ids = [...new Set(tags.map(({ id }) => id))]
 	await db.transaction(async (tx) => {
 		const [post] = await tx
 			.select()
@@ -98,15 +113,19 @@ async function replaceCourseBuilderTags(postId: string, tags: EggheadTag[]) {
 				),
 			)
 			.for('update')
+		if (device && (!post || post.fields?.state === 'deleted'))
+			throw new PostStateConflict('deleted')
 		if (!post || post.id !== postId) throw new Error('Post unavailable')
 
+		if (device && post.createdById !== device.ownerId)
+			throw new PostOwnerConflict('Post unavailable')
 		if (ids.length) {
 			const found = await tx.query.tag.findMany({
 				where: and(inArray(tag.id, ids), isNull(tag.deletedAt)),
 				columns: { id: true },
 			})
 			const known = new Set(found.map(({ id }) => id))
-			if (ids.some((id) => !known.has(id))) throw new Error('Unknown tag')
+			for (const id of ids) if (!known.has(id)) throw new UnknownTag(id)
 		}
 		await tx
 			.delete(contentResourceTagTable)
@@ -123,15 +142,22 @@ async function replaceCourseBuilderTags(postId: string, tags: EggheadTag[]) {
 				)
 		}
 		const primary = post.fields?.primaryTagId
-		const primaryTagId = ids.includes(primary) ? primary : (ids[0] ?? null)
+		const primaryTagId = device
+			? device.primaryTagId
+			: ids.includes(primary) ? primary : (ids[0] ?? null)
 		await tx
 			.update(contentResource)
-			.set({ fields: { ...post.fields, primaryTagId } })
+			.set({ fields: { ...post.fields, primaryTagId, ...recordPostWrite(post.fields, device?.audit) } })
 			.where(eq(contentResource.id, postId))
 	})
-	invalidatePosts([postId])
-	refreshWeb([postId])
-	await refreshPostInTypeSense(postId)
+	try {
+		invalidatePosts([postId])
+		refreshWeb([postId])
+		await refreshPostInTypeSense(postId)
+	} catch (error) {
+		if (!device) throw error
+		throw new PostUpdateIncomplete(error, postId)
+	}
 }
 
 /**
@@ -139,7 +165,8 @@ async function replaceCourseBuilderTags(postId: string, tags: EggheadTag[]) {
  */
 export async function updatePostTags(postId: string, tags: EggheadTag[]) {
 	requirePublishingOpen()
-	if (usesCourseBuilderPosts()) return replaceCourseBuilderTags(postId, tags)
+	if (usesCourseBuilderPosts())
+		return replaceCourseBuilderTags(postId, [...new Set(tags.map(({ id }) => id))])
 	await db
 		.transaction(async (trx) => {
 			await trx
@@ -167,13 +194,25 @@ export async function writePostUpdateToDatabase(input: {
 	postUpdate: ClientPostUpdate
 	/** Left out, nobody chose it: the save says nothing about it. */
 	chosenAccess?: PostAccess
+	lastKnownState?: PostState
 	action: PostAction
 	updatedById: string
+	device?: {
+		audit: ContentAudit
+		draftOnly?: boolean
+		titleSupplied: boolean
+		reportAccess?: (changes: LessonAccessChange[]) => void
+		version?: string
+		videoResourceId?: string
+	}
 }) {
 	requirePublishingOpen()
+	const local = usesCourseBuilderPosts()
+	if (input.device && !local) throw new Error('CourseBuilder posts required')
 	const {
-		currentPost = await getPost(input.postUpdate.id),
+		currentPost = await getPost(input.postUpdate.id, { initializeVersion: !local }),
 		chosenAccess,
+		lastKnownState,
 		action = 'save',
 		updatedById,
 	} = input
@@ -196,12 +235,11 @@ export async function writePostUpdateToDatabase(input: {
 		},
 	}
 
-	if (!postUpdate.fields.title) {
+	if (!postUpdate.fields.title && (!input.device || input.device.titleSupplied)) {
 		throw new Error('Title is required')
 	}
 
 	const postSlug = updatePostSlug(currentPost, postUpdate.fields.title)
-	const local = usesCourseBuilderPosts()
 	const { eggheadLessonId } = currentPost.fields
 	// Set whenever this save needs a version, because the fields hashed below are
 	// the ones stored. The hashes can only differ if someone else's save landed
@@ -227,36 +265,54 @@ export async function writePostUpdateToDatabase(input: {
 		)
 	}
 
-	const fields = local
-		? await publicationFields(currentPost, postUpdate, action)
-		: {}
+	if (local) requireStagedIndex()
+	const patch = sentFields(sent)
+	// A partial edit leaves a concurrent title and its address together.
+	const keepTitle = input.device && !input.device.titleSupplied
+	if (keepTitle) delete patch.title
+	const changes = await savePostFields(
+		currentPost.id,
+		{
+			...patch,
+			...(!keepTitle && { slug: postSlug }),
+			...(chosenAccess && accessMarks(chosenAccess)),
+		},
+		local
+			? {
+					updatedById,
+					audit: input.device?.audit,
+					videoResourceId: input.device?.videoResourceId,
+					publishing: action === 'publish',
+					checkCourseAccess: !!input.device?.reportAccess,
+					publicationFields: (row) =>
+						publicationFields(
+							row,
+							currentPost,
+							sent.visibility,
+							action,
+							lastKnownState,
+							input.device?.draftOnly,
+							input.device?.version,
+						),
+				}
+			: undefined,
+	)
 
-	await savePostFields(currentPost.id, {
-		...sentFields(sent),
-		...fields,
-		slug: postSlug,
-		...(chosenAccess && accessMarks(chosenAccess)),
-	})
-
+	if (changes) input.device?.reportAccess?.(changes)
 	if (local)
-		invalidatePosts([currentPost.id], [currentPost.fields.slug, postSlug])
+		return finishCourseBuilderUpdate(currentPost, postSlug, action, !!input.device)
+
 	refreshWeb([currentPost.id], [currentPost.fields.slug])
 	const updatedPost = await getPost(currentPost.id)
-
-	if (!updatedPost || (local && updatedPost.id !== currentPost.id)) {
+	if (!updatedPost) {
 		throw new Error(`Post with id ${currentPost.id} not found.`)
 	}
 
 	const newContentHash = generateContentHash(updatedPost)
-
-	// getPost may already have initialized the version on this read.
-	const previous = local ? updatedPost : currentPost
-
 	try {
-		if (newContentHash !== versionHash(previous)) {
+		if (newContentHash !== versionHash(currentPost)) {
 			await createNewPostVersion(updatedPost, updatedById)
-			if (local) updatedPost.currentVersionId = `version~${newContentHash}`
-			else if (eggheadLessonId && eggheadUserId) {
+			if (eggheadLessonId && eggheadUserId) {
 				await createEggheadLessonVersion({
 					eggheadLessonId,
 					eggheadUserId,
@@ -270,18 +326,65 @@ export async function writePostUpdateToDatabase(input: {
 		}
 	} catch (error) {
 		// The edit is saved by now, so carry on and update search.
-		if (local) throw error
 		console.error(`Post ${updatedPost.id} saved without a new version`, error)
 	}
 
 	try {
 		await upsertPostToTypeSense(updatedPost, action)
 	} catch (error) {
-		if (local) throw error
 		console.error('Error in upsertPostToTypeSense', error)
 	}
 
 	return updatedPost
+}
+
+export class PostUpdateIncomplete extends Error {
+	warnings?: string[]
+	constructor(
+		cause: unknown,
+		readonly id: string,
+		readonly operation: 'save' | 'delete' = 'save',
+	) {
+		super('Your changes were saved, but finishing the update failed.', { cause })
+	}
+}
+
+async function finishCourseBuilderUpdate(
+	current: Post,
+	slug: string,
+	action: PostAction,
+	device: boolean,
+) {
+	const { id } = current
+	try {
+		invalidatePosts([id], [current.fields.slug, slug])
+		refreshWeb([id], [current.fields.slug])
+		const post = await getPost(id, { initializeVersion: false })
+		if (!post) {
+			// An unreadable post also returns null. Confirm the deletion by ID.
+			const row = await db.query.contentResource.findFirst({
+				where: eq(contentResource.id, id),
+				columns: { deletedAt: true },
+			})
+			if (row?.deletedAt)
+				throw new PostStateConflict(
+					'deleted',
+					'Your changes were saved. The post was then deleted.',
+				)
+		}
+		if (!post || post.id !== id) throw new Error('Post unavailable')
+		await upsertPostToTypeSense(post, action)
+		return post
+	} catch (error) {
+		// The edit is committed. Refresh by ID even if we could not load the post.
+		try {
+			await refreshPostInTypeSense(id)
+		} catch {
+			// The indexer logs its own failure. Keep the original result for the caller.
+		}
+		if (!device && error instanceof PostStateConflict) throw error
+		throw new PostUpdateIncomplete(error, id)
+	}
 }
 
 /**
@@ -388,7 +491,7 @@ async function syncLegacyPost(
 
 type StoredResource = typeof contentResource.$inferSelect
 
-async function linkedCourses(id: string) {
+export async function linkedCourses(id: string) {
 	const edges = await db.query.contentResourceResource.findMany({
 		where: and(
 			eq(contentResourceResource.resourceId, id),
@@ -426,28 +529,48 @@ async function linkedCourses(id: string) {
 	return courses
 }
 
-async function publicationFields(
+export class PostOwnerConflict extends Error {}
+
+export class PostVersionConflict extends Error {
+	constructor() {
+		super('The post text has changed. Read it again with get_post or GET /api/posts before retrying.')
+	}
+}
+
+export class PostStateConflict extends Error {
+	constructor(
+		readonly currentState: PostState,
+		message = `This post is now ${currentState === 'draft' ? 'a draft' : currentState}. Your changes were not saved.`,
+	) {
+		super(message)
+	}
+}
+
+function publicationFields(
+	row: StoredResource,
 	current: Post,
-	update: PostUpdate,
+	sentVisibility: ClientPostUpdate['fields']['visibility'],
 	action: PostAction,
+	lastKnownState = current.fields.state,
+	draftOnly = false,
+	version?: string,
 ) {
-	requireStagedIndex()
-	const row = await db.query.contentResource.findFirst({
-		where: eq(contentResource.id, current.id),
-	})
-	if (
-		!row ||
-		row.id !== current.id ||
-		row.type !== 'post' ||
-		row.deletedAt ||
-		row.createdById !== current.createdById ||
-		row.fields?.state === 'deleted'
-	)
-		throw new Error('Post unavailable')
+	if (row.id !== current.id || row.type !== 'post') throw new Error('Post unavailable')
+	if (row.createdById !== current.createdById) throw new PostOwnerConflict('Post unavailable')
 	const stored = row.fields ?? {}
-	const { visibility } = update.fields
+	if (row.deletedAt || stored.state === 'deleted')
+		throw new PostStateConflict('deleted')
+	if (version !== undefined && version !== postVersion(PostSchema.parse(row)))
+		throw new PostVersionConflict()
+	const storedState = PostStateSchema.parse(stored.state ?? 'draft')
+	// Only publishing depends on what the caller saw. A save keeps the text
+	// and the publication state we read under the lock.
+	if (draftOnly && storedState !== 'draft') throw new PostStateConflict(storedState)
+	if (action === 'publish' && storedState !== lastKnownState)
+		throw new PostStateConflict(storedState)
+	const visibility = sentVisibility ?? stored.visibility ?? 'public'
 	const state = {
-		save: current.fields.state,
+		save: storedState,
 		publish: 'published',
 		unpublish: 'draft',
 		archive: 'archived',
@@ -466,7 +589,8 @@ async function publicationFields(
 		// A legacy private marker may be the only thing keeping a post hidden.
 		// An ordinary title edit must not clear it.
 		visibilityState:
-			action === 'save' && visibility === current.fields.visibility
+			action === 'save' &&
+			(sentVisibility === undefined || sentVisibility === current.fields.visibility)
 				? (stored.visibilityState ?? visibility)
 				: visibility,
 		firstPublishedAt,
@@ -478,9 +602,13 @@ async function publicationFields(
 /**
  * Retire the post in CourseBuilder or use the legacy Rails delete path.
  */
-export async function deletePostFromDatabase(id: string) {
+export async function deletePostFromDatabase(
+	id: string,
+	device?: DeviceDelete & { post: Post },
+) {
 	requirePublishingOpen()
-	const post = PostSchema.nullish().parse(await getPost(id))
+	if (device && !usesCourseBuilderPosts()) throw new Error('CourseBuilder posts required')
+	const post = device?.post ?? PostSchema.nullish().parse(await getPost(id))
 
 	if (!post) {
 		throw new Error(`Post with id ${id} not found.`)
@@ -489,7 +617,12 @@ export async function deletePostFromDatabase(id: string) {
 	if (usesCourseBuilderPosts()) {
 		if (post.id !== id || post.type !== 'post')
 			throw new Error('Post unavailable')
-		await deleteCourseBuilderResource(id, 'post', post.fields.slug)
+		await deleteCourseBuilderResource(
+			id,
+			'post',
+			post.fields.slug,
+			device && { ...device, ownerId: post.createdById },
+		)
 		return true
 	}
 
@@ -521,15 +654,22 @@ export async function deletePostFromDatabase(id: string) {
 	return true
 }
 
+type DeviceDelete = {
+	audit: ContentAudit
+	wasDeleted: boolean
+	reportAccess?: (changes: LessonAccessChange[]) => void
+}
+
 // Keep the outline and tags available for recovery. The retained edges also
 // let search rebuild lesson paths after the parent stops being visible.
 export async function deleteCourseBuilderResource(
 	id: string,
 	type: 'post' | 'section',
 	slug?: string,
+	device?: DeviceDelete & { ownerId: string },
 ) {
 	requireStagedIndex()
-	const row = await db.transaction(async (tx) => {
+	const { row, changes } = await db.transaction(async (tx) => {
 		const [resource] = await tx
 			.select()
 			.from(contentResource)
@@ -537,28 +677,50 @@ export async function deleteCourseBuilderResource(
 				and(
 					eq(contentResource.id, id),
 					eq(contentResource.type, type),
-					isNull(contentResource.deletedAt),
+					device ? undefined : isNull(contentResource.deletedAt),
 				),
 			)
 			.for('update')
 		if (!resource) throw new Error('Resource unavailable')
+		if (device && resource.createdById !== device.ownerId)
+			throw new PostOwnerConflict('Post unavailable')
+		// A second authorized delete still finishes the index and page refresh.
+		if (resource.deletedAt || (device && resource.fields?.state === 'deleted')) return { row: resource }
+		if (device?.wasDeleted)
+			throw new PostStateConflict(
+				PostStateSchema.parse(resource.fields?.state ?? 'draft'),
+				'This post was restored. It was not deleted.',
+			)
+		const compare = device?.reportAccess && resource.fields?.postType === 'course'
+			? await trackCoursePublication(tx, id)
+			: undefined
 		await tx
 			.update(contentResource)
 			.set({
 				deletedAt: new Date(),
-				fields: { ...resource.fields, state: 'deleted' },
+				fields: {
+					...resource.fields,
+					state: 'deleted',
+					...recordPostWrite(resource.fields, device?.audit),
+				},
 			})
 			.where(eq(contentResource.id, id))
-		return resource
+		return { row: resource, changes: compare && (await compare()).changes }
 	})
-	invalidatePosts([id], slug ? [slug] : [])
-	refreshWeb([id])
-	await Promise.all([
-		type === 'post' && refreshPostInTypeSense(id),
-		(type === 'section' || row.fields?.postType === 'course') &&
-			refreshCourseChildren(id),
-		refreshLinkedCourses(id),
-	])
+	if (changes) device?.reportAccess?.(changes)
+	try {
+		invalidatePosts([id], slug ? [slug] : [])
+		refreshWeb([id])
+		await Promise.all([
+			type === 'post' && refreshPostInTypeSense(id),
+			(type === 'section' || row.fields?.postType === 'course') &&
+				refreshCourseChildren(id),
+			refreshLinkedCourses(id),
+		])
+	} catch (error) {
+		if (!device) throw error
+		throw new PostUpdateIncomplete(error, id, 'delete')
+	}
 }
 
 async function refreshLinkedCourses(id: string) {

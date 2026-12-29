@@ -4,6 +4,8 @@ import { AUTH_QUERY_FINGERPRINTS, authQueryFingerprint } from "./auth-query-fing
 import { isLoginOnlyCanary, requireConstrainedAuth } from "../coursebuilder/login-only-canary";
 import { getEggheadRuntime } from "../runtime";
 import { getEnv } from "../env";
+import { closeNow } from "./close-connection";
+import { createPool } from "./create-pool";
 import { assertDatabaseUrlForRuntime, mysqlConnectionOptionsFromUrl } from "./local-docker";
 
 import {
@@ -103,7 +105,26 @@ export type AuthSqlConnection = Pick<
 export type AuthSqlPool = Pick<mysql.Pool, "query" | "execute" | "end"> & {
   getConnection: () => Promise<AuthSqlConnection>;
   readonly pool: AuthSqlPool;
+  /**
+   * Run `work` on a connection of its own, for `limitMs` at most, the wait for that connection
+   * included. Then the caller gets an AuthTimeLimitError, the connection is closed for good and
+   * its place is free. A statement that was on its way may still have happened.
+   *
+   * `work` has to wait for every statement it sends, also after one has failed. Otherwise the
+   * connection goes back to the pool with a statement still running, and the next one waits.
+   */
+  within: <T>(limitMs: number, work: (client: AuthStatements) => Promise<T>) => Promise<T>;
 };
+/** What `work` may do. Each statement goes through the same checks as on the pool. */
+export type AuthStatements = Pick<AuthSqlConnection, "query" | "execute">;
+
+/** Carries nothing about the statement or its values. */
+export class AuthTimeLimitError extends Error {
+  constructor() {
+    super("The auth database took too long");
+    this.name = "AuthTimeLimitError";
+  }
+}
 
 // Positive request authority, never "not deferred". Missing ALS is not proof
 // of a request. Pool selection is explicit and does not consult this guard.
@@ -200,10 +221,37 @@ function guardAuthPool(raw: mysql.Pool, purpose: AuthPoolPurpose): AuthSqlPool {
         destroy: () => {
           if (lease === "leased") {
             lease = "released";
-            connection.destroy();
+            closeNow(connection);
           }
         },
       });
+    },
+    async within(limitMs, work) {
+      const late = new AbortController();
+      let timer: NodeJS.Timeout | undefined;
+      const limit = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          late.abort();
+          reject(new AuthTimeLimitError());
+        }, limitMs);
+      });
+      const run = async () => {
+        const connection = await facade.getConnection();
+        try {
+          // It came too late: back it goes, unused.
+          late.signal.throwIfAborted();
+          late.signal.addEventListener("abort", connection.destroy, { once: true });
+          return await work({ query: connection.query, execute: connection.execute });
+        } finally {
+          // After `destroy` this does nothing.
+          connection.release();
+        }
+      };
+      try {
+        return await Promise.race([run(), limit]);
+      } finally {
+        clearTimeout(timer);
+      }
     },
   };
   return Object.freeze(facade);
@@ -222,7 +270,7 @@ export function getAuthMysqlPool(purpose: AuthPoolPurpose = "request") {
     // Never include a malformed credential-bearing URL or transport error.
     throw new Error("Beta auth database is not approved for this runtime");
   }
-  const authPool = mysql.createPool({
+  const options = {
     ...mysqlConnectionOptionsFromUrl(raw),
     // PlanetScale/Vitess supported tablet target; credentials still bind the
     // approved branch. Do not inherit a replica/default target for auth.
@@ -242,7 +290,8 @@ export function getAuthMysqlPool(purpose: AuthPoolPurpose = "request") {
     // Without this, mysql2 writes in the process's zone and a link or send
     // window is shifted by the offset off UTC. Drizzle writes strings itself.
     timezone: "Z",
-  });
+  };
+  const authPool = createPool(options, purpose === "deferred-token" ? "auth-deferred" : "auth");
   // Drizzle decodes timestamps as UTC; the SQL session must agree, even when
   // MySQL's global default is non-UTC. mysql2 queues this before borrower work.
   // PromisePool's event typing incorrectly describes a promise connection;

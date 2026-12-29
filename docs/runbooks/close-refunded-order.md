@@ -49,7 +49,9 @@ Piston: the tool could miss a payment.
 - These environment variables, from approved credential injection and never from
   shell history: `EGGHEAD_RUNTIME`, `DATABASE_URL`, `STRIPE_SECRET_TOKEN`,
   `EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY` and `EGGHEAD_LEGACY_IDENTITY_HMAC_KEY`.
-  `EGGHEAD_DB_READ_ONLY` must not be set when you apply.
+  `EGGHEAD_DB_READ_ONLY` must not be set when you apply. Add
+  `EGGHEAD_LEGACY_IDENTITY_SEALED_RUN` with web's value once web has it. Without it,
+  `address` is `index_unavailable` for everyone.
 - A new private folder for each attempt, outside the repository, with mode 0700.
   Every file in it has mode 0600. `$CUSTODY` is Lockjaw's own private folder:
 
@@ -142,19 +144,23 @@ checkout does:
 
 - **`individual` and `team`** say which kind they can buy. Once it's closed, send them
   the link to buy only for a kind that says `true`.
+- **`individual` is `true` for a member whose own plan here is over,** this order's
+  included, unless they owe something or ever disputed a payment. Their Stripe customer
+  must also be one checkout takes: their own, in live mode, with their account's address.
 - **`team` is `false` for anyone with an ended egghead plan,** and this order's own
-  canceled plan counts. They need Support to set up a team.
+  canceled plan counts. They need Support to set up a team. It is also `false` when
+  checkout wouldn't take their Stripe customer, as above.
 - **`address` is `ours`** when this site can sign them up. Anything else means it
   can't, whatever we closed here:
 
-| `address`                                            | What it means                                                                       |
-| ---------------------------------------------------- | ----------------------------------------------------------------------------------- |
-| `live_rails_subscription`, `rails_id_already_linked` | The old site still owns this buyer. Support has to sort out the old account first   |
-| `payment_held`                                       | They've paid for another order since this one closed. Don't send them a link to buy |
-| `former_address`                                     | A member was moved off this address. They need to use another one                   |
-| `suppressed`                                         | An erasure applies. Stop                                                            |
-| `ambiguous_index`, `index_unavailable`, `flag_off`   | We can't tell, or sign-up is off. Ask Piston                                        |
-| `unread`                                             | The read failed. The order is still closed. Run the same command again to ask again |
+| `address`                                            | What it means                                                                                                                                                                                                                 |
+| ---------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `live_rails_subscription`, `rails_id_already_linked` | The old site still owns this buyer. Support has to sort out the old account first                                                                                                                                             |
+| `payment_held`                                       | They've paid for another order since this one closed. Don't send them a link to buy                                                                                                                                           |
+| `former_address`                                     | A member was moved off this address. They need to use another one, or Support [releases it](./member-email-change.md#when-someone-else-needs-the-old-address)                                                                 |
+| `suppressed`                                         | An erasure applies. Stop                                                                                                                                                                                                      |
+| `ambiguous_index`, `index_unavailable`, `flag_off`   | We can't tell, or sign-up is off. Ask Piston                                                                                                                                                                                  |
+| `unread`                                             | The read failed. The order is still closed. Run the same command again to ask again. Once the index is sealed, it stays `unread` for someone who paid on the old site when it was loaded: this tool can't ask about old plans |
 
 Don't tell the buyer that an address belongs, or belonged, to anyone.
 

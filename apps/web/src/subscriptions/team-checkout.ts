@@ -29,7 +29,7 @@ import {
 import { membershipCheckoutOrigin } from "./configuration";
 import { getMembershipDatabase, getMembershipSqlClient } from "./database";
 import { ensurePersonalOrganization } from "./personal-organization";
-import { membershipPortalConfiguration, strictBilling } from "./pilot";
+import { EndedPlanUnreadError, membershipPortalConfiguration, strictBilling } from "./pilot";
 import { getOwnedTeamSubscription } from "./team";
 import { reportSubscriptionWarning, safeErrorSummary } from "./alerts";
 import { type CheckoutRefusalCause, reportCheckoutRefused } from "./checkout-refusal-log";
@@ -215,7 +215,7 @@ async function teamCatalogue(quote: TeamQuoteV1) {
  *   customer, and it must be this buyer's. If a check refuses, Stripe is asked once more
  *   whether they paid meanwhile;
  * - the first click is still at work, or a read failed: look again for up to eight
- *   seconds, then `checkout-retry`. The team page then asks for their email again, and
+ *   seconds in all, then `checkout-retry`. The team page then asks for their email again, and
  *   a new link leads to the same page.
  */
 async function repeatedTeamCheckout(
@@ -232,9 +232,14 @@ async function repeatedTeamCheckout(
   const read = () => ({ timeout: limit(REPEAT_READ_MS), maxNetworkRetries: 0 });
   const closed = { url: teamPricing(quote) + "&expired=1" };
   const paid = { url: paidPage };
+  // Our database gets all the time that is left. A shorter limit would start a second
+  // read beside one that still waits, and use up the connections.
+  const reply = <Result>(work: Promise<Result>) => within(limit(REPEAT_WAIT_MS), work);
+  /** The rule behind a refusal, until Stripe says that they didn't pay meanwhile. */
+  let unsettled: CheckoutRefusalCause | undefined;
   /** Where this ends as things are now (null: a used link), or `wait`. */
   const seen = async (): Promise<{ url: string } | "wait" | null> => {
-    const click = await repeatedTeamClick(db, { linkToken, now: arrived });
+    const click = await reply(repeatedTeamClick(db, { linkToken, now: arrived }));
     if (!click) return null;
     if (click.state === "paid") return paid;
     if (click.state === "closed") return closed;
@@ -249,7 +254,7 @@ async function repeatedTeamCheckout(
     if (session.status === "expired") return closed;
     // The first click is closing this page for other seats.
     if (session.status === "open" && attempt.pin.orderKey !== teamOrderKey(quote)) return "wait";
-    const catalogue = await teamCatalogue(quote);
+    const catalogue = await reply(teamCatalogue(quote));
     if (typeof catalogue === "string") return { url: catalogue };
     const { customer } = session;
     const buyer =
@@ -273,6 +278,7 @@ async function repeatedTeamCheckout(
       }),
     );
     if (!outcome.refusal) return outcome;
+    unsettled = outcome.cause;
     // Paid while it was checked: their new plan can be what the check refused.
     const now = await stripe.checkout.sessions.retrieve(sessionId, {}, read());
     if (guestPaid(now, attempt)) return paid;
@@ -293,6 +299,7 @@ async function repeatedTeamCheckout(
     if (failed) {
       const { type, code } = safeErrorSummary(failed);
       reportSubscriptionWarning("team-repeat-unread", { type, code });
+      if (unsettled) reportCheckoutRefused("checkout-retry", unsettled);
     }
     return teamPricing(quote) + "&error=checkout-retry";
   };
@@ -387,6 +394,7 @@ export const TEAM_ATTEMPT_KEPT = "[team] Kept a refused checkout attempt";
 const TEAM_ATTEMPT_RELEASE_FAILED = "[team] Could not release a refused checkout attempt";
 type TeamRefusal =
   | "identity"
+  | "old-plan-unread"
   | "sign-in"
   | "price-changed"
   | "other-billing"
@@ -432,7 +440,13 @@ async function continueTeamCheckout(input: {
   const route = await resolveMembershipIdentity(
     { emailNormalized: normalizeSuppressionEmail(email), now: Date.now() },
     mysqlSignupRouteReaders(getMembershipSqlClient()),
-  );
+  ).catch((error: unknown) => {
+    // Whether they still have an old plan couldn't be read, which has been logged. A
+    // repeated click looks again by itself.
+    if (error instanceof EndedPlanUnreadError && decision.kind !== "repeat") return null;
+    throw error;
+  });
+  if (!route) return sendBack("old-plan-unread", teamPricing(quote) + "&error=checkout-retry");
   if (route.kind === "rails" || (user && route.kind !== "existing_cb_account"))
     return refuse("identity", route.kind === "rails" ? route.reason : "team-identity");
   if (!user && route.kind === "existing_cb_account") return sendBack("sign-in", teamSignIn(quote));
@@ -450,7 +464,10 @@ async function continueTeamCheckout(input: {
     ? await findMembershipCustomer(services.db, user.id, volume.merchantProduct.merchantAccountId)
     : null;
   const resuming = "sessionId" in decision;
-  const billing = resuming ? "none" : await strictBilling(stripe, email, mapping?.identifier);
+  const owner = user ? { userId: user.id } : undefined;
+  const billing = resuming
+    ? "none"
+    : await strictBilling(stripe, email, mapping?.identifier, undefined, undefined, owner);
   if (billing !== "none") return refuseBilling(billing);
   await membershipPortalConfiguration(stripe);
   const actor =
@@ -473,7 +490,14 @@ async function continueTeamCheckout(input: {
       return refuse("previous-session", "team-previous-session");
     // Only now, because a card declined on this session leaves an unfinished
     // subscription, which would otherwise count as other billing.
-    const other = await strictBilling(stripe, email, mapping?.identifier, undefined, result.tried);
+    const other = await strictBilling(
+      stripe,
+      email,
+      mapping?.identifier,
+      undefined,
+      result.tried,
+      owner,
+    );
     if (other !== "none") return refuseBilling(other);
   }
   const opened = await builderTeamCheckout({

@@ -7,7 +7,7 @@ import {
   deferLoginOnlyToken,
   withLoginOnlyDeferredWork,
 } from "../coursebuilder/login-only-deferred-work";
-import { EmailRefusedError, sendEmail } from "../coursebuilder/email-delivery";
+import { EmailUnansweredError, sendAccountEmail, sendEmail } from "../coursebuilder/email-delivery";
 import { getEnv } from "../env";
 import type { ProInterval } from "../subscriptions/public-offer";
 import {
@@ -56,18 +56,23 @@ export function acceptSignupStart(
 
 export type SignupStartSend = (plan: SignupStartPlan, to: string) => Promise<void>;
 
+/** For someone who has an account or has paid. A lifted address gets these two at most: its
+ * route finds the account first, or there is no email. */
+const ACCOUNT_MAIL: ReadonlySet<SignupStartPlan["kind"]> = new Set(["sign_in", "payment_received"]);
+
 /** Postmark through the shared delivery path, which re-checks suppression. */
 export const deliverSignupStartEmail = (plan: SignupStartPlan, to: string) => {
   const from = getEnv("POSTMARK_FROM_EMAIL") ?? "egghead <no-reply@egghead.local>";
-  return sendEmail(signupEmail({ ...plan, to, from }), { apiKey: getEnv("POSTMARK_API_KEY") });
+  const send = ACCOUNT_MAIL.has(plan.kind) ? sendAccountEmail : sendEmail;
+  return send(signupEmail({ ...plan, to, from }), { apiKey: getEnv("POSTMARK_API_KEY") });
 };
 
 export const sendSignupStartEmail: SignupStartSend = async (plan, to) => {
   await deliverSignupStartEmail(plan, to);
 };
 
-/** A start that fails before its email, and one whose email is refused, don't use up
- * one of the few this address gets. */
+/** A start whose email certainly didn't go doesn't use up one of the few this address
+ * gets. */
 async function planStart(
   input: Parameters<typeof planSignupStartEmail>[0],
   deps: SignupStartPlanDeps,
@@ -86,7 +91,7 @@ async function deliverStart<T>(deps: SignupStartPlanDeps, deliver: () => Promise
     return await deliver();
   } catch (error) {
     // After no answer the email may have gone, so it still counts.
-    if (error instanceof EmailRefusedError) await deps.giveBackEmail();
+    if (!(error instanceof EmailUnansweredError)) await deps.giveBackEmail();
     throw error;
   }
 }
@@ -105,6 +110,7 @@ export async function sendSignupStartNow(
     readonly emailNormalized: string;
     readonly plan: ProInterval;
     readonly quote: SignupQuote;
+    readonly returnTo?: string | null | undefined;
     readonly origin: string;
   },
   deps: SignupStartPlanDeps,
@@ -135,6 +141,7 @@ export async function deferSignupStart(
     readonly plan: ProInterval | null;
     readonly team?: TeamSelection;
     readonly quote?: SignupQuote;
+    readonly returnTo?: string | null | undefined;
     readonly origin: string;
     readonly press?: string | undefined;
   },

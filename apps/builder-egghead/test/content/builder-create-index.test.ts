@@ -23,6 +23,7 @@ import {
   upsertPostToTypeSense,
 } from "../../src/lib/typesense/post";
 import { EGGHEAD_TYPESENSE_COLLECTION_SCHEMA } from "@egghead/core/typesense-schema";
+import { fakeOldIndex } from "./fake-old-index";
 
 const mocks = vi.hoisted(() => ({
   blocked: vi.fn(() => {
@@ -146,7 +147,7 @@ function storage(data: Store) {
             ...row,
             createdBy: users.find((user) => user.id === row.createdById),
             contributions: table(contentContributions)
-              .filter((credit) => credit.contentId === row.id)
+              .filter((credit) => credit.contentId === row.id && credit.active && !credit.deletedAt)
               .map((credit) => ({
                 ...credit,
                 contributionType: { slug: credit.contributionTypeId },
@@ -174,11 +175,24 @@ function storage(data: Store) {
               resource: resource(edge.resourceId),
             })),
       },
-      contentContributions: find(contentContributions),
+      contentContributions: {
+        findMany: ({ where }: Query) =>
+          table(contentContributions)
+            .filter(where)
+            .map((credit) => ({
+              ...credit,
+              contributionType: { slug: credit.contributionTypeId },
+            })),
+      },
       contentResourceTag: find(contentResourceTag),
     },
     select: () => ({
-      from: (key: Table) => ({ where: (where: Predicate) => ({ for: () => table(key).filter(where) }) }),
+      from: (key: Table) => ({
+        where: (where: Predicate) => {
+          const found = table(key).filter(where);
+          return Object.assign(found, { for: () => found });
+        },
+      }),
     }),
     insert: (key: Table) => ({
       values: (value: Row) => {
@@ -209,6 +223,9 @@ const database = {
   get query() {
     return storage(store).query;
   },
+  get select() {
+    return storage(store).select;
+  },
   transaction: async (run: (tx: ReturnType<typeof storage>) => Promise<unknown>) => {
     const copy = new Map(tables.map((key) => [key, structuredClone(rows(key))] as const));
     const result = await run(storage(copy));
@@ -232,6 +249,8 @@ const api = (body: unknown) =>
   );
 const staged = "test_migration";
 const documents = new Map<string, Row>();
+/** What egghead.io searches today. The new mode keeps it too. */
+let old = fakeOldIndex();
 const schema = {
   ...EGGHEAD_TYPESENSE_COLLECTION_SCHEMA,
   name: staged,
@@ -297,13 +316,19 @@ beforeEach(() => {
   mocks.profile.mockImplementation(mocks.blocked);
   mocks.legacyResource.mockImplementation(mocks.blocked);
   mocks.retrieve.mockResolvedValue(schema);
-  mocks.collections.mockReturnValue({
-    retrieve: mocks.retrieve,
-    documents: (id?: string) => ({
-      upsert: mocks.upsert,
-      delete: () => mocks.remove(id),
-    }),
-  });
+  old = fakeOldIndex();
+  mocks.collections.mockImplementation((name: string) =>
+    name === "lessons" && process.env["BUILDER_CB_INDEX"] === "true"
+      ? old.collection
+      : {
+          retrieve: mocks.retrieve,
+          documents: (id?: string) => ({
+            upsert: mocks.upsert,
+            search: async () => ({ hits: [] }),
+            delete: () => mocks.remove(id),
+          }),
+        },
+  );
   mocks.upsert.mockImplementation((doc: Row) => documents.set(String(doc.id), doc));
   mocks.remove.mockImplementation((id: string) => documents.delete(id));
 });
@@ -320,7 +345,9 @@ describe("Builder creation", () => {
       const { paymentMatrix, signedCheckout } = await import("../switchb/payments");
       const { switches } = await import("../switchb/modes");
       const { usesCourseBuilderPosts } = await import("@/lib/posts-new-query");
-      const [draft] = await Promise.all([createPost(input), signedCheckout()]);
+      const [created] = await Promise.all([api(input), signedCheckout()]);
+      expect(created.status).toBe(201);
+      const draft = PostSchema.parse(await created.json());
       await addTagToPost(draft.id, "red");
       const snapshot = tables.map((table) => structuredClone(rows(table)));
       expect(usesCourseBuilderPosts()).toBe(true);
@@ -328,12 +355,14 @@ describe("Builder creation", () => {
       expect(usesCourseBuilderPosts()).toBe(false);
       // The classic profile lookup is available again. Never let the old
       // writer touch a CB-only post, even during a rollback.
-      mocks.profile.mockResolvedValueOnce(null);
-      await Promise.all([
+      mocks.profile.mockResolvedValueOnce(null).mockResolvedValueOnce(null);
+      const [refused] = await Promise.all([
+        api(input),
         paymentMatrix(),
         expect(createPost(input)).rejects.toThrow("instructor profile"),
       ]);
-      expect(mocks.profile).toHaveBeenCalledOnce();
+      expect(refused.status).toBe(401);
+      expect(mocks.profile).toHaveBeenCalledTimes(2);
       expect(tables.map(rows)).toEqual(snapshot);
       for (const flag of switches) vi.stubEnv(flag, "true");
       expect(usesCourseBuilderPosts()).toBe(true);
@@ -407,6 +436,14 @@ describe("Builder creation", () => {
     expect(mocks.send).toHaveBeenCalledWith({ name: "post/created", data: { post } });
   });
 
+  it.each([
+    ["", 400],
+    ["    ", 403],
+  ])("refuses a blank video ID %j from a program, and stores nothing", async (videoResourceId, status) => {
+    expect((await api({ ...input, videoResourceId })).status).toBe(status);
+    for (const table of tables) expect(rows(table)).toEqual([]);
+  });
+
   it("rejects forged identity, foreign video, revoked author and missing permission", async () => {
     rows(contentResource).push({ ...defaults, type: "videoResource", id: "theirs", createdById: "next" });
     const forged = { ...input, createdById: "next" };
@@ -428,6 +465,7 @@ describe("Builder creation", () => {
   it("rolls back all rows and skips the event on version failure", async () => {
     failWrite = contentResourceVersion;
     await expect(createPost(input)).rejects.toThrow("insert failed");
+    expect((await api(input)).status).toBe(500);
     for (const table of tables) expect(rows(table)).toEqual([]);
     expect(mocks.send).not.toHaveBeenCalled();
   });
@@ -475,6 +513,47 @@ describe("Builder creation", () => {
       editor,
       coauthor,
     ]);
+  });
+
+  it("hands an imported post's one teacher record over, and refuses several", async () => {
+    signIn("staff", "admin");
+    const credit = (id: string, userId: string, contributionTypeId = "author") => ({
+      ...defaults,
+      id,
+      userId,
+      contentId: "post_stable",
+      contributionTypeId,
+    });
+    const start = (...credits: Row[]) => {
+      store = new Map(tables.map((key) => [key, []]));
+      published();
+      rows(contentContributions).push(...credits);
+    };
+    const kept = () => rows(contentContributions).map(({ userId }) => userId);
+    // "writer" made the row. The record says that somebody else taught it.
+    start(credit("a", "guest", "instructor"));
+    await updatePostInstructor("post_stable", "next");
+    expect(rows(contentContributions)).toEqual([credit("a", "next", "instructor")]);
+    // Several, and one of them imported: nobody can tell which one to replace.
+    start(credit("a", "guest"), credit("b", "next", "instructor"));
+    await expect(updatePostInstructor("post_stable", "next")).rejects.toThrow("several teachers");
+    expect(kept()).toEqual(["guest", "next"]);
+    expect(rows(contentResource)[0]?.createdById).toBe("writer");
+    // Coauthors.
+    start(credit("a", "guest"), credit("b", "revoked"));
+    await updatePostInstructor("post_stable", "next");
+    expect(kept()).toEqual(["guest", "revoked", "next"]);
+    // Someone who was a coauthor already takes over from the owner, and has one record.
+    start(credit("a", "writer"), credit("b", "next"), credit("c", "guest"));
+    await updatePostInstructor("post_stable", "next");
+    expect(kept()).toEqual(["next", "guest"]);
+    // Chosen again: nothing to hand over.
+    await updatePostInstructor("post_stable", "next");
+    expect(kept()).toEqual(["next", "guest"]);
+    start(credit("a", "guest"), credit("b", "next"));
+    await updatePostInstructor("post_stable", "next");
+    expect(kept()).toEqual(["guest", "next"]);
+    expect(rows(contentResource)[0]?.createdById).toBe("next");
   });
 
   it("keeps the primary tag attached from the first add to the last removal", async () => {
@@ -535,6 +614,60 @@ describe("staged search writes", () => {
     expect(mocks.remove).toHaveBeenCalledWith(post.id);
   });
 
+  it("restores a post another worker published before the archive reached search", async () => {
+    enableIndex();
+    const post = published();
+    const row = rows(contentResource)[0];
+    if (!row) throw new Error("Missing fixture");
+    row.fields = { ...post.fields, state: "archived" };
+    mocks.remove.mockImplementationOnce((id: string) => {
+      // The other worker publishes and indexes the new text before our delete lands.
+      row.fields = { ...post.fields, title: "New title" };
+      documents.set(id, { id, title: "New title" });
+      documents.delete(id);
+    });
+    await refreshPostInTypeSense(post.id);
+    expect(documents.get(post.id)).toMatchObject({ id: post.id, title: "New title" });
+  });
+
+  it("rebuilds a republished post when cleanup follows an upsert", async () => {
+    enableIndex();
+    const post = published();
+    const row = rows(contentResource)[0];
+    if (!row) throw new Error("Missing fixture");
+    mocks.upsert.mockImplementationOnce((doc: Row) => {
+      documents.set(post.id, doc);
+      row.fields = { ...post.fields, state: "draft" };
+    });
+    mocks.remove.mockImplementationOnce((id: string) => {
+      row.fields = { ...post.fields, title: "Republished" };
+      documents.delete(id);
+    });
+    await refreshPostInTypeSense(post.id);
+    expect(documents.get(post.id)).toMatchObject({ title: "Republished" });
+  });
+
+  it("reports another publication change after one retry and allows a later refresh", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    enableIndex();
+    const post = published();
+    const row = rows(contentResource)[0];
+    if (!row) throw new Error("Missing fixture");
+    row.fields = { ...post.fields, state: "archived" };
+    mocks.remove.mockImplementation((id: string) => {
+      documents.delete(id);
+      row.fields = post.fields;
+    });
+    mocks.upsert.mockImplementationOnce((doc: Row) => {
+      documents.set(post.id, doc);
+      row.fields = { ...post.fields, state: "archived" };
+    });
+    await expect(refreshPostInTypeSense(post.id)).rejects.toThrow("changed again");
+    expect(mocks.remove).toHaveBeenCalledTimes(2);
+    await refreshPostInTypeSense(post.id);
+    expect(documents.has(post.id)).toBe(true);
+  });
+
   it("removes a stale upsert even when deletion happens in another worker", async () => {
     enableIndex();
     const post = published();
@@ -565,18 +698,25 @@ describe("staged search writes", () => {
     expect(documents.has(post.id)).toBe(false);
   });
 
-  it("removes the hit and reports a failed visibility check after upsert", async () => {
+  it.each([
+    ["still unknown", false],
+    ["confirmed public", true],
+  ] as const)("reports a failed check when visibility is %s after removal", async (_, visible) => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     enableIndex();
     const post = published();
     mocks.upsert.mockImplementationOnce((doc: Row) => {
       documents.set(post.id, doc);
-      vi.spyOn(database, "query", "get").mockImplementationOnce(() => {
+      const lookup = vi.spyOn(database, "query", "get");
+      const fail = () => {
         throw new Error("verification failed");
-      });
+      };
+      if (visible) lookup.mockImplementationOnce(fail);
+      else lookup.mockImplementation(fail);
     });
     await expect(refreshPostInTypeSense(post.id)).rejects.toThrow("verification failed");
-    expect(documents.has(post.id)).toBe(false);
+    expect(mocks.remove).toHaveBeenCalledWith(post.id);
+    expect(documents.has(post.id)).toBe(visible);
   });
 
   it("rebuilds imported lessons from current authors, tags and parents, then removes stale hits", async () => {
@@ -674,6 +814,24 @@ describe("staged search writes", () => {
     });
   });
 
+  it("counts a record as instructor, but none that is switched off", async () => {
+    enableIndex();
+    const lesson = published();
+    const credit = {
+      ...defaults,
+      id: "credit",
+      userId: "next",
+      contentId: lesson.id,
+      contributionTypeId: "instructor",
+    };
+    rows(contentContributions).push(credit);
+    await refreshPostInTypeSense(lesson.id);
+    expect(documents.get(lesson.id)?.instructorNames).toEqual(["Next Author"]);
+    rows(contentContributions)[0] = { ...credit, active: false };
+    await refreshPostInTypeSense(lesson.id);
+    expect(documents.get(lesson.id)?.instructorNames).toEqual(["Test Åuthor"]);
+  });
+
   it("refreshes section lessons and coauthors when a course is hidden", async () => {
     enableIndex();
     const { lesson, course } = sectionLesson();
@@ -748,17 +906,17 @@ describe("staged search writes", () => {
     expect(mocks.upsert).not.toHaveBeenCalled();
   });
 
-  it("refuses unset, legacy, aliased or incompatible collections before writing", async () => {
+  it("refuses legacy, aliased or incompatible collections before writing", async () => {
     const log = vi.spyOn(console, "error").mockImplementation(() => {});
     const post = published();
     enableIndex();
-    for (const target of [undefined, " ", "lessons", "content_production"]) {
+    for (const target of ["lessons", "content_production"]) {
       vi.stubEnv("BUILDER_TYPESENSE_STAGED_COLLECTION", target);
       await expect(upsertPostToTypeSense(post, "publish")).rejects.toThrow(
         "BUILDER_TYPESENSE_STAGED_COLLECTION",
       );
     }
-    expect(mocks.collections).not.toHaveBeenCalled();
+    expect(mocks.collections).not.toHaveBeenCalledWith("content_production");
     enableIndex();
     mocks.retrieve
       .mockResolvedValueOnce({ ...schema, name: "lessons" })
@@ -770,7 +928,11 @@ describe("staged search writes", () => {
     expect(mocks.upsert).not.toHaveBeenCalled();
     expect(mocks.remove).not.toHaveBeenCalled();
     expect(log).toHaveBeenCalledWith(
-      JSON.stringify({ event: "builder_index_refresh_failed", resourceId: post.id }),
+      JSON.stringify({
+        event: "builder_index_refresh_failed",
+        resourceId: post.id,
+        indexes: ["staged"],
+      }),
     );
   });
 
@@ -809,9 +971,9 @@ describe("staged search writes", () => {
     vi.stubEnv("BUILDER_POST_CREATION_PAUSED", "false");
     vi.stubEnv("BUILDER_INDEX_PAUSED", "true");
     signIn();
-    await createPost(input);
+    expect((await api(input)).status).toBe(201);
     await expect(upsertPostToTypeSense(post, "save")).rejects.toThrow("paused");
-    expect(mocks.collections).toHaveBeenCalledTimes(1);
     expect(mocks.upsert).toHaveBeenCalledTimes(1);
+    expect(old.upsert).toHaveBeenCalledTimes(1);
   });
 });

@@ -165,6 +165,21 @@ describe("IDs-only dry run and Rails parity", () => {
     const rows = await dryRunRenewals(deps, "2026-02-21", async () => true);
     expect(rows).toEqual([{ ...row, status: "erased" }]);
     expect(JSON.stringify(rows)).not.toContain(owner.email);
+    // Rails lists a plan with a failed payment too. It stays in the list, so the two
+    // still match, and the line says that we don't write to it.
+    const [active] = await deps.subscriptions("2026-02-21");
+    const failed = Object.assign({}, active, { id: "sub_payment_failed", status: "past_due" });
+    const both = { ...deps, subscriptions: async () => [failed, active] };
+    const listed = await dryRunRenewals(both, "2026-02-21", async () => false);
+    expect(listed.map((entry) => [entry.subscriptionSuffix, entry.status])).toEqual([
+      [row.subscriptionSuffix, "would-send"],
+      ["t_failed", "payment-failed"],
+    ]);
+    expect(compareRenewalParity(listed, listed)).toMatchObject({ matches: true });
+    expect(await dryRunRenewals(both, "2026-02-21", async () => true)).toMatchObject([
+      { status: "erased" },
+      { status: "erased" },
+    ]);
     deps.recipient = async () => {
       throw new Error("sensitive SQL failure");
     };

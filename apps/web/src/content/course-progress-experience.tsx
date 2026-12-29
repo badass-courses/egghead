@@ -8,7 +8,7 @@ import {
 } from "./course-progress-curriculum";
 import { getLessonProgressSnapshot } from "./lesson-progress-read";
 import { LessonProgressControl, LessonProgressFeedback } from "./lesson-progress-status";
-import { CourseLessonLayout, LessonPlayerExperience } from "./lesson-page";
+import { CourseLessonDetails } from "./lesson-page";
 import type { LessonForPage } from "./lesson";
 
 export async function CourseProgressCurriculumExperience({ course }: { course: CourseForPage }) {
@@ -40,7 +40,7 @@ export async function CourseLessonProgressExperience({
       }}
       {...progress}
     >
-      <CourseLessonLayout
+      <CourseLessonDetails
         header={
           <SectionHeader
             description={lesson.description}
@@ -50,10 +50,10 @@ export async function CourseLessonProgressExperience({
             titleLeading={<LessonProgressControl lessonResourceId={lesson.id} />}
           />
         }
+        instructors={lesson.instructors}
         navigation={
           <CourseLessonProgressNavigation activeLessonSlug={lesson.slug} course={course} />
         }
-        player={<LessonPlayerExperience lesson={lesson} />}
       />
     </LessonProgressProvider>
   );

@@ -1,6 +1,11 @@
 import { hasTeamMark, teamEvidence } from "./team-fulfillment";
 import { membershipTopic, publishMembershipEvent } from "./membership-events";
-import { reportSubscriptionReceipt, checkoutSupportReference } from "./alerts";
+import {
+  reportSubscriptionAlert,
+  reportSubscriptionReceipt,
+  checkoutSupportReference,
+} from "./alerts";
+import { DISPUTE_WRITES_BLOCKED } from "./dispute-cancel";
 import { decideEventOwnership } from "./ownership-seam";
 import {
   STRIPE_CHECKOUT_SESSION_COMPLETED_EVENT,
@@ -12,8 +17,9 @@ import { z } from "zod";
 import { getMembershipStripeProvider } from "../coursebuilder/stripe-provider";
 import { inngest } from "../inngest/client";
 import { getEggheadRuntime, isReadOnlyBeta } from "../runtime";
-import { isBillingSignal } from "./billing-signals";
+import { invoiceWithoutPlan, isBillingSignal } from "./billing-signals";
 import { productionWriterRequested } from "./production";
+import { oldPlanReceiptSender, RECEIPT_SIGNAL } from "./receipt/old-plans";
 import { verifyShadowSignature } from "./shadow/handler";
 import {
   handleVerifiedSubscription,
@@ -111,6 +117,25 @@ async function publishMembership(event: z.infer<typeof delivery>) {
   return received();
 }
 
+/** Rails is silent from our moment on, so a receipt nobody sends is an alarm. Not without a
+ * plan, because Rails still sends those, and not for zero, because nobody does. While
+ * writes are off nobody looks up whose plan it is: this can be another site's payment. */
+function reportUnsentReceipt(event: z.infer<typeof delivery>) {
+  const created = z.number().safeParse(event["created"]);
+  if (
+    event.type === RECEIPT_SIGNAL &&
+    created.success &&
+    oldPlanReceiptSender(created.data) === "web" &&
+    !invoiceWithoutPlan(event.data.object) &&
+    event.data.object["amount_paid"] !== 0
+  )
+    reportSubscriptionAlert("receipt-not-sent", {
+      stripeEventId: event.id,
+      stripeInvoiceId: event.data.object.id,
+      reason: "writes-blocked",
+    });
+}
+
 /** Dedicated stable POST. Authenticate even while staged, before opening SQL,
  * looking up a customer or scheduling work. Never use the imported grant key.
  */
@@ -164,6 +189,12 @@ export async function handleMembershipWebhook(request: Request): Promise<Respons
       .object({ egghead_checkout: z.literal("membership-v1") })
       .safeParse(obj["metadata"]).success;
     if (event.type === "checkout.session.completed" || marked) return unavailable();
+    reportUnsentReceipt(event);
+    if (event.type === "charge.dispute.funds_withdrawn")
+      reportSubscriptionAlert("dispute-cancel-writes-blocked", {
+        stripeEventId: event.id,
+        message: DISPUTE_WRITES_BLOCKED,
+      });
     return Response.json({ received: true, skipped: "writer-disabled" });
   }
   try {

@@ -47,8 +47,14 @@ import { getCurrentSubscriptionForUser, hasLibraryAccess } from "./status";
 import { subscriptionCheckoutQuantitySchema } from "./team-contracts";
 
 import { productionWriterRequested } from "./production";
-import { isIndividualSelection, membershipPortalConfiguration } from "./pilot";
-import { paysOnOldSite } from "./imported-billing";
+import {
+  EndedPlanUnreadError,
+  MissingCustomerError,
+  isIndividualSelection,
+  membershipPortalConfiguration,
+} from "./pilot";
+import { getEggheadMysqlPool } from "../db/local-docker";
+import { importedPlan } from "../signup/old-plan";
 import { PRO_PRODUCT } from "./public-offer";
 import {
   checkoutBilling,
@@ -58,6 +64,8 @@ import {
 import { resolveProPrice } from "./volume-price";
 import { resolveCheckoutPrice } from "@coursebuilder/commerce/resolve-checkout-price";
 import { CheckoutCustomerRefusedError, getCheckoutCustomer } from "./checkout-customer";
+import { buyerPlanOwner } from "./guest-portal";
+import { guestCustomerIntent, type PlanOwner } from "@egghead/core/own-plan";
 import { builderCheckout, builderCustomers, expireBuilderCheckout } from "./builder-payments";
 import { hostedMembershipCheckout } from "@egghead/core/membership-offer";
 import { membershipCheckoutOrigin, subscriptionCheckoutReady } from "./configuration";
@@ -165,9 +173,18 @@ export async function closeIndividualCheckout(
   owner: { userId: string; organizationId: string; attempt: string; sessionId: string },
 ) {
   const { userId, organizationId, attempt, sessionId } = owner;
-  const previous = await payments.stripe.checkout.sessions.retrieve(sessionId);
-  const customerId =
-    typeof previous.customer === "string" ? previous.customer : previous.customer?.id;
+  const previous = await payments.stripe.checkout.sessions.retrieve(sessionId, {
+    expand: ["customer"],
+  });
+  const customer = previous.customer;
+  const customerId = typeof customer === "string" ? customer : customer?.id;
+  // The session below names this user. Its customer may name only the signed-out
+  // purchase it came from, and builder asks for that intent. Our own rows needn't
+  // prove it here, as they do for a sale: this can only close this user's own page.
+  const signupIntentId =
+    customer && typeof customer === "object" && !customer.deleted
+      ? guestCustomerIntent(customer.metadata)
+      : null;
   if (
     !customerId ||
     previous.metadata?.["userId"] !== userId ||
@@ -177,6 +194,7 @@ export async function closeIndividualCheckout(
     throw new FixedMessageError("Cannot verify the prior checkout");
   return expireBuilderCheckout({
     action: "expire",
+    ...(signupIntentId === null ? {} : { signupIntentId }),
     userId,
     customerId,
     organizationId,
@@ -364,7 +382,9 @@ export async function membershipBuyerRefusal(user: { id: string; email: string }
   // a seat, or a payment that failed. The billing check further on goes by the
   // account's address, and Stripe may have another.
   try {
-    if (await paysOnOldSite(user.id)) return refuseBuyer("billing-elsewhere", "old-site-plan");
+    const oldPlan = await importedPlan(user.id);
+    if (oldPlan === "running") return refuseBuyer("billing-elsewhere", "old-site-plan");
+    if (oldPlan === "missing") return refuseBuyer("contact-support", "old-plan-missing");
     // That goes by what the import linked. Without a link, ask by address.
     if (unlinked) {
       const refused = await unlinkedBuyerRefusal(
@@ -407,11 +427,13 @@ export async function membershipCheckoutCustomer(
   services: MembershipServices,
   user: { id: string; email: string },
   merchantAccountId: string,
+  signupIntentId?: string,
 ) {
   const { adapter, db, configuration, payments } = services;
   return getCheckoutCustomer({
     user: { id: user.id, email: user.email },
     merchantAccountId,
+    signupIntentId,
     live: configuration.live,
     adapter: {
       getMerchantCustomerForUserId: (userId) =>
@@ -491,6 +513,7 @@ export async function createMembershipCheckout(input: {
         )
       : null;
   let billing: "clear" | "lapsed" = "clear";
+  let owner: PlanOwner = { userId: user.id };
   if (configuration.live) {
     if (!productionWriterRequested())
       return { status: "refused", reason: "checkout-closed" } as const;
@@ -508,15 +531,29 @@ export async function createMembershipCheckout(input: {
     );
     // A lapsed Rails payer buys on a fresh CB customer only after routing's own
     // suppression and legacy-index checks also clear the address; the session
-    // is then stamped so fulfilment routes again (PR 230 r3).
-    const history = await checkoutBilling(
-      payments.stripe,
-      user.email,
-      { kind: "signed-in", userId: user.id },
-      { customerId: customer?.identifier, readers: runtimeLapsedReturnerReaders },
-    );
-    if (typeof history === "object") return refuseBuyer("billing-elsewhere", history.refused);
-    billing = history;
+    // is then stamped so fulfilment routes again (PR 230 r3). Someone whose own
+    // plan here is over buys on the customer they have.
+    try {
+      owner = await buyerPlanOwner(
+        payments.stripe,
+        getEggheadMysqlPool,
+        user.id,
+        customer?.identifier,
+      );
+      const history = await checkoutBilling(
+        payments.stripe,
+        user.email,
+        { kind: "signed-in", userId: user.id },
+        { customerId: customer?.identifier, readers: runtimeLapsedReturnerReaders, owner },
+      );
+      if (typeof history === "object") return refuseBuyer("billing-elsewhere", history.refused);
+      billing = history;
+    } catch (error) {
+      if (error instanceof MissingCustomerError)
+        return refuseBuyer("contact-support", "customer-missing");
+      if (!(error instanceof EndedPlanUnreadError)) throw error;
+      return refuseBuyer("checkout-retry", `${error.unread}-unread`);
+    }
     await membershipPortalConfiguration(payments.stripe);
   }
   const { organization } = await ensurePersonalOrganization({
@@ -552,6 +589,7 @@ export async function createMembershipCheckout(input: {
       services,
       user,
       merchantProduct.merchantAccountId,
+      owner.signupIntentId,
     );
     const order = {
       ...(terms ? { discount: { coupon: terms.coupon, snapshot: JSON.stringify(terms) } } : {}),
@@ -586,6 +624,7 @@ export async function createMembershipCheckout(input: {
             : {}),
           ...(billing === "lapsed" ? { lapsedReturner: true } : {}),
           userId: user.id,
+          ...(owner.signupIntentId ? { signupIntentId: owner.signupIntentId } : {}),
           organizationId: organization.id,
           priceId,
           customerId,

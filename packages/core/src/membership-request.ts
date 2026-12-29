@@ -127,6 +127,8 @@ export type MembershipRequest =
    */
   | {
       action: "signup-checkout";
+      /** The builder drops one that isn't a lesson or course, and sells all the same. */
+      returnTo?: string | undefined;
       expiresAt?: number | undefined;
       discount?: { selection: string; key: string; snapshot: string } | undefined;
       signupIntentId: string;
@@ -139,7 +141,11 @@ export type MembershipRequest =
   /** Close one open, unpaid native signup session whose client reference is
    * this intent (Sol r2 pay p1, p3, p4). Never a pilot or paid session.
    */
-  | { action: "signup-expire"; signupIntentId: string; sessionId: string };
+  | { action: "signup-expire"; signupIntentId: string; sessionId: string }
+  /** The bank took a payment back: end one of this customer's egghead plans at once.
+   * Web finds the plans. The builder proves the dispute, its money, the customer and
+   * the plan from Stripe, whoever asks. */
+  | { action: "dispute-cancel"; disputeId: string; customerId: string; subscriptionId: string };
 
 type Path = typeof MEMBER_PATH | typeof SETUP_PATH | typeof CONTENT_REFRESH_PATH;
 

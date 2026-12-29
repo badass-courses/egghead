@@ -1,0 +1,161 @@
+# Marketing opt-outs
+
+Both settings default to off. Keep them off when deploying this change.
+Sign-in links, receipts and renewal notices use their own mail rules.
+
+## Before enabling
+
+Use separate marketing and erasure keys. A space or newline on either end
+of a key is an error. Never trim it. Keep verification off throughout the load.
+
+1. Pause erasure, new address changes and releases. Finish any pending
+   changes or undos before the first load. The database operator applies
+   [the manual SQL](migrations/0001-marketing-opt-out.sql) after approval.
+   Once the table exists, these tools require the switch and matching key.
+2. Immediately run an address change dry run with the operator's usual
+   database login and the switch off. It must refuse with
+   `MARKETING_LIST_UNAVAILABLE`. If it proceeds, stop and check that the login
+   can see the table. Check site reads and membership writer reads and
+   inserts. Address changes and erasure also need update permission.
+   Only erasure deletes rows.
+   Verify how the provider reports a missing column, table or permission.
+   On MySQL 1054, 1146, 1142 and 1143 signup can continue only after reading
+   back the new account in the same transaction. Other errors roll back
+   the purchase for retry.
+3. Run the first approved import with the switch on only for the tool. It
+   writes a key marker with the first refusal. Read it back with a dry run.
+   The site must wait for this step because it cannot record a refusal without
+   the right marker.
+4. Set the erasure command's `EGGHEAD_MARKETING_HMAC_KEY` and
+   `EGGHEAD_MARKETING_OPT_OUT=true`. Use a dedicated key, separate from
+   `EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY`. Run one erasure dry run. Check
+   its counts and the marker before resuming erasure.
+5. The release operator sets the same key and `EGGHEAD_MARKETING_OPT_OUT=true`
+   for the site and address changes. Leave this on permanently to record
+   refusals during moves and releases. Resume address changes and releases.
+   Marketing stays blocked.
+6. Import again to include changes since the first export. The mailing list
+   owner corrects mismatched member IDs and compares each person and the
+   totals against the approved sources. Repeat on activation
+   day. Both lists must be readable and nonempty. Only after a complete
+   comparison with zero unexplained differences does the release operator
+   set `EGGHEAD_MARKETING_LIST_VERIFIED=true`.
+
+A missing or different marker stops marketing, new address changes, releases
+and erasure, including resumed erasure checks. A change or undo waiting on
+Stripe has already copied refusals and can finish. A signup alarms and keeps the paid
+seat after checking the new account. A refusal alarms and throws for retry.
+Confirmation cannot end a refusal under another key. The marker never
+counts toward a nonempty list.
+
+## Private files and commands
+
+Use a private operator session. Use `pnpm --silent` to prevent the package
+manager from echoing arguments. Keep paths absolute, outside the checkout,
+in an owned directory with mode 700. Input and output files are mode 600.
+Use the operator's `MARKETING_WRITER_DATABASE_URL` for planning and applying
+and the read login in `MARKETING_READER_DATABASE_URL` for comparison. Set
+both keys and `EGGHEAD_MARKETING_OPT_OUT=true` in that process. The erasure
+key must match the identity index. None of the commands changes a switch.
+
+Supply one JSON object per line with a stable `eventId`, `source`, UTC
+`refusedAt` ending in Z, and at least one of `railsUserId` (positive decimal),
+`email`, `contactId` or `cioId`. Use strings for contact and profile IDs.
+Sources are `rails-opt-out`, `rails-setting`, `customerio`, `customerio-channel`
+and `kit`. A topic choice carries `topicOnly: true`. A later subscription
+needs both `laterYesId` and a strictly later UTC `laterYesAt`. Neither choice
+ends any existing refusal. Only the legacy member ID identifies an account.
+Check mismatched profiles before export. Use separate event IDs for separate
+choices. Contact GUIDs are lowercased and profile IDs keep their case.
+
+When the time is unknown, use `timeUnknown: true` and set `refusedAt` to
+the moment of export. Omit `laterYesAt` on these lines. Without a member, a refusal
+before or at a move, or with unknown time, needs review. See `review` in
+the private plan. A reserved mailbox keeps its refusal. A released mailbox
+holds that line without writing it. A member and address that disagree
+without a recorded move appear as `mismatch`. The address alone cannot
+prove the member is covered. Each case keeps verification off until the
+list owner checks the history and corrects the file.
+
+Give a corrected line a **new event ID**. The plan marks it `incomplete`
+if the event lacks the member now named, or the address when no member
+is known. A move by the same member needs no correction.
+`noIdentity` means no usable member, mailbox, contact or profile remains.
+Check these lines privately. The remaining lines can still load. The loader
+counts invalid mailboxes in `omittedAddresses` and keeps other usable fields.
+A field with two addresses stops the plan.
+
+1. Run `pnpm --silent marketing:import --file "$file"`. Review the counts
+   and approve the printed plan hash. Keep the private plan beside the input.
+   It records an action digest per line. A bad line stops planning at its number.
+2. Run `pnpm --silent marketing:import --file "$file" --apply --plan "$hash"`
+   within 24 hours with the same login, file, rules and keys. Run close to the
+   database. Each line locks only for its own transaction. A changed line is
+   skipped and counted. Exit 3 means review changed or incomplete lines. After interruption
+   or skipped lines, plan again, review existing and pending counts and get
+   new approval. Replaying a refusal cannot reopen an ended event.
+3. Pause address changes, releases and erasures for the comparison. Use
+   the same **full** export, including overlaps between sources, for both tools.
+   Run `pnpm --silent marketing:compare --file "$file" --differences "$newFile"`.
+   Use a fresh output path. The reader checks pages independently. If
+   address history or the block count changes, `CHANGED_WHILE_READING`
+   means start over with the pause in place. Exit 0 means clean,
+   1 means unexplained differences, and 2 means the check could not finish.
+   Inspect the private line numbers and row references before repeating.
+   Resume the paused operations after the check.
+
+## What the comparison must explain
+
+Every person in each source must fall into exactly one group. A held line
+keeps that person in `people.unexplained` even when another line matches.
+`heldLines` counts the individual lines that need an address history review.
+
+- For an existing member, check the member's own ID. It needs an open
+  refusal or a recorded subscription click later than the refusal. A
+  mailbox alone cannot protect the member after a move.
+- Without a member, check every address, contact and profile on the line.
+  Each needs its own open refusal or later click. The deletion block list
+  also covers the address, even if the block has been lifted.
+- The source records a topic choice only or a verified later subscription.
+- `gone` means the line names only a legacy member ID with no matching
+  account. Each comparison looks up the ID again. An unusable address or
+  profile alongside that ID still needs review.
+
+`partial` means only some identifiers matched, or only a member's other
+identifiers matched. Check that every open refusal has a source. One unexplained difference
+keeps verification off. If the nightly comparison finds one later, the
+release operator turns verification off again.
+
+To pause marketing while still recording refusals, unset only the verification
+setting. Investigate counted marketing alarms. After a failed signup copy,
+check the address refusal and its member copy. A change of address must
+copy open refusals before it can finish.
+
+## Before identifying a person or sending marketing
+
+Supply the member ID, current address and all known contact GUIDs and profile
+IDs to the check. Pass an empty list for a known absence. A clear result
+grants no consent. Check the person's topic preferences separately.
+A mailbox release never records a request to subscribe.
+
+## Before completing erasure
+
+The receipt counts held people under `MARKETING_PROFILE_OWNERSHIP_UNPROVEN`.
+For each row counted in `unprovenMarketingProfileRows`, verify ownership
+before retrying. A signup copy alone proves no ownership. Check standalone
+IDs too. The site has no independent directory of them.
+A widely shared ID can stop erasure with `MARKETING_PROFILE_READ_LIMIT`.
+Check the linked events and profile history with the list owner before retrying.
+
+1. While the address is still available, look up the original and normalized
+   spellings at Customer.io. Compare profile history and recorded moves.
+   Verify the owner of each exact contact GUID and profile ID privately.
+2. Run `pnpm --silent marketing:link --user "$member" --profile "$profile" --refused-at "$utc"`
+   with the original refusal time. For a contact use `--contact "$guid"`
+   instead of `--profile`. Review the dry run, then repeat with `--apply`.
+   Name the proven owner even when that is another member. An operator link takes priority over ordinary events.
+   Conflicting operator links keep the request on hold. An ended link
+   remains in the history. A later refusal needs its own original time.
+3. Run a new erasure dry run and review its counts before approval. The pass
+   follows the direct link, keeps other members' copies and retains address
+   hashes without a verified deletion block.

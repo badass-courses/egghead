@@ -42,6 +42,7 @@ vi.mock("../../src/content/course-progress-experience", () => ({
 vi.mock("../../src/content/lesson-page", () => ({
   CourseLessonPageStatic: () => null,
   LessonAccessExperience: () => null,
+  LessonPlayerExperience: () => null,
   LessonFactsExperience: () => null,
   StandaloneLessonPageStatic: () => null,
 }));
@@ -55,8 +56,15 @@ import { generateMetadata as entryMetadata } from "../../src/app/[slug]/[entry]/
 import { generateMetadata as rootMetadata } from "../../src/app/[slug]/page";
 import { metadata as layout } from "../../src/app/layout";
 import { metadata as home } from "../../src/app/page";
-import { type ContentIndexFamily, contentIndexMetadata } from "../../src/content/content-index";
-import { getPublicContentMetadata } from "../../src/content/public-route";
+import { metadata as articles } from "../../src/app/blog/page";
+import { metadata as campaigns } from "../../src/app/campaigns/page";
+import { metadata as caseStudies } from "../../src/app/case-studies/page";
+import { metadata as courses } from "../../src/app/courses/page";
+import { metadata as lessons } from "../../src/app/lessons/page";
+import { metadata as podcastShows } from "../../src/app/podcasts/page";
+import { metadata as successStories } from "../../src/app/success-stories/page";
+import { metadata as talks } from "../../src/app/talks/page";
+import { generateMetadata as talkMetadata } from "../../src/app/talks/[slug]/page";
 import { finishedTags, PICTURE_TAGS } from "./finished-tags";
 
 const tagsOf = (page: Metadata) => finishedTags(layout, page);
@@ -68,20 +76,14 @@ const page = (title: string, more: object = {}) => ({
   canonicalPath: `/${title}`,
   imageUrl: "https://image.mux.com/PAID/thumbnail.jpg",
   videoPosterUrl: "https://image.mux.com/PAID/thumbnail.jpg",
-  creatorImage: "https://example.invalid/PAID.jpg",
+  instructors: [{ name: "Somebody", image: "https://example.invalid/PAID.jpg" }],
   unlisted: false,
   ...more,
 });
 const root = () => rootMetadata({ params: Promise.resolve({ slug: "a-page" }) });
 const entry = () =>
   entryMetadata({ params: Promise.resolve({ slug: "a-collection", entry: "a-page" }) });
-const talk = () =>
-  getPublicContentMetadata({
-    canonicalPrefix: "/talks",
-    families: ["talk"],
-    label: "Talk",
-    slug: "a-page",
-  });
+const talk = () => talkMetadata({ params: Promise.resolve({ slug: "a-page" }) });
 
 beforeEach(() => {
   for (const read of Object.values(io)) read.mockReset().mockResolvedValue(null);
@@ -100,7 +102,15 @@ const kinds = [
       io.lesson.mockResolvedValue(page("it", { unlisted }));
     },
   ],
-  ["talk", talk, "it", (unlisted) => io.content.mockResolvedValue(page("it", { unlisted }))],
+  [
+    "talk",
+    talk,
+    "it",
+    (unlisted) =>
+      io.content.mockImplementation(async (_slug: string, families: string[]) =>
+        families.includes("talk") ? page("it", { unlisted }) : null,
+      ),
+  ],
 ] satisfies [string, () => Promise<Metadata>, string, (unlisted: boolean) => void][];
 
 const podcasts = [
@@ -140,18 +150,17 @@ it.each(kinds)("an unlisted %s still stays out of search", async (_, read, title
   });
 });
 
-const families: [ContentIndexFamily, string][] = [
-  ["article", "/blog"],
-  ["campaign", "/campaigns"],
-  ["case-study", "/case-studies"],
-  ["course", "/courses"],
-  ["lesson", "/lessons"],
-  ["podcast", "/podcasts"],
-  ["success-story", "/success-stories"],
-  ["talk", "/talks"],
+const lists: [string, Metadata][] = [
+  ["/blog", articles],
+  ["/campaigns", campaigns],
+  ["/case-studies", caseStudies],
+  ["/courses", courses],
+  ["/lessons", lessons],
+  ["/podcasts", podcastShows],
+  ["/success-stories", successStories],
+  ["/talks", talks],
 ];
-it.each(families)("the list of every %s shows it too", async (family, path) => {
-  const metadata = contentIndexMetadata(family);
+it.each(lists)("the list at %s shows it too", async (path, metadata) => {
   const tags = await tagsOf(metadata);
   expect(tags).toMatchObject({ ...PICTURE_TAGS, canonical: `https://egghead.io${path}` });
   expect(tags["og:url"]).toBe(`https://egghead.io${path}`);
@@ -169,14 +178,18 @@ it("the home page keeps its own words", async () => {
   });
 });
 
-// Not on anybody's own page, and not where nothing is.
+// Not where nothing is. `page-metadata.test.ts` looks at everybody's own pages.
 const without = [
-  [
-    "someone's own page",
-    async () => ({ title: "Invoices | egghead", robots: { index: false, follow: false } }),
-  ],
   ["an address with nothing behind it", root],
-  ["a lesson that isn't in the course", entry],
+  ["a lesson in a course that doesn't exist", entry],
+  [
+    "a lesson that isn't in the course",
+    () => {
+      io.course.mockResolvedValue(page("whole", { lessons: [] }));
+      io.lesson.mockResolvedValue(page("it"));
+      return entry();
+    },
+  ],
   ["a talk that doesn't exist", talk],
 ] satisfies [string, () => Promise<Metadata>][];
 it.each(without)("%s has no tag for sharing", async (_, read) => {

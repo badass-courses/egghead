@@ -139,7 +139,8 @@ void test("all recursive migration and scripts/sql CREATEs have explicit erasure
   // only a state; retained like RenewalNoticeClaim (keyed-claim), never an identity.
   // 18: egghead_PaymentResolution retains only attempt UUIDs and staff decision codes.
   // 19: egghead_MemberEmailChange (operator email changes), deleted per subject by userId.
-  assert.equal(result.tables, 19);
+  // 20: egghead_MarketingOptOut (one identifier per row).
+  assert.equal(result.tables, 20);
   assert.ok(result.files >= 10);
 });
 /** Every place a source file adds an email change, up to the end of the statement. */
@@ -160,7 +161,9 @@ void test("every email change writer sets createdAt itself: the column's default
   const sources = files.filter(
     (file) =>
       /\.(?:m?[jt]s|tsx)$/.test(file) &&
-      !/\.test\.tsx?$|(?:^|\/)(?:node_modules|dist|\.next)\//.test(file),
+      !/\.test\.tsx?$|(?:^|\/)(?:node_modules|dist|\.next)\//.test(file) &&
+      // Helpers of the tests, on databases made for one test.
+      !file.startsWith("scripts/fixtures/"),
   );
   const found = await Promise.all(
     sources.map(async (file) => ({

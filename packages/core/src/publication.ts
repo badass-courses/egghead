@@ -24,6 +24,13 @@ const isVisible = (fields: Fields) =>
 export const isPublishedResource = (fields: Fields) =>
   lower(fields["state"], "published") === "published" && isVisible(fields);
 
+/** For search: out, and not only for whoever has the address. Either mark says that. */
+export const isListedResource = (fields: Fields) =>
+  isPublishedResource(fields) &&
+  [fields["visibility"], fields["visibilityState"]].every(
+    (value) => lower(value, "public") !== "unlisted",
+  );
+
 /** Twin of `routeableLessonResourceSql` in web. A retired lesson keeps its page. */
 export const isRouteableLesson = (fields: Fields) =>
   ["published", "retired"].includes(lower(fields["state"], "published")) && isVisible(fields);
