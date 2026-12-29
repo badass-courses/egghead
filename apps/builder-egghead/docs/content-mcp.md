@@ -1,48 +1,63 @@
-# Content MCP: read and draft
+# Publish a post with a device token
 
 `POST /api/content-mcp` is a stateless Streamable HTTP MCP endpoint. Vercel Deployment Protection stays enabled. The endpoint requires its own bearer device token even when the caller has a browser session or a protection bypass.
 
-Headers:
+Send these headers.
 
 - `Authorization: Bearer <device-token>`
-- `X-Actor-Label: <agent-name>` (1–100 ASCII characters; letters, numbers, spaces, `.`, `_`, `/`, `-`; starts with a letter or number)
+- `X-Actor-Label: <agent-name>` (1–100 ASCII characters including letters, numbers, spaces, `.`, `_`, `/`, `-`, starting with a letter or number)
 - `Content-Type: application/json`
 - `Accept: application/json, text/event-stream`
 - The MCP protocol header negotiated by the SDK
 - `x-vercel-protection-bypass` when required by the deployment
 
-The label is caller-supplied attribution, not an authorization claim. Device tokens remain person-bound. Active database role assignments determine CASL permissions. Missing, unknown, revoked, expired, unverified and no-role tokens are refused. Legacy tokens with a NULL expiry keep the existing Workshop policy (no expiry). Inactive or deleted assignments and roles grant nothing. Authentication does not require creation permission. Each tool checks its own CASL ability: broad `read Content` before listing, `read` on the post for a single read, `create Content` for creation, and `manage` on the post for editing. Read-only and manage-only identities can use their authorized operations without gaining creation permission.
+Use the device code flow to authorize the program as an editor. The label records who made the call. Active roles determine permissions. Expired, revoked and undated tokens are refused. Contributors can edit their own posts. Admins can edit any post. A new author needs the contributor role.
 
-## Owned contract
+## Settings
 
-`@egghead/core` is a private workspace package (`private: true`), not a published package. The `@egghead/core/contracts/content` subpath defines Effect Schema inputs, outputs and typed failures. `@egghead/core/content` implements the four capabilities:
+Enable these together after the CourseBuilder search index is ready.
+
+- `EGGHEAD_BUILDER_NATIVE_STAFF_LOGIN=true` lets staff approve a device without signing in through Rails. Without it, the sign-in flow still depends on Rails.
+- `BUILDER_CB_POSTS=true` selects the CourseBuilder writers. With headless publishing on and this setting off, both draft tools and all new writes refuse the request. Reads stay available.
+- `BUILDER_HEADLESS_PUBLISHING=true` adds publishing to the device API and MCP. When off, the device API keeps its previous behavior and MCP offers only the four tools below.
+
+Edits need `BUILDER_CB_INDEX=true` and indexing open. The existing creation and publishing pauses still apply.
+
+## Read and draft
 
 | Tool           | Arguments                                | Permission                                                                                                     |
 | -------------- | ---------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
-| `list_posts`   | `limit` (1–50), optional `cursor`        | Requires `read Content`. Admins list all native posts; other callers list their own. Every result must also pass `read` on the post. |
+| `list_posts`   | `limit` (1–50), optional `cursor`        | Requires `read Content`. Admins list all native posts. Other callers list their own. Every result must also pass `read` on the post. |
 | `get_post`     | `id`                                     | `read Content` on that post                                                                                    |
 | `create_draft` | `title`, `body`, `postType`, `fields`    | `create Content`                                                                                               |
 | `update_draft` | `id`, optional `title`, `body`, `fields` | `manage Content` on that post, and its current state must be `draft`                                           |
 
-`postType` is `lesson`, `article`, `podcast` or `course`. Allowed `fields` are `description`, `summary`, `image`, `ogImage`, `github` and `gitpod`. An empty fields object is valid. Fields patch existing values; an empty string clears a text field. State, visibility, access, ownership, tags, integration IDs and audit data cannot be supplied. Unknown properties are rejected, including nested properties.
+`postType` is `lesson`, `article`, `podcast` or `course`. Allowed `fields` are `description`, `summary`, `image`, `ogImage`, `github` and `gitpod`. An empty fields object is valid. Send just the changes. An empty string clears a text field. Draft tools reject state, visibility, access, ownership, tags, integration IDs and audit data. Unknown properties are rejected, including nested properties.
 
-No publish, unpublish, delete, tagging, placement, video or instructor tools exist here. Writes do not require a second confirmation; the editor's bearer token authorizes this draft-only surface. Create is not idempotent: do not blindly retry an uncertain response; inspect the author's recent drafts first.
+With publishing off, the draft tools use the original unlisted draft store. With publishing on, they use the editor's writers. A new post starts as a public-visibility Pro draft with author credit and a first version. It stays out of search until published. `update_draft` checks the state again when saving. Use `create_post` for retries because `create_draft` has no retry key.
 
-## Persistence and audit
+## Publish a lesson
 
-The store creates native `ContentResource` rows through the published CourseBuilder adapter. IDs and slugs follow the builder's post conventions. New resources are `type=post`, `state=draft`, `visibility=unlisted`, and retain the builder's `access=pro` metadata. That metadata is not an entitlement grant.
+1. Call `create_post` with a new `idempotencyKey`, a `title` and a `postType`. You may also send `body`, draft `fields` and an uploaded `videoResourceId`. If the answer gets lost, repeat the same key. Concurrent calls return the same post for that person.
+2. Call `update_post` with `id` and only the `fields` that changed. Along with the draft fields it accepts `title`, `body`, `access` (free or pro) and `visibility` (public, unlisted or private). It keeps the current state.
+3. Upload a video through `/api/uploads` if needed. Call `attach_video` with `id` and `videoResourceId` to replace the previous video. The caller needs permission for the video and its current parent posts.
+4. Read `get_post`. Check `video.ready` and keep `fields.state`. The answer also includes access, visibility, first publication, tags with the primary tag marked, course membership and the egghead.io address.
+5. Call `publish_post` with `id` and the state you read as `lastKnownState`. A lesson needs one ready video with a playback ID. Review the checklist in `warnings` beside the returned `post`.
+6. Call `unpublish_post` with `id` to return to draft or `archive_post` with `id` to archive. Edits refresh search and the website after the write commits. Revoke the token with `POST /oauth/revoke` when finished.
 
-Edits target the same native rows. The adapter's current field-update method has no conditional update facility, so the store uses a small SQL boundary on the same table. It atomically compares the full stored fields snapshot, owner, draft state, resource type and deletion status before patching. A concurrent publication, deletion, transfer or edit makes the write fail with `Conflict`. Unknown stored fields are preserved. A client that races another writer must read again.
+## Device API
 
-Every successful create or edit appends `{userId, actorLabel, tokenId, at}` to `fields.contentMcpAudit` in the same statement as the content write. `DeviceAccessToken` has no separate row ID: its primary key is the bearer secret. Accordingly `tokenId` is the SHA-256 digest of that key, never the credential itself. Clients cannot replace the history through this contract. The audit is not tamper-proof against other privileged database writers.
+Use the same bearer token on `/api/posts`. The optional `X-Actor-Label` defaults to `device-api`. Send JSON with `POST` using the `create_post` arguments. The key is optional here for existing clients. Omit it only for a new request. Read with `GET ?id=...` or `GET ?slug=...`.
 
-This slice writes CourseBuilder drafts only. It does not create Rails resources, call external lesson synchronization, index search, or publish. Those workflows are outside these tools. It does not create UI version rows; its per-write history is `contentMcpAudit`.
+Send `PUT` with `id` and optional `fields` and `videoResourceId`. Set `?action=publish`, `?action=unpublish` or `?action=archive` to change the state. Publish requires `lastKnownState` in the body and returns the post with `warnings`. The video, edits and state change commit together. The existing `DELETE ?id=...` operation also records the device and requires CourseBuilder in this mode.
 
-`getUserAbilityForRequest` and the local Workshop actor use the same token validity and active-role policy. The Workshop endpoint remains local-only.
+An unavailable post returns `NotFound`. A state conflict returns `currentState`. Read again before deciding whether to publish. For an unsupported post, MCP returns `UnsupportedPost` and the API returns `unsupported_post` with the field names only.
+
+Every successful device write here appends the person, token hash, actor label and time to the private `contentMcpAudit` history. Clients cannot set it. The writers omit `post/created` because its only listener sends a Slack message to the author.
 
 ## Verification
 
-Use Node 24 and pnpm 11.29.1:
+Use Node 24 and pnpm 11.29.1.
 
 ```sh
 mise exec node@24 pnpm@11.29.1 -- pnpm check
@@ -55,7 +70,7 @@ If an inherited PATH selects another Node inside scripts, prepend the Node 24 bi
 
 The root fence intentionally excludes legacy builder files from lint and format. The focused TypeScript configuration and Workshop test command include the new content implementation and tests. Run formatting and syntax lint from `apps/builder-egghead` on the changed content files as well.
 
-The existing isolated MySQL harness includes `test/workshops-mysql/content-store.test.ts`. Set `EGGHEAD_RUNTIME=local` and `WORKSHOP_TEST_DATABASE_URL` to a local test database accepted by the runtime guard, then run:
+The existing isolated MySQL harness includes `test/workshops-mysql/content-store.test.ts`. Set `EGGHEAD_RUNTIME=local` and `WORKSHOP_TEST_DATABASE_URL` to a local test database accepted by the runtime guard, then run the test.
 
 ```sh
 pnpm exec vitest run --config vitest.workshops-mysql.config.ts test/workshops-mysql/content-store.test.ts
@@ -63,7 +78,9 @@ pnpm exec vitest run --config vitest.workshops-mysql.config.ts test/workshops-my
 
 This uses uniquely prefixed fixture tables, the published CourseBuilder adapter for creation, the production draft-update SQL, and the same capability/store layer. It exercises create, read, list, edit, audit persistence, stale-snapshot refusal and published-post refusal. It drops only its own fixture tables. Do not point it at a shared or production database.
 
-## Desk live proof
+For the publishing rehearsal, set `STAFF_MYSQL_TEST_URL` and `INVITE_MYSQL_TEST_URL` to separate local MySQL test databases with names ending in `_test`. Run `pnpm --filter @egghead/builder test:switchb` from the root. It blocks Rails and uses a local device token.
+
+## Check the original draft tools with publishing off
 
 Deployment and production writes are separate approvals. This implementation does not run them.
 

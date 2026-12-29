@@ -12,8 +12,9 @@ export const maxDuration = 60;
 
 export async function POST(request: NextRequest) {
   let actor: ReturnType<typeof contentActor>;
+  let identity: Awaited<ReturnType<typeof getUserAbilityForRequest>>;
   try {
-    const identity = await getUserAbilityForRequest(request);
+    identity = await getUserAbilityForRequest(request);
     actor = contentActor(identity.user ? identity : null, request.headers.get("X-Actor-Label"));
   } catch {
     return Response.json({ error: "Content authentication unavailable" }, { status: 503 });
@@ -26,8 +27,12 @@ export async function POST(request: NextRequest) {
         headers: { "WWW-Authenticate": 'Bearer realm="egghead-builder"' },
       },
     );
+  const publishing =
+    process.env.BUILDER_HEADLESS_PUBLISHING === "true"
+      ? (await import("@/lib/content/publishing")).publishingStore(identity.ability)
+      : undefined;
   const server = buildContentMcpServer(
-    Layer.merge(Layer.succeed(ContentActor, actor), courseBuilderContentStore()),
+    Layer.merge(Layer.succeed(ContentActor, actor), courseBuilderContentStore(publishing)),
   );
   const transport = new WebStandardStreamableHTTPServerTransport({
     sessionIdGenerator: undefined,

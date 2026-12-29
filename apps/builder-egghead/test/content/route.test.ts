@@ -10,6 +10,7 @@ const { identityLookup, storeOpened } = vi.hoisted(() => ({
   storeOpened: vi.fn(),
 }));
 vi.mock("@/server/ability-for-request", () => ({ getUserAbilityForRequest: identityLookup }));
+vi.mock("@/lib/content/publishing", () => ({ publishingStore: vi.fn() }));
 vi.mock("@/lib/content/coursebuilder-store", () => ({
   courseBuilderContentStore: () => {
     storeOpened();
@@ -31,7 +32,10 @@ vi.mock("@/lib/content/coursebuilder-store", () => ({
 }));
 import { DELETE, GET, POST } from "../../src/app/api/content-mcp/route";
 
-afterEach(() => vi.resetAllMocks());
+afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.resetAllMocks();
+});
 const request = (actorLabel?: string) =>
   new NextRequest("https://example.invalid/api/content-mcp", {
     method: "POST",
@@ -102,4 +106,50 @@ it("proxy delegates only bearer content MCP calls, without weakening editor acti
   expect(
     decideAccess("/api/content-mcp", { ...anonymous, hasBearer: true, serverAction: true }),
   ).toBe("deny");
+});
+
+const writes = [
+  "create_draft",
+  "update_draft",
+  "create_post",
+  "update_post",
+  "attach_video",
+  "publish_post",
+  "unpublish_post",
+  "archive_post",
+];
+
+function enablePublishingWithoutPosts() {
+  const user = { id: "author", name: null, roles: [] };
+  identityLookup.mockResolvedValue({ user, tokenId: "token-hash", ability: getAbility({ user }) });
+  vi.stubEnv("BUILDER_HEADLESS_PUBLISHING", "true");
+  vi.stubEnv("BUILDER_CB_POSTS", "false");
+}
+
+it("lists publishing tools when enabled", async () => {
+  enablePublishingWithoutPosts();
+  const listed = await (await POST(request("test-agent"))).json();
+  expect(listed.result.tools.map((tool: { name: string }) => tool.name)).toEqual([
+    "list_posts",
+    "get_post",
+    ...writes,
+  ]);
+});
+
+it.each(writes)("refuses %s without CourseBuilder posts", async (name) => {
+  enablePublishingWithoutPosts();
+  const response = await POST(
+    new NextRequest(request("test-agent"), {
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name, arguments: {} },
+      }),
+    }),
+  );
+  expect((await response.json()).result).toMatchObject({
+    isError: true,
+    content: [{ text: expect.stringContaining("BUILDER_CB_POSTS") }],
+  });
 });

@@ -7,8 +7,18 @@ const id = text(1, 200);
 const optionalText = (max: number) => Schema.optionalWith(text(0, max), { exact: true });
 
 export class ContentFailure extends Schema.TaggedError<ContentFailure>()("ContentFailure", {
-  code: Schema.Literal("NotFound", "Unauthorized", "Conflict", "StoreUnavailable"),
+  code: Schema.Literal(
+    "NotFound",
+    "Unauthorized",
+    "Conflict",
+    "UnsupportedPost",
+    "VersionCollision",
+    "SavedIncomplete",
+    "StoreUnavailable",
+  ),
   message: Schema.String,
+  currentState: Schema.optional(Schema.String),
+  fields: Schema.optional(Schema.Array(Schema.String)),
 }) {}
 
 /** Deliberately excludes state, visibility, access, ownership, tags and integration IDs. */
@@ -20,7 +30,7 @@ export const DraftFields = Schema.Struct({
   github: optionalText(2000),
   gitpod: optionalText(2000),
 });
-export const ContentPost = Schema.Struct({
+export const DraftPost = Schema.Struct({
   id,
   type: Schema.Literal("post"),
   createdById: id,
@@ -33,9 +43,36 @@ export const ContentPost = Schema.Struct({
     ...DraftFields.fields,
   }),
 });
+const UpdateFields = Schema.Struct({
+  title: Schema.optionalWith(text(2, 90), { exact: true }),
+  body: optionalText(200000),
+  access: Schema.optionalWith(Schema.Literal("free", "pro"), { exact: true }),
+  visibility: Schema.optionalWith(Schema.Literal("public", "private", "unlisted"), {
+    exact: true,
+  }),
+  ...DraftFields.fields,
+});
+
+const ContentTag = Schema.Struct({ id, name: Schema.String, primary: Schema.Boolean });
+const ContentVideo = Schema.Struct({ id, state: Schema.String, ready: Schema.Boolean });
+const ContentCourse = Schema.Struct({ id, title: Schema.String, slug: Schema.String });
+
+export const ContentPost = Schema.Struct({
+  ...DraftPost.fields,
+  fields: Schema.Struct({
+    ...DraftPost.fields.fields.fields,
+    access: Schema.optional(Schema.String),
+    visibility: Schema.optional(Schema.String),
+    firstPublishedAt: Schema.optional(Schema.NullOr(Schema.Union(Schema.String, Schema.Number))),
+  }),
+  tags: Schema.optional(Schema.Array(ContentTag)),
+  video: Schema.optional(Schema.NullOr(ContentVideo)),
+  courses: Schema.optional(Schema.Array(ContentCourse)),
+  url: Schema.optional(Schema.String),
+});
 export type ContentPost = typeof ContentPost.Type;
 export const ContentPage = Schema.Struct({
-  posts: Schema.Array(ContentPost),
+  posts: Schema.Array(DraftPost),
   nextCursor: Schema.NullOr(Schema.String),
 });
 const common = { failure: ContentFailure, needsApproval: false };
@@ -55,7 +92,7 @@ export const getPostContract = defineContract("get_post", {
   ...common,
   description: "Read a post by ID.",
   input: Schema.Struct({ id }),
-  output: ContentPost,
+  output: DraftPost,
   annotations: read,
 });
 export const createDraftContract = defineContract("create_draft", {
@@ -67,7 +104,7 @@ export const createDraftContract = defineContract("create_draft", {
     postType: Schema.Literal("lesson", "article", "podcast", "course"),
     fields: DraftFields,
   }),
-  output: ContentPost,
+  output: DraftPost,
   annotations: write,
 });
 export const updateDraftContract = defineContract("update_draft", {
@@ -79,6 +116,66 @@ export const updateDraftContract = defineContract("update_draft", {
     body: optionalText(200000),
     fields: Schema.optionalWith(DraftFields, { exact: true }),
   }),
+  output: DraftPost,
+  annotations: write,
+});
+
+export const readPostContract = defineContract("get_post", {
+  ...common,
+  description: "Read publication details, tags, video readiness, courses and the egghead.io URL.",
+  input: Schema.Struct({ id }),
+  output: ContentPost,
+  annotations: read,
+});
+export const createPostContract = defineContract("create_post", {
+  ...common,
+  description: "Create a lesson, article, podcast or course as a draft.",
+  input: Schema.Struct({
+    idempotencyKey: id,
+    title: text(2, 90),
+    body: optionalText(200000),
+    postType: Schema.Literal("lesson", "article", "podcast", "course"),
+    fields: Schema.optionalWith(DraftFields, { exact: true }),
+    videoResourceId: Schema.optional(id),
+  }),
+  output: ContentPost,
+  annotations: { ...write, idempotent: true },
+});
+export const updatePostContract = defineContract("update_post", {
+  ...common,
+  description: "Update only the supplied post fields without changing its state.",
+  input: Schema.Struct({ id, fields: UpdateFields }),
+  output: ContentPost,
+  annotations: write,
+});
+export const attachVideoContract = defineContract("attach_video", {
+  ...common,
+  description: "Attach or replace one video on a post.",
+  input: Schema.Struct({ id, videoResourceId: id }),
+  output: ContentPost,
+  annotations: write,
+});
+export const publishPostContract = defineContract("publish_post", {
+  ...common,
+  description: "Publish a post after checking the state that was read.",
+  input: Schema.Struct({
+    id,
+    lastKnownState: Schema.Literal("draft", "published", "archived", "deleted"),
+  }),
+  output: Schema.Struct({ post: ContentPost, warnings: Schema.Array(Schema.String) }),
+  annotations: write,
+});
+export const unpublishPostContract = defineContract("unpublish_post", {
+  ...common,
+  description: "Return a published post to draft state.",
+  input: Schema.Struct({ id }),
+  output: ContentPost,
+  annotations: write,
+});
+export const archivePostContract = defineContract("archive_post", {
+  ...common,
+  description: "Archive a post.",
+  input: Schema.Struct({ id }),
   output: ContentPost,
   annotations: write,
 });

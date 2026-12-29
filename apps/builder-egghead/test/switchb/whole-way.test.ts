@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import type { AppRouter } from '@/trpc/api/root'
 import { EGGHEAD_TYPESENSE_COLLECTION_SCHEMA } from '@egghead/core/typesense-schema'
@@ -45,6 +45,7 @@ const wires = vi.hoisted(() => {
 	// the ones for payments, which a checkout beside this test uses.
 	for (const [name, value] of Object.entries({
 		NEXT_PUBLIC_APP_NAME: 'egghead',
+		BUILDER_HEADLESS_PUBLISHING: 'true',
 		NEXT_PUBLIC_URL: 'https://builder.egghead.io',
 		COURSEBUILDER_URL: 'https://builder.egghead.io',
 		NEXTAUTH_SECRET: 'synthetic-auth-secret',
@@ -163,7 +164,7 @@ afterAll(async () => {
 })
 beforeEach(() => {
 	wires.mail.mockReset().mockResolvedValue({ ErrorCode: 0 })
-	wires.job.mockReset().mockRejectedValue(new Error('Nothing here starts a job'))
+	wires.job.mockReset().mockResolvedValue({ ids: [] })
 	wires.found.clear()
 	wires.later.length = 0
 	told.length = 0
@@ -177,7 +178,12 @@ beforeEach(() => {
 })
 afterEach(() => vi.restoreAllMocks())
 
-type Route = Partial<Record<string, (request: NextRequest) => Response | Promise<Response>>>
+type Route = Partial<
+	Record<
+		'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
+		(request: NextRequest) => Response | Promise<Response>
+	>
+>
 const routes: [path: RegExp, load: () => Promise<Route>][] = [
 	[/^\/api\/auth\//, () => import('@/app/api/auth/[...nextauth]/route')],
 	[/^\/api\/trpc\//, () => import('@/app/api/trpc/[trpc]/route')],
@@ -185,6 +191,7 @@ const routes: [path: RegExp, load: () => Promise<Route>][] = [
 	[/^\/oauth\/token$/, () => import('@/app/oauth/token/route')],
 	[/^\/oauth\/revoke$/, () => import('@/app/oauth/revoke/route')],
 	[/^\/api\/posts$/, () => import('@/app/api/posts/route')],
+	[/^\/api\/content-mcp$/, () => import('@/app/api/content-mcp/route')],
 ]
 
 /** The proxy's own answer, or null when it lets the request through. */
@@ -200,7 +207,7 @@ async function send(url: string | URL, init: ConstructorParameters<typeof NextRe
 	const refused = await refusedByProxy(request)
 	if (refused) return refused
 	const [, load] = routes.find(([path]) => path.test(request.nextUrl.pathname)) ?? []
-	const handler = (await load?.())?.[request.method]
+	const handler = (await load?.())?.[request.method as keyof Route]
 	if (!handler) throw new Error(`No route for ${request.method} ${request.nextUrl.pathname}`)
 	return handler(request)
 }
@@ -374,9 +381,43 @@ it.skipIf(!mysqlUrl)(
 		const program = (method: string, path: string, body?: object) =>
 			send(path, {
 				method,
-				headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+				headers: {
+					authorization: `Bearer ${token}`,
+					'content-type': 'application/json',
+					'X-Actor-Label': 'switchb-proof',
+				},
 				...(body && { body: JSON.stringify(body) }),
 			})
+		const call = (name: string, args: object, bearer = token) =>
+			send('/api/content-mcp', {
+				method: 'POST',
+				headers: {
+					authorization: `Bearer ${bearer}`,
+					accept: 'application/json, text/event-stream',
+					'content-type': 'application/json',
+					'MCP-Protocol-Version': '2025-11-25',
+					'X-Actor-Label': 'switchb-proof',
+				},
+				body: JSON.stringify({
+					jsonrpc: '2.0',
+					id: randomUUID(),
+					method: 'tools/call',
+					params: { name, arguments: args },
+				}),
+			})
+		const mcp = async (name: string, args: object, bearer = token) => {
+			const response = await call(name, args, bearer)
+			expect(response.status).toBe(200)
+			const result = (await response.json()).result
+			expect(JSON.stringify(result)).not.toContain('contentMcpAudit')
+			expect(result.isError, JSON.stringify(result.content)).not.toBe(true)
+			return z.record(z.string(), z.unknown()).parse(result.structuredContent)
+		}
+		const refusal = async (name: string, args: object, bearer = token) => {
+			const result = (await (await call(name, args, bearer)).json()).result
+			expect(result.isError).toBe(true)
+			return JSON.parse(result.content[0].text)
+		}
 
 		// It creates a lesson with the video: a draft in its owner's name, not in search.
 		const created = await program('POST', '/api/posts', {
@@ -397,12 +438,134 @@ it.skipIf(!mysqlUrl)(
 			credited: [{ userId: author.id, contributionTypeId: 'writes' }],
 			versions: [{ versionNumber: 1 }],
 		})
+		const initial = await stored(draft.id)
+		const { contentMcpAudit, ...versionFields } = initial.post?.fields
+		expect(contentMcpAudit).toHaveLength(1)
+		expect(initial.versions[0]?.fields).toEqual(versionFields)
 		expect(wires.found.size).toBe(0)
 		expect(wires.later).toEqual([])
+		const create = {
+			idempotencyKey: 'one lesson',
+			title: 'Creating a lesson',
+			postType: 'lesson',
+			body: 'First version.',
+		}
+		const [first, concurrent] = await Promise.all([
+			mcp('create_post', create),
+			mcp('create_post', create),
+		])
+		const {
+			id,
+			fields: { slug },
+		} = Post.parse(first)
+		expect(concurrent).toEqual(first)
+		expect(await mcp('create_post', create)).toEqual(first)
+		expect(await stored(id)).toMatchObject({
+			credited: [{ userId: author.id, contributionTypeId: 'writes' }],
+			versions: [{ versionNumber: 1 }],
+			linked: [],
+		})
+		const publish = { id, lastKnownState: 'draft' }
+		expect(await refusal('publish_post', { id })).toMatchObject({ code: 'InvalidInput' })
+		expect(await refusal('publish_post', publish)).toMatchObject({
+			code: 'Conflict',
+			message: expect.stringMatching(/video/i),
+		})
+		expect(await refusal('update_post', { id, fields: { state: 'published' } })).toMatchObject({
+			code: 'InvalidInput',
+		})
+		const pending = 'processing-video'
+		await pool.query(
+			"INSERT INTO egghead_ContentResource (id,type,createdById,fields) VALUES (?, 'videoResource', ?, JSON_OBJECT('state', 'processing'))",
+			[pending, author.id],
+		)
+		expect(await mcp('attach_video', { id, videoResourceId: pending })).toMatchObject({
+			video: { id: pending, ready: false },
+		})
+		expect(await refusal('publish_post', publish)).toMatchObject({
+			code: 'Conflict',
+			message: expect.stringContaining('processing'),
+		})
+		expect(await mcp('attach_video', { id, videoResourceId: VIDEO })).toMatchObject({
+			video: { id: VIDEO, ready: true },
+		})
+		expect((await stored(id)).linked).toEqual([{ resourceId: VIDEO }])
+		await mcp('update_post', {
+			id,
+			fields: { summary: 'Summary', access: 'free', visibility: 'unlisted' },
+		})
+		expect(
+			await mcp('update_post', { id, fields: { body: 'Second version.', visibility: 'public' } }),
+		).toMatchObject({
+			fields: {
+				title: create.title,
+				state: 'draft',
+				access: 'free',
+				summary: 'Summary',
+				visibility: 'public',
+			},
+		})
+		expect(await mcp('publish_post', publish)).toMatchObject({
+			post: { fields: { state: 'published' } },
+			warnings: expect.arrayContaining([
+				expect.stringMatching(/audio/i),
+				expect.stringMatching(/description/i),
+				expect.stringMatching(/title/i),
+				expect.stringMatching(/font/i),
+				expect.stringMatching(/SEO/),
+			]),
+		})
+		expect(wires.found.has(id)).toBe(true)
+		const publishedPost = await mcp('get_post', { id })
+		expect(publishedPost).toMatchObject({
+			url: `https://egghead.io/${slug}`,
+			fields: {
+				access: 'free',
+				visibility: 'public',
+				firstPublishedAt: expect.any(String),
+				state: 'published',
+			},
+			tags: [],
+			courses: [],
+			video: { id: VIDEO, ready: true },
+		})
+		expect(await refusal('publish_post', publish)).toMatchObject({
+			code: 'Conflict',
+			currentState: 'published',
+		})
+		expect(await refusal('update_draft', { id, body: 'Draft only' })).toMatchObject({
+			code: 'Conflict',
+		})
+		expect(
+			await mcp('update_post', { id, fields: { github: 'https://example.test/code' } }),
+		).toMatchObject({ fields: { state: 'published' } })
+		const audit = (await stored(id)).post?.fields.contentMcpAudit
+		expect(audit).toEqual(
+			Array.from({ length: 7 }, () => ({
+				userId: author.id,
+				actorLabel: 'switchb-proof',
+				tokenId: createHash('sha256').update(token).digest('hex'),
+				at: expect.any(String),
+			})),
+		)
+		const { getPost } = await import('@/lib/posts/read')
+		expect(JSON.stringify(await getPost(id))).not.toContain('contentMcpAudit')
+		expect(JSON.stringify((await stored(id)).versions)).not.toContain('contentMcpAudit')
+		expect(await (await program('GET', `/api/posts?slug=${slug}`)).text()).not.toContain(
+			'contentMcpAudit',
+		)
+		expect(await mcp('unpublish_post', { id })).toMatchObject({ fields: { state: 'draft' } })
+		expect(wires.found.has(id)).toBe(false)
+		expect(await mcp('archive_post', { id })).toMatchObject({ fields: { state: 'archived' } })
+		expect(wires.found.has(id)).toBe(false)
+		await Promise.all(wires.later)
+		expect(told).toEqual(Array.from({ length: 8 }, () => ({ ids: [id], slugs: [slug] })))
+		told.length = wires.later.length = 0
 
 		// It publishes: the lesson is in search under its own id, and egghead.io is told.
 		const published = await program('PUT', '/api/posts?action=publish', {
 			id: draft.id,
+			lastKnownState: 'draft',
 			fields: { title: 'A lesson from a program', body: 'Written by a program.' },
 		})
 		expect(published.status).toBe(200)
@@ -429,6 +592,16 @@ it.skipIf(!mysqlUrl)(
 			versionNumber: 2,
 			fields: { state: 'published', body: 'Written by a program.' },
 		})
+		expect(after.post?.fields?.contentMcpAudit).toEqual(
+			Array.from({ length: 2 }, () =>
+				expect.objectContaining({
+					userId: author.id,
+					actorLabel: 'switchb-proof',
+					tokenId: expect.any(String),
+					at: expect.any(String),
+				}),
+			),
+		)
 		expect([...wires.found]).toEqual([
 			[
 				draft.id,
@@ -445,9 +618,220 @@ it.skipIf(!mysqlUrl)(
 		const read = await program('GET', `/api/posts?slug=${draft.fields.slug}`)
 		expect([read.status, Post.parse(await read.json()).id]).toEqual([200, draft.id])
 
+		// A combined save and publish either commits both changes or keeps the draft intact.
+		const apiLesson = Post.parse(
+			await (
+				await program('POST', '/api/posts', {
+					title: 'A second lesson',
+					postType: 'lesson',
+					idempotencyKey: 'device lesson',
+				})
+			).json(),
+		)
+		// The site also reads playback sources saved directly on older lessons.
+		await pool.query(
+			"UPDATE egghead_ContentResource SET fields=JSON_SET(fields,'$.muxPlaybackId','old','$.currentVideoHlsUrl','old','$.currentVideoDashUrl','old','$.videoUrl','old') WHERE id=?",
+			[apiLesson.id],
+		)
+		const apiInput = {
+			id: apiLesson.id,
+			videoResourceId: pending,
+			fields: { description: 'Short description' },
+		}
+		expect((await program('PUT', '/api/posts?action=publish', apiInput)).status).toBe(400)
+		expect(
+			(await program('PUT', '/api/posts?action=publish', { ...apiInput, lastKnownState: 'draft' }))
+				.status,
+		).toBe(409)
+		expect((await stored(apiLesson.id)).linked).toEqual([])
+		const unchanged = (await stored(apiLesson.id)).post?.fields
+		expect(unchanged).not.toHaveProperty('description')
+		expect(unchanged.muxPlaybackId).toBe('old')
+		expect(await (await program('PUT', '/api/posts', apiInput)).json()).toMatchObject({
+			video: { ready: false },
+		})
+		expect(
+			await (
+				await program('PUT', '/api/posts?action=publish', {
+					id: apiLesson.id,
+					lastKnownState: 'draft',
+					videoResourceId: VIDEO,
+				})
+			).json(),
+		).toMatchObject({
+			fields: { description: 'Short description', state: 'published' },
+			warnings: expect.any(Array),
+		})
+		expect((await stored(apiLesson.id)).linked).toEqual([{ resourceId: VIDEO }])
+		const replaced = (await stored(apiLesson.id)).post?.fields
+		for (const field of ['muxPlaybackId', 'currentVideoHlsUrl', 'currentVideoDashUrl', 'videoUrl'])
+			expect(replaced).not.toHaveProperty(field)
+		for (const action of ['unpublish', 'archive']) {
+			expect(
+				(await program('PUT', '/api/posts?action=' + action, { id: apiLesson.id })).status,
+			).toBe(200)
+			expect(wires.found.has(apiLesson.id)).toBe(false)
+		}
+
+		await pool.query('UPDATE egghead_ContentResource SET deletedAt=NOW() WHERE id=?', [pending])
+		expect(
+			await refusal('attach_video', { id: apiLesson.id, videoResourceId: pending }),
+		).toMatchObject({ code: 'Unauthorized' })
+		expect((await stored(apiLesson.id)).linked).toEqual([{ resourceId: VIDEO }])
+
+		const article = Post.parse(
+			await mcp('create_draft', {
+				title: 'An article',
+				postType: 'article',
+				body: 'First draft',
+				fields: { summary: 'Short summary' },
+			}),
+		)
+		await mcp('update_draft', { id: article.id, body: 'Second draft' })
+		expect(await stored(article.id)).toMatchObject({
+			post: {
+				fields: {
+					body: 'Second draft',
+					summary: 'Short summary',
+					visibility: 'public',
+					contentMcpAudit: [{ userId: author.id }, { userId: author.id }],
+				},
+			},
+			credited: [{ userId: author.id, contributionTypeId: 'writes' }],
+			versions: [{ versionNumber: 1 }, { versionNumber: 2 }],
+		})
+		// The same edit in the signed-in editor keeps the row, credit and version.
+		expect(await mcp('get_post', { id: article.id })).toMatchObject({
+			url: 'https://egghead.io/' + article.fields.slug,
+		})
+		const edited = await stored(article.id)
+		wires.headers = owner.headers()
+		const { updatePost } = await import('@/lib/posts/write')
+		await updatePost({ id: article.id, fields: { title: 'An article', body: 'Second draft' } })
+		expect(await stored(article.id)).toEqual(edited)
+
+		const other = randomUUID()
+		const admin = randomUUID()
+		await pool.query(
+			"INSERT INTO egghead_User (id,email) VALUES ('other','other@example.test'),('admin','admin@example.test')",
+		)
+		await pool.query("INSERT INTO egghead_Role (id,name) VALUES ('admin','admin')")
+		await pool.query(
+			"INSERT INTO egghead_UserRole (userId,roleId) VALUES ('other','role'),('admin','role'),('admin','admin')",
+		)
+		await pool.query(
+			"INSERT INTO egghead_DeviceAccessToken (token,userId,expiresAt) VALUES (?, 'other', NOW()+INTERVAL 1 HOUR), (?, 'admin', NOW()+INTERVAL 1 HOUR)",
+			[other, admin],
+		)
+		const separate = await mcp('create_post', create, other)
+		expect(separate.id).not.toBe(id)
+		expect(separate.createdById).toBe('other')
+		expect(
+			await refusal(
+				'create_post',
+				{ ...create, idempotencyKey: 'other video', videoResourceId: VIDEO },
+				other,
+			),
+		).toMatchObject({ code: 'Unauthorized' })
+		expect(
+			await refusal('attach_video', { id: separate.id, videoResourceId: VIDEO }, other),
+		).toMatchObject({ code: 'Unauthorized' })
+		const actions: [string, object][] = [
+			['get_post', {}],
+			['update_draft', { title: 'Revised article' }],
+			['update_post', { fields: { body: 'Edited article' } }],
+			['attach_video', { videoResourceId: VIDEO }],
+			['publish_post', { lastKnownState: 'draft' }],
+			['unpublish_post', {}],
+			['archive_post', {}],
+		]
+		for (const [name, args] of actions) {
+			const input = { id: article.id, ...args }
+			expect(await refusal(name, input, other)).toMatchObject({ code: 'NotFound' })
+			await mcp(name, input, admin)
+		}
+		expect((await stored(article.id)).post?.fields).toMatchObject({
+			state: 'archived',
+			title: 'Revised article',
+			body: 'Edited article',
+		})
+		expect((await stored(article.id)).post?.fields.contentMcpAudit.at(-1)).toMatchObject({
+			userId: 'admin',
+		})
+		const course = Post.parse(
+			await mcp('create_post', { ...create, postType: 'course', title: 'A course' }, admin),
+		)
+		expect(await mcp('get_post', { id: course.id }, admin)).toMatchObject({
+			url: 'https://egghead.io/' + course.fields.slug,
+		})
+		await pool.query(
+			"INSERT INTO egghead_ContentResource (id,type,createdById) VALUES ('section','section','admin')",
+		)
+		await pool.query(
+			"INSERT INTO egghead_ContentResourceResource (resourceOfId,resourceId) VALUES (?, 'section'), ('section', ?)",
+			[course.id, id],
+		)
+		await pool.query(
+			"INSERT INTO egghead_Tag (id,type,fields) VALUES ('one','topic',JSON_OBJECT('name','One'))",
+		)
+		await pool.query(
+			"INSERT INTO egghead_ContentResourceTag (contentResourceId,tagId) VALUES (?, 'one')",
+			[id],
+		)
+		await pool.query(
+			"UPDATE egghead_ContentResource SET fields=JSON_SET(fields,'$.primaryTagId','one') WHERE id=?",
+			[id],
+		)
+		expect(await mcp('get_post', { id })).toMatchObject({
+			courses: [{ id: course.id, title: 'A course', slug: course.fields.slug }],
+			tags: [{ id: 'one', name: 'One', primary: true }],
+		})
+		await pool.query(
+			"UPDATE egghead_ContentResource SET fields=JSON_SET(fields,'$.postType','unsupported-format') WHERE id=?",
+			[id],
+		)
+		const unsupported = await refusal('update_post', { id, fields: { title: 'New title' } })
+		expect(unsupported).toMatchObject({ code: 'UnsupportedPost', fields: ['fields.postType'] })
+		expect(JSON.stringify(unsupported)).not.toContain('unsupported-format')
+		expect(await refusal('get_post', { id }, other)).toMatchObject({ code: 'NotFound' })
+		const unsupportedRead = await program('GET', '/api/posts?id=' + id)
+		expect(unsupportedRead.status).toBe(422)
+		expect(await unsupportedRead.json()).toMatchObject({
+			code: 'unsupported_post',
+			fields: ['fields.postType'],
+		})
+		await Promise.all(wires.later)
+
+		expect((await program('DELETE', '/api/posts?id=' + apiLesson.id)).status).toBe(200)
+		const retired = (await stored(apiLesson.id)).post
+		expect(retired?.fields.state).toBe('deleted')
+		expect(retired?.fields.contentMcpAudit).toHaveLength(6)
+		await Promise.all(wires.later)
+		vi.stubEnv('BUILDER_CB_POSTS', 'false')
+		try {
+			for (const [method, body] of [
+				['POST', { title: 'New post' }],
+				['DELETE', undefined],
+				['PUT', { id: draft.id, fields: { title: 'Changed title' } }],
+			] as const) {
+				const response = await program(method, '/api/posts?id=' + article.id, body)
+				expect(response.status).toBe(409)
+				expect(await response.json()).toMatchObject({
+					error: expect.stringContaining('BUILDER_CB_POSTS'),
+				})
+			}
+		} finally {
+			vi.unstubAllEnvs()
+		}
+		const snapshot = await rows(
+			"SELECT id,fields FROM egghead_ContentResource WHERE type='post' ORDER BY id",
+		)
+		const refreshCount = wires.later.length
 		// It gives the token back. From then on the token opens nothing, and nothing changes.
 		expect((await program('POST', '/oauth/revoke')).status).toBe(204)
 		const refused = [
+			await call('get_post', { id }),
+			await call('publish_post', publish),
 			await program('GET', `/api/posts?slug=${draft.fields.slug}`),
 			await program('POST', '/api/posts', { title: 'One more lesson', postType: 'lesson' }),
 			await program('PUT', '/api/posts?action=unpublish', {
@@ -457,13 +841,15 @@ it.skipIf(!mysqlUrl)(
 			await program('DELETE', `/api/posts?id=${draft.id}`),
 			await program('POST', '/oauth/revoke'),
 		]
-		expect(refused.map(({ status }) => status)).toEqual([401, 401, 401, 401, 401])
+		expect(refused.map(({ status }) => status)).toEqual(Array(refused.length).fill(401))
 		expect(await stored(draft.id)).toEqual(after)
-		expect(await rows("SELECT id FROM egghead_ContentResource WHERE type = 'post'")).toEqual([
-			{ id: draft.id },
-		])
+		expect(
+			await rows("SELECT id,fields FROM egghead_ContentResource WHERE type='post' ORDER BY id"),
+		).toEqual(snapshot)
 		expect(wires.found.size).toBe(1)
-		expect(wires.later).toHaveLength(1)
-		expect(wires.job).not.toHaveBeenCalled()
+		expect(wires.later).toHaveLength(refreshCount)
+		expect(
+			wires.job.mock.calls.map(([event]) => z.object({ name: z.string() }).parse(event).name),
+		).not.toContain('post/created')
 	},
 )
