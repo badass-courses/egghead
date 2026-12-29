@@ -397,12 +397,15 @@ The account says who they are, by its own Rails id. Their request is filed like 
 **A member who changed their address here is still under the old one in Rails.** Rails never hears of it. So:
 
 - **Never delete them in Rails once the address they left is [released](member-email-change.md#when-someone-else-needs-the-old-address)**, also if nobody has it yet. Rails would block that address and lock its new owner out. File them with `oldMember`, also before Rails is frozen.
-- **If Rails deleted one of them anyway,** whoever has the address now holds with `RAILS_ACCOUNT_LEFT_ADDRESS`: they didn't ask for that. The member who left holds with `NATIVE_REQUEST_INELIGIBLE`. Page Piston with the case.
+- **If Rails deleted one of them anyway,** whoever has the address now holds with `RAILS_ACCOUNT_LEFT_ADDRESS`: they didn't ask for that, and the pass never deletes them for it. But their address is on the block list now. **The way out is theirs:** they ask for a sign-in link on the login page and open it. That proves the address and [takes it off the list](erasure-suppression.md#sign-in-and-re-registration), and the pass doesn't look at them again. Marketing mail stays off. Nobody lifts it for them. The member who left holds with `NATIVE_REQUEST_INELIGIBLE`, and no run deletes them. Page Piston with both.
 - **The Rails evidence has to cover every address they had.** Give the [first handoff](#first-handoff-schema-and-hashed-candidates) the request file, with `--native-requests`, `--native-requests-sha` and `--native-preflight`. Its candidates file then lists those addresses too. Without them the run refuses `RAILS_CANDIDATE_SET_MISMATCH`.
 - A customer or plan that Rails has under the old address counts for them, and never for whoever has the address now.
+- **Rails can know both addresses,** the login at one and a contact at the other. Both sets of facts are theirs then, and the ones at the login count. If they don't say the same about a deletion, a plan or a customer, they hold with `NATIVE_REQUEST_INELIGIBLE`. Page Piston with the case.
 - **Rails can have somebody else under the address they have now.** Their own facts are then the ones with their own Rails id. ["A shared address"](#a-shared-address) says what becomes of the other account.
 
-**An old member who is deleted by a direct request stays in Rails.** The pass changes nothing there: their account, with their old address, is in Rails until its database goes. So keep a list, also of another account that [went with them](#a-shared-address). For each, write down the case reference and the day of the deletion, never the address, and give the list to Piston. It is what is still to do when the database goes, and what to say if the person asks.
+**An old member who is deleted by a direct request stays in Rails.** The pass changes nothing there: their account, with their old address, is in Rails until its database goes. So the desk keeps **a private list of who is still in Rails**: them, and any other account that [went with them](#a-shared-address). For each, write down the Rails id, the case reference and the day of the deletion, never the address, and give the list to Piston. It is what is still to do when the database goes.
+
+**The list is for us, never for the person.** If they ask what we still have about them, Support answers about their own account only, never about another one on the list.
 
 ### A shared address
 
@@ -410,27 +413,49 @@ The index can have another old account at the address of the person to be delete
 
 **Whoever has the address asked us to delete what we have under it. So the evidence decides, and nobody is asked.** What the pass does with the other account, by the first line that fits:
 
-| The other old account                                                               | What happens                                                                |
-| ----------------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
-| is deleted already                                                                  | Its row at this address goes                                                |
-| left this address, which was [released](#a-released-address)                        | Its row stays                                                               |
-| isn't at this address in Rails any more, or was made after Rails deleted the person | Its row stays                                                               |
-| has an account here, under another address                                          | `SHARED_ADDRESS_NEEDS_OWN_REQUEST`: the person holds                        |
-| can't be told from the evidence                                                     | `SHARED_ADDRESS_UNCLEAR`: the person holds                                  |
-| pays: the index has it as paying on any of its rows, or Rails has a running plan    | `SHARED_ADDRESS_STILL_PAYS`: the person holds                               |
-| was made, or signed in to, after the request                                        | `SHARED_ADDRESS_USED_SINCE`: the person holds                               |
-| anything else: Rails has its login at this address today                            | All its rows go, and it gets a deletion mark of its own, as the person does |
+| The other old account                                                                            | What happens                                                                |
+| ------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------- |
+| is deleted already: it has a deletion mark                                                       | Its row at this address goes                                                |
+| left this address, which was [released](#a-released-address)                                     | Its row stays                                                               |
+| isn't at this address in Rails any more, or was made after Rails deleted the person              | Its row stays                                                               |
+| has an account here, under another address                                                       | `SHARED_ADDRESS_NEEDS_OWN_REQUEST`: the person holds                        |
+| can't be told from the evidence, or somebody left this address and the record no longer says who | `SHARED_ADDRESS_UNCLEAR`: the person holds                                  |
+| pays: Rails has a running plan                                                                   | `SHARED_ADDRESS_STILL_PAYS`: the person holds                               |
+| was made, or signed in to, after the request                                                     | `SHARED_ADDRESS_USED_SINCE`: the person holds                               |
+| was deleted by Rails itself, at this address, and has no mark yet                                | All its rows go, and it gets a mark. That is Rails' deletion, finished here |
+| anything else: Rails has its login at this address today                                         | All its rows go, and it gets a deletion mark of its own, as the person does |
 
 If it goes, its Stripe customers and plans are checked together with the person's. A running plan holds the person as `paid`, and a plan that Stripe doesn't have, or an answer that didn't come, holds too: that isn't a plan that is over.
 
-**When somebody holds,** the run writes `<out>.shared-addresses.json` next to the receipt: the address as a hash, the other account's Rails id, whether it has an account here, whether it pays on the old site, and the code. The file is private, like the candidates file. **Never tell the person that there is another account, and never hint at it.** It can be somebody else's.
+**Rails and Stripe say whether it pays, not the index.** The index can still have it as paying from before its plan ended, and sealed, it always will.
 
-| Code                               | What to do                                                                                                                                                                                                                                                                                            |
-| ---------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `SHARED_ADDRESS_NEEDS_OWN_REQUEST` | That account has to be deleted first, by its own member's request, in a run of its own. If nobody asks for it, page Piston with the case                                                                                                                                                              |
-| `SHARED_ADDRESS_UNCLEAR`           | Take the Rails evidence again with the exporter from the newest `main`: only that one says whose login has the address (`loginAtAddress`). If it still holds, page Piston with the case                                                                                                               |
-| `SHARED_ADDRESS_STILL_PAYS`        | Page Piston with the case, and don't tell the person why it takes longer. If that plan ends before the index is sealed, the next load takes the mark off. Sealed, the mark stays, also when the plan is over: the file of old members that is kept after Rails will say it then, together with Stripe |
-| `SHARED_ADDRESS_USED_SINCE`        | Somebody uses that account. Page Piston with the case                                                                                                                                                                                                                                                 |
+**Its opt-outs from marketing mail** are kept by address, so the ones at this address go with the person. If it had others elsewhere, we can't find them: the index has no addresses.
+
+**Whenever there is another old account,** also if nobody holds, the dry run writes `<out>.shared-addresses.json` next to the receipt. For each it has the person's address as a hash, whether the person goes (`personGoes`), the other account's Rails id, what becomes of it (`goes`), the code if the person holds, whether it has an account here, and whether it pays on the old site.
+
+- `goes` is `account` if all of it goes, `address` if only its row at this address does, and `nothing` if its row stays.
+- **Whoever approves the plan reads this file first.** Each entry with `personGoes` and `goes: "account"` is one more account that the plan deletes. The receipt says how many entries there are, and the file's SHA-256 (`sharedAddresses`).
+- After the apply, put those accounts on [the list of who is still in Rails](#an-old-member).
+- The file is private, like the candidates file, and is deleted with it.
+
+**Never tell the person that there is another account, and never hint at it, before the deletion or after it.** It can be somebody else's. If they ask why it takes longer, or what was deleted, and Support has no approved sentence for that, ask Piston. Don't write one.
+
+| Code                               | What to do                                                                                                                                                                              |
+| ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `SHARED_ADDRESS_NEEDS_OWN_REQUEST` | See below                                                                                                                                                                               |
+| `SHARED_ADDRESS_UNCLEAR`           | Take the Rails evidence again with the exporter from the newest `main`: only that one says whose login has the address (`loginAtAddress`). If it still holds, page Piston with the case |
+| `SHARED_ADDRESS_STILL_PAYS`        | Wait until that plan is over in Rails, then take the evidence again. Page Piston if the person can't wait that long                                                                     |
+| `SHARED_ADDRESS_USED_SINCE`        | See below                                                                                                                                                                               |
+
+**`SHARED_ADDRESS_NEEDS_OWN_REQUEST` ends in one of three ways:**
+
+1. That account's own member asks for its deletion. It goes first, in a run of its own, and then this person. Never ask them to.
+2. While Rails still takes address changes: that member gets the address in Rails that they have here, as for [any address change](member-email-change.md). Take the evidence again. The row then stays, and this person goes.
+3. After that: if the member doesn't use this address any more, it can be [released](member-email-change.md#when-someone-else-needs-the-old-address). Withdraw this person's request first. They ask again after the release, and are filed as [its new owner](#a-released-address).
+
+If none of them fits, page Piston with the case.
+
+**`SHARED_ADDRESS_USED_SINCE` ends only with a new request.** Somebody used that account after the person asked, so the old request no longer covers it, and every run with it holds. **Never file the old request with a later `requestedAt`.** Only a message that arrived later has a later time: the person asks again, from this address, and [proves it again](#reviewed-direct-requests). File that one with its own time, and withdraw the old one. If they don't, page Piston with the case.
 
 **"Today" is the time the evidence was taken.** Once Rails is off, it is the day the file of old members was made. Address changes made here since then count on top: the pass reads them itself.
 
@@ -812,7 +837,7 @@ fi
 
 **Do not add** `--apply`, receipt/sealed-plan inputs, backup-proof flags, `--sentinel-guard-live` or readback-only flags. None is required for this dry run. Add `--grant-writer-paused` only if the grant writer will be off during the apply: the receipt records it, and the apply has to match. Do not run the later apply example as a follow-up. A creation-cluster refusal is not permission to invent an exception: only after the desk reviews it may a fresh attempt add `--creation-exceptions "$PRIVATE_RUN/creation-exceptions.json" --creation-exceptions-sha "$CREATION_EXCEPTIONS_SHA"` with the verified pin. A smaller window/cap or `--max-delete-users <count>` also needs a separately reviewed fresh attempt; do not silently batch away the initial full-set counts.
 
-Outputs stay inside `PRIVATE_RUN`: `dry.json` (receipt/diagnostic), `dry.json.candidates.json` (private full HMAC handoff), `dry.json.live-schema.sql`, `dry.json.sealed-plan` when emitted, and `dry.json.faults.jsonl` only when support faults occur. Captures are `dry.stdout.log`, `dry.stderr.log`, `dry.exit-code` and, if a receipt exists, `dry.json.sha256`. The sealed plan is a dry-run artifact, **not permission to apply**. Shell captures use the private umask; CLI artifacts are exclusive-create mode 0600.
+Outputs stay inside `PRIVATE_RUN`: `dry.json` (receipt/diagnostic), `dry.json.candidates.json` (private full HMAC handoff), `dry.json.shared-addresses.json` (private) when there is [another old account at an address](#a-shared-address), `dry.json.live-schema.sql`, `dry.json.sealed-plan` when emitted, and `dry.json.faults.jsonl` only when support faults occur. Captures are `dry.stdout.log`, `dry.stderr.log`, `dry.exit-code` and, if a receipt exists, `dry.json.sha256`. The sealed plan is a dry-run artifact, **not permission to apply**. Shell captures use the private umask; CLI artifacts are exclusive-create mode 0600.
 
 | Exit | Meaning and next action                                                                                                                                                                                                                                                                                     |
 | ---- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
