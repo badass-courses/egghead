@@ -1,10 +1,12 @@
 import { readFileSync } from "node:fs";
+import { NextRequest } from "next/server";
 import mysql, { type Pool, type PoolConnection } from "mysql2/promise";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { getAbility } from "../../src/ability";
 import type { Post } from "../../src/lib/posts";
-import { upsertPostToTypeSense } from "../../src/lib/typesense/post";
+import { createNewPostVersion } from "../../src/lib/posts-version-query";
+import { refreshPostInTypeSense, upsertPostToTypeSense } from "../../src/lib/typesense/post";
 import { getCourseBySlug } from "../../../web/src/content/course";
 import { getLessonBySlug } from "../../../web/src/content/lesson";
 import { lessonRequiresAccess } from "../../../web/src/content/lesson-access";
@@ -32,6 +34,7 @@ if (mysqlUrl) {
 let pool: Pool;
 const mocks = vi.hoisted(() => ({
   session: vi.fn(),
+  device: vi.fn(),
   rails: vi.fn(),
   /** Runs once, right before a save writes our row. */
   meanwhile: vi.fn(),
@@ -57,12 +60,16 @@ vi.mock("../../../web/src/db/local-docker", () => ({
 vi.mock("@/lib/pricing-query", () => ({}));
 vi.mock("@/lib/utils/logger", () => ({ logger: {} }));
 vi.mock("@/server/auth", () => ({ getServerAuthSession: mocks.session }));
+vi.mock("@/server/ability-for-request", () => ({ getUserAbilityForRequest: mocks.device }));
 vi.mock("@/inngest/inngest.server", () => ({ inngest: { send: vi.fn() } }));
 vi.mock("@/db/eggheadPostgres", () => ({ eggheadPgQuery: mocks.rails }));
 vi.mock("@/lib/egghead/auth", () => ({ getEggheadUserProfile: async () => ({ id: 7 }) }));
 vi.mock("@/lib/posts-version-query", () => ({ createNewPostVersion: vi.fn() }));
 vi.mock("@/lib/posts/refresh-web", () => ({ refreshWeb: vi.fn(), pagesBeforeDelete: vi.fn() }));
-vi.mock("@/lib/typesense/post", () => ({ upsertPostToTypeSense: vi.fn() }));
+vi.mock("@/lib/typesense/post", () => ({
+  upsertPostToTypeSense: vi.fn(),
+  refreshPostInTypeSense: vi.fn(),
+}));
 vi.mock("@coursebuilder/video-processing/mux", () => ({ getMuxAsset: vi.fn() }));
 // Keep PlanetScale Drizzle's queries, mapping and error text; change only the transport.
 vi.mock("@planetscale/database", () => {
@@ -72,10 +79,11 @@ vi.mock("@planetscale/database", () => {
       private readonly held?: PoolConnection,
     ) {}
     async transaction<T>(work: (client: Client) => Promise<T>) {
-      await mocks.meanwhile();
       const connection = await pool.getConnection();
       try {
         await connection.beginTransaction();
+        // A competing write now needs a second connection, before this one locks the row.
+        await mocks.meanwhile();
         const result = await work(new Client({}, connection));
         await connection.commit();
         return result;
@@ -315,6 +323,7 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
       roles: [{ id: "role", name: "contributor", active: true, description: null }],
     };
     mocks.session.mockResolvedValue({ session: { user }, ability: getAbility({ user }) });
+    mocks.device.mockResolvedValue({ user, ability: getAbility({ user }) });
   });
 
   it("shows what egghead.io does, for every mark in every place", async () => {
@@ -482,6 +491,150 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
       ["published", "indexed"],
       ["approved", "hidden"],
     ]);
+  });
+
+  describe("publication during a save", () => {
+    beforeEach(newMode);
+
+    const listed = async () => (await getCourseBySlug("live-course"))?.lessons.map(({ id }) => id);
+    const device = async (id: string, action = "save", lastKnownState?: string) => {
+      const { PUT } = await import("@/app/api/posts/route");
+      return PUT(
+        new NextRequest("https://builder.test/api/posts?action=" + action, {
+          method: "PUT",
+          body: JSON.stringify({
+            id,
+            lastKnownState,
+            fields: { title: id, body: "edited", state: "published" },
+          }),
+        }),
+      );
+    };
+
+    it.each([
+      ["archive", "archived"],
+      ["unpublish", "draft"],
+    ] as const)("keeps the device edit and the %s from a second connection", async (action, state) => {
+      const publishedAt = "2020-03-04T05:06:07.000Z";
+      const id = await lesson({ publishedAt }, "in a course");
+      expect(await listed()).toContain(id);
+      mocks.meanwhile.mockImplementationOnce(() => updatePost({ id, fields: { title: id } }, action));
+      const response = await device(id, "save", "published");
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ fields: { state, body: "edited" } });
+      expect(await stored(id)).toMatchObject({
+        state,
+        body: "edited",
+        firstPublishedAt: publishedAt,
+        publishedAt: null,
+        published_at: null,
+      });
+      expect(await listed()).not.toContain(id);
+      expect(vi.mocked(upsertPostToTypeSense).mock.lastCall?.[0].fields.state).toBe(state);
+      expect(mocks.rails).not.toHaveBeenCalled();
+    });
+
+    it("keeps a text-only save when another connection archives the post", async () => {
+      const id = await lesson({});
+      mocks.meanwhile.mockImplementationOnce(() =>
+        updatePost({ id, fields: { title: id } }, "archive"),
+      );
+      const post = await updatePost({ id, fields: { title: id, body: "edited" } });
+      expect(post.fields).toMatchObject({ state: "archived", body: "edited" });
+      expect((await device(id, "publish")).status).toBe(200);
+      await save(id, { body: "another edit" });
+      expect(await stored(id)).toMatchObject({ state: "published", body: "another edit" });
+    });
+
+    it.each([
+      ["draft", "archive", "archived"],
+      ["published", "unpublish", "draft"],
+    ] as const)("checks the initial %s state when publish overlaps %s", async (start, action, state) => {
+      const id = await lesson({ state: start }, "in a course");
+      let changed: Fields | undefined;
+      mocks.meanwhile.mockImplementationOnce(async () => {
+        await updatePost({ id, fields: { title: id } }, action);
+        changed = await stored(id);
+      });
+      const response = await device(id, "publish");
+      expect(response.status).toBe(409);
+      expect(await response.json()).toMatchObject({
+        code: "post_state_conflict",
+        currentState: state,
+      });
+      expect(await stored(id)).toEqual(changed);
+      expect(upsertPostToTypeSense).toHaveBeenCalledTimes(1);
+      expect((await device(id)).status).toBe(200);
+      expect(await stored(id)).toMatchObject({ state, body: "edited" });
+      expect(await listed()).not.toContain(id);
+      if (state === "draft") {
+        expect((await device(id, "publish")).status).toBe(200);
+        expect(await listed()).toContain(id);
+      }
+    });
+
+    it("compares the device's last known state before publishing, even on a first edit", async () => {
+      const id = await lesson({ state: "archived" });
+      await pool.query("UPDATE egghead_ContentResource SET currentVersionId = NULL WHERE id = ?", [id]);
+      const before = await stored(id);
+      expect((await device(id, "publish", "unknown")).status).toBe(400);
+      const result = await device(id, "publish", "draft");
+      expect(result.status).toBe(409);
+      expect(await result.json()).toMatchObject({
+        code: "post_state_conflict",
+        currentState: "archived",
+      });
+      expect(await stored(id)).toEqual(before);
+      expect(createNewPostVersion).not.toHaveBeenCalled();
+      expect(upsertPostToTypeSense).not.toHaveBeenCalled();
+    });
+
+    it("only checks the device's last known state on publish", async () => {
+      const id = await lesson({});
+      for (const action of ["save", "unpublish", "archive"]) {
+        expect((await device(id, action, "archived")).status).toBe(200);
+      }
+      expect(await stored(id)).toMatchObject({ state: "archived", body: "edited" });
+      expect((await device(id, "publish", "archived")).status).toBe(200);
+    });
+
+    it("still saves and publishes an uncontested edit through the editor action", async () => {
+      const { savePost } = await import("@/app/(content)/posts/[slug]/edit/actions");
+      const id = await lesson({ state: "draft" });
+      const post = await getPost(id);
+      if (!post) throw new Error("no post");
+      const edit = { id, fields: { ...post.fields, body: "edited" } };
+      expect(await savePost(edit, "save")).toMatchObject({
+        post: { fields: { body: "edited", state: "draft" } },
+      });
+      expect(await savePost(edit, "publish")).toMatchObject({
+        post: { fields: { body: "edited", state: "published" } },
+      });
+    });
+
+    it("ignores the new option with CourseBuilder posts off", async () => {
+      vi.stubEnv("BUILDER_CB_POSTS", "false");
+      const id = await lesson({ state: "draft" });
+      expect((await device(id, "publish", "unknown")).status).toBe(200);
+      expect(await stored(id)).toMatchObject({ state: "published", body: "edited" });
+      expect(mocks.rails).toHaveBeenCalled();
+    });
+
+    it("tells the device when the post was deleted and leaves the text alone", async () => {
+      const { deletePost } = await import("@/lib/posts/write");
+      const id = await lesson({}, "in a course");
+      mocks.meanwhile.mockImplementationOnce(() => deletePost(id));
+      const response = await device(id);
+      expect(response.status).toBe(409);
+      expect(await response.json()).toMatchObject({
+        code: "post_state_conflict",
+        currentState: "deleted",
+      });
+      expect(await stored(id)).toMatchObject({ state: "deleted", body: "old" });
+      expect(await listed()).not.toContain(id);
+      expect(upsertPostToTypeSense).not.toHaveBeenCalled();
+      expect(refreshPostInTypeSense).toHaveBeenCalledWith(id);
+    });
   });
 
   it("without Rails: a save leaves the access alone, and a choice counts", async () => {

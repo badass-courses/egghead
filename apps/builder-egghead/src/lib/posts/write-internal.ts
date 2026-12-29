@@ -15,6 +15,8 @@ import {
 	PostAccess,
 	PostAction,
 	PostSchema,
+	PostState,
+	PostStateSchema,
 	PostUpdate,
 	updatePostSlug,
 } from '@/lib/posts'
@@ -167,6 +169,7 @@ export async function writePostUpdateToDatabase(input: {
 	postUpdate: ClientPostUpdate
 	/** Left out, nobody chose it: the save says nothing about it. */
 	chosenAccess?: PostAccess
+	lastKnownState?: PostState
 	action: PostAction
 	updatedById: string
 }) {
@@ -174,6 +177,7 @@ export async function writePostUpdateToDatabase(input: {
 	const {
 		currentPost = await getPost(input.postUpdate.id),
 		chosenAccess,
+		lastKnownState,
 		action = 'save',
 		updatedById,
 	} = input
@@ -227,16 +231,18 @@ export async function writePostUpdateToDatabase(input: {
 		)
 	}
 
-	const fields = local
-		? await publicationFields(currentPost, postUpdate, action)
-		: {}
-
-	await savePostFields(currentPost.id, {
-		...sentFields(sent),
-		...fields,
-		slug: postSlug,
-		...(chosenAccess && accessMarks(chosenAccess)),
-	})
+	if (local) requireStagedIndex()
+	await savePostFields(
+		currentPost.id,
+		{
+			...sentFields(sent),
+			slug: postSlug,
+			...(chosenAccess && accessMarks(chosenAccess)),
+		},
+		local
+			? (row) => publicationFields(row, currentPost, postUpdate, action, lastKnownState)
+			: undefined,
+	)
 
 	if (local)
 		invalidatePosts([currentPost.id], [currentPost.fields.slug, postSlug])
@@ -426,28 +432,36 @@ async function linkedCourses(id: string) {
 	return courses
 }
 
-async function publicationFields(
+export class PostStateConflict extends Error {
+	constructor(readonly currentState: PostState) {
+		super(`This post is now ${currentState === 'draft' ? 'a draft' : currentState}. Your changes were not saved.`)
+	}
+}
+
+function publicationFields(
+	row: StoredResource,
 	current: Post,
 	update: PostUpdate,
 	action: PostAction,
+	lastKnownState = current.fields.state,
 ) {
-	requireStagedIndex()
-	const row = await db.query.contentResource.findFirst({
-		where: eq(contentResource.id, current.id),
-	})
 	if (
-		!row ||
 		row.id !== current.id ||
 		row.type !== 'post' ||
-		row.deletedAt ||
-		row.createdById !== current.createdById ||
-		row.fields?.state === 'deleted'
+		row.createdById !== current.createdById
 	)
 		throw new Error('Post unavailable')
 	const stored = row.fields ?? {}
+	if (row.deletedAt || stored.state === 'deleted')
+		throw new PostStateConflict('deleted')
+	const storedState = PostStateSchema.parse(stored.state ?? 'draft')
+	// Only publishing depends on what the caller saw. A save keeps the text
+	// and the publication state we read under the lock.
+	if (action === 'publish' && storedState !== lastKnownState)
+		throw new PostStateConflict(storedState)
 	const { visibility } = update.fields
 	const state = {
-		save: current.fields.state,
+		save: storedState,
 		publish: 'published',
 		unpublish: 'draft',
 		archive: 'archived',
