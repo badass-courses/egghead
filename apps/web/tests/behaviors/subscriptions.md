@@ -355,8 +355,9 @@ payload or the related charge and invoice and routes the event by ownership.
 - Unknown dependency failures return 503. Recognized permanent data errors receive a 2xx
   acknowledgment and a reason.
 
-A refund or dispute does not itself revoke access: that would be a new access promise, and this
-lane does not decide it. Every CB Stripe endpoint must subscribe to these event types.
+A refund does not itself revoke access. A dispute does once its money is withdrawn: the
+customer's egghead plans end at once (`src/subscriptions/CHECKOUT.md`, "A payment the bank took
+back"). Every CB Stripe endpoint must subscribe to these event types.
 
 Open, with sizes (agent hours; each can run in parallel unless noted):
 

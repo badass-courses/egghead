@@ -1,11 +1,18 @@
 import { NextRequest, NextResponse } from "next/server";
 import { courseBuilderAdapter } from "@/db";
-import { PostActionSchema } from "@/lib/posts";
+import { PostActionSchema, PostStateSchema } from "@/lib/posts";
 import { ClientPostUpdateSchema, sentAccess, trustedPostUpdate } from "@/lib/posts/client-update";
-import { newPostSchema, PostWriteRefusal, writeNewPostToDatabase } from "@/lib/posts-new-query";
+import {
+  newPostSchema,
+  PostWriteRefusal,
+  usesCourseBuilderPosts,
+  writeNewPostToDatabase,
+} from "@/lib/posts-new-query";
 import { getAllPostsForUser, getPost } from "@/lib/posts/read";
 import {
   deletePostFromDatabase,
+  PostStateConflict,
+  PostUpdateIncomplete,
   writePostUpdateToDatabase,
 } from "@/lib/posts/write-internal";
 import { getUserAbilityForRequest } from "@/server/ability-for-request";
@@ -116,7 +123,16 @@ export async function PUT(request: NextRequest) {
     return NextResponse.json({ error: validatedData.error }, { status: 400, headers: corsHeaders });
   }
 
-  const originalPost = await getPost(validatedData.data.id);
+  const local = usesCourseBuilderPosts();
+  const lastKnownState = PostStateSchema.optional().safeParse(
+    local && action === "publish" ? body.lastKnownState : undefined,
+  );
+  if (!lastKnownState.success) {
+    return NextResponse.json({ error: "Invalid lastKnownState" }, { status: 400, headers: corsHeaders });
+  }
+
+  // CourseBuilder creates versions inside the save, after checking publication.
+  const originalPost = await getPost(validatedData.data.id, { initializeVersion: !local });
 
   if (!originalPost) {
     return NextResponse.json({ error: "Post not found" }, { status: 404, headers: corsHeaders });
@@ -131,6 +147,7 @@ export async function PUT(request: NextRequest) {
       currentPost: originalPost,
       postUpdate: await trustedPostUpdate(originalPost, validatedData.data, ability),
       chosenAccess: sentAccess(originalPost, validatedData.data),
+      lastKnownState: lastKnownState.data,
       action,
       updatedById: user.id,
     });
@@ -138,6 +155,19 @@ export async function PUT(request: NextRequest) {
   } catch (error) {
     if (error instanceof PostWriteRefusal) {
       return refusal(error);
+    }
+    if (error instanceof PostStateConflict) {
+      return NextResponse.json(
+        { error: error.message, code: "post_state_conflict", currentState: error.currentState },
+        { status: 409, headers: corsHeaders },
+      );
+    }
+    if (error instanceof PostUpdateIncomplete) {
+      console.error("Post saved but update incomplete", error.cause);
+      return NextResponse.json(
+        { error: error.message, code: "post_saved_update_incomplete" },
+        { status: 500, headers: corsHeaders },
+      );
     }
     console.error("Failed to update post", error);
     return NextResponse.json(

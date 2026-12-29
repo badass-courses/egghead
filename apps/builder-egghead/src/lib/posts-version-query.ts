@@ -22,56 +22,62 @@ export function isDuplicateVersion(error: unknown, versionId: string) {
 	)
 }
 
+type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0]
+
 export async function createNewPostVersion(
 	post: Post | null,
 	createdById?: string,
+	tx?: Transaction,
 ) {
 	if (!post) return null
+	const connection = tx ?? db
 	const contentHash = generateContentHash(post)
 	const versionId = `version~${contentHash}`
+	const matchesPointer = tx && post.currentVersionId === versionId
 
-	// Check if this version already exists
-	const existingVersion = await db.query.contentResourceVersion.findFirst({
+	// The pointer can still match the text after the version row is gone.
+	const existingVersion = await connection.query.contentResourceVersion.findFirst({
 		where: eq(contentResourceVersionTable.id, versionId),
+		columns: { id: true },
 	})
 
 	if (existingVersion) {
+		if (matchesPointer) return post
 		// If this exact version already exists, just update the current version pointer
-		await db
+		await connection
 			.update(contentResource)
 			.set({ currentVersionId: versionId })
 			.where(eq(contentResource.id, post.id))
+		post.currentVersionId = versionId
 		return post
 	}
 
-	// If it's a new version, create it
-	try {
-		await db.transaction(async (trx) => {
-			await trx.insert(contentResourceVersionTable).values({
-				id: versionId,
-				resourceId: post.id,
-				parentVersionId: post.currentVersionId,
-				versionNumber: (await getLatestVersionNumber(post.id)) + 1,
-				fields: {
-					...post.fields,
-				},
-				createdAt: new Date(),
-				createdById: createdById ? createdById : post.createdById,
-			})
-
-			post.currentVersionId = versionId
-
-			await trx
-				.update(contentResource)
-				.set({ currentVersionId: versionId })
-				.where(eq(contentResource.id, post.id))
+	const insert = async (trx: Transaction) => {
+		await trx.insert(contentResourceVersionTable).values({
+			id: versionId,
+			resourceId: post.id,
+			parentVersionId: matchesPointer ? null : post.currentVersionId,
+			versionNumber: (await getLatestVersionNumber(post.id, connection)) + 1,
+			fields: { ...post.fields },
+			createdAt: new Date(),
+			createdById: createdById || post.createdById,
 		})
+		post.currentVersionId = versionId
+		await trx
+			.update(contentResource)
+			.set({ currentVersionId: versionId })
+			.where(eq(contentResource.id, post.id))
+	}
+
+	try {
+		if (tx) await insert(tx)
+		else await db.transaction(insert)
 	} catch (error) {
 		if (!isDuplicateVersion(error, versionId)) throw error
 		// Another load of this post created the same version after the check
 		// above. Its transaction also moved the pointer, so there is nothing
 		// left to write. A row that belongs to another post is a real error.
-		const created = await db.query.contentResourceVersion.findFirst({
+		const created = await connection.query.contentResourceVersion.findFirst({
 			where: eq(contentResourceVersionTable.id, versionId),
 		})
 		if (created?.resourceId !== post.id) throw error
@@ -80,8 +86,11 @@ export async function createNewPostVersion(
 	return post
 }
 
-export async function getLatestVersionNumber(postId: string): Promise<number> {
-	const latestVersion = await db.query.contentResourceVersion.findFirst({
+export async function getLatestVersionNumber(
+	postId: string,
+	connection: Transaction | typeof db = db,
+): Promise<number> {
+	const latestVersion = await connection.query.contentResourceVersion.findFirst({
 		where: eq(contentResourceVersionTable.resourceId, postId),
 		orderBy: desc(contentResourceVersionTable.versionNumber),
 	})
