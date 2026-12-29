@@ -18,8 +18,9 @@ const plan = {
 	livemode: true,
 	customer: customerId,
 	status: 'active',
+	created: 1000,
 	metadata: {},
-	items: { data: [egghead] },
+	items: { has_more: false, data: [egghead] },
 }
 const sibling = { ...plan, id: 'sub_sibling' }
 const invoice = {
@@ -33,7 +34,7 @@ const dispute = {
 	livemode: true,
 	status: 'needs_response',
 	charge,
-	balance_transactions: [{ amount: -2500 }],
+	balance_transactions: [{ amount: -2500, created: 2000 }],
 }
 class StripeLikeError extends Error {
 	constructor(
@@ -47,7 +48,7 @@ class StripeLikeError extends Error {
 const missing = () => new StripeLikeError('resource_missing', 404)
 
 /** Stripe with these plans: a cancel ends one, and a second cancel of it fails. */
-async function disputed(plans: readonly { id: string; status: string }[] = [plan, sibling]) {
+async function disputed(plans: readonly (typeof plan)[] = [plan, sibling]) {
 	const f = fixture()
 	const stripe = await f.provider()
 	const rows = new Map(plans.map((row) => [row.id, row]))
@@ -70,12 +71,22 @@ async function disputed(plans: readonly { id: string; status: string }[] = [plan
 }
 
 let warn = vi.spyOn(console, 'warn')
+let others = [vi.spyOn(console, 'error')]
 beforeEach(() => {
 	warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+	others = (['error', 'info', 'log'] as const).map((level) =>
+		vi.spyOn(console, level).mockImplementation(() => undefined)
+	)
 })
 afterEach(() => {
-	warn.mockRestore()
+	// Every test, every line: fixed words and Stripe's own type and code, never an id.
+	const lines = [warn, ...others].flatMap((spy) => spy.mock.calls)
+	for (const spy of [warn, ...others]) spy.mockRestore()
+	expect(JSON.stringify(lines)).not.toMatch(/(cus|sub|dp|ch|in|prod|price)_/)
 })
+
+/** Why no plan ended, once for each request. The request handler logs a line of its own. */
+const reasons = () => warn.mock.calls.filter(([line]) => line === DISPUTE_REFUSAL).map(([, why]) => why)
 
 it('ends the disputed plan at once, with no credit and no invoice, with sales paused', async () => {
 	const f = await disputed()
@@ -102,7 +113,6 @@ it("ends another egghead plan of the same customer, and leaves the rest alone", 
 
 it("ends the customer's other egghead plan when Stripe no longer has the disputed one", async () => {
 	const f = await disputed([sibling])
-	expect(await (await f.send(request)).json()).toEqual({ status: 'missing' })
 	expect(await (await f.send(other)).json()).toEqual({ status: 'cancelled' })
 	expect(f.cancel.mock.calls.map(([id]) => id)).toEqual(['sub_sibling'])
 })
@@ -140,17 +150,61 @@ it('ends the plan once when two requests come at the same moment', async () => {
 	)
 })
 
-it('says "missing" when the plan goes away between the read and the cancel', async () => {
+it('never takes a plan that Stripe does not have for one that ended', async () => {
+	const f = await disputed([sibling])
+	expect((await f.send(request)).status).toBe(503)
+	expect(reasons()).toEqual([{ reason: 'plan' }])
+})
+
+it.each(['past_due', 'unpaid', 'incomplete', 'paused', 'trialing'])(
+	'ends a plan that is %s: it is not over yet',
+	async (status) => {
+		const f = await disputed([{ ...plan, status }])
+		expect(await (await f.send(request)).json()).toEqual({ status: 'cancelled' })
+		expect(f.cancel).toHaveBeenCalledOnce()
+	}
+)
+
+it('leaves a plan alone that was bought after the bank took the money', async () => {
+	const f = await disputed([plan, { ...sibling, created: 2001 }])
+	expect((await f.send(other)).status).toBe(503)
+	expect(f.cancel).not.toHaveBeenCalled()
+	expect(reasons()).toEqual([{ reason: 'newer-plan' }])
+})
+
+it('ends a plan bought between two withdrawals: the last one counts', async () => {
+	const f = await disputed([plan, { ...sibling, created: 2500 }])
+	f.readDispute.mockResolvedValue({
+		...dispute,
+		balance_transactions: [
+			{ amount: -2500, created: 3000 },
+			{ amount: 2500, created: 2200 },
+			{ amount: -2500, created: 2000 },
+		],
+	})
+	expect(await (await f.send(other)).json()).toEqual({ status: 'cancelled' })
+})
+
+it('refuses when the plan goes away between the read and the cancel', async () => {
 	const f = await disputed()
 	f.cancel.mockImplementation(async (id) => {
 		f.rows.delete(id)
 		throw missing()
 	})
-	expect(await (await f.send(request)).json()).toEqual({ status: 'missing' })
+	expect((await f.send(request)).status).toBe(503)
+	expect(reasons()).toEqual([{ reason: 'plan' }])
 })
 
 it.each([
-	['came back', { balance_transactions: [{ amount: -2500 }, { amount: 2500 }] }],
+	[
+		'came back',
+		{
+			balance_transactions: [
+				{ amount: -2500, created: 2000 },
+				{ amount: 2500, created: 3000 },
+			],
+		},
+	],
 	['is coming back after a win', { status: 'won' }],
 ])('says so, and ends nothing, when the money %s', async (_, patch) => {
 	const f = await disputed()
@@ -165,7 +219,10 @@ it('still ends the plan when only part of the money came back', async () => {
 	const f = await disputed()
 	f.readDispute.mockResolvedValue({
 		...dispute,
-		balance_transactions: [{ amount: -2500 }, { amount: 1000 }],
+		balance_transactions: [
+			{ amount: -2500, created: 2000 },
+			{ amount: 1000, created: 3000 },
+		],
 	})
 	expect(await (await f.send(request)).json()).toEqual({ status: 'cancelled' })
 })
@@ -174,6 +231,11 @@ it.each([
 	['is another dispute', 'dispute', { id: 'dp_other' }],
 	['is in test mode', 'dispute', { livemode: false }],
 	['has withdrawn nothing', 'money', { balance_transactions: [] }],
+	[
+		'has only given money back',
+		'money',
+		{ balance_transactions: [{ amount: 2500, created: 2000 }] },
+	],
 	["is about another customer's charge", 'charge', { charge: { ...charge, customer: 'cus_other' } }],
 	['is about a charge with no customer', 'charge', { charge: { ...charge, customer: null } }],
 	['is about a charge Stripe left out', 'charge', { charge: 'ch_synthetic' }],
@@ -188,23 +250,24 @@ it.each([
 	f.readDispute.mockResolvedValue({ ...dispute, ...patch })
 	expect((await f.send(request)).status).toBe(503)
 	expect(f.cancel).not.toHaveBeenCalled()
-	expect(warn.mock.calls[0]).toEqual([DISPUTE_REFUSAL, { reason }])
+	expect(reasons()).toEqual([{ reason }])
 })
 
 it.each([
 	['is on another customer', 'plan', { customer: 'cus_other' }],
 	['is in test mode', 'plan', { livemode: false }],
-	["is another site's by its price", 'not-egghead', { items: { data: [foreign] } }],
+	['has more items than Stripe sent', 'plan', { items: { has_more: true, data: [egghead] } }],
+	["is another site's by its price", 'not-egghead', { items: { has_more: false, data: [foreign] } }],
 	["is another site's by its tag", 'not-egghead', { metadata: { site: 'other-site' } }],
 ])('refuses when the plan to end %s', async (_, reason, patch) => {
 	const f = await disputed([plan, { ...sibling, ...patch }])
 	expect((await f.send(other)).status).toBe(503)
 	expect(f.cancel).not.toHaveBeenCalled()
-	expect(warn.mock.calls[0]).toEqual([DISPUTE_REFUSAL, { reason }])
+	expect(reasons()).toEqual([{ reason }])
 })
 
 it("never ends an egghead plan over a dispute about another site's", async () => {
-	const f = await disputed([{ ...plan, items: { data: [foreign] } }, sibling])
+	const f = await disputed([{ ...plan, items: { has_more: false, data: [foreign] } }, sibling])
 	expect((await f.send(other)).status).toBe(503)
 	expect(f.cancel).not.toHaveBeenCalled()
 })
@@ -217,6 +280,17 @@ it.each([
 	f[read].mockResolvedValue({ metadata: { site: 'other-site' } })
 	expect((await f.send(request)).status).toBe(503)
 	expect(f.cancel).not.toHaveBeenCalled()
+})
+
+it("refuses a second plan whose own product names another site", async () => {
+	const theirs = { price: { id: 'price_rails', product: 'prod_theirs' } }
+	const f = await disputed([plan, { ...sibling, items: { has_more: false, data: [theirs] } }])
+	f.readProduct.mockImplementation(async (id: string) => ({
+		metadata: id === 'prod_theirs' ? { site: 'other-site' } : {},
+	}))
+	expect((await f.send(other)).status).toBe(503)
+	expect(f.cancel).not.toHaveBeenCalled()
+	expect(reasons()).toEqual([{ reason: 'not-egghead' }])
 })
 
 it('refuses when Stripe answers with another plan', async () => {
@@ -237,14 +311,14 @@ it.each([
 	f.cancel.mockRejectedValue(error)
 	expect((await f.send(request)).status).toBe(503)
 	const { type, code } = error
-	expect(warn.mock.calls[0]).toEqual([DISPUTE_REFUSAL, { reason: 'stripe', type, code }])
+	expect(reasons()).toEqual([{ reason: 'stripe', type, code }])
 })
 
 it('never says "done" when Stripe took the cancel and the plan still runs', async () => {
 	const f = await disputed()
 	f.cancel.mockResolvedValue(plan)
 	expect((await f.send(request)).status).toBe(503)
-	expect(warn.mock.calls[0]).toEqual([DISPUTE_REFUSAL, { reason: 'still-running' }])
+	expect(reasons()).toEqual([{ reason: 'still-running' }])
 })
 
 it.each([
