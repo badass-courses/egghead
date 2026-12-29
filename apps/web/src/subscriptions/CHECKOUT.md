@@ -662,6 +662,12 @@ hours count as before, so a typo stops no sale while the daily load runs, and
 Fix the setting at once: with no daily load, sales stop when the newest load is 72 hours old.
 To unseal, remove the setting and deploy.
 
+**A released address starts fresh.** No load comes any more to take a member off an address
+they left. So once an operator has released it (`docs/runbooks/member-email-change.md`),
+their row there no longer counts, and neither does its mark: whoever signs up is new. It
+counts again if the member moves back. If that can't be read, sign-up is held like for any
+unread index (`signup-index-unavailable`, `lookup_failed`).
+
 **The mark "still paying on the old site" becomes a question.** The mark never changes again
 after the last load, so for a marked address we ask each time:
 

@@ -857,7 +857,7 @@ Nobody who joined Rails or started to pay there after `exportTakenAt` is in the 
 
 **Order at the end:**
 
-1. Rails takes no new accounts, and nobody changes an address there any more. Nobody can start a plan there either: whoever does after the export has no mark.
+1. Rails takes no new accounts, and nobody changes an address there any more. Nobody can start a plan there either: whoever does after the export has no mark. Finish every open email change and undo first, also for members whose address Rails has changed already: ["Once the index is sealed"](member-email-change.md#once-the-index-is-sealed) says why.
 2. The last load, then the three questions for everyone marked, then `--check-seal` on that load.
 3. Set the variable on web to **that last load**, and deploy.
 4. Back up the key and all four tables together (`egghead_LegacyIdentityIndex`, `…IndexRun`, `…IndexLock`, `…Erasure`). Run `--check-seal` on a restored copy.
