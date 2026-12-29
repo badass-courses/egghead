@@ -6440,6 +6440,7 @@ async function nativeTarget(f: Awaited<ReturnType<typeof setup>>) {
             purchases: [],
             coverage: "partial" as const,
             railsUserCount: 0,
+            preAxiomReadComplete: true,
           },
         },
       ],

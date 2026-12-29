@@ -390,6 +390,8 @@ export async function buildPlan(input: {
   neighbours?: ReadonlyMap<string, readonly Neighbour[]>;
   /** Rails ids that aren't whoever's has the address now: they moved away or are deleted. */
   leftRailsIds?: ReadonlySet<string>;
+  /** Hashes of addresses somebody left, and nothing says any more who. */
+  leftByNobodyKnown?: ReadonlySet<string>;
 }): Promise<{ candidates: Candidate[]; blockers: string[] }> {
   const { snapshot, columns, key, asOf, stripe } = input;
   const blockers: string[] = [];
@@ -1262,14 +1264,15 @@ export async function buildPlan(input: {
         candidate.changes.push({ table, key: keyRow, before: row, set });
       }
     }
-    // Rails deleted somebody who had moved off this address. Whoever has it now
-    // didn't ask for that, and evidence without bindings wouldn't say so below.
+    // Rails deleted somebody who had moved off this address, or may have: a move is on
+    // record and no longer whose. Whoever has it now didn't ask for that, and evidence
+    // without bindings wouldn't say so below.
     const deletedInRails = railsIdOfFacts(rail);
     if (
       !native &&
-      deletedInRails !== null &&
-      input.leftRailsIds?.has(deletedInRails) &&
-      boundRailsId(user) !== deletedInRails
+      (deletedInRails === null || boundRailsId(user) !== deletedInRails) &&
+      (input.leftByNobodyKnown?.has(hmac) ||
+        (deletedInRails !== null && input.leftRailsIds?.has(deletedInRails)))
     ) {
       candidate.blockers.push("RAILS_ACCOUNT_LEFT_ADDRESS");
       if (reviewedGroup === "delete") candidate.group = "held: unresolved coverage";

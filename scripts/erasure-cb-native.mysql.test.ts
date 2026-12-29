@@ -1669,6 +1669,9 @@ void test("native eligibility needs a Rails user count of exactly zero; partial 
   // Older evidence has no count, so it never qualifies.
   const { railsUserCount: _omitted, ...older } = none;
   assert.equal(railsNeverKnew(older), false);
+  // Nor does a read that didn't say it saw everything.
+  assert.equal(railsNeverKnew({ ...none, preAxiomReadComplete: undefined }), false);
+  assert.equal(railsNeverKnew({ ...none, preAxiomReadComplete: false }), false);
   assert.equal(railsNeverKnew({ ...none, railsUserCount: 1 }), false);
   assert.equal(railsNeverKnew({ ...none, railsUserCount: 2 }), false);
   // One user with every date null: the exporter calls that complete.

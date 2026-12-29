@@ -15,23 +15,34 @@ const inHundreds = (values: readonly string[]) =>
     values.slice(index * 100, (index + 1) * 100),
   );
 const movedRows = z.array(
-  z.object({ former: z.string(), state: z.string(), railsUserId: z.string(), email: z.string() }),
+  z.object({
+    former: z.string(),
+    state: z.string(),
+    railsUserId: z.string().nullable(),
+    email: z.string().nullable(),
+  }),
 );
 
-/** Members from Rails who left one of these addresses and don't have it again. */
+/**
+ * Members from Rails who left one of these addresses and don't have it again. And the
+ * addresses somebody left of whom nothing says which old account was theirs: their
+ * account has no Rails id, or it is gone. That one was deleted by hand, since the pass
+ * deletes the record as well.
+ */
 export async function readMovedMembers(
   db: Db,
   tables: ReadonlySet<string>,
   key: string,
   hashes: readonly string[],
-): Promise<MovedMember[]> {
-  if (!tables.has(table)) return [];
+): Promise<{ moved: MovedMember[]; byNobodyKnown: ReadonlySet<string> }> {
+  const byNobodyKnown = new Set<string>();
   const found: MovedMember[] = [];
+  if (!tables.has(table)) return { moved: found, byNobodyKnown };
   await sequence(inHundreds(hashes), async (batch) => {
     const rows = movedRows.parse(
       await queryRows(
         db,
-        `SELECT c.oldHmac AS former, c.state AS state, CAST(u.legacyRailsUserId AS CHAR) AS railsUserId, u.email AS email FROM ${table} AS c INNER JOIN egghead_User AS u ON u.id = c.userId WHERE c.oldHmac IN (${marks(batch)}) AND c.state NOT IN ('undo_pending', 'undone') AND u.legacyRailsUserId IS NOT NULL`,
+        `SELECT c.oldHmac AS former, c.state AS state, CAST(u.legacyRailsUserId AS CHAR) AS railsUserId, u.email AS email FROM ${table} AS c LEFT JOIN egghead_User AS u ON u.id = c.userId WHERE c.oldHmac IN (${marks(batch)}) AND c.state NOT IN ('undo_pending', 'undone')`,
         batch,
       ),
     );
@@ -39,13 +50,18 @@ export async function readMovedMembers(
       rows.map(async ({ former, state, railsUserId, email }) => ({
         former,
         railsUserId,
-        now: await suppressionHmac(email, key),
+        now: email === null ? null : await suppressionHmac(email, key),
         released: state === "released",
       })),
     );
-    found.push(...moved.filter(({ former, now }) => former !== now));
+    for (const { now, railsUserId, ...row } of moved) {
+      // They have it again.
+      if (now === row.former) continue;
+      if (now === null || railsUserId === null) byNobodyKnown.add(row.former);
+      else found.push({ ...row, railsUserId, now });
+    }
   });
-  return found;
+  return { moved: found, byNobodyKnown };
 }
 
 /**
