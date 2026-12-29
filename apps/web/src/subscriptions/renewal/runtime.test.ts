@@ -39,7 +39,7 @@ it("dry-run dependencies expose no sender, journal, raw database or writer/provi
   vi.stubGlobal("fetch", network);
   const runtime = await renewalReadDependencies(env);
   try {
-    expect(Object.keys(runtime).toSorted()).toEqual(["close", "deps", "suppressed"]);
+    expect(Object.keys(runtime).toSorted()).toEqual(["close", "deps", "running", "suppressed"]);
     expect(Object.keys(runtime.deps).toSorted()).toEqual([
       "recipient",
       "retrieveCustomer",

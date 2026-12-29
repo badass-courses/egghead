@@ -79,6 +79,7 @@
     "renewal:fence": "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test scripts/renewal-capability-fence.test.ts",
     "renewal:dry-run": "tsx --tsconfig apps/web/tsconfig.json scripts/subscription-renewal-dry-run.ts",
     "renewal:mysql-test": "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test apps/web/src/subscriptions/renewal/mysql.integration.ts && TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test apps/web/src/subscriptions/renewal/native.mysql.integration.ts",
+    "receipt:dry-run": "tsx --tsconfig apps/web/tsconfig.json scripts/subscription-receipt-dry-run.ts",
     "receipt:test": "pnpm --filter @egghead/web exec vitest run src/subscriptions/receipt",
     "billing:old-site:test": "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test scripts/old-site-billing-count.test.ts",
     "billing:old-site:mysql-test": "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test scripts/old-site-billing.mysql.test.ts",

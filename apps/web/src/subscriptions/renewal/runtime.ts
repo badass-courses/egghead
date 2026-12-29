@@ -41,6 +41,18 @@ export async function renewalReadDependencies(
     await db.execute("SET SESSION TRANSACTION READ ONLY");
     return {
       deps: renewalReadPorts(db, key),
+      /** Every plan that can still be charged, each with its customer. */
+      running: async () =>
+        (
+          await Promise.all(
+            ["active", "trialing", "past_due"].map((status) =>
+              createShadowStripeReader(key).subscriptions(undefined, {
+                status,
+                expand: "data.customer",
+              }),
+            ),
+          )
+        ).flat(),
       suppressed: (recipient: Pick<RenewalRecipient, "email" | "legacyUserId">, created: number) =>
         renewalSuppression({
           db,
