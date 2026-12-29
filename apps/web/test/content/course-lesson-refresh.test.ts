@@ -14,7 +14,13 @@ vi.mock("../../src/db/local-docker", () => ({
   }),
 }));
 vi.mock("../../src/content/lesson", () => ({
-  getLessonById: async (id: string) => ({ id, title: "A lesson", description: "" }),
+  getLessonById: async (id: string) => ({
+    id,
+    title: "A lesson",
+    description: "",
+    instructors: [],
+    state: "published",
+  }),
 }));
 vi.mock("../../src/content/podcast", () => ({ getPodcastShowBySlug: async () => null }));
 vi.mock("../../src/content/podcast-page", () => ({ PodcastEpisodePageStatic: () => null }));

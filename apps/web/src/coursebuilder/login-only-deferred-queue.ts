@@ -1,5 +1,8 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+
 // Scheduler machine: idle -> running (<=2); saturation -> FIFO waiting (<=50).
-// Completion/failure releases one permit. Overflow or an expired start deadline
+// Completion/failure releases one permit, or the job itself does when it has only a
+// wait left (leaveLoginOnlyPlace). Overflow or an expired start deadline
 // alarms and drops; a live waiter remains under its caller's after/waitUntil.
 // Admission and response timing/headers never consult this member-only state.
 export const LOGIN_ONLY_DEFERRED_CONCURRENCY = 2;
@@ -15,11 +18,28 @@ type Waiting = {
   resolve: () => void;
   reject: (error: unknown) => void;
   expiresAt: number;
+  endsAt: number;
   timer?: ReturnType<typeof setTimeout>;
 };
 let active = 0;
 let dropped = 0;
 const waiting: Waiting[] = [];
+const places = new AsyncLocalStorage<{
+  readonly leave: () => void;
+  readonly endsAt: number;
+}>();
+
+/** For a job that has a wait ahead of it: give its place to the next one and go on beside
+ * them. The caller keeps what's left small, because nothing limits how many do this. The
+ * request's task still waits for the job. Returns when it has to be done, on
+ * `performance.now()`'s clock, or null when this isn't deferred work: then somebody is
+ * waiting for the answer. */
+export function leaveLoginOnlyPlace(): number | null {
+  const place = places.getStore();
+  if (!place) return null;
+  place.leave();
+  return place.endsAt;
+}
 
 export function getLoginOnlyDeferredWorkStats() {
   return Object.freeze({ active, queued: waiting.length, dropped });
@@ -45,12 +65,15 @@ function start(job: Waiting) {
     return;
   }
   active++;
+  let placed = true;
   const finish = () => {
+    if (!placed) return;
+    placed = false;
     active--;
     next();
   };
-  void Promise.resolve()
-    .then(job.run)
+  void places
+    .run({ leave: finish, endsAt: job.endsAt }, () => Promise.resolve().then(job.run))
     .then(
       () => {
         finish();
@@ -78,6 +101,7 @@ export function runBoundedLoginOnlyDeferredWork(
       resolve,
       reject,
       expiresAt: Math.min(latestStartAt, now + LOGIN_ONLY_DEFERRED_MAX_WAIT_MS),
+      endsAt: latestStartAt + LOGIN_ONLY_PIPELINE_RESERVE_MS,
     };
     if (now >= job.expiresAt) drop(job);
     else if (active < LOGIN_ONLY_DEFERRED_CONCURRENCY) start(job);

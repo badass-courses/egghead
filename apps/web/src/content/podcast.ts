@@ -1,3 +1,4 @@
+import { headExcerpt } from "./head-excerpt";
 import type { RowDataPacket } from "mysql2";
 import { cacheLife, cacheTag } from "next/cache";
 
@@ -9,7 +10,7 @@ import {
   numberField,
   stringField,
 } from "./fields";
-import { publishedResourceSql } from "./publication";
+import { isUnlisted, publishedResourceSql } from "./publication";
 import { contentResourceSlugSql } from "./resource-slug";
 import { canonicalPodcastPath, legacyPublicContentPath } from "./routes";
 
@@ -40,6 +41,9 @@ export type PodcastEpisode = {
   title: string;
   slug: string;
   description: string;
+  headDescription?: string;
+  unlistedForPicture?: boolean;
+  visibilityState?: string | null;
   body: string | null;
   position: number;
   duration: number | null;
@@ -61,6 +65,9 @@ export type PodcastShowForPage = {
   title: string;
   slug: string;
   description: string;
+  headDescription?: string;
+  unlistedForPicture?: boolean;
+  visibilityState?: string | null;
   body: string | null;
   canonicalPath: string;
   episodeCount: number;
@@ -89,6 +96,9 @@ function toPodcastEpisode(
     title: stringField(fields, "title") ?? "Untitled episode",
     slug,
     description: descriptionField(fields),
+    headDescription: headExcerpt(fields),
+    visibilityState: stringField(fields, "visibilityState"),
+    unlistedForPicture: isUnlisted(fields),
     body: markdownField(fields),
     position: row.position,
     duration: numberField(fields, "duration"),
@@ -127,6 +137,9 @@ function podcastEpisodeFromLookup(
     title: stringField(fields, "title") ?? "Untitled episode",
     slug,
     description: descriptionField(fields),
+    headDescription: headExcerpt(fields),
+    visibilityState: stringField(fields, "visibilityState"),
+    unlistedForPicture: isUnlisted(fields),
     body: markdownField(fields),
     position: 0,
     duration: numberField(fields, "duration"),
@@ -219,6 +232,9 @@ export async function getPodcastShowBySlug(slug: string): Promise<PodcastShowFor
       title: showTitle,
       slug: showSlug,
       description: descriptionField(showFields),
+      headDescription: headExcerpt(showFields),
+      visibilityState: stringField(showFields, "visibilityState"),
+      unlistedForPicture: isUnlisted(showFields),
       body: markdownField(showFields),
       canonicalPath: canonicalPodcastPath(showSlug, null, "podcast-show"),
       episodeCount: numberField(showFields, "episodeCount") ?? episodes.length,
