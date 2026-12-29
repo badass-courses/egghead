@@ -4,7 +4,7 @@ Start with the final video file and an editor account. Contributors manage their
 
 ## 1. Sign in
 
-Use Node 24, pnpm and `jq` from the repository root with dependencies installed. Run the examples in a fresh Bash shell. Choose a new private folder for each lesson. To resume, set `work` to the existing folder and keep the files in it.
+Use Node 24, pnpm and `jq` from the repository root with dependencies installed. Run the examples in a fresh Bash shell. Choose a new private folder for each lesson. If you already started this lesson, skip the first block and use **Resume in a new shell** below.
 
 ```sh
 set -e
@@ -18,11 +18,34 @@ content --help
 content login
 ```
 
-Login shows a verification address and a short code on standard error. Open the address, sign in and approve that code within ten minutes. Wait for `ok: true`. No browser session or token argument is needed for later commands. The command writes one JSON object to standard output. If a command fails, stop. When you redirected output, open that file to read `error`, `fix` and `next_actions`.
+Login shows a verification address and a short code on standard error. Open the address, sign in and approve that code within ten minutes. Wait for `ok: true`. No browser session or token argument is needed for later commands. The command writes one JSON object to standard output. With `set -e`, a failed command closes this shell. If you redirected output, open that file to read `error`, `fix` and `next_actions`.
 
 The default server is `https://builder.egghead.io`. Use `EGGHEAD_BUILDER_URL` only for another trusted HTTPS builder origin. Login stores the device token in `$XDG_CONFIG_HOME/egghead/<host>/token` (default `~/.config/egghead/<host>/token`) with mode `0600`. Keep token files and upload receipts private. Tokens expire after 30 days. A new login saves the new token and then requests revocation of the old one. If `previousTokenRevoked` is false, the new login worked but revocation was unconfirmed. Use `content logout` before switching users.
 
-**Check the mode before creating a post.** Publishing needs all four settings together. The CLI never switches them on.
+### Resume in a new shell
+
+From the repository root, point `work` at the same folder. This restores saved IDs without creating another post or uploading again.
+
+```sh
+set -e
+builder="$PWD/apps/builder-egghead"
+content() { (cd "$builder" && pnpm exec tsx scripts/content.ts "$@"); }
+umask 077
+work="$HOME/egghead-publishing/filter-by-property"
+unset id video
+if [[ -s "$work/post.json" ]]; then
+  id=$(jq -er '.id | strings | select(length > 0 and . != "null")' "$work/post.json")
+fi
+if [[ -s "$work/upload.json" ]] && jq -e '.ok == true' "$work/upload.json" >/dev/null; then
+  video=$(jq -er '.result.videoResourceId | strings | select(length > 0 and . != "null")' "$work/upload.json")
+fi
+```
+
+If you used `attach_video`, set `video` by hand to the attached ID. Check the current video with `content call get_post "$work/post.json"` before continuing. If an ID is missing, check the saved reply for that step before retrying.
+
+### Check the mode before creating a post
+
+Publishing needs all four settings together. The CLI never switches them on.
 
 - `EGGHEAD_BUILDER_NATIVE_STAFF_LOGIN=true` enables native staff sign-in.
 - `BUILDER_CB_POSTS=true` selects CourseBuilder post writers.
@@ -36,13 +59,16 @@ If any setting is off, `create_post` below returns `UnknownTool`. Stop and check
 Generate `create.json` once per new lesson. If the response is lost, repeat only the `content call create_post` line with the same file. Generating the file again makes a new key and can create a second lesson.
 
 ```sh
-jq -n --arg key "$(node -p 'crypto.randomUUID()')" '{
-  "idempotencyKey": $key,
+cat > "$work/lesson.json" <<'JSON'
+{
   "postType": "lesson",
   "title": "Filter an array by a property",
-  "body": "Keep the records that match a condition.",
+  "body": "Here's how to keep the records that match a condition with `Array.filter`.",
   "fields": { "description": "Use Array.filter to select active records." }
-}' > "$work/create.json"
+}
+JSON
+jq --arg key "$(node -p 'crypto.randomUUID()')" '. + {idempotencyKey: $key}' \
+  "$work/lesson.json" > "$work/create.json"
 content call create_post "$work/create.json" > "$work/created.json"
 jq '{created: .result.created, post: .result.fields}' "$work/created.json"
 if ! jq -e '.ok and .result.created == true' "$work/created.json" >/dev/null; then
@@ -69,7 +95,7 @@ content call update_post "$work/edit.json"
 
 ## 3. Upload and check the video
 
-Use an absolute path to a finished file up to 5 GB (5,000,000,000 bytes) for one PUT. Uploads replace the video link. The CLI checks for a draft first. If you intend to change a non-draft post, check `get_post` and explicitly add `--replace-published`.
+Use an absolute path to a finished file up to 5 GB (5,000,000,000 bytes) for one PUT. Uploads replace the video link. The CLI checks for a draft before uploading and again before submitting the upload. If you intend to change a non-draft post, check `get_post` and explicitly add `--replace-published`.
 
 ```sh
 content upload "$HOME/Videos/filter.mp4" --post "$id" > "$work/upload.json"
@@ -83,8 +109,9 @@ The upload reply confirms the request. The worker attaches the video later. Repe
 The CLI streams the file, saves the file address and retry key beside the token, then submits the upload. It reuses that receipt for identical bytes and the same post. Changing the bytes starts a new upload.
 
 - To resume an interrupted upload, repeat the command as the same editor on the same machine.
-- To start over after processing failed, or restore this file after another video replaced it, add `--new`. This uploads the bytes again and replaces the receipt before notifying the builder.
-- If a run with `--new` is interrupted, check `get_post` first. To resume, repeat **without `--new`**.
+- To start over after processing failed, or restore this file after another video replaced it, add `--new`. Run only one `--new` upload per post at a time.
+- If a run with `--new` is interrupted, check `get_post` and the CLI's `fix`. The CLI removes the old receipt just before the PUT. Retry **with `--new`** if it stopped before that point and **without `--new`** from that point on. If you got no reply, try without the flag first.
+- If the reply gives the same video ID as the one you were replacing, run the upload again with `--new`.
 
 A retry during processing or duplicate delivery of a job can leave an unused copy at Mux. The post ends up with one video.
 
@@ -177,7 +204,7 @@ For direct uploads, request `GET /api/uploads/signed-url?objectName=…`, PUT th
 | `PublishingOff`, `UnknownTool` | Verify the tool name and ask the operator to check all four settings. |
 | `NotDraft` | Check the post and only use `--replace-published` if you intend to replace its video. |
 | `StorageRefused` | Check the HTTP status and file size. Ask the operator about storage permissions if needed. |
-| `UploadInterrupted` | Check `get_post` and retry with the same file, machine, editor and post, without `--new`. |
+| `UploadInterrupted` | Check `get_post` and any HTTP status. Follow `fix` for whether to include `--new`. Retry with the same file, machine, editor and post. |
 | `InvalidInput`, HTTP 400 | Correct missing, invalid or extra fields. Keep the original retry key. |
 | `Forbidden`, `Unauthorized`, `ApprovalDenied`, HTTP 403 | Check the caller's current role and permissions. Ask the owner or an admin for help. |
 | `NotFound` | Check the ID and whether the caller can read or manage that content. |

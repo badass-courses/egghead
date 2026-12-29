@@ -9,6 +9,7 @@ import {
   symlink,
   truncate,
   unlink,
+  utimes,
   writeFile,
 } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
@@ -118,7 +119,8 @@ it.each([204, 401, 503, 0])(
     expect(address).toBe(origin + "/oauth/revoke");
     expect(bearer).toBe("Bearer " + previous);
     expect(result).toMatchObject({ signedIn: true, previousTokenRevoked: status === 204 });
-    if (status !== 204) expect(result.message).toMatch(/expired.*30 days.*login.*replaces/i);
+    if (status !== 204)
+      expect(result.message).toMatch(/previous token.*expired.*30 days.*login.*replaces/i);
     expect([...output, ...prompts].join(" ")).not.toContain(previous);
     expect(await readFile(path, "utf8")).toBe(token);
   },
@@ -216,13 +218,14 @@ it("resumes after a lost upload reply with the same URL and key, without putting
       bytes = await new Response(init?.body).text();
       return new Response();
     })
+    .mockResolvedValueOnce(post())
     .mockRejectedValueOnce(new Error("lost response " + token));
   expect(await run(...args)).toMatchObject({
     ok: false,
     error: { code: "UploadInterrupted" },
     fix: expect.stringMatching(/same file.*post/i),
   });
-  const [sign, put, notify] = request.mock.calls.slice(2);
+  const [sign, put, , notify] = request.mock.calls.slice(2);
   expect(String(sign?.[0])).toContain("/api/uploads/signed-url?objectName=a%20clip.mp4");
   expect(put?.[0]).toBe(address + "?signature=private");
   expect(put?.[1]?.method).toBe("PUT");
@@ -241,9 +244,10 @@ it("resumes after a lost upload reply with the same URL and key, without putting
     .mockClear()
     .mockResolvedValueOnce(tools())
     .mockResolvedValueOnce(post())
+    .mockResolvedValueOnce(post())
     .mockResolvedValueOnce(accepted());
   expect(await run(...args)).toMatchObject({ ok: true, result: { videoResourceId: "video" } });
-  expect(request).toHaveBeenCalledTimes(3);
+  expect(request).toHaveBeenCalledTimes(4);
   expect(JSON.parse(String(request.mock.lastCall?.[1]?.body))).toEqual(sent);
   await writeFile(video, "changed clip");
   request
@@ -252,6 +256,7 @@ it("resumes after a lost upload reply with the same URL and key, without putting
     .mockResolvedValueOnce(post())
     .mockResolvedValueOnce(signed("https://storage.test/new.mp4"))
     .mockResolvedValueOnce(new Response())
+    .mockResolvedValueOnce(post())
     .mockResolvedValueOnce(accepted());
   expect((await run(...args)).ok).toBe(true);
   expect(JSON.parse(String(request.mock.lastCall?.[1]?.body)).idempotencyKey).not.toEqual(
@@ -259,14 +264,103 @@ it("resumes after a lost upload reply with the same URL and key, without putting
   );
 });
 
-const offerUpload = (address: string, state = "draft") =>
+const offerUpload = (address: string, state = "draft", after = state) =>
   request
     .mockClear()
     .mockResolvedValueOnce(tools())
     .mockResolvedValueOnce(post(state))
     .mockResolvedValueOnce(signed(address))
-    .mockResolvedValueOnce(new Response());
+    .mockResolvedValueOnce(new Response())
+    .mockResolvedValueOnce(post(after));
 const sentUpload = () => JSON.parse(String(request.mock.lastCall?.[1]?.body));
+
+it.each([
+  ["interruption", "UploadInterrupted"],
+  ["refusal", "StorageRefused"],
+  ["change with restored mtime", "InputFile"],
+])("uploads again without --new after a PUT %s", async (failure, code) => {
+  await login();
+  const video = join(root, "again.mp4");
+  const args = ["upload", video, "--post", "draft"];
+  await writeFile(video, "same bytes");
+  await utimes(video, 1, 1);
+  let puts = 0;
+  const keys: string[] = [];
+  request.mockImplementation(async (url, init) => {
+    if (String(url).endsWith("/api/content-mcp"))
+      return JSON.parse(String(init?.body)).method === "tools/list" ? tools() : post();
+    if (String(url).includes("/api/uploads/signed-url"))
+      return signed("https://storage.test/" + puts);
+    if (init?.method === "PUT") {
+      puts++;
+      if (puts === 2) {
+        if (failure === "interruption") throw new Error("disconnected");
+        if (failure === "refusal") return new Response(null, { status: 409 });
+        await writeFile(video, "same bytes");
+        await utimes(video, 1, 1);
+      }
+      return new Response();
+    }
+    keys.push(JSON.parse(String(init?.body)).idempotencyKey);
+    return accepted();
+  });
+  expect((await run(...args)).ok).toBe(true);
+  const failed = await run(...args, "--new");
+  expect(failed).toMatchObject({ error: { code } });
+  expect((await run(...args)).ok).toBe(true);
+  expect(puts).toBe(3);
+  expect(keys).toHaveLength(2);
+  expect(keys[1]).not.toEqual(keys[0]);
+  expect(failed.fix).toMatch(/without --new/);
+});
+
+it("keeps the previous receipt and recommends --new when signing fails", async () => {
+  await login();
+  const video = join(root, "clip.mp4");
+  const args = ["upload", video, "--post", "draft"];
+  await writeFile(video, "same bytes");
+  offerUpload("https://storage.test/old").mockResolvedValueOnce(accepted());
+  expect((await run(...args)).ok).toBe(true);
+  const first = sentUpload();
+  request
+    .mockClear()
+    .mockResolvedValueOnce(tools())
+    .mockResolvedValueOnce(post())
+    .mockResolvedValueOnce(new Response("private detail", { status: 503 }));
+  expect(await run(...args, "--new")).toMatchObject({
+    error: { status: 503 },
+    fix: expect.stringMatching(/with --new/),
+  });
+  expect(output.join("")).not.toContain("private detail");
+  request
+    .mockClear()
+    .mockResolvedValueOnce(tools())
+    .mockResolvedValueOnce(post())
+    .mockResolvedValueOnce(post())
+    .mockResolvedValueOnce(accepted());
+  expect((await run(...args)).ok).toBe(true);
+  expect(sentUpload()).toEqual(first);
+});
+
+it("checks the draft again after the PUT and reports the status if notification fails", async () => {
+  await login();
+  const video = join(root, "clip.mp4");
+  const args = ["upload", video, "--post", "draft"];
+  await writeFile(video, "clip");
+  offerUpload("https://storage.test/review", "draft", "published");
+  expect(await run(...args)).toMatchObject({ error: { code: "NotDraft" } });
+  expect(request.mock.lastCall?.[0]).toBe(origin + "/api/content-mcp");
+  expect(JSON.parse(String(request.mock.lastCall?.[1]?.body)).params.name).toBe("get_post");
+  request
+    .mockClear()
+    .mockResolvedValueOnce(tools())
+    .mockResolvedValueOnce(post())
+    .mockResolvedValueOnce(post())
+    .mockResolvedValueOnce(new Response("private detail", { status: 429 }));
+  expect(await run(...args)).toMatchObject({ error: { status: 429 } });
+  expect(request.mock.lastCall?.[0]).toBe(origin + "/api/uploads/new");
+  expect(output.join("")).not.toContain("private detail");
+});
 
 it("replaces a receipt before notifying the builder and resumes the replacement after a lost reply", async () => {
   await login();
@@ -299,10 +393,11 @@ it("replaces a receipt before notifying the builder and resumes the replacement 
     .mockClear()
     .mockResolvedValueOnce(tools())
     .mockResolvedValueOnce(post())
+    .mockResolvedValueOnce(post())
     .mockResolvedValueOnce(accepted());
   expect((await run(...args)).ok).toBe(true);
   expect(sentUpload()).toEqual(replacement);
-  expect(request).toHaveBeenCalledTimes(3);
+  expect(request).toHaveBeenCalledTimes(4);
   await unlink(receipt);
   await symlink(receipt + ".temp", receipt);
   request.mockClear().mockResolvedValueOnce(tools()).mockResolvedValueOnce(post());
@@ -332,7 +427,7 @@ it.each(["published", "archived"])(
     expect(request).toHaveBeenCalledTimes(2);
     offerUpload("https://storage.test/published", state).mockResolvedValueOnce(accepted());
     expect((await run(...args, "--replace-published", "--new")).ok).toBe(true);
-    expect(request).toHaveBeenCalledTimes(5);
+    expect(request).toHaveBeenCalledTimes(6);
   },
 );
 

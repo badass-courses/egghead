@@ -85,7 +85,7 @@ async function request(url: string, init: RequestInit = {}, token?: string) {
 }
 
 const tokenAdvice =
-  "The token may already have expired (30 days after sign-in at the latest), and a new login replaces the file.";
+  "may already have expired (30 days after sign-in at the latest), and a new login replaces the file.";
 
 async function revoke(origin: string, token: string) {
   try {
@@ -135,7 +135,7 @@ async function login(origin: string, path: string, prompt: Print) {
       return {
         ...signedIn,
         previousTokenRevoked,
-        ...(!previousTokenRevoked && { message: tokenAdvice }),
+        ...(!previousTokenRevoked && { message: "The previous token " + tokenAdvice }),
       };
     }
     if (result.error !== "authorization_pending")
@@ -252,20 +252,26 @@ async function savedUpload(receipt: string) {
   }
 }
 
-async function putVideo(
-  origin: string,
-  token: string,
-  path: string,
-  clip: FileHandle,
-  size: number,
-) {
+function checkUploadResponse(response: Response, step: string) {
+  authorized(response);
+  if (!response.ok)
+    throw new Refusal(
+      {
+        code: "UploadInterrupted",
+        status: response.status,
+        message: step + " returned HTTP " + response.status + ".",
+      },
+      commands.upload,
+    );
+}
+
+async function uploadAddress(origin: string, token: string, path: string) {
   const sign = await request(
     origin + "/api/uploads/signed-url?objectName=" + encodeURIComponent(basename(path)),
     {},
     token,
   );
-  authorized(sign);
-  if (!sign.ok) throw new Error();
+  checkUploadResponse(sign, "Requesting the upload address");
   const { publicUrl, signedUrl } = z
     .object({
       publicUrl: z.url().startsWith("https://"),
@@ -273,6 +279,10 @@ async function putVideo(
     })
     .parse(await sign.json());
   if (signedUrl.split("?")[0] !== publicUrl) throw new Error();
+  return { publicUrl, signedUrl };
+}
+
+async function putVideo(signedUrl: string, clip: FileHandle, size: number) {
   // Only the signed PUT goes to storage. The bearer token stays on the builder.
   const init = {
     method: "PUT",
@@ -292,8 +302,6 @@ async function putVideo(
       },
       commands.upload,
     );
-
-  return publicUrl;
 }
 
 async function prepareVideo(
@@ -301,10 +309,11 @@ async function prepareVideo(
   dir: string,
   token: string,
   { path, post, fresh }: Upload,
+  beforePut: (receipt: string) => Promise<void>,
 ) {
   const clip = await open(path, constants.O_RDONLY | constants.O_NONBLOCK).catch(unreadable);
   try {
-    const { size, mtimeMs } = await clip.stat().catch(unreadable);
+    const { size, mtimeMs, ctimeMs } = await clip.stat().catch(unreadable);
     if (!size || size > 5_000_000_000)
       fail("InputFile", "Choose a nonempty video file up to 5 GB.", commands.upload);
     const digest = createHash("sha256").update(JSON.stringify([origin, post]));
@@ -318,14 +327,17 @@ async function prepareVideo(
     const receipt = join(dir, "upload-" + digest.digest("hex") + ".json");
     const existing = !fresh && (await savedUpload(receipt));
     if (existing) return existing;
-    const url = await putVideo(origin, token, path, clip, size);
-    if ((await clip.stat()).mtimeMs !== mtimeMs)
+    const { publicUrl, signedUrl } = await uploadAddress(origin, token, path);
+    await beforePut(receipt);
+    await putVideo(signedUrl, clip, size);
+    const after = await clip.stat();
+    if (after.mtimeMs !== mtimeMs || after.ctimeMs !== ctimeMs)
       fail(
         "InputFile",
         "The video changed during upload. Retry with the finished file.",
         commands.upload,
       );
-    const saved = { url, idempotencyKey: randomUUID() };
+    const saved = { url: publicUrl, idempotencyKey: randomUUID() };
     // A fresh upload replaces the receipt before notification. Ordinary retries share the first one.
     try {
       await writePrivate(receipt, JSON.stringify(saved), Boolean(fresh));
@@ -344,11 +356,8 @@ async function prepareVideo(
 
 async function upload(origin: string, dir: string, token: string, options: Upload) {
   const { path, post, replace, fresh } = options;
-  try {
-    const listed = await mcp(origin, token);
-    const tools = z.array(z.object({ name: z.string() })).parse(listed.tools);
-    if (!tools.some(({ name }) => name === "publish_post"))
-      fail("PublishingOff", "The builder needs all four publishing settings before upload.");
+  let retryWithNew = fresh;
+  async function checkPost() {
     const parent = await mcp(origin, token, "get_post", { id: post });
     if (parent.id !== post) fail("NotFound", "Check the post ID and your editor permissions.");
     if (!replace && json.safeParse(parent.fields).data?.state !== "draft")
@@ -357,7 +366,26 @@ async function upload(origin: string, dir: string, token: string, options: Uploa
         "Check get_post. To replace a video outside a draft, use --replace-published.",
         commands.upload,
       );
-    const { url, idempotencyKey } = await prepareVideo(origin, dir, token, options);
+  }
+  try {
+    const listed = await mcp(origin, token);
+    const tools = z.array(z.object({ name: z.string() })).parse(listed.tools);
+    if (!tools.some(({ name }) => name === "publish_post"))
+      fail("PublishingOff", "The builder needs all four publishing settings before upload.");
+    await checkPost();
+    const { url, idempotencyKey } = await prepareVideo(
+      origin,
+      dir,
+      token,
+      options,
+      async (receipt) => {
+        if (!fresh) return;
+        // From this point on, a normal retry must never resume the previous video.
+        await rm(receipt, { force: true });
+        retryWithNew = false;
+      },
+    );
+    await checkPost();
     const result = await request(
       origin + "/api/uploads/new",
       {
@@ -371,19 +399,27 @@ async function upload(origin: string, dir: string, token: string, options: Uploa
       },
       token,
     );
-    authorized(result);
-    if (!result.ok) throw new Error();
+    checkUploadResponse(result, "Submitting the upload");
     return z
       .object({ success: z.literal(true), videoResourceId: z.string().min(1) })
       .parse(await result.json());
   } catch (error) {
-    if (error instanceof Refusal) throw error;
-    return fail(
-      "UploadInterrupted",
-      fresh
-        ? "Check get_post first. To resume, repeat without --new on this machine."
-        : "Check the connection. Retry with the same file and post on this machine.",
-      commands.upload,
+    const refusal =
+      error instanceof Refusal
+        ? error
+        : new Refusal(
+            { code: "UploadInterrupted", message: "Check the connection." },
+            commands.upload,
+          );
+    if (!fresh && refusal.detail.code !== "UploadInterrupted") throw refusal;
+    const advice = fresh
+      ? "Check get_post first. To resume, repeat " +
+        (retryWithNew ? "with" : "without") +
+        " --new on this machine."
+      : "Retry with the same file and post on this machine.";
+    throw new Refusal(
+      { ...refusal.detail, message: refusal.detail.message + " " + advice },
+      refusal.next,
     );
   }
 }
@@ -438,7 +474,7 @@ export async function runContent(args: string[], out: Print, prompt: Print) {
     if (!(await revoke(origin, token)))
       fail(
         "LogoutFailed",
-        "Revocation was not confirmed. The local file was kept. " + tokenAdvice,
+        "Revocation was not confirmed. The local file was kept. The token " + tokenAdvice,
         commands.logout,
       );
     if ((await optionalToken(path)) === token) await unlink(path);
