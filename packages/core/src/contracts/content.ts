@@ -192,7 +192,9 @@ export const attachVideoContract = defineContract("attach_video", {
 });
 export const publishPostContract = defineContract("publish_post", {
   ...common,
-  description: "Publish using the required state and version from get_post." + versionScope,
+  description:
+    "Publish using the required state and version from get_post. Course warnings name lessons whose access changed." +
+    versionScope,
   input: Schema.Struct({
     id,
     version: id,
@@ -203,9 +205,13 @@ export const publishPostContract = defineContract("publish_post", {
 });
 export const unpublishPostContract = defineContract("unpublish_post", {
   ...common,
-  description: "Return a published post to draft state.",
+  description:
+    "Return a published post to draft state. Course warnings name lessons whose access changed.",
   input: Schema.Struct({ id }),
-  output: ContentPost,
+  output: Schema.Struct({
+    ...ContentPost.fields,
+    warnings: Schema.optional(Schema.Array(Schema.String)),
+  }),
   annotations: write,
 });
 export const archivePostContract = defineContract("archive_post", {

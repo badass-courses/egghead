@@ -300,6 +300,8 @@ export async function changeDevicePost(ability: AppAbility, input: Change, audit
     throw conflict("Read the post and supply lastKnownState and version before publishing.");
   await checkVideo(ability, input.videoResourceId);
   const fields = input.fields ?? {};
+  const warnings = input.action === "publish" ? [...publishWarnings] : [];
+  const checkAccess = input.action === "publish" || input.action === "unpublish";
   const saved = await writePostUpdateToDatabase({
     currentPost: post,
     action: input.action,
@@ -310,12 +312,22 @@ export async function changeDevicePost(ability: AppAbility, input: Change, audit
     device: {
       audit,
       titleSupplied: fields.title !== undefined,
+      ...(checkAccess && {
+        reportAccess(changes) {
+          for (const { row, before, after } of changes) {
+            const readable = ability.can("read", subject("Content", { ...row, resources: null }));
+            warnings.push(readable ? `Lesson ${row.id}: ${before} to ${after}` : row.id);
+          }
+        },
+      }),
       version: input.version,
       draftOnly: input.draftOnly,
       videoResourceId: input.videoResourceId,
     },
   });
-  return readSavedPost(ability, saved.id);
+  const result = await readSavedPost(ability, saved.id);
+  const report = input.action === "publish" || (checkAccess && post.fields.postType === "course");
+  return { ...result, ...(report && { warnings }) };
 }
 
 export function publishingStore(ability: AppAbility): PublishingStore {
@@ -388,14 +400,14 @@ export function publishingStore(ability: AppAbility): PublishingStore {
           ),
         ),
       publish: ({ id }, { lastKnownState, version }, audit) =>
-        run("save", async () => ({
-          post: await changeDevicePost(
+        run("save", async () => {
+          const { warnings = [], ...post } = await changeDevicePost(
             ability,
             { id, action: "publish", lastKnownState, version },
             audit,
-          ),
-          warnings: publishWarnings,
-        })),
+          );
+          return { post, warnings };
+        }),
     },
   };
 }

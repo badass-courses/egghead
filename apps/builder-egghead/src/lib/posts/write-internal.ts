@@ -57,7 +57,7 @@ import { recordPostWrite } from './post-audit'
 import { getPost } from './read'
 import { pagesBeforeDelete, refreshWeb } from './refresh-web'
 import { savePostFields } from './save-fields'
-import { accessMarks } from './site-access'
+import { accessMarks, type LessonAccessChange } from './site-access'
 
 /**
  * Unguarded post writers. Server-only, so none of them gets a Next action id.
@@ -201,6 +201,7 @@ export async function writePostUpdateToDatabase(input: {
 		audit: ContentAudit
 		draftOnly?: boolean
 		titleSupplied: boolean
+		reportAccess?: (changes: LessonAccessChange[]) => void
 		version?: string
 		videoResourceId?: string
 	}
@@ -269,7 +270,7 @@ export async function writePostUpdateToDatabase(input: {
 	// A partial edit leaves a concurrent title and its address together.
 	const keepTitle = input.device && !input.device.titleSupplied
 	if (keepTitle) delete patch.title
-	await savePostFields(
+	const changes = await savePostFields(
 		currentPost.id,
 		{
 			...patch,
@@ -282,6 +283,7 @@ export async function writePostUpdateToDatabase(input: {
 					audit: input.device?.audit,
 					videoResourceId: input.device?.videoResourceId,
 					publishing: action === 'publish',
+					checkCourseAccess: !!input.device?.reportAccess,
 					publicationFields: (row) =>
 						publicationFields(
 							row,
@@ -296,6 +298,7 @@ export async function writePostUpdateToDatabase(input: {
 			: undefined,
 	)
 
+	if (changes) input.device?.reportAccess?.(changes)
 	if (local)
 		return finishCourseBuilderUpdate(currentPost, postSlug, action, !!input.device)
 

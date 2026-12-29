@@ -180,6 +180,43 @@ async function railsTwins(lessons: Stored[], reader: Reader) {
 	return free
 }
 
+type Row = typeof contentResource.$inferSelect
+type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0]
+export type LessonAccessChange = { row: Row; before: PostAccess; after: PostAccess }
+
+/** Compare the site's answer before and after a change on the same connection. */
+export async function trackLessonAccess(tx: Transaction, rows: Row[]) {
+	const original = await siteAccess(rows, tx)
+	return async () => {
+		const proposed = await siteAccess(rows, tx)
+		const changes: LessonAccessChange[] = []
+		for (const row of rows) {
+			const before = original.get(row.id)
+			const after = proposed.get(row.id)
+			if (before && after && before !== after && isKind('lesson', row))
+				changes.push({ row, before, after })
+		}
+		return { proposed, changes }
+	}
+}
+
+/** Follow the same direct and section links as lessonsInCourse, including old links. */
+export async function trackCoursePublication(tx: Transaction, id: string) {
+	const children = (ids: string[]) => tx
+		.select({ row: contentResource })
+		.from(contentResourceResource)
+		.innerJoin(contentResource, eq(contentResource.id, contentResourceResource.resourceId))
+		.where(and(inArray(contentResourceResource.resourceOfId, ids), isNull(contentResource.deletedAt)))
+		.for('update')
+	const rows = await children([id])
+	const sections = rows.flatMap(({ row }) => row.type === 'section' ? [row.id] : [])
+	if (sections.length) rows.push(...await children(sections))
+	const lessons = new Map<string, Row>()
+	for (const { row } of rows)
+		if (isKind('lesson', row) && row.fields?.state !== 'deleted') lessons.set(row.id, row)
+	return trackLessonAccess(tx, [...lessons.values()])
+}
+
 /** Every mark for one choice, so that no older one is left to say the opposite. */
 export function accessMarks(access: PostAccess) {
 	const paid = access === 'pro'

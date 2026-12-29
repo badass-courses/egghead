@@ -1388,6 +1388,36 @@ it.skipIf(!mysqlUrl)(
 			"INSERT INTO egghead_ContentResourceResource (resourceOfId,resourceId) VALUES (?, 'leaving')",
 			[another.id],
 		)
+		// The course controls an unmarked lesson, including through a section.
+		await pool.query(
+			"INSERT INTO egghead_ContentResource (id,type,createdById,fields) VALUES ('parts','section',?,JSON_OBJECT('state','published'))",
+			[author.id],
+		)
+		await pool.query(
+			"INSERT INTO egghead_ContentResourceResource (resourceOfId,resourceId) VALUES (?, 'parts'), ('parts','older-lesson'), ('parts','private-lesson'), (?, 'unmarked')",
+			[another.id, another.id],
+		)
+		const close = { id: another.id }
+		const open = { ...close, version: revisedCourse.version, lastKnownState: 'draft' }
+		const newlyFree = ['Lesson leaving: pro to free', 'Lesson older-lesson: pro to free', 'private-lesson']
+		const restricted = ['Lesson leaving: free to pro', 'Lesson older-lesson: free to pro', 'private-lesson']
+		const unpublished = await mcp('unpublish_post', close)
+		expect(unpublished.warnings).toEqual(expect.arrayContaining(newlyFree))
+		expect(unpublished.warnings).toHaveLength(3)
+		expect((await mcp('get_post', { id: 'leaving' })).fields).toMatchObject({ access: 'free' })
+		const republished = await mcp('publish_post', open)
+		expect(republished.warnings).toEqual(expect.arrayContaining(restricted))
+		expect((await mcp('get_post', { id: 'leaving' })).fields).toMatchObject({ access: 'pro' })
+		const again = await mcp('publish_post', { ...open, lastKnownState: 'published' })
+		expect(JSON.stringify(again.warnings)).not.toMatch(/leaving|older-lesson|private-lesson/)
+		const deviceUnpublish = await program('PUT', '/api/posts?action=unpublish', close)
+		expect((await deviceUnpublish.json()).warnings).toEqual(expect.arrayContaining(newlyFree))
+		const devicePublish = await program('PUT', '/api/posts?action=publish', open)
+		expect((await devicePublish.json()).warnings).toEqual(expect.arrayContaining(restricted))
+		await pool.query(
+			"DELETE FROM egghead_ContentResourceResource WHERE resourceOfId='parts' OR (resourceOfId=? AND resourceId IN ('parts','unmarked'))",
+			[another.id],
+		)
 		const removing = { id: another.id, lastKnown: [{ id: 'leaving' }], order: [] }
 		const beforeRemoval = await stored(another.id)
 		const beforeLeaving = await stored('leaving')

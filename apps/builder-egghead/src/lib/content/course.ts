@@ -21,7 +21,7 @@ import {
 } from "@/lib/posts/course-links";
 import { recordPostWrite } from "@/lib/posts/post-audit";
 import { refreshWeb } from "@/lib/posts/refresh-web";
-import { siteAccess } from "@/lib/posts/site-access";
+import { siteAccess, trackLessonAccess } from "@/lib/posts/site-access";
 import { assertManagedStructureRow, StructureWriteError } from "@/lib/posts/structure-write-policy";
 import { invalidatePosts } from "@/lib/posts/write-internal";
 import { refreshPostInTypeSense } from "@/lib/typesense/post";
@@ -214,7 +214,7 @@ async function saveCourseOrder(
   }
 
   const all = [course, ...rows.values()];
-  const access = await siteAccess(all, tx);
+  const compare = await trackLessonAccess(tx, all);
   await inOrder(removedLessonIds, async (key) => {
     const previous = before.get(key);
     if (previous) await removeLink(tx, previous.parent, key);
@@ -235,23 +235,19 @@ async function saveCourseOrder(
   });
   // Course membership can decide access for a lesson without its own choice.
   // Read our proposed links on the same connection and roll back any change.
-  const proposed = await siteAccess(all, tx);
-  const changes = [];
-  for (const row of rows.values()) {
-    const beforeAccess = access.get(row.id);
-    const afterAccess = proposed.get(row.id);
-    if (!beforeAccess || !afterAccess || beforeAccess === afterAccess) continue;
+  const { proposed, changes: affected } = await compare();
+  const changes = affected.map(({ row, before, after }) => {
     if (outline.hidden.has(row.id)) throw missing(row.id);
-    changes.push({
+    return {
       id: row.id,
-      before: beforeAccess,
-      after: afterAccess,
+      before,
+      after,
       next:
         row.type === "lesson"
           ? "This imported lesson's access cannot be set here. Leave its links unchanged."
           : "Use update_post to set the lesson's access explicitly, then send the order again.",
-    });
-  }
+    };
+  });
   if (changes.length)
     throw new ContentFailure({
       code: "LessonAccessChange",

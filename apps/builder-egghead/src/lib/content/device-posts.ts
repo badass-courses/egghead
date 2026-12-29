@@ -3,7 +3,6 @@ import { Either, Schema } from "effect";
 import { z } from "zod";
 import { createPostContract, updatePostContract } from "@egghead/core/contracts/content";
 import { PostActionSchema, PostStateSchema } from "@/lib/posts";
-import { publishWarnings } from "@/lib/posts/publish-checklist";
 import type { authenticateDevice } from "@/server/device-identity";
 import { contentActor } from "./actor";
 import {
@@ -83,7 +82,7 @@ export async function devicePostRequest(
       { ...decoded.right, action: action.data, videoResourceId, lastKnownState },
       audit,
     );
-    return respond(action.data === "publish" ? { ...post, warnings: publishWarnings } : post);
+    return respond(post);
   } catch (error) {
     const failure = await publicationError(error, operation(request.method));
     const [status, code] = (
