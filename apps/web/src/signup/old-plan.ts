@@ -54,16 +54,16 @@ export async function oldPlanAtStripe(stripe: StripeClient, email: string): Prom
   );
 }
 
-/** Our rows name a plan or a customer that Stripe says it doesn't have. Asking again
- * won't find it, so this isn't "try again": it counts as a running plan, and a person
- * has to look. A payment that is already made then goes to Support. */
-async function paysForOldPlan(userId: string): Promise<boolean> {
+/** This account's plan from the old site. `missing`: our rows name a plan or a customer
+ * that Stripe says it doesn't have. Asking again won't find it, so this isn't "try
+ * again": nothing is sold, and a person has to look. Any other failed read throws. */
+export async function importedPlan(userId: string): Promise<"none" | "running" | "missing"> {
   try {
-    return await paysOnOldSite(userId);
+    return (await paysOnOldSite(userId)) ? "running" : "none";
   } catch (error) {
     if (!missingAtStripe(error)) throw error;
     reportSubscriptionAlert("old-plan-missing");
-    return true;
+    return "missing";
   }
 }
 
@@ -89,7 +89,8 @@ export async function hasRunningOldPlan(input: {
       .limit(1);
     if (
       account &&
-      ((await hasImportedSubscriptionAccess(account.id)) || (await paysForOldPlan(account.id)))
+      ((await hasImportedSubscriptionAccess(account.id)) ||
+        (await importedPlan(account.id)) !== "none")
     )
       return true;
     const services = getMembershipServices();
