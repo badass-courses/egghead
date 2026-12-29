@@ -192,8 +192,8 @@ void test("a lesson that came in is reached by its own address and its older nam
     return olderNames.filter(([, to]) => to.split("/").at(-1) === lesson);
   });
   for (const [name, to] of leadingHere) {
-    // The older name is looked up by the page, in one step and for good.
-    for (const path of [`/lessons/${name}`, `/${name}`]) assert.equal(candidatePath(path), path);
+    // Older names exist under /lessons/ only. The page there looks them up, in one step.
+    assert.equal(candidatePath(`/lessons/${name}`), `/lessons/${name}`);
     assert.deepEqual(formerNameDestination("lesson", name), { path: to, temporary: false }, name);
     assert.doesNotMatch(to, /^\/lessons\//, name);
   }
