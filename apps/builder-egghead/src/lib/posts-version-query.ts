@@ -33,14 +33,16 @@ export async function createNewPostVersion(
 	const connection = tx ?? db
 	const contentHash = generateContentHash(post)
 	const versionId = `version~${contentHash}`
-	if (tx && post.currentVersionId === versionId) return post
+	const matchesPointer = tx && post.currentVersionId === versionId
 
-	// Check if this version already exists
+	// The pointer can still match the text after the version row is gone.
 	const existingVersion = await connection.query.contentResourceVersion.findFirst({
 		where: eq(contentResourceVersionTable.id, versionId),
+		columns: { id: true },
 	})
 
 	if (existingVersion) {
+		if (matchesPointer) return post
 		// If this exact version already exists, just update the current version pointer
 		await connection
 			.update(contentResource)
@@ -54,7 +56,7 @@ export async function createNewPostVersion(
 		await trx.insert(contentResourceVersionTable).values({
 			id: versionId,
 			resourceId: post.id,
-			parentVersionId: post.currentVersionId,
+			parentVersionId: matchesPointer ? null : post.currentVersionId,
 			versionNumber: (await getLatestVersionNumber(post.id, connection)) + 1,
 			fields: { ...post.fields },
 			createdAt: new Date(),

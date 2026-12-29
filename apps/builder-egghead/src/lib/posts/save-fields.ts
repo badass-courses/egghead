@@ -43,7 +43,7 @@ export async function savePostFields(
 		const publication = local?.publicationFields(row)
 		const merged = { ...row.fields, ...fields, ...publication }
 		let parentVersionId = row.currentVersionId
-		if (local && !parentVersionId) {
+		if (local) {
 			const original = PostSchema.parse(row)
 			await createNewPostVersion(original, row.createdById, tx)
 			if (!original.currentVersionId) throw new Error('Missing original post version')

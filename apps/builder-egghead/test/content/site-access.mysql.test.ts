@@ -618,32 +618,85 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
       return rows.map((row) => row["body"]);
     };
 
-    it("versions both edits when both commit before either writer reads back", async () => {
-      const { writePostUpdateToDatabase } = await import("@/lib/posts/write-internal");
+    it.each(["earlier", "missing"])("keeps the current text when the referenced version is %s", async (kind) => {
       const id = await unversionedLesson();
-      const currentPost = await getPost(id);
-      if (!currentPost) throw new Error("Missing lesson");
-      const write = (body: string, updatedById: string) =>
-        writePostUpdateToDatabase({
-          currentPost,
-          postUpdate: { id, fields: { title: id, body } },
-          action: "save",
-          updatedById,
-        });
-      // Both started from the same post. Hold the first response until the second edit commits.
-      mocks.afterCommit.mockImplementationOnce(() => write("second edit", "second"));
-      await write("first edit", "first");
+      const first = await getPost(id);
+      if (!first?.currentVersionId) throw new Error("Missing first version");
+      if (kind === "missing")
+        await pool.query("DELETE FROM egghead_ContentResourceVersion WHERE id = ?", [first.currentVersionId]);
+      await pool.query(
+        "UPDATE egghead_ContentResource SET fields = JSON_SET(fields, '$.body', 'middle') WHERE id = ?",
+        [id],
+      );
+      expect((await device(id)).status).toBe(200);
       const [history] = await pool.query<mysql.RowDataPacket[]>(
-        `SELECT child.fields->>'$.body' AS body, child.createdById, parent.fields->>'$.body' AS previous
+        `SELECT child.fields->>'$.body' AS body, parent.fields->>'$.body' AS previous
          FROM egghead_ContentResourceVersion child
          LEFT JOIN egghead_ContentResourceVersion parent ON parent.id = child.parentVersionId
          WHERE child.resourceId = ? ORDER BY child.versionNumber`,
         [id],
       );
       expect(history).toEqual([
-        { body: "old", createdById: "owner", previous: null },
-        { body: "first edit", createdById: "first", previous: "old" },
-        { body: "second edit", createdById: "second", previous: "first edit" },
+        ...(kind === "earlier" ? [{ body: "old", previous: null }] : []),
+        { body: "middle", previous: kind === "earlier" ? "old" : null },
+        { body: "edited", previous: "middle" },
+      ]);
+    });
+
+    it("recreates a missing version with a matching ID without making it its own parent", async () => {
+      const id = await unversionedLesson();
+      const original = await getPost(id);
+      if (!original?.currentVersionId) throw new Error("Missing first version");
+      await pool.query("DELETE FROM egghead_ContentResourceVersion WHERE id = ?", [original.currentVersionId]);
+      expect((await device(id)).status).toBe(200);
+      const [history] = await pool.query<mysql.RowDataPacket[]>(
+        "SELECT fields->>'$.body' AS body, parentVersionId FROM egghead_ContentResourceVersion WHERE resourceId = ? ORDER BY versionNumber",
+        [id],
+      );
+      expect(history).toEqual([
+        { body: "old", parentVersionId: null },
+        { body: "edited", parentVersionId: original.currentVersionId },
+      ]);
+    });
+
+    it("moves the pointer back to the first version when its text returns", async () => {
+      const id = await unversionedLesson();
+      const first = await getPost(id);
+      if (!first?.currentVersionId) throw new Error("Missing first version");
+      expect((await device(id)).status).toBe(200);
+      expect((await getPost(id))?.currentVersionId).not.toBe(first.currentVersionId);
+      await updatePost({ id, fields: { title: id, body: "old" } });
+      expect((await getPost(id))?.currentVersionId).toBe(first.currentVersionId);
+      expect(await versions(id)).toEqual(["old", "edited"]);
+    });
+
+    it("versions both edits when both commit before either writer reads back", async () => {
+      const { writePostUpdateToDatabase } = await import("@/lib/posts/write-internal");
+      const id = await unversionedLesson();
+      const currentPost = await getPost(id);
+      if (!currentPost) throw new Error("Missing lesson");
+      const write = (body: string, updatedById: string, action: "save" | "archive") =>
+        writePostUpdateToDatabase({
+          currentPost,
+          postUpdate: { id, fields: { title: id, body } },
+          action,
+          updatedById,
+        });
+      // Both started from the same post. Hold the first response until the second edit commits.
+      mocks.afterCommit.mockImplementationOnce(() => write("second edit", "second", "archive"));
+      await write("first edit", "first", "save");
+      const [history] = await pool.query<mysql.RowDataPacket[]>(
+        `SELECT child.fields->>'$.body' AS body, child.fields->>'$.state' AS state,
+                child.createdById, parent.fields->>'$.body' AS previous
+         FROM egghead_ContentResourceVersion child
+         LEFT JOIN egghead_ContentResourceVersion parent ON parent.id = child.parentVersionId
+         WHERE child.resourceId = ? ORDER BY child.versionNumber`,
+        [id],
+      );
+      expect(history).toEqual([
+        { body: "old", state: "published", createdById: "owner", previous: null },
+        { body: "first edit", state: "published", createdById: "first", previous: "old" },
+        { body: "second edit", state: "archived", createdById: "second", previous: "first edit" },
       ]);
       expect(await stored(id)).toMatchObject({ body: "second edit" });
     });
