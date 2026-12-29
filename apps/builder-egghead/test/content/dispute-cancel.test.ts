@@ -1,3 +1,4 @@
+import { inspect } from 'node:util'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { DISPUTE_REFUSAL } from '../../src/server/membership/dispute-cancel'
 import { customerId, fixture, live } from './membership-fixtures'
@@ -42,7 +43,8 @@ class StripeLikeError extends Error {
 		readonly statusCode: number,
 		readonly type = 'StripeInvalidRequestError'
 	) {
-		super('synthetic')
+		// Stripe names the id it was asked for.
+		super("No such subscription: 'sub_disputed'")
 	}
 }
 const missing = () => new StripeLikeError('resource_missing', 404)
@@ -82,7 +84,8 @@ afterEach(() => {
 	// Every test, every line: fixed words and Stripe's own type and code, never an id.
 	const lines = [warn, ...others].flatMap((spy) => spy.mock.calls)
 	for (const spy of [warn, ...others]) spy.mockRestore()
-	expect(JSON.stringify(lines)).not.toMatch(/(cus|sub|dp|ch|in|prod|price)_/)
+	// `inspect` shows an error's message and cause too; `JSON.stringify` leaves them out.
+	expect(inspect(lines, { depth: null })).not.toMatch(/(cus|sub|dp|ch|in|prod|price)_/)
 })
 
 /** Why no plan ended, once for each request. The request handler logs a line of its own. */
@@ -165,8 +168,11 @@ it.each(['past_due', 'unpaid', 'incomplete', 'paused', 'trialing'])(
 	}
 )
 
-it('leaves a plan alone that was bought after the bank took the money, also when some came back later', async () => {
-	const f = await disputed([plan, { ...sibling, created: 2001 }])
+it.each([
+	['in the second the bank took the money', 2000],
+	['after the bank took the money', 2001],
+])('leaves a plan alone that was bought %s, also when some came back later', async (_, created) => {
+	const f = await disputed([plan, { ...sibling, created }])
 	f.readDispute.mockResolvedValue({
 		...dispute,
 		balance_transactions: [
@@ -177,6 +183,11 @@ it('leaves a plan alone that was bought after the bank took the money, also when
 	expect((await f.send(other)).status).toBe(503)
 	expect(f.cancel).not.toHaveBeenCalled()
 	expect(reasons()).toEqual([{ reason: 'newer-plan' }])
+})
+
+it('ends a plan bought a second before the bank took the money', async () => {
+	const f = await disputed([plan, { ...sibling, created: 1999 }])
+	expect(await (await f.send(other)).json()).toEqual({ status: 'cancelled' })
 })
 
 it('ends a plan bought between two withdrawals: the last one counts', async () => {

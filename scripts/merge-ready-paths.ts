@@ -191,10 +191,11 @@ function vitestFiles(args: string[], cwd: string): string[] {
   const include = /include:\s*\[([^\]]*)\]/.exec(read(config))?.[1];
   if (include === undefined)
     throw new Error(`${config}: vitest run with no files and no include list`);
-  return [
-    config,
-    ...[...include.matchAll(/"([^"]+)"/g)].map(([, name = ""]) => path.join(cwd, name)),
-  ];
+  const listed = [...include.matchAll(/(["'])(.+?)\1/g)].map(([, , name = ""]) =>
+    path.join(cwd, name),
+  );
+  if (listed.length === 0) throw new Error(`${config}: can't read its include list`);
+  return [config, ...listed];
 }
 
 /** The folder of the workspace package with this name, if there is one. */

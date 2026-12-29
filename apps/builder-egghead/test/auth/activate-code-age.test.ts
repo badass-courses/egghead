@@ -35,6 +35,7 @@ vi.mock("@coursebuilder/ui", () => ({
 
 import Activate from "../../src/app/(user)/activate/page";
 import Verify from "../../src/app/(user)/activate/_components/verifiy";
+import ActivateSuccess from "../../src/app/(user)/activate/success/page";
 import { describeDeviceCodeTiming } from "../../src/lib/device-code-timing";
 
 const NOW = new Date("2026-12-15T18:00:00.000Z");
@@ -150,8 +151,30 @@ describe("/activate confirm step", () => {
     );
     expect(html).toContain("happy-cat-42");
     expect(html).toContain("Requested 2 minutes ago, expires in 8 minutes.");
-    expect(html).toContain("Only confirm a code your own terminal just showed you.");
-    expect(html).toContain('role="alert"');
+    expect(html).toContain("the code your program or agent is showing you");
+    // What's at stake, all of it, in the box that is read out.
+    const [, box = ""] = /role="alert"[^>]*>(.*?)<\/div>/.exec(html) ?? [];
+    expect(box.replace(/<\/p><p>/g, " ").replace(/<[^>]*>/g, "")).toBe(
+      "This lets the program publish as you. For 30 days it can write, publish, archive and delete posts with your rights on builder.egghead.io. " +
+        "Only confirm a code your own terminal just showed you. If someone sent you this link or code, close this page: confirming gives them access to your builder account.",
+    );
+  });
+
+  it("the card names the days a token really lasts", async () => {
+    vi.resetModules();
+    vi.doMock("@/server/device-token-policy", () => ({ DEVICE_ACCESS_TOKEN_TTL_SECONDS: 7 * 24 * 60 * 60 }));
+    const { default: Card } = await import("../../src/app/(user)/activate/_components/verifiy");
+    const html = renderToStaticMarkup(
+      React.createElement(Card, { userCode: "happy-cat-42", requested: null, expires: "in 4 minutes" }),
+    );
+    expect(html).toContain("For 7 days it");
+    vi.doUnmock("@/server/device-token-policy");
+  });
+
+  it("the last page says what the program can do now", () => {
+    expect(renderToStaticMarkup(React.createElement(ActivateSuccess))).toContain(
+      "Your program can now publish as you. You can close this page.",
+    );
   });
 
   it("without a request time, the card shows the expiry and the warning", () => {

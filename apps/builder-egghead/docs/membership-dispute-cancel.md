@@ -18,10 +18,14 @@ The code is `src/server/membership/dispute-cancel.ts`. It answers:
 Builder refuses, and a person decides, when
 
 - Stripe doesn't have the plan. A wrong id must not pass for a plan that ended.
-- The plan was bought after the bank last took the money (`newer-plan`). A late
-  retry must not end what the member bought later.
+- The plan was bought after the bank last took the money, or in the same second
+  (`newer-plan`). A late retry must not end what the member bought later.
 
 If the bank gives back only part of the money, the plan ends all the same.
+
+**Settling a dispute with a member by hand:** if the member keeps the plan, first
+look whether web's request is still open, and make sure nobody starts it again.
+Builder can't see what was agreed, so a late retry would end the plan.
 
 Pausing sales (`EGGHEAD_MEMBERSHIP_SALES`) doesn't stop it. It needs
 `EGGHEAD_MEMBERSHIP_ADAPTER`, like every membership request.
@@ -54,4 +58,9 @@ can't read or end anything real:
 
 Each one has to answer 404 with `resource_missing`: the key has the right, and
 Stripe found nothing. A 403 with `more_permissions_required` means the right is
-missing. On live, that's also the `code` in the log line above.
+missing, also for the `DELETE`. On live, that's also the `code` in the log line
+above.
+
+Then read one real product of ours, `GET /v1/products/<id>` with an id from
+`packages/core/src/egghead-catalogue.ts`. It has to answer 200. A key from another
+Stripe account would answer 404 here, and pass everything above.
