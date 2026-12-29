@@ -3553,7 +3553,50 @@ void test("signup copies each open address refusal to its new account once", asy
       "INSERT INTO egghead_MarketingOptOut (id,eventKey,kind,identifier,source,refusedAt,endedAt) VALUES ('one','first','address',?,'test',UTC_TIMESTAMP(3),NULL),('two','second','address',?,'test',UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))",
       [address, address],
     );
+    // Hold the copy on its source row, then interrupt just that statement.
+    const holder = await pool.getConnection();
+    const id = randomUUID();
+    const before = await state(buyer);
+    try {
+      await holder.beginTransaction();
+      await holder.query("SELECT id FROM egghead_MarketingOptOut WHERE id='one' FOR UPDATE");
+      const refused = assert.rejects(fulfil(buyer, { ...deps(), newUserId: () => id }));
+      const deadline = Date.now() + 5000;
+      const interrupt = async (): Promise<void> => {
+        const [copy] = await rows(
+          "SELECT id FROM information_schema.processlist WHERE db=database() AND info LIKE 'INSERT INTO egghead_MarketingOptOut %'",
+        );
+        if (copy) {
+          const connection = z.coerce.number().int().positive().parse(copy["id"]);
+          await holder.query("KILL QUERY " + connection);
+          return;
+        }
+        if (Date.now() > deadline) assert.fail("Copy did not start");
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        return interrupt();
+      };
+      await interrupt();
+      await refused;
+    } finally {
+      await holder.rollback();
+      holder.release();
+    }
+    assert.deepEqual(await state(buyer), before);
+    assert.deepEqual(await usersFor(buyer.email), []);
+    assert.deepEqual(await subscriptionsFor(id), []);
+    assert.deepEqual(
+      await rows("SELECT id FROM egghead_OrganizationMembership WHERE userId=?", [id]),
+      [],
+    );
+    assert.deepEqual(await rows("SELECT id FROM egghead_Entitlement WHERE userId=?", [id]), []);
     const order = await fulfil(buyer);
+    assert.equal((await usersFor(buyer.email)).length, 1);
+    assert.equal((await subscriptionsFor(order.userId)).length, 1);
+    assert.equal(
+      (await rows("SELECT id FROM egghead_OrganizationMembership WHERE userId=?", [order.userId]))
+        .length,
+      1,
+    );
     await fulfil(buyer);
     assert.deepEqual(
       await rows(

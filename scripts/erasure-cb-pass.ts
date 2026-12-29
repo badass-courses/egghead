@@ -615,12 +615,12 @@ export async function runCli(
     : null;
   const key = z.string().min(1).parse(env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"]);
   const marketingKey =
-    env["EGGHEAD_MARKETING_OPT_OUT"] === "true"
-      ? z
-          .string()
-          .refine((value) => !!value.trim() && value !== key)
-          .parse(env["EGGHEAD_MARKETING_HMAC_KEY"])
-      : undefined;
+    env["EGGHEAD_MARKETING_OPT_OUT"] === "true" ? env["EGGHEAD_MARKETING_HMAC_KEY"] : undefined;
+  if (
+    env["EGGHEAD_MARKETING_OPT_OUT"] === "true" &&
+    (!marketingKey?.trim() || marketingKey === key)
+  )
+    refuse("MARKETING_LIST_UNAVAILABLE");
   const raw = z.string().min(1).parse(env["ERASURE_CB_DATABASE_URL"]);
   const stripeKey = z.string().min(1).parse(env["ERASURE_STRIPE_READ_KEY"]);
   const out = z.string().min(1).parse(args.out);
@@ -824,6 +824,10 @@ export async function runCli(
   };
   try {
     const columns = await inventory(db);
+    if (
+      columns.some((column) => column.table === "egghead_MarketingOptOut") !== Boolean(marketingKey)
+    )
+      refuse("MARKETING_LIST_UNAVAILABLE");
     // Index key custody before any read: refuses with a fixed code, never skips.
     const legacyIndex = await legacyIndexAccess(db, columns, env, key);
     if (recordKey) {

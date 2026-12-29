@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { after, test } from "node:test";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { drizzle } from "drizzle-orm/mysql2";
+import { z } from "zod";
 import { identifyCustomerIo } from "../apps/web/src/coursebuilder/customer-io";
 import {
   assertLocalDockerDatabaseUrl,
@@ -33,6 +34,7 @@ await pool.query(
 await pool.execute("INSERT INTO egghead_ErasureSuppression VALUES (?, NOW())", [
   await suppressionHmac("gone@example.invalid", key),
 ]);
+const noLinks = { contactGuids: [], cioIds: [] };
 const person = {
   userId: "member",
   email: "member@example.invalid",
@@ -55,10 +57,22 @@ void test("identification keeps the send check by default and refuses an unavail
   let calls = 0;
   const identify = async () => ++calls;
   delete process.env["EGGHEAD_MARKETING_OPT_OUT"];
-  process.env["EGGHEAD_MARKETING_LIST_VERIFIED"] = "true";
-  await copyAddressRefusals(db, person.userId, person.email);
-  await saveMarketingOptOut(db, { ...event, ...person });
-  await endMarketingOptOut(db, { email: person.email, rowIds: ["unknown"], clickId: "off" });
+  delete process.env["EGGHEAD_MARKETING_LIST_VERIFIED"];
+  const connection = await pool.getConnection();
+  const questions = async () => {
+    const [rows] = await connection.query("SHOW SESSION STATUS LIKE 'Questions'");
+    return z.array(z.object({ Value: z.coerce.number() })).parse(rows)[0]?.Value ?? 0;
+  };
+  try {
+    const before = await questions();
+    const off = drizzle(connection);
+    await copyAddressRefusals(off, person.userId, person.email);
+    await saveMarketingOptOut(off, { ...event, ...person });
+    await endMarketingOptOut(off, { email: person.email, rowIds: ["unknown"], clickId: "off" });
+    assert.equal(await questions(), before + 1);
+  } finally {
+    connection.release();
+  }
   assert.deepEqual(await identifyCustomerIo({ ...person, identify }), {
     status: "identified",
     result: 1,
@@ -170,8 +184,8 @@ void test("any single open identifier wins, even on a second contact, and only t
 });
 
 void test("a named refusal blocks the shared mailbox without following its next holder", async () => {
-  const ann = { userId: "ann", email: "shared@example.invalid" };
-  const bob = { userId: "bob", email: ann.email };
+  const ann = { ...noLinks, userId: "ann", email: "shared@example.invalid" };
+  const bob = { ...noLinks, userId: "bob", email: ann.email };
   await pool.execute("INSERT INTO egghead_User VALUES (?,?)", [ann.userId, ann.email]);
   const no = { ...event, ...ann, eventId: "shared" };
   await saveMarketingOptOut(db, no);
@@ -208,7 +222,7 @@ void test("a named refusal blocks the shared mailbox without following its next 
 
 void test("a message sent to a recorded former address still reaches the right member", async () => {
   const former = "prior@example.invalid";
-  const current = { userId: "leaver", email: "now@example.invalid" };
+  const current = { ...noLinks, userId: "leaver", email: "now@example.invalid" };
   await pool.execute("INSERT INTO egghead_User VALUES (?,?)", [current.userId, current.email]);
   await pool.execute(
     "INSERT INTO egghead_MemberEmailChange (id,userId,oldHmac,newHmac,state) VALUES (UUID(),?,?,?,'done')",
@@ -229,7 +243,7 @@ void test("a message sent to a recorded former address still reaches the right m
 });
 
 void test("two connections race an older confirmation against a new refusal", async () => {
-  const account = { userId: "racing", email: "race@example.invalid" };
+  const account = { ...noLinks, userId: "racing", email: "race@example.invalid" };
   await pool.execute("INSERT INTO egghead_User VALUES (?,?)", [account.userId, account.email]);
   await saveMarketingOptOut(db, { ...event, userId: account.userId, eventId: "before" });
   const first = (await all()).find((r) => r.identifier === account.userId);
@@ -237,19 +251,29 @@ void test("two connections race an older confirmation against a new refusal", as
   const a = await pool.getConnection();
   const b = await pool.getConnection();
   try {
-    await Promise.all([
-      endMarketingOptOut(drizzle(a), {
-        userId: account.userId,
-        clickId: "yes",
-        rowIds: [first.id],
-      }),
-      saveMarketingOptOut(drizzle(b), {
+    let saving: Promise<void> | undefined;
+    await drizzle(a).transaction(async (tx) => {
+      await endMarketingOptOut(tx, { userId: account.userId, clickId: "yes", rowIds: [first.id] });
+      saving = saveMarketingOptOut(drizzle(b), {
         ...event,
         userId: account.userId,
         eventId: "after",
         refusedAt: new Date(),
-      }),
-    ]);
+      });
+      const deadline = Date.now() + 5000;
+      const waitForLock = async (): Promise<void> => {
+        const [waiting] = await a.execute(
+          "SELECT 1 FROM information_schema.innodb_trx WHERE trx_mysql_thread_id=? AND trx_state='LOCK WAIT'",
+          [b.threadId],
+        );
+        if (Array.isArray(waiting) && waiting.length) return;
+        if (Date.now() > deadline) assert.fail("Expected a competing lock");
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        return waitForLock();
+      };
+      await waitForLock();
+    });
+    await saving;
     assert.equal(await maySendMarketing(account), false);
     assert.equal(
       (await all()).filter((r) => r.identifier === account.userId && !r.endedAt).length,
@@ -334,6 +358,202 @@ void test("a block on a different account cannot discard a recipient's refusal",
   await saveMarketingOptOut(db, { ...event, eventId: "other-recipient", email, cioIds: ["retry"] });
   assert.equal(
     (await all()).some((r) => r.identifier === "retry"),
+    false,
+  );
+});
+
+void test("save keeps the mailbox and profile when a contact ID is unusable, and send refuses it", async (t) => {
+  const alarms = t.mock.method(console, "error", () => {});
+  const email = "reader@example.invalid";
+  const contactGuids = ["contact@example.invalid", "valid-contact", "another invalid id"];
+  await saveMarketingOptOut(db, {
+    ...event,
+    eventId: "partial",
+    email,
+    contactGuids,
+    cioIds: ["valid-profile"],
+  });
+  assert.deepEqual(
+    alarms.mock.calls.map((call) => call.arguments),
+    [["marketing_identifier_omitted count=1 alert=marketing-identifier"]],
+  );
+  const hash = await suppressionHmac(email, marketingKey);
+  const rows = await all();
+  const anchor = rows.find((row) => row.identifier === hash);
+  assert.ok(anchor);
+  assert.deepEqual(
+    rows
+      .filter((row) => row.eventKey === anchor.eventKey)
+      .map((row) => row.identifier)
+      .toSorted(),
+    [hash, "valid-contact", "valid-profile"].toSorted(),
+  );
+  await assert.rejects(
+    saveMarketingOptOut(db, {
+      ...event,
+      eventId: "unusable",
+      contactGuids: ["contact@example.invalid"],
+    }),
+    /identity required/,
+  );
+  assert.equal(alarms.mock.callCount(), 2);
+  assert.equal(
+    await maySendMarketing({ ...person, contactGuids: ["contact@example.invalid"] }),
+    false,
+  );
+  assert.equal(alarms.mock.callCount(), 3);
+  assert.doesNotMatch(
+    JSON.stringify([await all(), alarms.mock.calls.map((call) => call.arguments)]),
+    /@/,
+  );
+});
+
+void test("a profile can stop mail after its account is gone", async () => {
+  const refusal = { ...event, eventId: "profile-only", userId: "deleted" };
+  await saveMarketingOptOut(db, { ...refusal, cioIds: ["remaining-profile"] });
+  const rows = await all();
+  const profile = rows.find((r) => r.kind === "cio" && r.identifier === "remaining-profile");
+  assert.ok(profile);
+  assert.equal(rows.filter((r) => r.eventKey === profile.eventKey).length, 1);
+  await assert.rejects(
+    saveMarketingOptOut(db, { ...refusal, eventId: "no-identity" }),
+    /identity required/,
+  );
+});
+
+void test("verification alone, missing lists and blank linked IDs all refuse", async (t) => {
+  const warnings = t.mock.method(console, "error", () => {});
+  assert.equal(await maySendMarketing(person), true);
+  delete process.env["EGGHEAD_MARKETING_OPT_OUT"];
+  try {
+    assert.equal(await maySendMarketing(person), false);
+  } finally {
+    process.env["EGGHEAD_MARKETING_OPT_OUT"] = "true";
+  }
+  assert.equal(await maySendMarketing({ ...person, contactGuids: [" "] }), false);
+  assert.equal(await maySendMarketing({ ...person, cioIds: [""] }), false);
+  const incomplete = { ...person };
+  Reflect.deleteProperty(incomplete, "cioIds");
+  assert.equal(await maySendMarketing(incomplete), false);
+  assert.equal(warnings.mock.callCount(), 4);
+  assert.equal(await maySendMarketing({ ...person, ...noLinks }), true);
+});
+
+void test("a click ends only its named row, and a fresh refusal after a yes is a new event", async (t) => {
+  const member = { ...noLinks, userId: "acts", email: "actions@example.invalid" };
+  await pool.execute("INSERT INTO egghead_User VALUES (?,?)", [member.userId, member.email]);
+  const first = { ...event, userId: member.userId, eventId: "act-one" };
+  await saveMarketingOptOut(db, first);
+  const rows = async () =>
+    (await all()).filter((r) => r.identifier === member.userId && !r.endedAt);
+  const [row] = await rows();
+  assert.ok(row);
+  await saveMarketingOptOut(db, { ...first, eventId: "act-two" });
+  await endMarketingOptOut(db, { userId: member.userId, clickId: "yes-one", rowIds: [row.id] });
+  assert.equal(await maySendMarketing(member), false);
+  const [next] = await rows();
+  assert.ok(next);
+  await endMarketingOptOut(db, { userId: member.userId, clickId: "yes-two", rowIds: [next.id] });
+  assert.equal(await maySendMarketing(member), true);
+  const warnings = t.mock.method(console, "error", () => {});
+  await saveMarketingOptOut(db, first);
+  assert.equal(await maySendMarketing(member), true);
+  assert.match(String(warnings.mock.calls[0]?.arguments), /count=1 alert=marketing-ended-replay/);
+  await saveMarketingOptOut(db, { ...first, eventId: "act-three" });
+  assert.equal(await maySendMarketing(member), false);
+});
+
+void test("a delayed mailbox refusal follows the first move after it, even after release", async () => {
+  const email = "late@example.invalid";
+  const moved = "changed@example.invalid";
+  const userId = "moved";
+  const old = await suppressionHmac(email, key);
+  await pool.execute(
+    "INSERT INTO egghead_User VALUES (?,?),('later-holder','later@example.invalid')",
+    [userId, moved],
+  );
+  await pool.execute(
+    "INSERT INTO egghead_MemberEmailChange (id,userId,oldHmac,newHmac,state,createdAt) VALUES (UUID(),?,?,?,'released','2025-01-10'),(UUID(),'later-holder',?,?,'done','2025-02-10')",
+    [
+      userId,
+      old,
+      await suppressionHmac(moved, key),
+      old,
+      await suppressionHmac("later@example.invalid", key),
+    ],
+  );
+  await saveMarketingOptOut(db, { ...event, email, eventId: "delayed" });
+  const rows = await all();
+  assert.ok(rows.some((r) => r.identifier === userId));
+  assert.equal(
+    rows.some((r) => r.identifier === "later-holder"),
+    false,
+  );
+  const former = await suppressionHmac(email, marketingKey);
+  const current = await suppressionHmac(moved, marketingKey);
+  assert.equal(
+    rows.some((r) => r.identifier === former),
+    false,
+  );
+  assert.ok(rows.some((r) => r.identifier === current));
+});
+
+void test("a block replaces just its own address when a member says no", async (t) => {
+  const userId = "returned";
+  const email = "returned@example.invalid";
+  const former = "blocked-former@example.invalid";
+  await pool.execute("INSERT INTO egghead_User VALUES (?,?)", [userId, email]);
+  const currentHash = await suppressionHmac(email, key);
+  const old = await suppressionHmac(former, key);
+  await pool.execute("INSERT INTO egghead_ErasureSuppression VALUES (?,NOW()),(?,NULL)", [
+    currentHash,
+    old,
+  ]);
+  await pool.execute(
+    "INSERT INTO egghead_MemberEmailChange (id,userId,oldHmac,newHmac,state) VALUES (UUID(),?,?,?,'released')",
+    [userId, old, currentHash],
+  );
+  const act = {
+    ...event,
+    userId,
+    email,
+    contactGuids: ["returned-contact"],
+    cioIds: ["returned-profile"],
+    eventId: "returned",
+  };
+  await saveMarketingOptOut(db, act);
+  await saveMarketingOptOut(db, { ...act, email: former, eventId: "returned-former" });
+  const saved = await all();
+  const rows = saved.filter((r) => r.identifier === userId);
+  assert.equal(rows.length, 2);
+  for (const row of rows)
+    assert.deepEqual(
+      saved
+        .filter((r) => r.eventKey === row.eventKey)
+        .map((r) => r.kind)
+        .toSorted(),
+      ["cio", "contact", "user"],
+    );
+  const warnings = t.mock.method(console, "error", () => {});
+  await saveMarketingOptOut(db, { ...event, email, eventId: "blocked-alone" });
+  assert.match(String(warnings.mock.calls[0]?.arguments), /count=1 alert=marketing-blocked/);
+});
+
+void test("a later departure supersedes an earlier release when copying a mailbox", async () => {
+  const email = "repeated@example.invalid";
+  const hash = await suppressionHmac(email, key);
+  const next = await suppressionHmac("again@example.invalid", key);
+  await pool.execute(
+    "INSERT INTO egghead_MemberEmailChange (id,userId,oldHmac,newHmac,state,createdAt) VALUES (UUID(),'again',?,?,'released','2024-01-01'),(UUID(),'again',?,?,'released','2026-01-01')",
+    [hash, next, hash, next],
+  );
+  await pool.execute(
+    "INSERT INTO egghead_MarketingOptOut (id,eventKey,kind,identifier,source,refusedAt) VALUES ('repeated','repeat','address',?,'test','2025-01-01'),('owner','repeat','user','again','test','2025-01-01')",
+    [await suppressionHmac(email, marketingKey)],
+  );
+  await db.transaction((tx) => copyAddressRefusals(tx, "later-signup", email));
+  assert.equal(
+    (await all()).some((r) => r.identifier === "later-signup"),
     false,
   );
 });

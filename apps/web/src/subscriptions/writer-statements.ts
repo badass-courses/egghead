@@ -200,10 +200,11 @@ const copyMarketing = `INSERT INTO egghead_MarketingOptOut (id,eventKey,kind,ide
       SELECT UUID(),a.eventKey,'user',?,a.source,a.refusedAt,a.id
       FROM egghead_MarketingOptOut a
       LEFT JOIN egghead_MarketingOptOut u ON u.eventKey=a.eventKey AND u.kind='user'
-      LEFT JOIN egghead_MemberEmailChange c ON c.oldHmac=? AND c.state='released'
-        AND BINARY c.userId=BINARY u.identifier AND u.identifier<>? AND c.createdAt<=a.refusedAt
+      LEFT JOIN (SELECT BINARY userId AS owner, MAX(createdAt) AS moved
+        FROM egghead_MemberEmailChange WHERE oldHmac=? AND state='released' GROUP BY BINARY userId) c
+        ON c.owner=BINARY u.identifier AND u.identifier<>? AND c.moved<=a.refusedAt
       WHERE a.kind='address' AND a.identifier=? AND a.endedAt IS NULL
-      GROUP BY a.id,a.eventKey,a.source,a.refusedAt HAVING COUNT(u.id)=COUNT(c.id)`;
+      GROUP BY a.id,a.eventKey,a.source,a.refusedAt HAVING COUNT(u.id)=COUNT(c.owner)`;
 
 export function allowedMembershipStatement(sql: string) {
   if (sql === copyMarketing) return process.env["EGGHEAD_MARKETING_OPT_OUT"] === "true";

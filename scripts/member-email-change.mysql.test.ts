@@ -2619,6 +2619,10 @@ void test("release moves earlier refusals with the member and keeps later ones o
         [who.userId],
       );
     assert.deepEqual(await copies(), [{ originalId: "original" }]);
+    await db.execute(
+      "INSERT INTO egghead_MemberEmailChange (id,userId,oldHmac,newHmac,state,createdAt) VALUES (UUID(),?,?,?,'done','2019-01-01')",
+      [who.userId, await hash(who.oldEmail), await hash(who.newEmail)],
+    );
     const stale = await releasing(fake, who.oldEmail);
     await db.execute(
       "INSERT INTO egghead_MarketingOptOut (id,eventKey,kind,identifier,source,refusedAt) VALUES ('later','late','address',?,'test',UTC_TIMESTAMP(3))",
@@ -2629,12 +2633,12 @@ void test("release moves earlier refusals with the member and keeps later ones o
       [who.userId],
     );
     await refuses(stale.apply(), "PLAN_MISMATCH");
-    assert.deepEqual(await statesAt(who.oldEmail), ["done"]);
+    assert.deepEqual(await statesAt(who.oldEmail), ["done", "done"]);
     const release = await releasing(fake, who.oldEmail);
     assert.equal(release.dry["marketingKept"], 1);
     await db.query("RENAME TABLE egghead_MarketingOptOut TO offline");
     await assert.rejects(release.apply());
-    assert.deepEqual(await statesAt(who.oldEmail), ["done"]);
+    assert.deepEqual(await statesAt(who.oldEmail), ["done", "done"]);
     await db.query("RENAME TABLE offline TO egghead_MarketingOptOut");
     await release.apply();
     await saveMarketingOptOut(drizzle(db), {

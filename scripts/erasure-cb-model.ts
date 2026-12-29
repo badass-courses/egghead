@@ -336,6 +336,35 @@ function strings(value: Cell | undefined): string[] {
     return [value];
   }
 }
+const marketingProfileKey = (row: Row) => JSON.stringify([row["kind"], row["identifier"]]);
+
+/** A direct member row on an unshared event proves ownership of the
+ * profile. An address copied at signup cannot prove that on its own. */
+function marketingProfileOwners(stops: Row[]) {
+  const members = stops.filter((row) => row["kind"] === "user");
+  const direct = new Map(
+    members
+      .filter(
+        (member) =>
+          member["originalId"] === null &&
+          !members.some(
+            (r) => r["eventKey"] === member["eventKey"] && r["identifier"] !== member["identifier"],
+          ),
+      )
+      .map((row) => [row["eventKey"], row["identifier"]]),
+  );
+  const owners = new Map<string, Set<Cell>>();
+  for (const row of stops) {
+    if (row["kind"] !== "contact" && row["kind"] !== "cio") continue;
+    const member = direct.get(row["eventKey"]);
+    if (!member) continue;
+    const linkedMembers = owners.get(marketingProfileKey(row)) ?? new Set<Cell>();
+    linkedMembers.add(member);
+    owners.set(marketingProfileKey(row), linkedMembers);
+  }
+  return (row: Row) => owners.get(marketingProfileKey(row));
+}
+
 export async function buildPlan(input: {
   marketingKey?: string | undefined;
   snapshot: Snapshot;
@@ -707,27 +736,48 @@ export async function buildPlan(input: {
           (verified && r["kind"] === "address" && r["identifier"] === verified),
       );
       const events = new Set(mine.map((r) => r["eventKey"]));
+      const owners = marketingProfileOwners(stops);
+      const unproven = "MARKETING_PROFILE_OWNERSHIP_UNPROVEN";
       const other = new Set(
         stops
           .filter((r) => r["kind"] === "user" && r["identifier"] !== id)
           .map((r) => r["eventKey"]),
       );
+      for (const row of stops) {
+        const linked = owners(row);
+        if (!linked?.has(id)) continue;
+        if (linked.size > 1 || (other.has(row["eventKey"]) && !events.has(row["eventKey"])))
+          candidate.blockers.push(unproven);
+        else events.add(row["eventKey"]);
+      }
       selected.set(
         marketing,
         stops.filter((row) => {
           if (row["kind"] === "user") return row["identifier"] === id;
           if (row["kind"] === "address") {
             if (verified && verified === row["identifier"]) return true;
-            if (
-              events.has(row["eventKey"]) &&
-              (row["originalId"] !== null || other.has(row["eventKey"]))
-            ) {
+            if (events.has(row["eventKey"])) {
               keepHashes.add(row);
               return true;
             }
             return false;
           }
-          return events.has(row["eventKey"]) && !other.has(row["eventKey"]);
+          if (!events.has(row["eventKey"])) return false;
+          const linked = owners(row);
+          if (linked?.size === 1) {
+            if (linked.has(id)) return true;
+            if (
+              stops.some(
+                (owner) =>
+                  owner["kind"] === "user" &&
+                  owner["eventKey"] === row["eventKey"] &&
+                  linked.has(owner["identifier"] ?? null),
+              )
+            )
+              return false;
+          } else if (!linked && !other.has(row["eventKey"])) return true;
+          candidate.blockers.push(unproven);
+          return false;
         }),
       );
     } else if (stops.length) candidate.blockers.push("MARKETING_LIST_UNAVAILABLE");
@@ -1024,7 +1074,11 @@ export async function buildPlan(input: {
         // An address without its own verified block keeps only an independent refusal.
         let set: Row | null =
           marketingKey && keepHashes.has(row)
-            ? { originalId: null, eventKey: keyed(["detached", row["id"]], marketingKey) }
+            ? {
+                originalId: null,
+                endingKey: null,
+                eventKey: keyed(["detached", row["id"]], marketingKey),
+              }
             : null;
         if (
           typeof row["userId"] === "string" &&

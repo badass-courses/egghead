@@ -1,8 +1,7 @@
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { sql } from "drizzle-orm";
 import type { MySql2Database } from "drizzle-orm/mysql2";
-import { isLockConflict } from "../subscriptions/store";
-import { blockKey, marketingEnabled, marketingKey } from "./opt-out";
+import { blockKey, marketingEnabled, marketingKey, MissingMarketingKey } from "./opt-out";
 
 /** With the member locked, copy an unclaimed refusal once. If someone else
  * claimed it, every such owner must have left before this refusal and released
@@ -20,10 +19,11 @@ export async function copyAddressRefusals(
       SELECT UUID(),a.eventKey,'user',${userId},a.source,a.refusedAt,a.id
       FROM egghead_MarketingOptOut a
       LEFT JOIN egghead_MarketingOptOut u ON u.eventKey=a.eventKey AND u.kind='user'
-      LEFT JOIN egghead_MemberEmailChange c ON c.oldHmac=${oldHmac} AND c.state='released'
-        AND BINARY c.userId=BINARY u.identifier AND u.identifier<>${userId} AND c.createdAt<=a.refusedAt
+      LEFT JOIN (SELECT BINARY userId AS owner, MAX(createdAt) AS moved
+        FROM egghead_MemberEmailChange WHERE oldHmac=${oldHmac} AND state='released' GROUP BY BINARY userId) c
+        ON c.owner=BINARY u.identifier AND u.identifier<>${userId} AND c.moved<=a.refusedAt
       WHERE a.kind='address' AND a.identifier=${hash} AND a.endedAt IS NULL
-      GROUP BY a.id,a.eventKey,a.source,a.refusedAt HAVING COUNT(u.id)=COUNT(c.id)`,
+      GROUP BY a.id,a.eventKey,a.source,a.refusedAt HAVING COUNT(u.id)=COUNT(c.owner)`,
   );
 }
 
@@ -37,7 +37,18 @@ export async function copyAtSignup(
   try {
     await copyAddressRefusals(tx, userId, email);
   } catch (error) {
-    if (isLockConflict(error)) throw error;
+    // Only configuration and known table or column permission errors are
+    // safe to pass over. Other errors must abort the entire paid transaction.
+    if (!(error instanceof MissingMarketingKey) && !unavailableTable(error)) throw error;
     console.error("marketing_copy_failed count=1 alert=marketing-copy");
   }
+}
+
+function unavailableTable(error: unknown): boolean {
+  for (let depth = 0; depth < 4 && error instanceof Error; depth++) {
+    if ("errno" in error)
+      return error.errno === 1146 || error.errno === 1142 || error.errno === 1143;
+    error = error.cause;
+  }
+  return false;
 }

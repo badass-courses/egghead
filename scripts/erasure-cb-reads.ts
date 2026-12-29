@@ -559,8 +559,9 @@ export async function targeted(input: {
   await read("egghead_User", "id", [id]);
   const marketing = "egghead_MarketingOptOut";
   const { marketingKey } = input;
+  if (columns.some((c) => c.table === marketing) !== Boolean(marketingKey))
+    refuse("MARKETING_LIST_UNAVAILABLE");
   if (marketingKey) {
-    if (!columns.some((c) => c.table === marketing)) refuse("MARKETING_LIST_UNAVAILABLE");
     const email = data["egghead_User"]?.[0]?.["email"];
     const addresses = [...match.rawEmails, ...(typeof email === "string" ? [email] : [])];
     const hashes = await Promise.all(
@@ -583,6 +584,19 @@ export async function targeted(input: {
       "originalId",
       found.map((row) => row["id"] ?? null),
     );
+    const profiles = found.filter((row) => row["kind"] === "contact" || row["kind"] === "cio");
+    if (profiles.length) {
+      await read(
+        marketing,
+        "identifier",
+        profiles.map((row) => row["identifier"] ?? null),
+      );
+      await read(
+        marketing,
+        "eventKey",
+        found.map((row) => row["eventKey"] ?? null),
+      );
+    }
   }
   // Direct user-owned customer rows precede grants. Financial edge expansion follows later;
   // this is not global mapping-first ordering. A writer taking the same rows in another

@@ -24,7 +24,7 @@ export async function releaseMarketing(
     z.object({ userId: z.string(), email: z.string(), moved: z.string() }),
     `SELECT c.userId,u.email,CAST(c.createdAt AS CHAR) AS moved FROM egghead_MemberEmailChange c
       JOIN egghead_User u ON u.id=c.userId AND BINARY u.id=BINARY c.userId
-      WHERE c.oldHmac=? AND c.state='done' ORDER BY c.createdAt,c.id${lock}`,
+      WHERE c.oldHmac=? AND c.state='done' ORDER BY c.createdAt DESC,c.id${lock}`,
     [oldHmac],
   );
   const rows = await select(
