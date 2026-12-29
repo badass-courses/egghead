@@ -11,6 +11,9 @@ import { after, before as beforeAll, test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { StripePaymentAdapter } from "@coursebuilder/commerce/stripe-provider";
 import { EGGHEAD_STRIPE_CATALOGUE } from "@egghead/core/egghead-catalogue";
+import { drizzle } from "drizzle-orm/mysql2";
+import { saveMarketingOptOut, eventDigest } from "../apps/web/src/marketing/opt-out";
+import { copyAddressRefusals } from "../apps/web/src/marketing/copy";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import {
   hostedSignupCheckout,
@@ -1772,6 +1775,7 @@ const statesAt = async (address: string) =>
 const FORMER_ROUTE = { kind: "rails", reason: "former_address" };
 
 void test("a released address takes a new sign-up, and the member who left it keeps everything", async () => {
+  assert.deepEqual(await readRows("SHOW TABLES LIKE 'egghead_MarketingOptOut'"), []);
   const fake = fakeStripe();
   const who = await member();
   const customer = await pays(fake, who);
@@ -2591,5 +2595,92 @@ void test("the command line refuses loose files, the wrong database and the wron
     await refuses(connect(schema), "KEY_MISMATCH");
   } finally {
     process.env = env;
+  }
+});
+
+void test("release moves earlier refusals with the member and keeps later ones on the mailbox", async () => {
+  const fake = fakeStripe();
+  const who = await member();
+  const key = "synthetic-marketing";
+  process.env["EGGHEAD_MARKETING_OPT_OUT"] = "true";
+  process.env["EGGHEAD_MARKETING_HMAC_KEY"] = key;
+  const address = await suppressionHmac(who.oldEmail, key);
+  const current = await suppressionHmac(who.newEmail, key);
+  await db.query(await file("../apps/web/src/marketing/migrations/0001-marketing-opt-out.sql"));
+  try {
+    await db.execute(
+      "INSERT INTO egghead_MarketingOptOut (id,eventKey,kind,identifier,source,refusedAt) VALUES ('original',?,'address',?,'test','2020-01-01')",
+      [eventDigest("test", "early"), address],
+    );
+    await (await change(fake, who)).apply();
+    const copies = () =>
+      readRows(
+        "SELECT originalId FROM egghead_MarketingOptOut WHERE kind='user' AND identifier=? AND endedAt IS NULL",
+        [who.userId],
+      );
+    assert.deepEqual(await copies(), [{ originalId: "original" }]);
+    const stale = await releasing(fake, who.oldEmail);
+    await db.execute(
+      "INSERT INTO egghead_MarketingOptOut (id,eventKey,kind,identifier,source,refusedAt) VALUES ('later','late','address',?,'test',UTC_TIMESTAMP(3))",
+      [address],
+    );
+    await db.execute(
+      "INSERT INTO egghead_MarketingOptOut (id,eventKey,kind,identifier,source,refusedAt) VALUES ('named','late','user',?,'test',UTC_TIMESTAMP(3))",
+      [who.userId],
+    );
+    await refuses(stale.apply(), "PLAN_MISMATCH");
+    assert.deepEqual(await statesAt(who.oldEmail), ["done"]);
+    const release = await releasing(fake, who.oldEmail);
+    assert.equal(release.dry["marketingKept"], 1);
+    await db.query("RENAME TABLE egghead_MarketingOptOut TO offline");
+    await assert.rejects(release.apply());
+    assert.deepEqual(await statesAt(who.oldEmail), ["done"]);
+    await db.query("RENAME TABLE offline TO egghead_MarketingOptOut");
+    await release.apply();
+    await saveMarketingOptOut(drizzle(db), {
+      source: "test",
+      eventId: "early",
+      email: who.oldEmail,
+      refusedAt: new Date("2020-01-01"),
+    });
+    assert.equal((await copies()).length, 2);
+    assert.deepEqual(
+      await readRows(
+        "SELECT endReason FROM egghead_MarketingOptOut WHERE identifier=? ORDER BY eventKey",
+        [address],
+      ),
+      [{ endReason: "release" }, { endReason: null }],
+    );
+    assert.deepEqual(
+      await readRows(
+        "SELECT source FROM egghead_MarketingOptOut WHERE identifier=? AND endedAt IS NULL",
+        [current],
+      ),
+      [{ source: "test" }],
+    );
+    const next = await member();
+    await db.execute("UPDATE egghead_User SET email=? WHERE id=?", [who.oldEmail, next.userId]);
+    await drizzle(db).transaction((tx) => copyAddressRefusals(tx, next.userId, who.oldEmail));
+    assert.deepEqual(
+      await readRows(
+        "SELECT originalId FROM egghead_MarketingOptOut WHERE kind='user' AND identifier=?",
+        [next.userId],
+      ),
+      [{ originalId: "later" }],
+    );
+    await (await change(fake, { ...next, oldEmail: who.oldEmail })).apply();
+    assert.deepEqual(
+      await readRows(
+        "SELECT originalId FROM egghead_MarketingOptOut WHERE kind='user' AND identifier=?",
+        [next.userId],
+      ),
+      [{ originalId: "later" }],
+    );
+    // The same mailbox refusal has two account rows. Count the mailbox once.
+    assert.equal((await releasing(fake, who.oldEmail)).dry["marketingKept"], 1);
+  } finally {
+    delete process.env["EGGHEAD_MARKETING_OPT_OUT"];
+    delete process.env["EGGHEAD_MARKETING_HMAC_KEY"];
+    await db.query("RENAME TABLE egghead_MarketingOptOut TO completed_release_test");
   }
 });

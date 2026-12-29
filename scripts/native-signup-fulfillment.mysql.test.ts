@@ -9,6 +9,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { fileURLToPath } from "node:url";
 import { after, mock, test } from "node:test";
 import { z } from "zod";
@@ -309,9 +310,12 @@ async function rejectsWith(work: Promise<unknown>, code: string) {
   );
 }
 
-void test("fresh buyer: one user, personal org, guest customer and subscription; the intent drops its email", async () => {
+void test("fresh buyer: one user, personal org, guest customer and subscription; the intent drops its email", async (t) => {
+  const warnings = t.mock.method(console, "error", () => {});
+  assert.deepEqual(await rows("SHOW TABLES LIKE 'egghead_MarketingOptOut'"), []);
   const buyer = await guest("fresh");
   const result = await fulfil(buyer);
+  assert.equal(warnings.mock.callCount(), 0);
   const [user] = await usersFor(buyer.email);
   assert.equal(result.userId, user?.["id"]);
   assert.equal(result.signup, "native");
@@ -3532,3 +3536,35 @@ for (const signedIn of [true, false])
           assert.equal((await getOwnedTeamSubscription(userId))?.usedSeats, 2);
         });
       });
+
+void test("signup copies each open address refusal to its new account once", async () => {
+  const buyer = await guest("optout");
+  process.env["EGGHEAD_MARKETING_OPT_OUT"] = "true";
+  process.env["EGGHEAD_MARKETING_HMAC_KEY"] = "synthetic-marketing";
+  await pool.query(
+    readFileSync(
+      new URL("../apps/web/src/marketing/migrations/0001-marketing-opt-out.sql", import.meta.url),
+      "utf8",
+    ),
+  );
+  try {
+    const address = await suppressionHmac(buyer.email, "synthetic-marketing");
+    await pool.execute(
+      "INSERT INTO egghead_MarketingOptOut (id,eventKey,kind,identifier,source,refusedAt,endedAt) VALUES ('one','first','address',?,'test',UTC_TIMESTAMP(3),NULL),('two','second','address',?,'test',UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))",
+      [address, address],
+    );
+    const order = await fulfil(buyer);
+    await fulfil(buyer);
+    assert.deepEqual(
+      await rows(
+        "SELECT originalId, source FROM egghead_MarketingOptOut WHERE kind='user' AND identifier=?",
+        [order.userId],
+      ),
+      [{ originalId: "one", source: "test" }],
+    );
+  } finally {
+    delete process.env["EGGHEAD_MARKETING_OPT_OUT"];
+    delete process.env["EGGHEAD_MARKETING_HMAC_KEY"];
+    await pool.query("RENAME TABLE egghead_MarketingOptOut TO signup_test_optouts");
+  }
+});

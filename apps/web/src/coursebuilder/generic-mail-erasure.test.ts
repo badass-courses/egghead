@@ -153,14 +153,18 @@ it("a tombstoned stored target cannot borrow an unlisted source HMAC's permissio
 it("Customer.io refuses missing keys and permits an ordinary identity only after the ledger check", async () => {
   const { identifyCustomerIo } = await import("./customer-io");
   const identify = vi.fn(async () => "synthetic-profile");
-  expect(await identifyCustomerIo({ email: "ordinary@example.test", identify })).toEqual({
+  expect(
+    await identifyCustomerIo({ userId: "synthetic", email: "ordinary@example.test", identify }),
+  ).toEqual({
     status: "identified",
     result: "synthetic-profile",
   });
   expect(identify).toHaveBeenCalledTimes(1);
   vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", undefined);
   const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
-  expect(await identifyCustomerIo({ email: "ordinary@example.test", identify })).toEqual({
+  expect(
+    await identifyCustomerIo({ userId: "synthetic", email: "ordinary@example.test", identify }),
+  ).toEqual({
     status: "erased",
   });
   expect(identify).toHaveBeenCalledTimes(1);
@@ -249,7 +253,9 @@ it("ordinary disabled delivery reports suppression without an HTTP call", async 
 it("Customer.io identify refuses a lifted tombstone before invoking the producer", async () => {
   const { identifyCustomerIo } = await import("./customer-io");
   const identify = vi.fn(async () => "synthetic-profile");
-  expect(await identifyCustomerIo({ email: recipient, identify })).toEqual({ status: "erased" });
+  expect(await identifyCustomerIo({ userId: "synthetic", email: recipient, identify })).toEqual({
+    status: "erased",
+  });
   expect(identify).not.toHaveBeenCalled();
 });
 

@@ -182,6 +182,7 @@ export const deleteTables = [
   "Invite",
   "NativeSignupIntent",
   "MemberEmailChange",
+  "MarketingOptOut",
 ] as const;
 export const moneyTables = [
   "Purchase",
@@ -336,6 +337,7 @@ function strings(value: Cell | undefined): string[] {
   }
 }
 export async function buildPlan(input: {
+  marketingKey?: string | undefined;
   snapshot: Snapshot;
   columns: Column[];
   key: string;
@@ -410,6 +412,16 @@ export async function buildPlan(input: {
     ),
   );
   const digest = (email: string) => digestCache.get(normalizeSuppressionEmail(email)) ?? "";
+  const addressByBlock = new Map<string, string>();
+  const marketingKey = input.marketingKey;
+  if (marketingKey) {
+    await Promise.all(
+      [...digestCache].map(async ([address, hash]) => {
+        if (tombstones.has(hash))
+          addressByBlock.set(hash, await suppressionHmac(address, marketingKey));
+      }),
+    );
+  }
   const candidates: Candidate[] = [];
   const primaryByTable = new Map(
     [...new Set(columns.map((column) => column.table))].map((table) => [
@@ -682,6 +694,43 @@ export async function buildPlan(input: {
       if (row && !current.includes(row)) current.push(row);
       selected.set(hit.table, current);
     }
+    const marketing = "egghead_MarketingOptOut";
+    const stops = snapshot[marketing] ?? [];
+    const keepHashes = new Set<Row>();
+    if (marketingKey) {
+      const verified = addressByBlock.get(hmac);
+      // The same event ties an original to all its copies. Only the exact
+      // block just read under lock can take the place of an address refusal.
+      const mine = stops.filter(
+        (r) =>
+          (r["kind"] === "user" && r["identifier"] === id) ||
+          (verified && r["kind"] === "address" && r["identifier"] === verified),
+      );
+      const events = new Set(mine.map((r) => r["eventKey"]));
+      const other = new Set(
+        stops
+          .filter((r) => r["kind"] === "user" && r["identifier"] !== id)
+          .map((r) => r["eventKey"]),
+      );
+      selected.set(
+        marketing,
+        stops.filter((row) => {
+          if (row["kind"] === "user") return row["identifier"] === id;
+          if (row["kind"] === "address") {
+            if (verified && verified === row["identifier"]) return true;
+            if (
+              events.has(row["eventKey"]) &&
+              (row["originalId"] !== null || other.has(row["eventKey"]))
+            ) {
+              keepHashes.add(row);
+              return true;
+            }
+            return false;
+          }
+          return events.has(row["eventKey"]) && !other.has(row["eventKey"]);
+        }),
+      );
+    } else if (stops.length) candidate.blockers.push("MARKETING_LIST_UNAVAILABLE");
     const sessions = rows(snapshot, "Session").filter(owns);
     // Session has no createdAt, so an extant session is unprovable historical
     // activity: preserve. A native subject's own sessions are deleted with it.
@@ -899,7 +948,8 @@ export async function buildPlan(input: {
     // Scan email columns using the same HMAC, never SQL collation/equality. JSON strings are
     // matched exactly to known IDs/emails, not substrings or LIKE. Unmapped matches stop apply.
     for (const [table, source] of Object.entries(snapshot)) {
-      if (!isOwnedTable(table) || table === "egghead_ErasureSuppression") continue;
+      if (!isOwnedTable(table) || table === "egghead_ErasureSuppression" || table === marketing)
+        continue;
       if (retainedWriterPolicies.has(table)) {
         if (
           source.some((row) =>
@@ -971,7 +1021,11 @@ export async function buildPlan(input: {
           )
         )
           candidate.blockers.push("NON_PERSONAL_ORGANIZATION");
-        let set: Row | null = null;
+        // An address without its own verified block keeps only an independent refusal.
+        let set: Row | null =
+          marketingKey && keepHashes.has(row)
+            ? { originalId: null, eventKey: keyed(["detached", row["id"]], marketingKey) }
+            : null;
         if (
           typeof row["userId"] === "string" &&
           row["userId"] !== id &&

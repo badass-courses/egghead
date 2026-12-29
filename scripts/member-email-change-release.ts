@@ -12,6 +12,7 @@ import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
 import { customersReached } from "../apps/web/src/subscriptions/pilot";
 import type { ChangeDeps } from "./member-email-change";
 import { PLAN_MAX_AGE_MS, refuseChange, type RefusalCode } from "./member-email-change-model";
+import { releaseMarketing } from "./member-email-change-marketing";
 import { liveBilling, select } from "./member-email-change-read";
 
 const hmac = z.string().regex(/^[a-f0-9]{64}$/);
@@ -31,6 +32,7 @@ const releasePlanSchema = z.strictObject({
   /** The whole request, so its case and reviewer are part of what is approved. */
   requestSha256: hmac,
   addressHmac: hmac,
+  marketing: hmac.optional(),
   target: hmac,
   live: z.boolean(),
   /** The recorded changes this address is released from. */
@@ -155,8 +157,10 @@ export async function planRelease(deps: ChangeDeps, request: ReleaseRequest) {
   await deps.db.query("SET TRANSACTION READ ONLY");
   await deps.db.beginTransaction();
   let facts: AddressFacts;
+  let marketing;
   try {
     facts = await readAddress(deps, email, addressHmac, false);
+    marketing = await releaseMarketing(deps.db, email, addressHmac);
   } finally {
     await deps.db.rollback();
   }
@@ -170,6 +174,7 @@ export async function planRelease(deps: ChangeDeps, request: ReleaseRequest) {
     target: deps.target,
     live: deps.live,
     changes: facts.done,
+    ...(marketing && { marketing: marketing.digest }),
     customersAtAddress: customers.count,
   };
   return {
@@ -182,6 +187,7 @@ export async function planRelease(deps: ChangeDeps, request: ReleaseRequest) {
       refusals,
       planSha256: refusals.length ? null : bridgeHash(releasePlanText(plan)),
       changes: facts.done.length,
+      ...(marketing && { marketingKept: marketing.kept }),
       customersAtAddress: customers.count,
     },
   };
@@ -226,6 +232,8 @@ export async function applyRelease(
     if (refusals.length) refuseChange(...refusals);
     if (!sameIds(facts.done, plan.changes) || customers.count !== plan.customersAtAddress)
       refuseChange("PLAN_MISMATCH");
+    const marketing = await releaseMarketing(db, email, addressHmac, plan.marketing);
+    if (marketing?.digest !== plan.marketing) refuseChange("PLAN_MISMATCH");
     await db.query(
       "UPDATE egghead_MemberEmailChange SET state = 'released' WHERE oldHmac = ? AND state = 'done'",
       [addressHmac],

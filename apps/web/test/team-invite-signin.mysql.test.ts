@@ -4,6 +4,7 @@
 // schema first, on an empty loopback *_test database.
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { inspect } from "node:util";
 import { afterAll, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
@@ -242,6 +243,73 @@ describe("invitee link binding", () => {
 });
 
 describe("invitee seat claim", () => {
+  it("seats a new member through a missing list and retries the whole claim after a real copy deadlock", async () => {
+    const key = "synthetic-marketing";
+    process.env["EGGHEAD_MARKETING_OPT_OUT"] = "true";
+    process.env["EGGHEAD_MARKETING_HMAC_KEY"] = key;
+    const warn = vi.spyOn(console, "error").mockImplementation(() => {});
+    const holder = await pool().getConnection();
+    try {
+      const missing = await team(2);
+      expect((await claimTeamInviteSeat(missing, deps(cbNew))).status).toBe("assigned");
+      expect(warn).toHaveBeenCalledWith("marketing_copy_failed count=1 alert=marketing-copy");
+      await pool().query(
+        readFileSync(
+          new URL("../src/marketing/migrations/0001-marketing-opt-out.sql", import.meta.url),
+          "utf8",
+        ),
+      );
+      const t = await team(2);
+      const full = await team(1);
+      const seed =
+        "INSERT INTO egghead_MarketingOptOut (id,eventKey,kind,identifier,source,refusedAt) VALUES (?,?,'address',?,'test',UTC_TIMESTAMP(3))";
+      await pool().execute(seed, ["invited", "first", await suppressionHmac(t.email, key)]);
+      await pool().execute(seed, ["full", "second", await suppressionHmac(full.email, key)]);
+      expect(await claimTeamInviteSeat(full, deps(cbNew))).toEqual({ status: "full" });
+      expect(await rows("SELECT id FROM egghead_MarketingOptOut WHERE kind='user'")).toEqual([]);
+      await holder.beginTransaction();
+      // Give the rival more writes, so MySQL rolls back the claim when the locks cross.
+      await mapInOrder(
+        Array.from({ length: 24 }, () => randomUUID()),
+        async (id) => holder.execute(seed, [id, id, id]),
+      );
+      await holder.query("SELECT id FROM egghead_MarketingOptOut WHERE id='invited' FOR UPDATE");
+      let attempts = 0;
+      const result = claimTeamInviteSeat(t, {
+        ...deps(cbNew),
+        newUserId: () => {
+          attempts++;
+          return randomUUID();
+        },
+      });
+      await vi.waitFor(
+        async () =>
+          expect(
+            (await rows("SELECT 1 FROM information_schema.innodb_trx WHERE trx_state='LOCK WAIT'"))
+              .length,
+          ).toBeGreaterThan(0),
+        { interval: 150, timeout: 5000 },
+      );
+      await holder.execute("SELECT id FROM egghead_Subscription WHERE id=? FOR UPDATE", [
+        t.subscriptionId,
+      ]);
+      await holder.rollback();
+      const assigned = await result;
+      assert.ok("userId" in assigned);
+      expect(attempts).toBe(2);
+      expect(await usersWith(t.email)).toEqual([assigned.userId]);
+      expect(await seated(t.subscriptionId)).toEqual([t.ownerId, assigned.userId]);
+      expect(
+        await rows("SELECT identifier,originalId FROM egghead_MarketingOptOut WHERE kind='user'"),
+      ).toEqual([{ identifier: assigned.userId, originalId: "invited" }]);
+    } finally {
+      delete process.env["EGGHEAD_MARKETING_OPT_OUT"];
+      delete process.env["EGGHEAD_MARKETING_HMAC_KEY"];
+      await holder.rollback();
+      holder.release();
+      warn.mockRestore();
+    }
+  }, 15000);
   it("creates the invited account with its personal organization and seats it, then mints once", async () => {
     const t = await team(3);
     const invite = { subscriptionId: t.subscriptionId, email: t.email };

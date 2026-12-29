@@ -479,6 +479,7 @@ export async function lockPrimaryRows(
   return result;
 }
 export async function targeted(input: {
+  marketingKey?: string | undefined;
   db: Db;
   columns: Column[];
   id: string;
@@ -556,6 +557,33 @@ export async function targeted(input: {
   data["egghead_User"] = [];
   await read("egghead_ErasureSuppression", "hmac", [match.hmac]);
   await read("egghead_User", "id", [id]);
+  const marketing = "egghead_MarketingOptOut";
+  const { marketingKey } = input;
+  if (marketingKey) {
+    if (!columns.some((c) => c.table === marketing)) refuse("MARKETING_LIST_UNAVAILABLE");
+    const email = data["egghead_User"]?.[0]?.["email"];
+    const addresses = [...match.rawEmails, ...(typeof email === "string" ? [email] : [])];
+    const hashes = await Promise.all(
+      addresses.map((address) => suppressionHmac(address, marketingKey)),
+    );
+    await read(marketing, "identifier", [id, ...hashes]);
+    const found = data[marketing] ?? [];
+    await read(
+      marketing,
+      "id",
+      found.map((row) => row["originalId"] ?? null),
+    );
+    await read(
+      marketing,
+      "eventKey",
+      found.map((row) => row["eventKey"] ?? null),
+    );
+    await read(
+      marketing,
+      "originalId",
+      found.map((row) => row["id"] ?? null),
+    );
+  }
   // Direct user-owned customer rows precede grants. Financial edge expansion follows later;
   // this is not global mapping-first ordering. A writer taking the same rows in another
   // order can deadlock with this one: MySQL stops one side, and either is safe to rerun.
@@ -717,6 +745,7 @@ export function findingsFor(discovery: Discovery) {
             userColumns.has(hit.column) ||
             ["fields", "payload", "metadata"].includes(hit.column) ||
             (hit.table === "egghead_User" && hit.column === "id") ||
+            (hit.table === "egghead_MarketingOptOut" && hit.column === "identifier") ||
             // A native sign-in link stores the CB user id it signs in as its token.
             (hit.table === "egghead_VerificationToken" &&
               hit.column === "token" &&
