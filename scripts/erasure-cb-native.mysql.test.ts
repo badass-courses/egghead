@@ -298,7 +298,13 @@ async function seedBuyer(input: {
   stripe.set(id, { live: 0, latest: Date.parse("2026-11-01T00:00:00Z"), complete: true });
   rails.set(hmac, input.facts ?? unknownToRails());
   if (input.request ?? true)
-    requests.push({ hmac, requestedAt, reviewer: "desk-fixture", supportReference: `case-${id}` });
+    requests.push({
+      hmac,
+      requestedAt,
+      reviewer: "desk-fixture",
+      supportReference: `case-${id}`,
+      provenBy: "own-address" as const,
+    });
   return hmac;
 }
 
@@ -503,15 +509,22 @@ const subscriptionChange = (candidate: Candidate) =>
 
 void test("the request file is canonical, pinned by its bytes, and unique per subject", async () => {
   const file = {
-    version: 1 as const,
+    version: 2 as const,
     approval: "desk-review-fixture",
     requests: [
-      { hmac: "b".repeat(64), requestedAt, reviewer: "desk", supportReference: "case-2" },
+      {
+        hmac: "b".repeat(64),
+        requestedAt,
+        reviewer: "desk",
+        supportReference: "case-2",
+        provenBy: "own-address" as const,
+      },
       {
         hmac: "a".repeat(64),
         requestedAt: "2026-12-01",
         reviewer: "desk",
         supportReference: "case-1",
+        provenBy: "own-address" as const,
       },
     ],
   };
@@ -534,7 +547,13 @@ void test("the request file is canonical, pinned by its bytes, and unique per su
 });
 
 void test("a request naming no selected subject, or dated after the run, refuses the run", () => {
-  const request = { hmac: "c".repeat(64), requestedAt, reviewer: "desk", supportReference: "case" };
+  const request = {
+    hmac: "c".repeat(64),
+    requestedAt,
+    reviewer: "desk",
+    supportReference: "case",
+    provenBy: "own-address" as const,
+  };
   assert.throws(
     () => applyNativeRequests({ requests: [request], rails, candidates: new Set(), asOf }),
     /NATIVE_REQUEST_SUBJECT_NOT_DISCOVERED/,
@@ -908,7 +927,7 @@ void test("a named account never answers for someone else who had the address si
 
 const namedFile = (requested: string, named: boolean) =>
   `${JSON.stringify({
-    version: 1,
+    version: 2,
     approval: "desk-review-fixture",
     requests: [
       {
@@ -916,6 +935,7 @@ const namedFile = (requested: string, named: boolean) =>
         requestedAt: requested,
         reviewer: "desk",
         supportReference: "case-1",
+        provenBy: "own-address" as const,
         ...(named ? { userId: "uma", askedHmac: "a".repeat(64) } : {}),
       },
     ],
@@ -1503,9 +1523,17 @@ void test("an email change saved at the same moment is seen, or sees the rows", 
 void test("the request pin covers raw bytes: a BOM or an invalid UTF-8 byte refuses even when pinned", async () => {
   const dir = await mkdtemp(path.join(process.env["TMPDIR"] ?? tmpdir(), "native-request-"));
   const canonical = canonicalNativeRequests({
-    version: 1,
+    version: 2,
     approval: "desk-review-fixture",
-    requests: [{ hmac: "d".repeat(64), requestedAt, reviewer: "desk", supportReference: "case" }],
+    requests: [
+      {
+        hmac: "d".repeat(64),
+        requestedAt,
+        reviewer: "desk",
+        supportReference: "case",
+        provenBy: "own-address" as const,
+      },
+    ],
   });
   const good = path.join(dir, "good.json");
   await writeFile(good, canonical);
@@ -1543,24 +1571,28 @@ void test("the writer's preflight check passes only a fresh, matching receipt wh
     requestedAt,
     reviewer: "d",
     supportReference: "case-ok",
+    provenBy: "own-address" as const,
   };
   const held = {
     hmac: `${"2".repeat(16)}${"0".repeat(48)}`,
     requestedAt,
     reviewer: "d",
     supportReference: "case-held",
+    provenBy: "own-address" as const,
   };
   const missing = {
     hmac: `${"3".repeat(16)}${"0".repeat(48)}`,
     requestedAt,
     reviewer: "d",
     supportReference: "case-missing",
+    provenBy: "own-address" as const,
   };
   const paid = {
     hmac: `${"4".repeat(16)}${"0".repeat(48)}`,
     requestedAt,
     reviewer: "d",
     supportReference: "case-paid",
+    provenBy: "own-address" as const,
   };
   const receipt = (overrides: Record<string, unknown> = {}) => {
     const bytes = Buffer.from(

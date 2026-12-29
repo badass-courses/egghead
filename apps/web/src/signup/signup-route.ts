@@ -323,6 +323,35 @@ const storedEmails = z.array(z.object({ email: z.string() }));
 const releasedMembers = z.array(z.object({ railsUserId: z.string(), email: z.string() }));
 
 /**
+ * Rails ids of the members an operator moved off this address and released it from,
+ * unless they have it again. The erasure pass decides by the same rule whose rows of
+ * the index go with a deleted person.
+ */
+export async function releasedRailsIds(
+  client: SqlQueryClient,
+  emailNormalized: string,
+  suppressionKey: string,
+): Promise<ReadonlySet<string>> {
+  const [rows] = await client
+    .query(
+      "SELECT CAST(u.legacyRailsUserId AS CHAR) AS railsUserId, u.email AS email FROM egghead_MemberEmailChange AS c INNER JOIN egghead_User AS u ON u.id = c.userId WHERE c.oldHmac = ? AND c.state = 'released' AND u.legacyRailsUserId IS NOT NULL",
+      [await suppressionHmac(emailNormalized, suppressionKey)],
+    )
+    .catch((error: unknown) => {
+      // Before the reviewed DDL there are no recorded changes.
+      if (isMissingTableError(error)) return [[]];
+      throw error;
+    });
+  return new Set(
+    releasedMembers
+      .parse(rows)
+      // Moved back since: the row is theirs again.
+      .filter((member) => !storedEmailIs(member.email, emailNormalized))
+      .map((member) => member.railsUserId),
+  );
+}
+
+/**
  * MySQL readers over one CB connection or pool. Keys come from `process.env`.
  * In production pass getMembershipSqlClient(): the membership writer's guarded
  * primary pool, never a cached replica, so a fresh erasure is seen. Each
@@ -360,26 +389,10 @@ export function mysqlSignupRouteReaders(client: SqlQueryClient): SignupRouteRead
               return hasRunningOldPlan(input);
             },
             releasedRailsIds: (emailNormalized) =>
-              guarded("former_address_read_failed", async () => {
+              guarded("former_address_read_failed", () => {
                 const key = process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
                 if (!key) throw new Error("Suppression key is missing");
-                const [rows] = await client
-                  .query(
-                    "SELECT CAST(u.legacyRailsUserId AS CHAR) AS railsUserId, u.email AS email FROM egghead_MemberEmailChange AS c INNER JOIN egghead_User AS u ON u.id = c.userId WHERE c.oldHmac = ? AND c.state = 'released' AND u.legacyRailsUserId IS NOT NULL",
-                    [await suppressionHmac(emailNormalized, key)],
-                  )
-                  .catch((error: unknown) => {
-                    // Before the reviewed DDL there are no recorded changes.
-                    if (isMissingTableError(error)) return [[]];
-                    throw error;
-                  });
-                return new Set(
-                  releasedMembers
-                    .parse(rows)
-                    // Moved back since: the row is theirs again.
-                    .filter((member) => !storedEmailIs(member.email, emailNormalized))
-                    .map((member) => member.railsUserId),
-                );
+                return releasedRailsIds(client, emailNormalized, key);
               }),
           },
         }),

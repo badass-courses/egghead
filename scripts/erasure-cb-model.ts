@@ -13,6 +13,7 @@ import {
   legacyIndexMarkers,
   legacyIndexRowMatches,
   legacyIndexSubject,
+  railsIdOf,
   type LegacyIndexAccess,
 } from "./erasure-cb-legacy-index";
 import { reviewedUnknownAccount, type ReviewedBlockerException } from "./erasure-cb-exceptions";
@@ -22,6 +23,7 @@ import {
   NATIVE_REQUEST_INELIGIBLE,
   NATIVE_REQUEST_SOURCE,
 } from "./erasure-cb-native-request";
+import { SHARED_ADDRESS_UNANSWERED, type Neighbour } from "./erasure-cb-shared-address";
 import { scrubSubscriptionFields } from "./erasure-cb-subscription-fields";
 import {
   NATIVE_SIGNUP_INTENT_TABLE,
@@ -92,6 +94,8 @@ export type Candidate = {
   changes: Change[];
   /** Erased-Rails-id markers to record (index-key digests); omitted when none. */
   legacyIndexMarkers?: string[];
+  /** Other old accounts whose index rows at this address stay; omitted when none. */
+  legacyIndexStays?: string[];
   /** Rails ids that have this address today and aren't this person; omitted when none. */
   newerRailsUserIds?: string[];
   /** Only when they'd be `paid` without erasure-cb-earlier-payment.ts. */
@@ -348,6 +352,8 @@ export async function buildPlan(input: {
   payloadMatches?: readonly { hmac: string; table: string; key: Row }[];
   /** The custody decision for the legacy identity index; required when the table exists. */
   legacyIndex?: LegacyIndexAccess;
+  /** By account id: the other old accounts at their address. Any other row there holds them. */
+  neighbours?: ReadonlyMap<string, readonly Neighbour[]>;
 }): Promise<{ candidates: Candidate[]; blockers: string[] }> {
   const { snapshot, columns, key, asOf, stripe } = input;
   const blockers: string[] = [];
@@ -447,6 +453,7 @@ export async function buildPlan(input: {
               user,
               rawEmails: match?.rawEmails ?? [],
               rail,
+              neighbours: input.neighbours?.get(id) ?? [],
             });
             const markers = await legacyIndexMarkers(legacyIndex, subject);
             return [id, { subject, markers }] as const;
@@ -610,6 +617,7 @@ export async function buildPlan(input: {
       ),
     );
     // The subject's index rows: by Rails id or by email HMAC under the index key.
+    // Another old account at the address needs an answer first.
     const indexSubject = indexSubjects.get(id)?.subject;
     const indexMarkers = indexSubjects.get(id)?.markers ?? [];
     if (indexMarkers.length) candidate.legacyIndexMarkers = indexMarkers;
@@ -620,12 +628,29 @@ export async function buildPlan(input: {
           legacyIndexRowMatches(row, indexSubject),
         ),
       );
+      const neighbours = input.neighbours?.get(id) ?? [];
+      for (const { hold } of neighbours) if (hold) candidate.blockers.push(hold);
+      const known = new Set([
+        ...indexSubject.railsUserIds,
+        ...neighbours.map(({ railsUserId }) => railsUserId),
+      ]);
+      const others = (snapshot[LEGACY_INDEX_TABLE] ?? []).filter(
+        (row) =>
+          typeof row["emailHmac"] === "string" &&
+          indexSubject.emailHmacs.includes(row["emailHmac"]),
+      );
+      if (others.some((row) => !known.has(railsIdOf(row))))
+        candidate.blockers.push(SHARED_ADDRESS_UNANSWERED);
+      const stays = indexSubject.stays.filter((railsUserId) =>
+        others.some((row) => railsIdOf(row) === railsUserId),
+      );
+      if (stays.length) candidate.legacyIndexStays = stays;
     }
-    // A native request covers only a subject Rails never knew: its suppression
-    // row came from a native request, its user has no Rails id, and the legacy
-    // identity index has no row for it. Anything else holds. Don't look at
-    // `rail?.erasureAt` here: an accepted request always brings its own, so
-    // every native request would hold.
+    // The suppression row of a native request came from one, too. Its user has the
+    // Rails id its facts are about, or none if Rails never knew them. Anything else
+    // holds. Don't look at `rail?.erasureAt` here: an accepted request always
+    // brings its own, so every native request would hold.
+    const railsUserId = rail?.resolvedRailsUserId ?? null;
     if (
       native &&
       (!rows(snapshot, "ErasureSuppression").some(
@@ -634,12 +659,11 @@ export async function buildPlan(input: {
           row["liftedAt"] === null &&
           row["source"] === NATIVE_REQUEST_SOURCE,
       ) ||
-        (user["legacyRailsUserId"] ?? null) !== null ||
-        boundRailsId(user) !== null ||
-        // With the index table present, only a keyed read that finds no row
-        // proves Rails never knew the address; with no table there is no row.
-        (columns.some((column) => column.table === LEGACY_INDEX_TABLE) && !indexSubject) ||
-        (selected.get(LEGACY_INDEX_TABLE) ?? []).length > 0) &&
+        (user["legacyRailsUserId"] ?? null) !== railsUserId ||
+        boundRailsId(user) !== railsUserId ||
+        // With the index table present, only a keyed read says who else is at the
+        // address; with no table there is no row.
+        (columns.some((column) => column.table === LEGACY_INDEX_TABLE) && !indexSubject)) &&
       !candidate.blockers.includes(NATIVE_REQUEST_INELIGIBLE)
     )
       candidate.blockers.push(NATIVE_REQUEST_INELIGIBLE);
@@ -802,7 +826,8 @@ export async function buildPlan(input: {
     if (rail && afterErasure(date(rail.lastSignInAt)) && !signInFromDeletion(rail)) returned = true;
     // A browser or an app that was still signed in needs no new sign-in.
     if ((rail?.activityAfterDeletion ?? 0) > 0) returned = true;
-    // Rails never knew a native subject, so there's nothing to count for one.
+    // A request has no deletion in Rails to count from. Rails either never knew this
+    // person, or its last sign-in (above) says whether they came back.
     if (!native && !timeUnknown && rail?.activityAfterDeletion === undefined)
       candidate.blockers.push("RAILS_ACTIVITY_NOT_READ");
     if (
@@ -880,9 +905,7 @@ export async function buildPlan(input: {
           subscriptions,
         })
       : null;
-    const paid = native
-      ? candidate.liveSubscriptions > 0 || cbLive
-      : livePlan || (paidRecently && !earlierPayment);
+    const paid = native ? livePlan || cbLive : livePlan || (paidRecently && !earlierPayment);
     const older = olderPurchases({ asOf, rails: rail, purchases, charges });
     if (older.length) candidate.olderPurchases = older;
     const reviewedGroup =
@@ -1153,8 +1176,7 @@ export async function buildPlan(input: {
         if (reviewedGroup === "delete") candidate.group = "held: unresolved coverage";
       }
     } else if (
-      // A native subject has no Rails id by definition; its own rules above
-      // require that the CB user carries no Rails binding either.
+      // A native subject's own rules above say which Rails id it has, if any.
       !native &&
       !timeUnknown &&
       rail?.preAxiomBindings !== undefined &&
@@ -1367,6 +1389,9 @@ export function publicReceipt(input: {
     legacyIndexMarkers: plan.candidates
       .filter((candidate) => candidate.group === "delete")
       .reduce((sum, candidate) => sum + (candidate.legacyIndexMarkers?.length ?? 0), 0),
+    legacyIndexStays: plan.candidates
+      .filter((candidate) => candidate.group === "delete")
+      .reduce((sum, candidate) => sum + (candidate.legacyIndexStays?.length ?? 0), 0),
     newerRailsAccounts: plan.candidates.reduce(
       (sum, c) => sum + (c.newerRailsUserIds?.length ?? 0),
       0,
@@ -1383,6 +1408,7 @@ export function publicReceipt(input: {
       paidChargesAfterErasure: c.paidChargesAfterErasure,
       blockers: [...new Set(c.blockers)].toSorted(),
       legacyIndexMarkers: c.group === "delete" ? (c.legacyIndexMarkers?.length ?? 0) : 0,
+      legacyIndexStays: c.group === "delete" ? (c.legacyIndexStays?.length ?? 0) : 0,
       newerRailsAccounts: c.newerRailsUserIds?.length ?? 0,
       unfinishedEmailChanges: unfinishedEmailChanges(c),
       tables: Object.fromEntries(

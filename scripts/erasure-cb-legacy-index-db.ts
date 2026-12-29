@@ -6,6 +6,7 @@ import {
   LegacyIdentityKeyRefused,
   legacyIdentityKey,
   legacyIdentityKeyFingerprint,
+  legacyRailsIdMarker,
   suppressionKeyFingerprint,
   type LegacyIdentityKey,
 } from "../apps/web/src/signup/legacy-identity-hmac";
@@ -214,6 +215,29 @@ export async function legacyIndexMarkersPresent(
   return Number(rows[0]?.["n"] ?? 0);
 }
 
+/** Of these Rails ids, the ones with a deletion mark of this key generation. */
+export async function deletedRailsIds(
+  db: Db,
+  access: LegacyIndexAccess,
+  railsUserIds: readonly string[],
+  deadlineAt?: number,
+): Promise<ReadonlySet<string>> {
+  if (access.kind === "absent" || !railsUserIds.length) return new Set();
+  const markers = new Map(
+    await Promise.all(
+      railsUserIds.map(async (id) => [await legacyRailsIdMarker(id, access.key), id] as const),
+    ),
+  );
+  const rows = await queryRows(
+    db,
+    `SELECT railsIdHmac FROM ${LEGACY_INDEX_MARKER_TABLE} WHERE keyFingerprint = ? AND railsIdHmac IN (${markerList([...markers.keys()])})`,
+    [access.fingerprint, ...markers.keys()],
+    timeout(deadlineAt),
+  );
+  const marked = new Set(rows.map((row) => row["railsIdHmac"]));
+  return new Set([...markers].flatMap(([marker, id]) => (marked.has(marker) ? [id] : [])));
+}
+
 const DB_NOW_MS = "CAST(ROUND(UNIX_TIMESTAMP(NOW(3)) * 1000) AS UNSIGNED)";
 
 /** Under the held lock: stamp the last erasure (database clock, monotonic) and its run. */
@@ -286,7 +310,8 @@ export async function holdLegacyIndexForReadback(
 
 /**
  * Rows still selecting the subject: by Rails id and, with keyed access, by
- * index-key email HMAC. Custody decided absent but the table exists now: the
+ * index-key email HMAC. Only the rows of an account that stays, by its id, may
+ * still be at the address. Custody decided absent but the table exists now: the
  * DDL landed during the pass, so this subject's address rows and markers were
  * never planned and zero cannot be proved. Refuses; rerun the pass.
  */
@@ -309,8 +334,11 @@ export async function legacyIndexRemaining(
     values.push(...subject.railsUserIds);
   }
   if (access.kind === "keyed" && subject.emailHmacs.length) {
-    predicates.push(`emailHmac IN (${subject.emailHmacs.map(() => "?").join(",")})`);
-    values.push(...subject.emailHmacs);
+    const stays = subject.stays.length
+      ? ` AND railsUserId NOT IN (${subject.stays.map(() => "?").join(",")})`
+      : "";
+    predicates.push(`(emailHmac IN (${subject.emailHmacs.map(() => "?").join(",")})${stays})`);
+    values.push(...subject.emailHmacs, ...subject.stays);
   }
   if (!predicates.length) return 0;
   const rows = await queryRows(

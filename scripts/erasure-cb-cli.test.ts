@@ -6428,8 +6428,9 @@ async function nativeTarget(f: Awaited<ReturnType<typeof setup>>) {
     requestedAt: "2023-01-02T09:30:00.000Z",
     reviewer: "fixture-reviewer",
     supportReference: "case-fixture",
+    provenBy: "own-address" as const,
   };
-  const reviewed = { version: 1 as const, approval: "fixture-review", requests: [request] };
+  const reviewed = { version: 2 as const, approval: "fixture-review", requests: [request] };
   const file = path.join(f.dir, "native-requests.json");
   const requestBytes = canonicalNativeRequests(reviewed);
   await writeFile(file, requestBytes);
@@ -6868,7 +6869,7 @@ async function productionEvidence(
 async function nativeRequestOnly(f: Awaited<ReturnType<typeof setup>>) {
   await f.db.execute("DELETE FROM egghead_ErasureSuppression WHERE hmac = ?", [f.hmac]);
   const reviewed = {
-    version: 1 as const,
+    version: 2 as const,
     approval: "fixture-review",
     requests: [
       {
@@ -6876,6 +6877,7 @@ async function nativeRequestOnly(f: Awaited<ReturnType<typeof setup>>) {
         requestedAt: "2023-01-02T00:00:00.000Z",
         reviewer: "fixture-reviewer",
         supportReference: "case-fixture",
+        provenBy: "own-address" as const,
       },
     ],
   };
@@ -7212,7 +7214,7 @@ void test("CLI native request under a subject filter: a selected native subject 
     await writeFile(f.railsPath, bytes);
     f.args[f.args.indexOf("--rails-sha") + 1] = sha(bytes);
     const reviewed = canonicalNativeRequests({
-      version: 1,
+      version: 2,
       approval: "fixture-review",
       requests: [
         {
@@ -7220,6 +7222,7 @@ void test("CLI native request under a subject filter: a selected native subject 
           requestedAt: "2023-01-02T00:00:00.000Z",
           reviewer: "fixture-reviewer",
           supportReference: "case-fixture",
+          provenBy: "own-address" as const,
         },
       ],
     });
