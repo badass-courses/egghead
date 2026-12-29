@@ -9,6 +9,9 @@ const mocks = vi.hoisted(() => ({
   findEdges: vi.fn(),
   updateFields: vi.fn(),
   send: vi.fn(),
+  captions: vi.fn(() => "srt"),
+  wordCaptions: vi.fn(() => "word-srt"),
+  text: vi.fn(() => "transcript"),
 }));
 vi.mock("server-only", () => ({}));
 vi.mock("next/cache", () => ({ revalidateTag: vi.fn() }));
@@ -24,10 +27,11 @@ vi.mock("@/db", () => ({
   courseBuilderAdapter: { updateContentResourceFields: mocks.updateFields },
 }));
 vi.mock("@coursebuilder/core/providers/deepgram", () => ({
-  srtFromTranscriptResult: () => "srt",
-  wordLevelSrtFromTranscriptResult: () => "word-srt",
-  transcriptAsParagraphsWithTimestamps: () => "transcript",
+  srtFromTranscriptResult: mocks.captions,
+  wordLevelSrtFromTranscriptResult: mocks.wordCaptions,
+  transcriptAsParagraphsWithTimestamps: mocks.text,
 }));
+import { saveTranscript } from "../../src/lib/transcript-query";
 import { updateTranscript } from "../../src/lib/transcript-actions";
 import type { DeepgramResponse } from "../../src/lib/transcript-deepgram-response";
 
@@ -74,6 +78,9 @@ const rows = new Map([
 const parentOf: Record<string, string> = { video_a: "post_a", video_b: "post_b" };
 
 const expectNoWrites = () => {
+  expect(mocks.captions).not.toHaveBeenCalled();
+  expect(mocks.wordCaptions).not.toHaveBeenCalled();
+  expect(mocks.text).not.toHaveBeenCalled();
   expect(mocks.updateFields).not.toHaveBeenCalled();
   expect(mocks.send).not.toHaveBeenCalled();
 };
@@ -150,6 +157,21 @@ describe("updateTranscript checks the video and its parent post first (sec-20261
       expect.objectContaining({ id: "video_a", fields: expect.objectContaining({ srt: "srt" }) }),
     );
     expect(mocks.send).toHaveBeenCalledTimes(2);
+  });
+
+  it("uses the stored video ID for both saves, both events and the result", async () => {
+    storedVideo("video_a");
+    const ability = getAbility({ user: { id: "alice", roles: [role("contributor")] } });
+    const saved = await saveTranscript(ability, "VIDEO_A", transcript);
+    expect(mocks.updateFields.mock.calls.map(([entry]) => entry.id)).toEqual([
+      "raw-transcript-video_a",
+      "video_a",
+    ]);
+    expect(mocks.send.mock.calls.map(([event]) => event.data.videoResourceId)).toEqual([
+      "video_a",
+      "video_a",
+    ]);
+    expect(saved.videoResourceId).toBe("video_a");
   });
 
   it("lets an admin save any video's transcript", async () => {

@@ -60,8 +60,16 @@ export function buildContentMcpServer(
         Effect.either,
       ),
     );
-    if ("left" in result)
-      return { isError: true, content: [{ type: "text", text: JSON.stringify(result.left) }] };
+    if ("left" in result) {
+      const failure =
+        headless &&
+        result.left.code === "InvalidInput" &&
+        (params.name === "create_post" || params.name === "create_draft") &&
+        !params.arguments?.idempotencyKey
+          ? { code: "InvalidInput", message: "Send an idempotencyKey and keep it for retries." }
+          : result.left;
+      return { isError: true, content: [{ type: "text", text: JSON.stringify(failure) }] };
+    }
     return {
       structuredContent: result.right,
       content: [{ type: "text", text: JSON.stringify(result.right, null, 2) }],

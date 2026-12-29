@@ -12,6 +12,12 @@ export class ContentFailure extends Schema.TaggedError<ContentFailure>()("Conten
     "Unauthorized",
     "Conflict",
     "UnsupportedPost",
+    "UnsupportedCredits",
+    "AuthorUnavailable",
+    "InvalidTranscript",
+    "TranscriptUnavailable",
+    "VideoParentConflict",
+    "TranscriptSavedIncomplete",
     "UnsupportedCourse",
     "StructurePaused",
     "LessonAccessChange",
@@ -22,8 +28,8 @@ export class ContentFailure extends Schema.TaggedError<ContentFailure>()("Conten
   message: Schema.String,
   id: Schema.optional(id),
   currentState: Schema.optional(Schema.String),
-  currentVersion: Schema.optional(id),
   failedIds: Schema.optional(Schema.Array(id)),
+  warnings: Schema.optional(Schema.Array(Schema.String)),
   changes: Schema.optional(
     Schema.Array(
       Schema.Struct({
@@ -112,15 +118,16 @@ export const getPostContract = defineContract("get_post", {
   output: DraftPost,
   annotations: read,
 });
+const draftInput = Schema.Struct({
+  title: text(2, 90),
+  body: text(0, 200000),
+  postType: Schema.Literal("lesson", "article", "podcast", "course"),
+  fields: DraftFields,
+});
 export const createDraftContract = defineContract("create_draft", {
   ...common,
   description: "Create a native CourseBuilder draft. Does not publish or write to Rails.",
-  input: Schema.Struct({
-    title: text(2, 90),
-    body: text(0, 200000),
-    postType: Schema.Literal("lesson", "article", "podcast", "course"),
-    fields: DraftFields,
-  }),
+  input: draftInput,
   output: DraftPost,
   annotations: write,
 });
@@ -141,10 +148,17 @@ export const listVersionedPostsContract = {
   ...listPostsContract,
   output: Schema.Struct({ ...ContentPage.fields, posts: Schema.Array(VersionedDraft) }),
 };
-export const createVersionedDraftContract = { ...createDraftContract, output: VersionedDraft };
+export const createVersionedDraftContract = {
+  ...createDraftContract,
+  description:
+    "Create a draft. Reuse the same idempotencyKey on retry. Keys are shared with create_post. When created=false, nothing was written and the response shows the stored text.",
+  input: Schema.Struct({ ...draftInput.fields, idempotencyKey: id }),
+  output: Schema.Struct({ ...VersionedDraft.fields, created: Schema.Boolean }),
+  annotations: { ...write, idempotent: true },
+};
 export const updateVersionedDraftContract = { ...updateDraftContract, output: VersionedDraft };
 const versionScope =
-  " Version covers title, body, description and address only. Access, visibility, tags and video can change independently.";
+  " Version covers title, body, description and address only. Access, visibility, tags, video and the course lesson list and order can change independently.";
 export const readPostContract = defineContract("get_post", {
   ...common,
   description:
@@ -169,10 +183,51 @@ export const createPostContract = defineContract("create_post", {
   output: Schema.Struct({ ...ContentPost.fields, created: Schema.Boolean }),
   annotations: { ...write, idempotent: true },
 });
+const postWithWarnings = Schema.Struct({
+  ...ContentPost.fields,
+  warnings: Schema.optional(Schema.Array(Schema.String)),
+});
 export const updatePostContract = defineContract("update_post", {
   ...common,
-  description: "Update only supplied fields. Optionally check the version read." + versionScope,
+  description:
+    "Update only supplied fields. Optionally check the version read. Course warnings name lessons whose access changed." +
+    versionScope,
   input: Schema.Struct({ id, fields: Schema.optional(UpdateFields), version: Schema.optional(id) }),
+  output: postWithWarnings,
+  annotations: write,
+});
+const videoInput = { videoResourceId: id };
+const timedWords = Schema.Record({ key: Schema.String, value: Schema.Unknown });
+const transcript = Schema.Struct({ ...videoInput, transcript: Schema.String, version: id });
+export const getTranscriptContract = defineContract("get_transcript", {
+  ...common,
+  description:
+    "Read a video transcript and its version. Set timestamps to true for the editable Deepgram results. If the results have no words, use redo_transcript.",
+  input: Schema.Struct({ ...videoInput, timestamps: Schema.optional(Schema.Boolean) }),
+  output: Schema.Struct({ ...transcript.fields, deepgramResults: Schema.optional(timedWords) }),
+  annotations: read,
+});
+export const setTranscriptContract = defineContract("set_transcript", {
+  ...common,
+  description:
+    "Save the corrected deepgramResults and regenerate captions. Send the version from get_transcript.",
+  input: Schema.Struct({ ...videoInput, version: id, deepgramResults: timedWords }),
+  output: transcript,
+  annotations: write,
+});
+export const redoTranscriptContract = defineContract("redo_transcript", {
+  ...common,
+  description:
+    "Queue transcription again for a video linked to one post you manage. The new transcript replaces all corrections, including edits saved while it runs. Wait until it finishes before editing.",
+  input: Schema.Struct(videoInput),
+  output: Schema.Struct({ ...videoInput, queued: Schema.Boolean }),
+  annotations: { ...write, openWorld: true },
+});
+export const setAuthorContract = defineContract("set_author", {
+  ...common,
+  description:
+    "Assign a contributor as the post's author. Admins only. Coauthors keep their credits.",
+  input: Schema.Struct({ id, userId: id }),
   output: ContentPost,
   annotations: write,
 });
@@ -185,7 +240,9 @@ export const attachVideoContract = defineContract("attach_video", {
 });
 export const publishPostContract = defineContract("publish_post", {
   ...common,
-  description: "Publish using the required state and version from get_post." + versionScope,
+  description:
+    "Publish using the required state and version from get_post. Course warnings name lessons whose access changed." +
+    versionScope,
   input: Schema.Struct({
     id,
     version: id,
@@ -196,16 +253,17 @@ export const publishPostContract = defineContract("publish_post", {
 });
 export const unpublishPostContract = defineContract("unpublish_post", {
   ...common,
-  description: "Return a published post to draft state.",
+  description:
+    "Return a published post to draft state. Course warnings name lessons whose access changed.",
   input: Schema.Struct({ id }),
-  output: ContentPost,
+  output: postWithWarnings,
   annotations: write,
 });
 export const archivePostContract = defineContract("archive_post", {
   ...common,
-  description: "Archive a post.",
+  description: "Archive a post. Course warnings name lessons whose access changed.",
   input: Schema.Struct({ id }),
-  output: ContentPost,
+  output: postWithWarnings,
   annotations: write,
 });
 
@@ -241,7 +299,6 @@ const lesson = Schema.Union(
 );
 const outline = {
   ...detail,
-  version: id,
   order: CourseOrder,
   items: Schema.Array(
     Schema.Union(
@@ -253,7 +310,7 @@ const outline = {
 export const getCourseContract = defineContract("get_course", {
   ...common,
   description:
-    "Read the course and its ordered sections and lessons. A linked lesson you cannot read shows only its ID and kind. Keep order for the next change.",
+    "Read the course and its ordered sections and lessons. A linked lesson you cannot read shows only its ID and kind. Keep order for the next change. Use get_post to read the text and version before publishing.",
   input: Schema.Struct({ id }),
   output: Schema.Struct(outline),
   annotations: read,

@@ -121,6 +121,10 @@ const writes = [
   "set_tags",
   "get_course",
   "set_course_lessons",
+  "set_author",
+  "get_transcript",
+  "set_transcript",
+  "redo_transcript",
 ];
 
 const settings = [
@@ -135,6 +139,19 @@ async function toolsWithSettings(missing?: string) {
   identityLookup.mockResolvedValue({ user, tokenId: "token-hash", ability: getAbility({ user }) });
   for (const name of settings) vi.stubEnv(name, missing === name ? undefined : "true");
   const listed = await (await POST(request("test-agent"))).json();
+  const draft = listed.result.tools.find((tool: { name: string }) => tool.name === "create_draft");
+  expect(draft.inputSchema.required.includes("idempotencyKey")).toBe(!missing);
+  expect(draft.annotations.idempotentHint).toBe(!missing);
+  expect(draft.outputSchema.required.includes("created")).toBe(!missing);
+  if (!missing) {
+    const description = (name: string) =>
+      listed.result.tools.find((tool: { name: string }) => tool.name === name).description;
+    expect(description("create_draft")).toMatch(/created=false.*nothing was written.*stored text/i);
+    expect(description("get_transcript")).toMatch(/no words.*redo_transcript/i);
+    expect(description("redo_transcript")).toMatch(/replaces.*corrections.*while.*wait/i);
+    for (const name of ["get_post", "update_post", "publish_post"])
+      expect(description(name)).toMatch(/lesson list.*order/i);
+  }
   return listed.result.tools.map((tool: { name: string }) => tool.name);
 }
 

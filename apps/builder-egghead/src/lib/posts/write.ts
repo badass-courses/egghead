@@ -27,18 +27,13 @@ import { POST_CREATED_EVENT } from '@/inngest/events/post-created'
 import { inngest } from '@/inngest/inngest.server'
 import {
 	refreshPostInTypeSense,
-	upsertPostToTypeSense,
 } from '../typesense/post'
 
 import {
-	syncEggheadResourceInstructor,
 	writeLegacyTaggingsToEgghead,
 } from '../egghead'
 import {
-	authorTypeId,
 	newPostSchema,
-	requireAuthor,
-	requirePostCreationOpen,
 	usesCourseBuilderPosts,
 	writeNewPostToDatabase,
 } from '../posts-new-query'
@@ -48,7 +43,7 @@ import {
 	trustedPostUpdate,
 	type ClientPostUpdate,
 } from './client-update'
-import { creditsToMove, moveTeacherCredit } from './credits'
+import { writePostInstructor } from './write-instructor'
 import { getPost } from './read'
 import { refreshWeb } from './refresh-web'
 import {
@@ -358,64 +353,5 @@ export async function updatePostInstructor(postId: string, userId: string) {
 		throw new Error('Unauthorized')
 	}
 
-	requirePostCreationOpen()
-	const native = usesCourseBuilderPosts()
-	let typeId: string | undefined
-	if (!native) {
-		// egghead.io goes before us. When it refuses, nothing here has changed yet.
-		// So whatever would stop us has to do that before we ask.
-		typeId = await authorTypeId(db)
-		await creditsToMove(db, postId)
-		try {
-			await syncEggheadResourceInstructor(postId, userId)
-		} catch (error) {
-			console.error(
-				`Instructor ${userId} for post ${postId}: nothing changed here, egghead.io may have`,
-				error,
-			)
-			throw error
-		}
-	}
-
-	const change = db.transaction(async (tx) => {
-		const [post] = await tx
-			.select()
-			.from(contentResource)
-			.where(
-				and(
-					eq(contentResource.id, postId),
-					...(native ? [eq(contentResource.type, 'post')] : []),
-					isNull(contentResource.deletedAt),
-				),
-			)
-			.for('update')
-		if (!post || post.id !== postId) throw new Error('Post unavailable')
-		typeId ??= await requireAuthor(tx, userId)
-		await moveTeacherCredit(tx, post, userId, typeId)
-		await tx
-			.update(contentResource)
-			.set({ createdById: userId })
-			.where(eq(contentResource.id, postId))
-	})
-	try {
-		await change
-	} catch (error) {
-		if (!native)
-			console.error(
-				`Post ${postId}: egghead.io was asked to name ${userId} as the instructor (it ignores courses). The change failed here, so our row, record and search should still name the one before.`,
-				error,
-			)
-		throw error
-	}
-	if (native) revalidateTag('posts', 'max')
-	refreshWeb([postId])
-	if (native) return refreshPostInTypeSense(postId)
-
-	try {
-		const post = await getPost(postId)
-		if (!post) throw new Error('Post unavailable')
-		await upsertPostToTypeSense(post, 'save')
-	} catch (error) {
-		console.error(`Post ${postId} has a new instructor, but not in search`, error)
-	}
+	return writePostInstructor(postId, userId)
 }

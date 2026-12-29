@@ -7,6 +7,8 @@ import { and, eq, inArray, isNull } from 'drizzle-orm'
 
 type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0]
 
+export class UnsupportedCredits extends Error {}
+
 /** The records that count: not switched off and not deleted. */
 export const activeCredits = () =>
 	and(
@@ -43,18 +45,20 @@ export function teacherCredits<
 export async function creditsToMove(
 	{ query }: Pick<Transaction, 'query'>,
 	postId: string,
+	requireTeacherRoles = false,
 ) {
-	const credits = teacherCredits(
-		await query.contentContributions.findMany({
-			where: and(eq(contentContributions.contentId, postId), activeCredits()),
-			with: { contributionType: { columns: { slug: true } } },
-		}),
-	)
+	const active = await query.contentContributions.findMany({
+		where: and(eq(contentContributions.contentId, postId), activeCredits()),
+		with: { contributionType: { columns: { slug: true } } },
+	})
+	const credits = teacherCredits(active)
+	if (requireTeacherRoles && active.length !== credits.length)
+		throw new UnsupportedCredits('This post has other credits. Change its author by hand.')
 	if (
 		new Set(credits.map(({ userId }) => userId)).size > 1 &&
 		credits.some(({ contributionType }) => contributionType?.slug === 'instructor')
 	)
-		throw new Error(`Post ${postId} has several teachers. Change it by hand.`)
+		throw new UnsupportedCredits(`Post ${postId} has several teachers. Change it by hand.`)
 	return credits
 }
 
@@ -67,8 +71,9 @@ export async function moveTeacherCredit(
 	post: { id: string; createdById: string },
 	userId: string,
 	authorTypeId: string,
+	requireTeacherRoles = false,
 ) {
-	const credits = await creditsToMove(tx, post.id)
+	const credits = await creditsToMove(tx, post.id, requireTeacherRoles)
 	const owned = credits.filter((credit) => credit.userId === post.createdById)
 	// An imported row belongs to whoever ran the import. Its one teacher is the
 	// one to replace. Coauthors stay.

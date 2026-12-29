@@ -39,7 +39,10 @@ import {
   PostUpdateIncomplete,
   writePostUpdateToDatabase,
 } from "@/lib/posts/write-internal";
-import { siteAccess } from "@/lib/posts/site-access";
+import { readTranscript, restartTranscript, saveTranscript } from "@/lib/transcript-query";
+import { writePostInstructor } from "@/lib/posts/write-instructor";
+import { UnsupportedCredits } from "@/lib/posts/credits";
+import { siteAccess, type LessonAccessChange } from "@/lib/posts/site-access";
 import { StructurePaused } from "@/lib/posts/course-links";
 import { LessonVideoRequired, videoStatus } from "@/lib/posts/post-video";
 import { canAttachVideo } from "@/server/video-parent-access";
@@ -50,7 +53,7 @@ import type { PublishingStore } from "./store";
 
 const missing = () => new ContentFailure({ code: "NotFound", message: "Post not found" });
 const conflict = (message: string) => new ContentFailure({ code: "Conflict", message });
-async function savedIncomplete({ id, operation }: PostUpdateIncomplete) {
+async function savedIncomplete({ id, operation, warnings }: PostUpdateIncomplete) {
   // Another editor may have changed the post since this request committed.
   let currentState: PostState | undefined;
   try {
@@ -74,6 +77,7 @@ async function savedIncomplete({ id, operation }: PostUpdateIncomplete) {
   }
   return new ContentFailure({
     code: "SavedIncomplete",
+    warnings,
     id,
     currentState,
     message: "The post was saved, but the request did not finish. " + next,
@@ -81,9 +85,12 @@ async function savedIncomplete({ id, operation }: PostUpdateIncomplete) {
 }
 
 const unavailable = {
+  transcript: "Check get_transcript before deciding whether to save the correction again.",
+  restart: "We couldn't prepare the transcription request. Try again.",
   read: "We couldn't read the requested content. Try again.",
+  create: "We couldn't tell whether the post was created. Repeat the same call with the same idempotencyKey.",
   delete:
-    "We couldn't tell whether the post was deleted. Check its state first. Only retry DELETE to finish cleanup if the post is still deleted.",
+    "We couldn't tell whether the post was deleted. If it's still there, read it again and decide whether to delete it. Only retry DELETE for cleanup if the post is still deleted.",
   order:
     "We couldn't tell whether the order was saved. Check get_course first. If the change is there, call update_post with only the id for the course and each removed lesson to refresh search and the website.",
   save: "We couldn't tell whether it was saved. Read the post first. If the change is there, call update_post with only the id to refresh search and the website.",
@@ -100,12 +107,7 @@ export async function publicationError(error: unknown, operation: Operation) {
       id: error.id,
       message: "Unknown tag: " + error.id,
     });
-  if (error instanceof PostVersionConflict)
-    return new ContentFailure({
-      code: "Conflict",
-      message: error.message,
-      currentVersion: error.currentVersion,
-    });
+  if (error instanceof PostVersionConflict) return conflict(error.message);
   if (error instanceof PostOwnerConflict)
     return conflict("The post owner changed. Nothing was saved. Read the post again.");
   if (error instanceof PostStateConflict)
@@ -243,16 +245,16 @@ async function checkVideo(ability: AppAbility, id: string | undefined) {
     throw new ContentFailure({ code: "Unauthorized", message: "You cannot attach this video" });
 }
 
-type Create = Omit<typeof createPostContract.input.Type, "idempotencyKey"> & {
-  idempotencyKey?: string;
-};
-export async function createDevicePost(ability: AppAbility, input: Create, audit: ContentAudit) {
+export async function createDevicePost(
+  ability: AppAbility,
+  input: typeof createPostContract.input.Type,
+  audit: ContentAudit,
+) {
   requireLocal();
   if (ability.cannot("create", "Content"))
     throw new ContentFailure({ code: "Unauthorized", message: "Cannot create Content" });
   // The primary key decides concurrent attempts. Leave room for the prefix in a page refresh.
   const id =
-    input.idempotencyKey &&
     "post_" +
       createHash("sha256")
         .update(JSON.stringify([audit.userId, input.idempotencyKey]))
@@ -271,20 +273,50 @@ export async function createDevicePost(ability: AppAbility, input: Create, audit
       contentMcpAudit: audit,
     });
   } catch (error) {
-    if (!id || !isDuplicatePostKey(error, id, "ContentResource")) throw error;
+    if (!isDuplicatePostKey(error, id, "ContentResource")) throw error;
     const existing = await readDevicePost(ability, { id }, audit.userId);
     return { ...existing, created: false };
   }
   return { ...(await readSavedPost(ability, created.id)), created: true };
 }
 
+async function withWarnings<T extends object>(
+  ability: AppAbility,
+  action: PostAction | "delete",
+  course: boolean,
+  write: (reportAccess?: (changes: LessonAccessChange[]) => void) => Promise<T>,
+) {
+  const warnings = action === "publish" ? [...publishWarnings] : [];
+  function report(changes: LessonAccessChange[]) {
+    for (const { row, before, after } of changes) {
+      const readable = ability.can("read", subject("Content", { ...row, resources: null }));
+      warnings.push(
+        readable
+          ? `Lesson ${row.id}: ${before} to ${after}`
+          : `Lesson ${row.id}: you can't read it. Tell its owner that this course changed.`,
+      );
+    }
+  }
+  try {
+    const result = await write(course ? report : undefined);
+    return { ...result, ...((course || action === "publish") && { warnings }) };
+  } catch (error) {
+    if (error instanceof PostUpdateIncomplete && warnings.length) error.warnings = warnings;
+    throw error;
+  }
+}
+
 export async function deleteDevicePost(ability: AppAbility, id: string, audit: ContentAudit) {
   requireLocal();
   const { post, row } = await load(ability, { id }, "delete");
-  return deletePostFromDatabase(post.id, {
-    audit,
-    post,
-    wasDeleted: !!row.deletedAt || post.fields.state === "deleted",
+  return withWarnings(ability, "delete", post.fields.postType === "course", async (reportAccess) => {
+    await deletePostFromDatabase(post.id, {
+      audit,
+      post,
+      reportAccess,
+      wasDeleted: !!row.deletedAt || post.fields.state === "deleted",
+    });
+    return { message: "Post deleted successfully" };
   });
 }
 
@@ -304,28 +336,30 @@ export async function changeDevicePost(ability: AppAbility, input: Change, audit
     throw conflict("Read the post and supply lastKnownState and version before publishing.");
   await checkVideo(ability, input.videoResourceId);
   const fields = input.fields ?? {};
-  const saved = await writePostUpdateToDatabase({
-    currentPost: post,
-    action: input.action,
-    updatedById: audit.userId,
-    postUpdate: { id: post.id, fields: { title: post.fields.title, ...fields } },
-    chosenAccess: fields.access,
-    lastKnownState: input.lastKnownState,
-    device: {
-      audit,
-      titleSupplied: fields.title !== undefined,
-      version: input.version,
-      draftOnly: input.draftOnly,
-      videoResourceId: input.videoResourceId,
-    },
+  return withWarnings(ability, input.action, post.fields.postType === "course", async (reportAccess) => {
+    const saved = await writePostUpdateToDatabase({
+      currentPost: post,
+      action: input.action,
+      updatedById: audit.userId,
+      postUpdate: { id: post.id, fields: { title: post.fields.title, ...fields } },
+      chosenAccess: fields.access,
+      lastKnownState: input.lastKnownState,
+      device: {
+        audit,
+        titleSupplied: fields.title !== undefined,
+        reportAccess,
+        version: input.version,
+        draftOnly: input.draftOnly,
+        videoResourceId: input.videoResourceId,
+      },
+    });
+    return readSavedPost(ability, saved.id);
   });
-  return readSavedPost(ability, saved.id);
 }
 
 export function publishingStore(ability: AppAbility): PublishingStore {
   return {
     get: (id) => run("read", () => readDevicePost(ability, { id })),
-    create: (input, audit) => run("save", () => createDevicePost(ability, input, audit)),
     revise: ({ id }, { fields, title, body }, audit) =>
       run("save", () =>
         changeDevicePost(
@@ -368,6 +402,26 @@ export function publishingStore(ability: AppAbility): PublishingStore {
             ),
           };
         }),
+      getTranscript: ({ videoResourceId, timestamps }) =>
+        run("read", () => readTranscript(ability, videoResourceId, timestamps)),
+      setTranscript: ({ videoResourceId, version, deepgramResults }, audit) =>
+        run("transcript", () => saveTranscript(ability, videoResourceId, { deepgramResults }, { version, audit })),
+      redoTranscript: ({ videoResourceId }, audit) =>
+        run("restart", () => restartTranscript(ability, videoResourceId, audit.userId, audit)),
+      setAuthor: ({ id, userId }, audit) =>
+        run("save", async () => {
+          requireLocal();
+          try {
+            await writePostInstructor(id, userId, audit);
+          } catch (error) {
+            if (error instanceof UnsupportedCredits)
+              throw new ContentFailure({ code: "UnsupportedCredits", id, message: error.message });
+            if (error instanceof PostWriteRefusal && error.status === 403)
+              throw new ContentFailure({ code: "AuthorUnavailable", id: userId, message: "Choose an active contributor with a display name." });
+            throw error;
+          }
+          return readSavedPost(ability, id);
+        }),
       setTags: (post, { tagIds, primaryTagId }, audit) =>
         run("save", async () => {
           requireLocal();
@@ -381,7 +435,7 @@ export function publishingStore(ability: AppAbility): PublishingStore {
           });
           return readSavedPost(ability, post.id);
         }),
-      create: (input, audit) => run("save", () => createDevicePost(ability, input, audit)),
+      create: (input, audit) => run("create", () => createDevicePost(ability, input, audit)),
       change: ({ id }, change, audit) =>
         run("save", () =>
           changeDevicePost(
@@ -393,14 +447,14 @@ export function publishingStore(ability: AppAbility): PublishingStore {
           ),
         ),
       publish: ({ id }, { lastKnownState, version }, audit) =>
-        run("save", async () => ({
-          post: await changeDevicePost(
+        run("save", async () => {
+          const { warnings = [], ...post } = await changeDevicePost(
             ability,
             { id, action: "publish", lastKnownState, version },
             audit,
-          ),
-          warnings: publishWarnings,
-        })),
+          );
+          return { post, warnings };
+        }),
     },
   };
 }

@@ -35,7 +35,9 @@ If any one is missing or off, the device API keeps its original behavior and MCP
 
 `postType` is `lesson`, `article`, `podcast` or `course`. Allowed `fields` are `description`, `summary`, `image`, `ogImage`, `github` and `gitpod`. An empty fields object is valid. Send just the changes. An empty string clears a text field. Draft tools reject state, visibility, access, ownership, tags, integration IDs and audit data. Unknown properties are rejected, including nested properties.
 
-With publishing off, the draft tools use the original unlisted draft store. With publishing on, they use the editor's writers. A new post starts as a public-visibility Pro draft with author credit and a first version. It stays out of search until published. `update_draft` checks the state again when saving. Use `create_post` for retries because `create_draft` has no retry key.
+With publishing off, the draft tools use the original unlisted draft store. With publishing on, they use the editor's writers and `create_draft` also requires an `idempotencyKey`. Both create tools share keys for the same person. Use a new key for each new post. If the reply is lost, repeat the same call with the same key.
+
+A new post in publishing mode starts as a public-visibility Pro draft with author credit and a first version. It stays out of search until published. `update_draft` checks the state again when saving.
 
 ## Publish a lesson
 
@@ -52,7 +54,7 @@ Use `list_tags` for the available IDs and names. Send `set_tags` the post `id`, 
 
 ## Read and order a course
 
-Call `get_course` with the course `id`. Its `items` list has lesson and section details in order. A section can have a title without a slug or access setting. Keep the entire `order` array, including empty sections.
+Call `get_course` with the course `id`. Its `items` list has lesson and section details in order. A section can have a title without a slug or access setting. Keep the entire `order` array, including empty sections. Both course tools omit the text version. Read the course text and `version` with `get_post` before publishing.
 
 Call `set_course_lessons` with `id`, the original `order` as `lastKnown`, and the full new `order`. Use `{"id":"lesson-a"}` for a direct lesson and `{"id":"section-a","lessonIds":["lesson-b","lesson-c"]}` for a section. Keep all existing sections and use each lesson at most once. The response names the lessons that left this course in `removedLessonIds`. Their posts and other courses stay intact.
 
@@ -70,11 +72,11 @@ Use the same bearer token on `/api/posts`. The optional `X-Actor-Label` defaults
 
 Send `PUT` with `id` and optional `fields` and `videoResourceId`. Set `?action=publish`, `?action=unpublish` or `?action=archive` to change the state. Publish requires `lastKnownState` and `version` in the body and returns the post with `warnings`. The video, edits and state change commit together. The existing `DELETE ?id=...` operation also records the device and requires CourseBuilder in this mode.
 
-Post responses include `version`. It is calculated from the current title, body, description and address on every read and checked under lock. Access, visibility, tags and video can change independently. Supply the version on publish. You can also send it on `update_post` or `PUT` to protect an edit. If another writer changed the text, the conflict includes `currentVersion`. Read the new text before deciding whether to retry.
+Post responses include `version`. It is calculated from the current title, body, description and address on every read and checked under lock. Access, visibility, tags and video can change independently. Supply the version on publish. You can also send it on `update_post` or `PUT` to protect an edit. If another writer changed the text, read it again with `get_post` or `GET /api/posts`. Review the new text and its version before deciding whether to retry.
 
 An unavailable post returns `NotFound`. A state conflict returns `currentState`. Read again before deciding whether to publish. For an unsupported post, MCP returns `UnsupportedPost` and the API returns `unsupported_post` with the field names only.
 
-If a write returns `StoreUnavailable`, check what was stored before retrying. For a new post, repeat `create_post` with its original key to get its ID. If the edit is there, call `update_post` or `PUT` with just the ID to refresh search and the website.
+If a write returns `StoreUnavailable`, check what was stored before retrying. For a new post, repeat the same create call with its original key to get its ID. If an edit is there, call `update_post` or `PUT` with just the ID to refresh search and the website. If a delete is uncertain and the post is still there, read it again and decide whether to delete it.
 
 If the post was saved but the final read or search refresh failed, MCP returns `SavedIncomplete` and the API returns `post_saved_update_incomplete`. Both include `id` and, when a fresh read succeeds, `currentState`. Read the post again, then call `update_post` or `PUT` with just the ID to refresh search and the website. If someone deleted the post after your edit, stop. Only repeat `DELETE` to finish your own deletion when the post is still deleted. It checks permission again without recording a second deletion.
 

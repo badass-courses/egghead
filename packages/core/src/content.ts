@@ -18,6 +18,10 @@ import {
   getCourseContract,
   setCourseLessonsContract,
   setTagsContract,
+  setAuthorContract,
+  getTranscriptContract,
+  setTranscriptContract,
+  redoTranscriptContract,
   publishPostContract,
   unpublishPostContract,
   updateDraftContract,
@@ -68,6 +72,21 @@ export class ContentStore extends Context.Tag("egghead/ContentStore")<
         audit: ContentAudit,
       ) => Effect.Effect<typeof setCourseLessonsContract.output.Type, ContentFailure>;
       listTags: () => Effect.Effect<typeof listTagsContract.output.Type, ContentFailure>;
+      getTranscript: (
+        input: typeof getTranscriptContract.input.Type,
+      ) => Effect.Effect<typeof getTranscriptContract.output.Type, ContentFailure>;
+      setTranscript: (
+        input: typeof setTranscriptContract.input.Type,
+        audit: ContentAudit,
+      ) => Effect.Effect<typeof setTranscriptContract.output.Type, ContentFailure>;
+      redoTranscript: (
+        input: typeof redoTranscriptContract.input.Type,
+        audit: ContentAudit,
+      ) => Effect.Effect<typeof redoTranscriptContract.output.Type, ContentFailure>;
+      setAuthor: (
+        input: typeof setAuthorContract.input.Type,
+        audit: ContentAudit,
+      ) => Effect.Effect<ContentPost, ContentFailure>;
       setTags: (
         post: ContentPost,
         input: typeof setTagsContract.input.Type,
@@ -177,7 +196,7 @@ const change = (id: string, input: PostChange) =>
     return yield* publishing.change(current, input, audit);
   });
 
-export const createPost = implement(createPostContract, (input) =>
+const createPostHandler = (input: typeof createPostContract.input.Type) =>
   Effect.gen(function* () {
     const actor = yield* ContentActor;
     if (!actor.canCreate)
@@ -185,8 +204,8 @@ export const createPost = implement(createPostContract, (input) =>
         new ContentFailure({ code: "Unauthorized", message: "Cannot create Content" }),
       );
     return yield* (yield* publisher).create(input, auditOf(actor));
-  }),
-);
+  });
+export const createPost = implement(createPostContract, createPostHandler);
 export const updatePost = implement(updatePostContract, ({ id, fields, version }) =>
   change(id, { action: "save", version, fields: fields ?? {} }),
 );
@@ -204,6 +223,36 @@ export const unpublishPost = implement(unpublishPostContract, ({ id }) =>
 );
 export const archivePost = implement(archivePostContract, ({ id }) =>
   change(id, { action: "archive" }),
+);
+
+export const getTranscript = implement(getTranscriptContract, (input) =>
+  Effect.gen(function* () {
+    return yield* (yield* publisher).getTranscript(input);
+  }),
+);
+export const setTranscript = implement(setTranscriptContract, (input) =>
+  Effect.gen(function* () {
+    return yield* (yield* publisher).setTranscript(input, auditOf(yield* ContentActor));
+  }),
+);
+export const redoTranscript = implement(redoTranscriptContract, (input) =>
+  Effect.gen(function* () {
+    return yield* (yield* publisher).redoTranscript(input, auditOf(yield* ContentActor));
+  }),
+);
+
+export const setAuthor = implement(setAuthorContract, (input) =>
+  Effect.gen(function* () {
+    const actor = yield* ContentActor;
+    if (!actor.canManageAll)
+      return yield* Effect.fail(
+        new ContentFailure({
+          code: "Unauthorized",
+          message: "Only an admin can assign an author.",
+        }),
+      );
+    return yield* (yield* publisher).setAuthor(input, auditOf(actor));
+  }),
 );
 
 export const listTags = implement(listTagsContract, () =>
@@ -237,7 +286,7 @@ export const contentCapabilities = [listPosts, getPost, createDraft, updateDraft
 export const publishingCapabilities = [
   implement(listVersionedPostsContract, listPostsHandler),
   readDetails,
-  implement(createVersionedDraftContract, createDraftHandler),
+  implement(createVersionedDraftContract, (input) => createPostHandler(input)),
   implement(updateVersionedDraftContract, updateDraftHandler),
   createPost,
   updatePost,
@@ -249,6 +298,10 @@ export const publishingCapabilities = [
   setTags,
   getCourse,
   setCourseLessons,
+  setAuthor,
+  getTranscript,
+  setTranscript,
+  redoTranscript,
 ] as const;
 export type ContentCapability =
   | (typeof contentCapabilities)[number]

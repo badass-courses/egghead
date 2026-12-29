@@ -57,7 +57,7 @@ import { recordPostWrite } from './post-audit'
 import { getPost } from './read'
 import { pagesBeforeDelete, refreshWeb } from './refresh-web'
 import { savePostFields } from './save-fields'
-import { accessMarks } from './site-access'
+import { accessMarks, trackCoursePublication, type LessonAccessChange } from './site-access'
 
 /**
  * Unguarded post writers. Server-only, so none of them gets a Next action id.
@@ -201,6 +201,7 @@ export async function writePostUpdateToDatabase(input: {
 		audit: ContentAudit
 		draftOnly?: boolean
 		titleSupplied: boolean
+		reportAccess?: (changes: LessonAccessChange[]) => void
 		version?: string
 		videoResourceId?: string
 	}
@@ -269,7 +270,7 @@ export async function writePostUpdateToDatabase(input: {
 	// A partial edit leaves a concurrent title and its address together.
 	const keepTitle = input.device && !input.device.titleSupplied
 	if (keepTitle) delete patch.title
-	await savePostFields(
+	const changes = await savePostFields(
 		currentPost.id,
 		{
 			...patch,
@@ -282,6 +283,7 @@ export async function writePostUpdateToDatabase(input: {
 					audit: input.device?.audit,
 					videoResourceId: input.device?.videoResourceId,
 					publishing: action === 'publish',
+					checkCourseAccess: !!input.device?.reportAccess,
 					publicationFields: (row) =>
 						publicationFields(
 							row,
@@ -296,6 +298,7 @@ export async function writePostUpdateToDatabase(input: {
 			: undefined,
 	)
 
+	if (changes) input.device?.reportAccess?.(changes)
 	if (local)
 		return finishCourseBuilderUpdate(currentPost, postSlug, action, !!input.device)
 
@@ -336,6 +339,7 @@ export async function writePostUpdateToDatabase(input: {
 }
 
 export class PostUpdateIncomplete extends Error {
+	warnings?: string[]
 	constructor(
 		cause: unknown,
 		readonly id: string,
@@ -528,8 +532,8 @@ export async function linkedCourses(id: string) {
 export class PostOwnerConflict extends Error {}
 
 export class PostVersionConflict extends Error {
-	constructor(readonly currentVersion: string) {
-		super('The post changed. Read the latest version before saving.')
+	constructor() {
+		super('The post text has changed. Read it again with get_post or GET /api/posts before retrying.')
 	}
 }
 
@@ -556,10 +560,8 @@ function publicationFields(
 	const stored = row.fields ?? {}
 	if (row.deletedAt || stored.state === 'deleted')
 		throw new PostStateConflict('deleted')
-	if (version !== undefined) {
-		const currentVersion = postVersion(PostSchema.parse(row))
-		if (currentVersion !== version) throw new PostVersionConflict(currentVersion)
-	}
+	if (version !== undefined && version !== postVersion(PostSchema.parse(row)))
+		throw new PostVersionConflict()
 	const storedState = PostStateSchema.parse(stored.state ?? 'draft')
 	// Only publishing depends on what the caller saw. A save keeps the text
 	// and the publication state we read under the lock.
@@ -602,7 +604,7 @@ function publicationFields(
  */
 export async function deletePostFromDatabase(
 	id: string,
-	device?: { audit: ContentAudit; post: Post; wasDeleted: boolean },
+	device?: DeviceDelete & { post: Post },
 ) {
 	requirePublishingOpen()
 	if (device && !usesCourseBuilderPosts()) throw new Error('CourseBuilder posts required')
@@ -619,7 +621,7 @@ export async function deletePostFromDatabase(
 			id,
 			'post',
 			post.fields.slug,
-			device && { audit: device.audit, ownerId: post.createdById, wasDeleted: device.wasDeleted },
+			device && { ...device, ownerId: post.createdById },
 		)
 		return true
 	}
@@ -652,16 +654,22 @@ export async function deletePostFromDatabase(
 	return true
 }
 
+type DeviceDelete = {
+	audit: ContentAudit
+	wasDeleted: boolean
+	reportAccess?: (changes: LessonAccessChange[]) => void
+}
+
 // Keep the outline and tags available for recovery. The retained edges also
 // let search rebuild lesson paths after the parent stops being visible.
 export async function deleteCourseBuilderResource(
 	id: string,
 	type: 'post' | 'section',
 	slug?: string,
-	device?: { audit: ContentAudit; ownerId: string; wasDeleted: boolean },
+	device?: DeviceDelete & { ownerId: string },
 ) {
 	requireStagedIndex()
-	const row = await db.transaction(async (tx) => {
+	const { row, changes } = await db.transaction(async (tx) => {
 		const [resource] = await tx
 			.select()
 			.from(contentResource)
@@ -677,12 +685,15 @@ export async function deleteCourseBuilderResource(
 		if (device && resource.createdById !== device.ownerId)
 			throw new PostOwnerConflict('Post unavailable')
 		// A second authorized delete still finishes the index and page refresh.
-		if (resource.deletedAt || (device && resource.fields?.state === 'deleted')) return resource
+		if (resource.deletedAt || (device && resource.fields?.state === 'deleted')) return { row: resource }
 		if (device?.wasDeleted)
 			throw new PostStateConflict(
 				PostStateSchema.parse(resource.fields?.state ?? 'draft'),
 				'This post was restored. It was not deleted.',
 			)
+		const compare = device?.reportAccess && resource.fields?.postType === 'course'
+			? await trackCoursePublication(tx, id)
+			: undefined
 		await tx
 			.update(contentResource)
 			.set({
@@ -694,8 +705,9 @@ export async function deleteCourseBuilderResource(
 				},
 			})
 			.where(eq(contentResource.id, id))
-		return resource
+		return { row: resource, changes: compare && (await compare()).changes }
 	})
+	if (changes) device?.reportAccess?.(changes)
 	try {
 		invalidatePosts([id], slug ? [slug] : [])
 		refreshWeb([id])

@@ -9,7 +9,7 @@ export const TELLS_EGGHEAD = [
   "addTagToPost",
   "setPrimaryTagToPost",
   "removeTagFromPost",
-  "updatePostInstructor",
+  "writePostInstructor",
   "addResourceToResource",
   "updateResourcePosition",
   "updateResourcePositions",
@@ -24,7 +24,8 @@ export const OTHER_WRITERS: Record<string, string> = {
   writeCourseOrder: "switchb/whole-way.test.ts checks a refresh after the order commits",
   replacePostVideo: "video-attach-authz.test.ts",
   detachVideoResourceFromPost: "video-attach-authz.test.ts",
-  updateTranscriptForCaller: "sends the event that starts the job in video-web-refresh.ts",
+  saveTranscript: "sends the event that starts the job in video-web-refresh.ts",
+  storeFields: "saves a transcript and its audit in the same transaction",
   // Parts of a function above.
   replaceCourseBuilderTags: "updatePostTags",
   changeCourseBuilderTag: "the three tag functions",

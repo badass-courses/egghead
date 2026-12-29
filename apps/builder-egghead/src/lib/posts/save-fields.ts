@@ -4,6 +4,7 @@ import { db } from '@/db'
 import { contentResource } from '@/db/schema'
 import { PostSchema } from '@/lib/posts'
 import { createNewPostVersion } from '@/lib/posts-version-query'
+import { trackCoursePublication } from './site-access'
 import { recordPostWrite } from './post-audit'
 import { replacePostVideo, requireLessonVideo } from './post-video'
 import { eq } from 'drizzle-orm'
@@ -33,6 +34,7 @@ export async function savePostFields(
 		audit?: ContentAudit
 		videoResourceId?: string
 		publishing: boolean
+		checkCourseAccess?: boolean
 		publicationFields: (
 			row: typeof contentResource.$inferSelect,
 		) => Record<string, unknown>
@@ -69,6 +71,9 @@ export async function savePostFields(
 			(merged.postType ?? 'lesson') === 'lesson'
 		)
 			await requireLessonVideo(tx, id, merged.muxPlaybackId)
+		const compare = local?.checkCourseAccess && row.fields?.postType === 'course'
+			? await trackCoursePublication(tx, id)
+			: undefined
 		let parentVersionId = row.currentVersionId
 		if (local) {
 			const original = PostSchema.parse(row)
@@ -89,6 +94,7 @@ export async function savePostFields(
 			})
 			await createNewPostVersion(edit, local.updatedById, tx)
 		}
+		if (compare) return (await compare()).changes
 	}
 
 	try {
