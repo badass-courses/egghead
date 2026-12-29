@@ -320,7 +320,11 @@ export function resolvePaidSignupRoute(
 
 const presence = z.array(z.object({ present: z.literal(1) }));
 const storedEmails = z.array(z.object({ email: z.string() }));
-const releasedMembers = z.array(z.object({ railsUserId: z.string(), email: z.string() }));
+/** Without a Rails id, they never had an account there, and no row either. Without an
+ * address, their account is gone and its record stayed: nobody can say whose the row is. */
+const releasedMembers = z.array(
+  z.object({ railsUserId: z.string().nullable(), email: z.string() }),
+);
 
 /**
  * MySQL readers over one CB connection or pool. Keys come from `process.env`.
@@ -365,7 +369,7 @@ export function mysqlSignupRouteReaders(client: SqlQueryClient): SignupRouteRead
                 if (!key) throw new Error("Suppression key is missing");
                 const [rows] = await client
                   .query(
-                    "SELECT CAST(u.legacyRailsUserId AS CHAR) AS railsUserId, u.email AS email FROM egghead_MemberEmailChange AS c INNER JOIN egghead_User AS u ON u.id = c.userId WHERE c.oldHmac = ? AND c.state = 'released' AND u.legacyRailsUserId IS NOT NULL",
+                    "SELECT CAST(u.legacyRailsUserId AS CHAR) AS railsUserId, u.email AS email FROM egghead_MemberEmailChange AS c LEFT JOIN egghead_User AS u ON u.id = c.userId WHERE c.oldHmac = ? AND c.state = 'released'",
                     [await suppressionHmac(emailNormalized, key)],
                   )
                   .catch((error: unknown) => {
@@ -374,11 +378,12 @@ export function mysqlSignupRouteReaders(client: SqlQueryClient): SignupRouteRead
                     throw error;
                   });
                 return new Set(
-                  releasedMembers
-                    .parse(rows)
+                  releasedMembers.parse(rows).flatMap((member) =>
                     // Moved back since: the row is theirs again.
-                    .filter((member) => !storedEmailIs(member.email, emailNormalized))
-                    .map((member) => member.railsUserId),
+                    member.railsUserId === null || storedEmailIs(member.email, emailNormalized)
+                      ? []
+                      : [member.railsUserId],
+                  ),
                 );
               }),
           },

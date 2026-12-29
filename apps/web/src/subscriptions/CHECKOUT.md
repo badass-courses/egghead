@@ -666,7 +666,10 @@ To unseal, remove the setting and deploy.
 they left. So once an operator has released it (`docs/runbooks/member-email-change.md`),
 their row there no longer counts, and neither does its mark: whoever signs up is new. It
 counts again if the member moves back. If that can't be read, sign-up is held like for any
-unread index (`signup-index-unavailable`, `lookup_failed`).
+unread index (`signup-index-unavailable`, `lookup_failed`). The same happens at such an
+address if the account of the member who left was deleted by hand: the pass removes the row
+and the record of the move with the account, and by hand they stay. Never delete an account
+by hand.
 
 **The mark "still paying on the old site" becomes a question.** The mark never changes again
 after the last load, so for a marked address we ask each time:
