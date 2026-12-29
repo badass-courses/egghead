@@ -10,6 +10,7 @@ const mocks = vi.hoisted(() => ({
   edgeWrite: vi.fn(),
   eggheadPgQuery: vi.fn(),
   refresh: vi.fn(),
+  refreshPost: vi.fn(),
   getPost: vi.fn(),
 }));
 vi.mock("server-only", () => ({}));
@@ -35,7 +36,11 @@ vi.mock("@/db", () => {
   };
 });
 vi.mock("@/lib/egghead", () => ({ EGGHEAD_API_V1_BASE_URL: "", getEggheadToken: vi.fn() }));
-vi.mock("@/lib/typesense/post", () => ({ updatePostInTypeSense: vi.fn(), refreshCourseChildren: mocks.refresh }));
+vi.mock("@/lib/typesense/post", () => ({
+  updatePostInTypeSense: vi.fn(),
+  refreshCourseChildren: mocks.refresh,
+  refreshPostInTypeSense: mocks.refreshPost,
+}));
 vi.mock("@/lib/posts/read", () => ({ getPost: mocks.getPost }));
 import {
   updateResourcePosition,
@@ -204,6 +209,7 @@ describe("CB-only structure", () => {
     await expect(updateResourcePositions([move("course_a", "section_a", "lesson_a1")]))
       .rejects.toThrow("staged index failed");
     expect(mocks.edgeWrite).toHaveBeenCalledOnce();
+    expect(mocks.refreshPost.mock.calls).toEqual([["lesson_a1"]]);
     expect(mocks.refresh.mock.calls).toEqual([["course_a"], ["section_a"]]);
     expect(mocks.eggheadPgQuery).not.toHaveBeenCalled();
     expect(mocks.getPost).not.toHaveBeenCalled();

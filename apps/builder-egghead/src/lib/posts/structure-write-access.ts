@@ -15,7 +15,8 @@ import {
 
 /**
  * Loads every row a position batch touches and refuses the whole batch unless
- * the signed-in caller can manage each one. Call before any write.
+ * the signed-in caller can manage each one. Call before any write. Returns the
+ * rows by id.
  * @example
  * `await requireManagedStructureMoves(input)`
  */
@@ -28,7 +29,7 @@ export async function requireManagedStructureMoves(
 	}
 
 	const ids = structureMoveIds(moves)
-	if (!ids.length) return
+	if (!ids.length) return new Map<string, never>()
 
 	const rows = await db.query.contentResource.findMany({
 		where: inArray(contentResource.id, ids),
@@ -40,6 +41,7 @@ export async function requireManagedStructureMoves(
 		moves,
 		rows.map((row) => ({ ...row, resources: null })),
 	)
+	return new Map(rows.map((row) => [row.id, row]))
 }
 
 /**

@@ -14,6 +14,7 @@ import { requireAttachableVideo } from '@/server/video-parent-access'
 import { and, eq, isNull } from 'drizzle-orm'
 import { z } from 'zod'
 
+import { eachInTurn } from '@/lib/utils/each-in-turn'
 import { ContentResource } from '@coursebuilder/core/schemas'
 
 import { getEggheadToken } from '../egghead'
@@ -40,13 +41,36 @@ import {
 	requireManagedStructureRows,
 } from './structure-write-access'
 
-/** `removed` is no longer in any of them, so nothing leads to it from there. */
-async function refreshParents(ids: string[], removed: string[] = []) {
+type Moved = { id: string; type: string }
+
+/**
+ * First what is quick, so that the pages follow even when the rest is cut off. Then
+ * what came, went or `moved`, because search has that in the wrong place. The ones
+ * around it come last.
+ *
+ * `removed` is no longer in any of the parents, so nothing leads to it from there.
+ */
+async function refreshParents(ids: string[], moved: Moved[], removed: string[] = []) {
 	const parents = new Set(ids)
 	invalidatePosts(parents)
 	refreshWeb([...parents, ...removed])
-	await Promise.all([...parents].map((id) => refreshCourseChildren(id)))
+	await eachInTurn([
+		...moved.map(({ id, type }) => async () => {
+			if (type === 'section') await refreshCourseChildren(id)
+			if (type === 'post') await refreshPostInTypeSense(id)
+		}),
+		...[...parents].map((id) => () => refreshCourseChildren(id)),
+	])
 }
+
+/** The rows that have another parent now. A new place in the same one changes nothing in search. */
+const movedRows = (
+	moves: { currentParentResourceId: string; parentResourceId: string; resourceId: string }[],
+	rows: Map<string, Moved>,
+) =>
+	moves
+		.filter((move) => move.currentParentResourceId !== move.parentResourceId)
+		.flatMap(({ resourceId }) => rows.get(resourceId) ?? [])
 
 const AddResourceInputSchema = z.object({
 	resource: z.object({ id: z.string().min(1) }),
@@ -180,14 +204,7 @@ export const removePostFromCoursePost = async ({
 	if (local) {
 		// A removed lesson is no longer discoverable from the parent.
 		const child = rows.get(postId)
-		await Promise.all([
-			refreshParents([resourceOfId], [postId]),
-			child?.type === 'section'
-				? refreshCourseChildren(postId)
-				: child?.type === 'post'
-					? refreshPostInTypeSense(postId)
-					: undefined,
-		])
+		await refreshParents([resourceOfId], child ? [child] : [], [postId])
 		return result
 	}
 
@@ -346,7 +363,7 @@ export const addResourceToResource = async (rawInput: {
 
 	if (courseBuilderStructure()) {
 		const edge = await appendResource(parentResourceId, childId)
-		await refreshParents([parentResourceId])
+		await refreshParents([parentResourceId], child ? [child] : [])
 		return edge
 	}
 
@@ -432,15 +449,16 @@ export const updateResourcePosition = async ({
 			position,
 		})
 	// Same per-row check as updateResourcePositions (sec-20261214-041).
-	await requireManagedStructureMoves([
-		{ currentParentResourceId, parentResourceId, resourceId },
-	])
+	const move = { currentParentResourceId, parentResourceId, resourceId }
+	const rows = await requireManagedStructureMoves([move])
 
-	const result = await moveLink(db, {
-		currentParentResourceId, parentResourceId, resourceId, position,
-	})
+	const result = await moveLink(db, { ...move, position })
 
-	if (local) await refreshParents([currentParentResourceId, parentResourceId])
+	if (local)
+		await refreshParents(
+			[currentParentResourceId, parentResourceId],
+			movedRows([move], rows),
+		)
 	else {
 		refreshWeb([currentParentResourceId, parentResourceId])
 		revalidateTag('posts', 'max')
@@ -517,7 +535,7 @@ export const updateResourcePositions = async (rawInput: unknown) => {
 	// enough: every source parent, destination parent and moved row, children
 	// included, must be a stored row this caller can manage. One refusal stops
 	// the whole batch before any write (course-builder #1261, sec-20261214-041).
-	await requireManagedStructureMoves(input)
+	const rows = await requireManagedStructureMoves(input)
 
 	const local = courseBuilderStructure()
 	const moves = local
@@ -537,7 +555,7 @@ export const updateResourcePositions = async (rawInput: unknown) => {
 		),
 	]
 	if (local) {
-		await refreshParents(parents)
+		await refreshParents(parents, movedRows(moves, rows))
 		return result
 	}
 

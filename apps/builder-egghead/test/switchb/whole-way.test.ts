@@ -1330,13 +1330,33 @@ it.skipIf(!mysqlUrl)(
 		expect(partial).toMatchObject({
 			code: 'SavedIncomplete',
 			id: another.id,
-			failedIds: [another.id, id],
+			failedIds: [id, another.id],
 			message: expect.stringContaining('update_post'),
 		})
 		expect(wires.found.has(id)).toBe(true)
 		for (const failed of partial.failedIds) await mcp('update_post', { id: failed })
 		expect(wires.found.has(id)).toBe(false)
 		expect(await stored(lesson.id)).toEqual(originalLesson)
+		// All of them fail, so the reply has everything in the order it was tried: what
+		// left the course, what came, then the course and the one that stayed.
+		const newcomer = await mcp('create_post', { ...create, idempotencyKey: 'comes later' })
+		const filled = [{ id: lesson.id }, { id }]
+		await mcp('set_course_lessons', { id: another.id, lastKnown: [], order: filled })
+		const swapped = [{ id: lesson.id }, { id: newcomer.id }]
+		wires.searchOffline = true
+		const swap = await refusal('set_course_lessons', {
+			id: another.id,
+			lastKnown: filled,
+			order: swapped,
+		})
+		wires.searchOffline = false
+		expect(swap).toMatchObject({
+			code: 'SavedIncomplete',
+			failedIds: [id, newcomer.id, another.id, lesson.id],
+		})
+		for (const failed of swap.failedIds) await mcp('update_post', { id: failed })
+		await mcp('set_course_lessons', { id: another.id, lastKnown: swapped, order: [] })
+		expect((await program('DELETE', '/api/posts?id=' + newcomer.id)).status).toBe(200)
 		await pool.query(
 			"INSERT INTO egghead_ContentResource (id,type,createdById,fields) VALUES ('private-lesson','lesson','other',JSON_OBJECT('title','Private title','state','published'))",
 		)

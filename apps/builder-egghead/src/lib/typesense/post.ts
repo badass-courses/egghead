@@ -21,6 +21,7 @@ import { Post, PostAction } from '@/lib/posts'
 import { activeCredits, teacherCredits } from '@/lib/posts/credits'
 import { getCoursesForPost } from '@/lib/posts/read'
 import { siteAccess } from '@/lib/posts/site-access'
+import { eachInTurn } from '@/lib/utils/each-in-turn'
 
 import { createTypesenseClient, getTypesenseCollectionName } from './client'
 import {
@@ -603,11 +604,18 @@ const oldIndex: Index = {
 	// By its numbers, so from the row, also when that is deleted. An imported row has
 	// none, and its entry isn't ours to touch.
 	remove: async (id, gone) => {
-		const row =
-			(await db.query.contentResource.findFirst({
-				where: eq(contentResource.id, id),
-				columns: { id: true, type: true, fields: true },
-			})) ?? gone
+		let row = gone
+		try {
+			row =
+				(await db.query.contentResource.findFirst({
+					where: eq(contentResource.id, id),
+					columns: { id: true, type: true, fields: true },
+				})) ?? gone
+		} catch (error) {
+			// What it was says enough to take it out. A write that landed late mustn't
+			// stay because the database is down.
+			if (!gone) throw error
+		}
 		if (!row || row.type === 'post') await removeOldEntries(row ?? { id, fields: null })
 	},
 }
@@ -724,20 +732,6 @@ async function childrenOf(parentId: string) {
 	})
 }
 
-/** One that fails doesn't keep the others from their turn. The first failure is thrown. */
-async function eachInTurn(steps: (() => Promise<unknown>)[]) {
-	const failures: { error: unknown }[] = []
-	for (const step of steps) {
-		try {
-			await step()
-		} catch (error) {
-			failures.push({ error })
-		}
-	}
-	const [first] = failures
-	if (first) throw first.error
-}
-
 /** After course or section edits, rebuild canonical lesson paths by CB ID. */
 export async function refreshCourseChildren(parentId: string) {
 	if (!usesCourseBuilderIndex()) return
@@ -751,7 +745,7 @@ export async function refreshCourseChildren(parentId: string) {
 		}
 		const ids = new Set(
 			children.flatMap(({ resource }) =>
-				resource?.type === 'post' && resource.fields?.postType === 'lesson'
+				resource?.type === 'post' && kindOf(resource.fields) === 'lesson'
 					? [resource.id]
 					: [],
 			),

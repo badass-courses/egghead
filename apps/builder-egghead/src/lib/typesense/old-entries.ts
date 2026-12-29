@@ -30,7 +30,10 @@ const ownId = (id: string) => id.split('_').pop() ?? id
 /** Rails numbered everything, so an own id of digits only can be somebody else's. */
 const looksNumbered = (id: string) => /^\d+$/.test(ownId(id))
 
-/** Rails numbered none of these like a post's own id, so digits are safe with them. */
+/**
+ * The old site had none of these under a bare number, so one of digits is a post's own
+ * id. Except for a podcast of ours, which is under its lesson's number.
+ */
 const OWN_KINDS = ['article', 'campaign', 'case-study', 'podcast', 'post', 'success-story']
 const KINDS = [...OWN_KINDS, 'lesson', 'playlist', 'talk', 'tip']
 
