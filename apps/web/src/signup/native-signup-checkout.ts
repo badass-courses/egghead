@@ -203,7 +203,8 @@ async function reissueLostOffer(
 
 /** A repeat looks this often for the first click's session, */
 export const REPEAT_LOOK_MS = 500;
-/** and in all, reads included, for this long. A database read counts, but isn't cut off. */
+/** and in all, reads included, for this long. In an individual checkout a database read
+ * counts, but isn't cut off. */
 export const REPEAT_WAIT_MS = 8000;
 /** Reading the session at Stripe may take this long, */
 export const REPEAT_READ_MS = 2000;

@@ -2,11 +2,15 @@
 
 import React from 'react'
 import { useRouter } from 'next/navigation'
+import { DEVICE_ACCESS_TOKEN_TTL_SECONDS } from '@/server/device-token-policy'
 import { api } from '@/trpc/react'
 import { motion } from 'framer-motion'
 
 import { Button } from '@coursebuilder/ui'
 import { cn } from '@coursebuilder/ui/utils/cn'
+
+/** How long a program stays connected once its code is confirmed. */
+const DAYS = Math.round(DEVICE_ACCESS_TOKEN_TTL_SECONDS / (24 * 60 * 60))
 
 export default function Verify({
 	userCode,
@@ -28,7 +32,7 @@ export default function Verify({
 				<Fingerprint animate={animate} />
 				<h1 className="text-2xl font-bold sm:text-3xl">Device Confirmation</h1>
 				<p className="py-4 text-gray-600 dark:text-gray-400">
-					Please confirm this is the code displayed in your Workshop App
+					Please confirm this is the code your program or agent is showing you
 				</p>
 				<div className="w-full rounded-md border px-5 py-3 text-lg font-semibold dark:border-transparent dark:bg-black/75">
 					{userCode}
@@ -36,14 +40,21 @@ export default function Verify({
 				<p className="pt-3 text-sm text-gray-600 dark:text-gray-400">
 					{requested ? `Requested ${requested}, expires ${expires}.` : `Expires ${expires}.`}
 				</p>
-				<p
+				<div
 					role="alert"
-					className="mt-4 w-full rounded-md border border-amber-500/50 px-4 py-3 text-sm font-medium"
+					className="mt-4 w-full space-y-3 rounded-md border border-amber-500/50 px-4 py-3 text-sm font-medium"
 				>
-					Only confirm a code your own terminal just showed you. If someone sent
-					you this link or code, close this page: confirming gives them access to
-					your builder account.
-				</p>
+					<p>
+						<strong>This lets the program publish as you.</strong> For {DAYS} days it
+						can write, publish, archive and delete posts with your rights on
+						builder.egghead.io.
+					</p>
+					<p>
+						Only confirm a code your own terminal just showed you. If someone sent
+						you this link or code, close this page: confirming gives them access to
+						your builder account.
+					</p>
+				</div>
 				<Button
 					onMouseOver={() => {
 						setAnimate(true)

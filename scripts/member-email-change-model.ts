@@ -47,6 +47,8 @@ export type RefusalCode =
   | "ANOTHER_CHANGE_UNFINISHED"
   | "CHANGE_NOT_RECORDED"
   | "CHANGE_ALREADY_UNDONE"
+  /** The old address was opened to somebody else. That has no undo. */
+  | "CHANGE_RELEASED"
   | "CHANGED_SINCE"
   /** With another code: the account has moved, and the change isn't finished.
    * Its absence proves nothing: read the change's row. */
@@ -116,7 +118,13 @@ const customer = z.strictObject({
 });
 export type CustomerFact = z.infer<typeof customer>;
 
-export const recordStates = z.enum(["stripe_pending", "done", "undo_pending", "undone"]);
+export const recordStates = z.enum([
+  "stripe_pending",
+  "done",
+  "undo_pending",
+  "undone",
+  "released",
+]);
 export type RecordState = z.infer<typeof recordStates>;
 
 /** What the database says. `userEmail` places the account's address. */
@@ -238,6 +246,7 @@ export function judgeMove(
     ],
     [move.undo && database.record === null, "CHANGE_NOT_RECORDED"],
     [move.undo && database.record === "undone", "CHANGE_ALREADY_UNDONE"],
+    [move.undo && database.record === "released", "CHANGE_RELEASED"],
     [receipt !== null && changedSince(receipt, database), "CHANGED_SINCE"],
   ];
   return [
