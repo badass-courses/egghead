@@ -1458,6 +1458,7 @@ const sealReceipt = z.object({
   missing: z.number(),
   marked: z.number(),
   erasures: z.number(),
+  deletedRows: z.number(),
   setting: z.string().optional(),
   daily: z.string().optional(),
 });
@@ -1698,6 +1699,7 @@ void test("sealed: a deletion takes the person out and is no alarm; rows lost an
     ok: true,
     exportTakenAt: new Date(Number(taken?.at)).toISOString(),
     leftOut,
+    deletedRows: 0,
     problems: [],
     warnings: [],
     rows: EXPECTED_COUNTS.indexRows,
@@ -1767,6 +1769,68 @@ void test("sealed: a deletion takes the person out and is no alarm; rows lost an
       "0",
     ]);
     assert.deepEqual(marks.problems, ["rows_missing", "erasures_missing"]);
+  } finally {
+    await db.query("DELETE FROM egghead_LegacyIdentityErasure");
+  }
+});
+
+void test("sealed: a restored copy brings deleted people back, and only they are taken out again", async () => {
+  await db.query("DELETE FROM egghead_LegacyIdentityErasure");
+  const older = await completedLoad(await plan({ emailChanged: true }));
+  const load = await completedLoad(await plan());
+  const known = confirming({ leftOut: await onlyOlder(load.seq) });
+  const day = checkSeal(["--check-seal", load.runId, ...known]).daily?.split(" ") ?? [];
+  const copy = await indexRows();
+  try {
+    // Two people are deleted after the copy was made. One has a row from an older load too.
+    await erase(RAILS_IDS.linkable, PEOPLE.linkable);
+    await erase(RAILS_IDS.relinked, PEOPLE.relinked);
+    const remaining = await indexRows();
+    assert.deepEqual([checkSeal(day).problems, checkSeal(day).deletedRows], [[], 0]);
+    const gone = copy.length - remaining.length;
+    assert.ok(gone > 2);
+    assert.ok(copy.some((row) => Number(row.sourceRunSeq) === older.seq));
+
+    await db.query("DELETE FROM egghead_LegacyIdentityIndex");
+    await db.query("INSERT INTO egghead_LegacyIdentityIndex VALUES ?", [
+      copy.map((row) => [
+        row.emailHmac,
+        row.railsUserId,
+        row.hasLiveRailsSubscription,
+        row.refreshedAt,
+        row.sourceRunId,
+        row.sourceRunSeq,
+      ]),
+    ]);
+    const back = checkSeal(day);
+    assert.deepEqual([back.problems, back.deletedRows], [["deleted_people_back"], gone]);
+
+    const remove = (count: number) => {
+      const run = runLoader(
+        ["--delete-deleted-rows", String(count), "--confirm-target", target],
+        loaderEnv,
+      );
+      logs.push(run.stdout, run.stderr);
+      return run;
+    };
+    // Any other number is another plan. So is a row that came between the look and the lock.
+    for (const wrong of [gone - 1, gone + 1])
+      assert.match(remove(wrong).stderr, /deleted_rows_changed/);
+    await assert.rejects(
+      legacyIdentityIndexWriter(db).deleteRowsOf([parseRailsUserId(RAILS_IDS.linkable)], gone),
+      /index_deleted_rows_changed/,
+    );
+    assert.deepEqual(await indexRows(), copy);
+    const removed = remove(gone);
+    assert.equal(removed.status, 0, removed.stderr);
+    assert.deepEqual(JSON.parse(removed.stdout), {
+      mode: "delete-deleted-rows",
+      people: 2,
+      deleted: gone,
+    });
+    assert.deepEqual(await indexRows(), remaining);
+    assert.equal(checkSeal(day).ok, true);
+    assert.match(remove(gone).stderr, /deleted_rows_changed/);
   } finally {
     await db.query("DELETE FROM egghead_LegacyIdentityErasure");
   }

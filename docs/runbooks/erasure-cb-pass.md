@@ -833,15 +833,16 @@ node --import tsx scripts/legacy-identity-index.ts --check-seal <run id> --confi
 
 It exits 0 when that load may seal the index, and then also prints `setting` (the line for web) and `daily` (the arguments for the daily check, with that day's counts). It exits 1 with `problems`:
 
-| Problem                                | What it means                                                                                        |
-| -------------------------------------- | ---------------------------------------------------------------------------------------------------- |
-| `run_unknown`, `run_not_completed`     | There is no such load, or it never finished. Never name it                                           |
-| `key_mismatch`, `erasure_key_mismatch` | The load, or a deletion mark, was made under another key than this one                               |
-| `rows_missing`                         | Rows are gone that nothing explains, or the table is empty                                           |
-| `marks_missing`                        | Fewer people are marked as paying on Rails than on the day of the seal. They could buy a second plan |
-| `people_left_out`                      | Older loads know people this one doesn't. Sealed, they would be strangers                            |
-| `newer_run`                            | A later load was started, finished or not. Its rows count too, so this one isn't the last            |
-| `erasures_missing`                     | There are fewer deletion marks than on the day of the seal. Nothing ever removes one                 |
+| Problem                                | What it means                                                                                                     |
+| -------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `run_unknown`, `run_not_completed`     | There is no such load, or it never finished. Never name it                                                        |
+| `key_mismatch`, `erasure_key_mismatch` | The load, or a deletion mark, was made under another key than this one                                            |
+| `rows_missing`                         | Rows are gone that nothing explains, or the table is empty                                                        |
+| `marks_missing`                        | Fewer people are marked as paying on Rails than on the day of the seal. They could buy a second plan              |
+| `people_left_out`                      | Older loads know people this one doesn't. Sealed, they would be strangers                                         |
+| `newer_run`                            | A later load was started, finished or not. Its rows count too, so this one isn't the last                         |
+| `erasures_missing`                     | There are fewer deletion marks than on the day of the seal. Nothing ever removes one                              |
+| `deleted_people_back`                  | People with a deletion mark have rows again. Only a restore of an old copy does that. See "After a restore" below |
 
 **The first check, on the day of the seal, needs two numbers from you.** It exits 1 until you confirm them, and each has to match exactly:
 
@@ -874,7 +875,20 @@ Nobody who joined Rails or started to pay there after `exportTakenAt` is in the 
 
 **The pass works on a sealed index as before.** It needs the key and not a fresh load.
 
-**After a restore, deleted people must stay deleted.** Keep the live deletion marks, never the backup's. Then delete every restored row whose Rails id has a mark, before web reads the table. No command does that yet, so plan it before you restore.
+**After a restore, deleted people must stay deleted.** A copy still has everybody who was deleted after it was made. Do this before web reads the restored table:
+
+1. Restore everything but `egghead_LegacyIdentityErasure`: keep the live deletion marks, never the copy's. If the live ones are lost too, stop and page Piston: only the marks say who has to go again.
+2. Run `--check-seal` with the last `daily` arguments. It stops at `deleted_people_back` and prints `deletedRows`, the number of rows that belong to people with a mark.
+3. Compare that number with the deletions made since the copy. Then, with Piston's go, take them out:
+
+   ```sh
+   EGGHEAD_LEGACY_IDENTITY_LOAD_APPROVED=true node --import tsx scripts/legacy-identity-index.ts \
+     --delete-deleted-rows <deletedRows> --confirm-target <target>
+   ```
+
+   It deletes in one transaction, under the lock that loads and deletions use, and only if there are exactly that many. Otherwise it refuses `deleted_rows_changed` or `index_deleted_rows_changed` and deletes nothing: check again.
+
+4. Run `--check-seal` with the `daily` arguments once more. It has to exit 0.
 
 ### Rails DeleteUserService scope mapping
 

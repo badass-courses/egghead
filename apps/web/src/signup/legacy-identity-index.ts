@@ -84,6 +84,9 @@ export const LEGACY_IDENTITY_STORE_CODES = [
   "index_suppression_key_mismatch",
   /** The export was captured before the last recorded erasure (plus skew). */
   "index_export_predates_erasure",
+  "index_deleted_rows_failed",
+  /** Not exactly the rows the check counted: nothing was deleted. */
+  "index_deleted_rows_changed",
 ] as const;
 export type LegacyIdentityStoreCode = (typeof LEGACY_IDENTITY_STORE_CODES)[number];
 
@@ -555,6 +558,20 @@ export function legacyIdentityIndexWriter(client: SqlQueryClient) {
           if (affected.parse(removed).affectedRows !== input.pairs.length)
             throw new Error("rotation count drift");
           return input.pairs.length;
+        }),
+      ),
+    /** After a restore only: rows of people who were deleted before it. All of them in
+     * one transaction, and none if they aren't exactly `expected`. */
+    deleteRowsOf: (railsUserIds: readonly RailsUserId[], expected: number): Promise<number> =>
+      sanitized("index_deleted_rows_failed", () =>
+        underLock(client, async () => {
+          const [removed] = await client.query(
+            "DELETE FROM egghead_LegacyIdentityIndex WHERE railsUserId IN (?)",
+            [railsUserIds],
+          );
+          if (affected.parse(removed).affectedRows !== expected)
+            throw new StoreRefusal("index_deleted_rows_changed");
+          return expected;
         }),
       ),
     countRun: (run: StartedRun): Promise<number> =>

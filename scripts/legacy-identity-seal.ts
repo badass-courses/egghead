@@ -3,8 +3,15 @@
 // only: never an address, a digest, a Rails id or a key fingerprint.
 import { z } from "zod";
 import {
+  legacyIdentityKeyFingerprint,
+  legacyRailsIdMarker,
+  type LegacyIdentityKey,
+} from "../apps/web/src/signup/legacy-identity-hmac";
+import {
   LegacyIdentityStoreFailed,
   assertSourceRunId,
+  parseRailsUserId,
+  type RailsUserId,
   type SqlQueryClient,
 } from "../apps/web/src/signup/legacy-identity-index";
 import { LEGACY_INDEX_SEAL_ENV } from "../apps/web/src/signup/signup-route";
@@ -44,6 +51,8 @@ export type SealFacts = {
   /** Deletion marks, and those under another key. */
   readonly erasures: number;
   readonly foreignErasures: number;
+  /** Rows of people with a deletion mark, whichever load wrote them. */
+  readonly deletedRows: number;
   /** People who only have rows from older loads. Sealed, they are strangers. */
   readonly leftOut: number;
   /** Every load started after this one: finished, unfinished or abandoned. */
@@ -68,7 +77,9 @@ export type SealProblem =
   /** Not the last load. Rows of a later one count too, even if it never finished. */
   | "newer_run"
   /** Deletion marks are gone. Nothing ever removes one. */
-  | "erasures_missing";
+  | "erasures_missing"
+  /** Deleted people are in the table again. Only a restore of an old copy does that. */
+  | "deleted_people_back";
 
 export type SealWarning =
   /** The daily load still runs. At the end the seal has to name the last one. */
@@ -104,6 +115,7 @@ export function judgeSeal(facts: SealFacts, terms: SealTerms) {
     people_left_out: baseline ? facts.leftOut > terms.leftOut : facts.leftOut !== terms.leftOut,
     newer_run: newer && !trial,
     erasures_missing: baseline !== null && facts.erasures < baseline.erasures,
+    deleted_people_back: facts.deletedRows > 0,
   };
   const said: Record<SealWarning, boolean> = {
     newer_run: newer && trial,
@@ -128,62 +140,113 @@ const totals = z
   .length(1)
   .transform(([row]) => row ?? { total: 0, part: 0 });
 
-/** One look at the four tables, in a transaction that can't write. */
-export async function readSealFacts(
-  db: SqlQueryClient,
-  runId: string,
-  keyFingerprint: string,
-): Promise<SealFacts> {
-  assertSourceRunId(runId);
-  const count = async (sql: string, values: unknown[]) =>
-    totals.parse((await db.query(sql, values))[0]);
+/** Works in one snapshot that can't write. A driver error can quote what it was given, so
+ * none comes out. */
+async function readOnly<T>(db: SqlQueryClient, work: () => Promise<T>): Promise<T> {
   try {
     await db.query("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY");
     try {
-      const [found] = await db.query(
-        "SELECT CAST(seq AS CHAR) AS seq, CAST(rowCount AS CHAR) AS rowCount, completedAt IS NOT NULL AS completed, keyFingerprint = ? AS keyMatches, CAST(exportCapturedAt AS CHAR) AS exportCapturedAt FROM egghead_LegacyIdentityIndexRun WHERE runId = ?",
-        [keyFingerprint, runId],
-      );
-      const run = runRows.parse(found)[0] ?? null;
-      const seq = run?.seq ?? "0";
-      const rows = await count(
-        "SELECT CAST(COUNT(*) AS CHAR) AS total, CAST(COALESCE(SUM(hasLiveRailsSubscription), 0) AS CHAR) AS part FROM egghead_LegacyIdentityIndex WHERE sourceRunSeq >= ?",
-        [seq],
-      );
-      const erasures = await count(
-        "SELECT CAST(COUNT(*) AS CHAR) AS total, CAST(COALESCE(SUM(keyFingerprint <> ?), 0) AS CHAR) AS part FROM egghead_LegacyIdentityErasure",
-        [keyFingerprint],
-      );
-      const leftOut = await count(
-        "SELECT CAST(COUNT(DISTINCT older.railsUserId) AS CHAR) AS total, '0' AS part FROM egghead_LegacyIdentityIndex older LEFT JOIN egghead_LegacyIdentityIndex counts ON counts.railsUserId = older.railsUserId AND counts.sourceRunSeq >= ? WHERE older.sourceRunSeq < ? AND counts.railsUserId IS NULL",
-        [seq, seq],
-      );
-      const newer = await count(
-        "SELECT CAST(COUNT(*) AS CHAR) AS total, CAST(COALESCE(SUM(completedAt IS NOT NULL), 0) AS CHAR) AS part FROM egghead_LegacyIdentityIndexRun WHERE seq > ?",
-        [seq],
-      );
-      return {
-        run: run && {
-          rowCount: run.rowCount,
-          completed: run.completed === 1,
-          keyMatches: run.keyMatches === 1,
-          exportCapturedAt: run.exportCapturedAt,
-        },
-        rows: rows.total,
-        marked: rows.part,
-        erasures: erasures.total,
-        foreignErasures: erasures.part,
-        leftOut: leftOut.total,
-        newerRuns: newer.total,
-        newerCompletedRuns: newer.part,
-      };
+      return await work();
     } finally {
       await db.query("ROLLBACK");
     }
   } catch {
-    // A driver error can quote what it was given.
     throw new LegacyIdentityStoreFailed("index_run_read_failed");
   }
+}
+
+const markRows = z.array(z.object({ railsIdHmac: z.string() }));
+const peopleRows = z.array(z.object({ railsUserId: whole, total: counted }));
+const PEOPLE_PER_READ = 20_000;
+
+/**
+ * Everybody with a deletion mark who has rows. A mark is one-way, so each person's is
+ * worked out here and compared. The marks are read first: a deletion in between takes the
+ * rows too, and is no finding.
+ */
+export async function deletedPeople(db: SqlQueryClient, key: LegacyIdentityKey) {
+  const fingerprint = await legacyIdentityKeyFingerprint(key);
+  const marks = await readOnly(db, async () => {
+    const [found] = await db.query(
+      "SELECT railsIdHmac FROM egghead_LegacyIdentityErasure WHERE keyFingerprint = ?",
+      [fingerprint],
+    );
+    return new Set(markRows.parse(found).map((row) => row.railsIdHmac));
+  });
+  const railsUserIds: RailsUserId[] = [];
+  let rows = 0;
+  const readFrom = async (after: string): Promise<void> => {
+    const page = await readOnly(db, async () => {
+      const [found] = await db.query(
+        `SELECT CAST(railsUserId AS CHAR) AS railsUserId, CAST(COUNT(*) AS CHAR) AS total FROM egghead_LegacyIdentityIndex AS person WHERE person.railsUserId > CAST(? AS UNSIGNED) GROUP BY person.railsUserId ORDER BY person.railsUserId LIMIT ${PEOPLE_PER_READ}`,
+        [after],
+      );
+      return peopleRows.parse(found);
+    });
+    const own = await Promise.all(page.map((row) => legacyRailsIdMarker(row.railsUserId, key)));
+    for (const [index, person] of page.entries())
+      if (marks.has(own[index] ?? "")) {
+        railsUserIds.push(parseRailsUserId(person.railsUserId));
+        rows += person.total;
+      }
+    const last = page.at(-1);
+    if (last && page.length === PEOPLE_PER_READ) await readFrom(last.railsUserId);
+  };
+  if (marks.size > 0) await readFrom("0");
+  return { railsUserIds, rows };
+}
+
+/** One look at the four tables, and one at everybody in them. */
+export async function readSealFacts(
+  db: SqlQueryClient,
+  runId: string,
+  key: LegacyIdentityKey,
+): Promise<SealFacts> {
+  assertSourceRunId(runId);
+  const keyFingerprint = await legacyIdentityKeyFingerprint(key);
+  const deleted = await deletedPeople(db, key);
+  const count = async (sql: string, values: unknown[]) =>
+    totals.parse((await db.query(sql, values))[0]);
+  return readOnly(db, async () => {
+    const [found] = await db.query(
+      "SELECT CAST(seq AS CHAR) AS seq, CAST(rowCount AS CHAR) AS rowCount, completedAt IS NOT NULL AS completed, keyFingerprint = ? AS keyMatches, CAST(exportCapturedAt AS CHAR) AS exportCapturedAt FROM egghead_LegacyIdentityIndexRun WHERE runId = ?",
+      [keyFingerprint, runId],
+    );
+    const run = runRows.parse(found)[0] ?? null;
+    const seq = run?.seq ?? "0";
+    const rows = await count(
+      "SELECT CAST(COUNT(*) AS CHAR) AS total, CAST(COALESCE(SUM(hasLiveRailsSubscription), 0) AS CHAR) AS part FROM egghead_LegacyIdentityIndex WHERE sourceRunSeq >= ?",
+      [seq],
+    );
+    const erasures = await count(
+      "SELECT CAST(COUNT(*) AS CHAR) AS total, CAST(COALESCE(SUM(keyFingerprint <> ?), 0) AS CHAR) AS part FROM egghead_LegacyIdentityErasure",
+      [keyFingerprint],
+    );
+    const leftOut = await count(
+      "SELECT CAST(COUNT(DISTINCT older.railsUserId) AS CHAR) AS total, '0' AS part FROM egghead_LegacyIdentityIndex older LEFT JOIN egghead_LegacyIdentityIndex counts ON counts.railsUserId = older.railsUserId AND counts.sourceRunSeq >= ? WHERE older.sourceRunSeq < ? AND counts.railsUserId IS NULL",
+      [seq, seq],
+    );
+    const newer = await count(
+      "SELECT CAST(COUNT(*) AS CHAR) AS total, CAST(COALESCE(SUM(completedAt IS NOT NULL), 0) AS CHAR) AS part FROM egghead_LegacyIdentityIndexRun WHERE seq > ?",
+      [seq],
+    );
+    return {
+      run: run && {
+        rowCount: run.rowCount,
+        completed: run.completed === 1,
+        keyMatches: run.keyMatches === 1,
+        exportCapturedAt: run.exportCapturedAt,
+      },
+      rows: rows.total,
+      marked: rows.part,
+      erasures: erasures.total,
+      foreignErasures: erasures.part,
+      deletedRows: deleted.rows,
+      leftOut: leftOut.total,
+      newerRuns: newer.total,
+      newerCompletedRuns: newer.part,
+    };
+  });
 }
 
 /** What the operator sees. The setting and the daily check only when all is well. */
@@ -203,6 +266,7 @@ export function sealReport(runId: string, facts: SealFacts, terms: SealTerms) {
     marked: facts.marked,
     erasures: facts.erasures,
     leftOut: facts.leftOut,
+    deletedRows: facts.deletedRows,
     ...(problems.length === 0
       ? {
           setting: `${LEGACY_INDEX_SEAL_ENV}=${runId}`,
