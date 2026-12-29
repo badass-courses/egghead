@@ -90,6 +90,9 @@ const PRIVATE = [
   "/team/invite/[token]",
   "/team/invite/[token]/join",
   "/thanks/subscription",
+  "/workshop/claude-code/invoice/[chargeId]",
+  "/workshop/cursor/invoice/[chargeId]",
+  "/workshop/invoice/[chargeId]",
   "/workshops/[id]/thanks",
 ];
 
