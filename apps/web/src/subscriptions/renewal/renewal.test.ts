@@ -148,6 +148,10 @@ describe("Rails Chicago calendar and eligibility", () => {
     ["2026-2-21", undefined, { state: "invalid" }],
     [`${day}\n`, undefined, { state: "invalid" }],
     [` ${day}`, undefined, { state: "invalid" }],
+    ["  ", undefined, { state: "invalid" }],
+    [day, "  ", { state: "invalid" }],
+    ["  ", "  ", { state: "invalid" }],
+    [day, " 2026-02-22", { state: "invalid" }],
     [`${day}T00:00:00Z`, undefined, { state: "invalid" }],
   ])("reads the days %j and %j as %j", (firstDay, untilDay, expected) => {
     expect(renewalDays({ firstDay, untilDay })).toEqual(expected);
