@@ -4763,6 +4763,52 @@ void describe(
       }
     });
 
+    void test("a cursor.json that can't be read is never taken for no import", async () => {
+      await resetToJuly();
+      const dir = await mkdtemp(path.join(tmpdir(), "access-delta-cursor-"));
+      try {
+        const file = await writeExportIn(dir, "export.jsonl", novemberData(), 60_000);
+        const out = path.join(dir, "out");
+        const cursor = path.join(out, "cursor.json");
+        const dry = () => cli(["--export", file, "--out", out]);
+        const first = await dry();
+        assert.equal(first.code, 0, first.stderr);
+        const sha = ["--expect-plan", await planShaIn(out)];
+        const plan = await readFile(path.join(out, "plan.json"), "utf8");
+        const names = [...(await readdir(out)), "cursor.json"].toSorted();
+        const refusesAll = () =>
+          mapInOrder(
+            [dry, () => apply(file, out, sha), () => resume(file, out, sha)],
+            async (command) => {
+              const refused = await command();
+              assert.equal(refused.code, 64, refused.stderr);
+              assert.ok(
+                refused.stderr.includes(`${cursor} is there but can't be read`),
+                refused.stderr,
+              );
+              assert.ok(!refused.stderr.includes("private words"), refused.stderr);
+              assert.equal(await readFile(path.join(out, "plan.json"), "utf8"), plan);
+              assert.deepEqual((await readdir(out)).toSorted(), names);
+            },
+          );
+        // Reading a folder fails for everybody, also for root.
+        await mkdir(cursor);
+        await refusesAll();
+        assert.ok((await stat(cursor)).isDirectory());
+        await rm(cursor, { recursive: true });
+        await mapInOrder(["private words", "{}"], async (text) => {
+          await writeFile(cursor, text);
+          await refusesAll();
+          assert.equal(await readFile(cursor, "utf8"), text);
+        });
+        await rm(cursor);
+        const applied = await apply(file, out, sha);
+        assert.equal(applied.code, 0, applied.stderr);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
     void test("#4: the CLI refuses --apply without the plan sha, on a stale export, a failing gate or a large revoke", async () => {
       await resetToJuly();
       const dir = await mkdtemp(path.join(tmpdir(), "access-delta-cli-"));

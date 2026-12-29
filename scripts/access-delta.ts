@@ -66,7 +66,6 @@ import {
   hostSha256,
   databaseUserSha256,
   newCursor,
-  parseCursor,
   parsePlan,
   planSha256,
   serializePlan,
@@ -114,7 +113,13 @@ import {
   type DeltaPass,
   MANAGED_TEAM_DATED,
 } from "./access-delta-run";
-import { saveImportCursor, undoFileOf, undoHasStarted, writePrivate } from "./access-delta-files";
+import {
+  existingImport,
+  saveImportCursor,
+  undoFileOf,
+  undoHasStarted,
+  writePrivate,
+} from "./access-delta-files";
 
 function usage(message?: string): never {
   if (message) console.error(`access-delta: ${message}`);
@@ -516,7 +521,12 @@ async function main() {
   );
   const planPath = path.join(outDir, "plan.json");
   const cursorPath = path.join(outDir, "cursor.json");
-  const existingCursor = await readFile(cursorPath, "utf8").then(parseCursor, () => null);
+  const existingCursor = await existingImport(cursorPath);
+  if (existingCursor === "unreadable") {
+    usage(
+      `${cursorPath} is there but can't be read, and an undo needs what is in it. Nothing was written. Keep the folder as it is; dry-run into a NEW --out folder`,
+    );
+  }
   // Its plan would be written over, and only with that one can the import be resumed or undone.
   if (mode === "dry-run" && existingCursor) {
     usage(
