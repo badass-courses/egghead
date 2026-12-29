@@ -29,10 +29,15 @@ import type { RowDataPacket } from "mysql2";
 import mysql, { type Connection } from "mysql2/promise";
 import { z } from "zod";
 import {
+  isRailsScrubbedEmail,
+  isRailsScrubbedEmailOf,
+} from "../apps/web/src/access/blocked-people";
+import {
   assertDatabaseUrlForRuntime,
   getDatabaseUrl,
   mysqlConnectionOptionsFromUrl,
 } from "../apps/web/src/db/local-docker";
+import { date } from "./erasure-cb-date";
 import { errorCode, refuse, sourceFingerprint } from "./erasure-cb-evidence";
 import type { Column, RailsFacts } from "./erasure-cb-model";
 
@@ -42,6 +47,8 @@ export const NATIVE_REQUEST_SOURCE = "cb_native_request";
 export const NATIVE_REQUEST_AUTHORITY = "cb-native-request";
 /** The single finding an ineligible request adds; the subject holds, others continue. */
 export const NATIVE_REQUEST_INELIGIBLE = "NATIVE_REQUEST_INELIGIBLE";
+
+const DELETED_IN_RAILS = "deleted-in-rails";
 
 const hmacSchema = z.string().regex(/^[a-f0-9]{64}$/);
 const nativeRequestSchema = z.strictObject({
@@ -64,8 +71,11 @@ const nativeRequestSchema = z.strictObject({
    * - `answered-mail`: they wrote from another one, and said yes to the deletion in
    *   their answer to a mail we sent to the account's address.
    * A sign-in proves nothing: the real member can sign in while somebody else asks.
+   *
+   * `deleted-in-rails`: nobody asked us. Rails deleted them, and their account came here
+   * afterwards, with the scrambled address that was left. Only that address proves it.
    */
-  provenBy: z.enum(["own-address", "answered-mail"]),
+  provenBy: z.enum(["own-address", "answered-mail", DELETED_IN_RAILS]),
   /** The account came from Rails. Its own Rails id, never its address, says who it
    * is there. Left out, the run accepts only someone Rails never knew. */
   oldMember: z.literal(true).optional(),
@@ -159,6 +169,14 @@ export function parseNativeRequests(bytes: string): NativeRequestFile {
   if (
     file.requests.some(
       ({ onlyOnOldSite, oldMember, userId }) => onlyOnOldSite && (oldMember || userId),
+    )
+  )
+    refuse("NATIVE_REQUEST_FILE_INVALID");
+  // Nobody else can have such an address, and its account came from Rails.
+  if (
+    file.requests.some(
+      ({ provenBy, oldMember, userId }) =>
+        provenBy === DELETED_IN_RAILS && (!oldMember || userId !== undefined),
     )
   )
     refuse("NATIVE_REQUEST_FILE_INVALID");
@@ -449,6 +467,51 @@ function railsFactsOf(
 }
 
 /**
+ * Refuses the file if an address can't carry what its request says. Only the scrambled
+ * address of their own Rails account proves that Rails deleted them. The other way round,
+ * nobody can write to us from a scrambled one, or answer a mail there.
+ */
+function refuseUnproven(
+  { provenBy }: Pick<NativeRequest, "provenBy">,
+  facts: RailsFacts | undefined,
+  addresses: readonly string[],
+): void {
+  const railsUserId = facts?.resolvedRailsUserId;
+  const wrong =
+    provenBy === DELETED_IN_RAILS
+      ? !addresses.length ||
+        // Whose it is stays open if Rails doesn't say. Then they hold.
+        addresses.some((address) =>
+          railsUserId
+            ? !isRailsScrubbedEmailOf(address, railsUserId)
+            : !isRailsScrubbedEmail(address),
+        )
+      : addresses.some(isRailsScrubbedEmail);
+  if (wrong) refuse("NATIVE_REQUEST_PROOF_WRONG_FOR_ADDRESS");
+}
+
+/**
+ * For somebody Rails had deleted before they came here, whether a plan is over that Rails
+ * still calls running. Rails often never heard of the end, and nobody can tell it any more.
+ * So the kept file's rule counts: a plan with an id at Stripe is Stripe's to answer, and any
+ * other runs until the time it was paid for, or without one for good.
+ */
+export function isOverWithoutRails(
+  plan: RailsFacts["subscriptions"][number],
+  input: {
+    readonly asOf: number;
+    /** Stripe answered for every id it was asked about, and no plan runs. */
+    readonly noneRunsAtStripe: boolean;
+    readonly askedAtStripe: readonly string[];
+  },
+): boolean {
+  if (plan.stripeId === undefined) return false;
+  if (plan.stripeId !== null)
+    return input.noneRunsAtStripe && input.askedAtStripe.includes(plan.stripeId);
+  return (date(plan.paidUntil) ?? Infinity) <= input.asOf;
+}
+
+/**
  * Lets each eligible request supply its subject's erasure time: the request
  * moment becomes `erasureAt`, so Stripe evidence and activity checks use it as
  * the boundary, and the authority source is `cb-native-request`.
@@ -466,6 +529,8 @@ export function applyNativeRequests(input: {
   deleted?: ReadonlySet<string>;
   /** By request: the Rails id its facts name, if the sign-up index has it there too. */
   listed?: ReadonlyMap<string, string>;
+  /** The addresses found here under this hash, as they are written. */
+  addressesAt: (hmac: string) => readonly string[];
   asOf: number;
 }): { rails: Map<string, RailsFacts>; findings: Map<string, string[]> } {
   const rails = new Map(input.rails);
@@ -474,13 +539,24 @@ export function applyNativeRequests(input: {
     if (!input.candidates.has(request.hmac)) refuse("NATIVE_REQUEST_SUBJECT_NOT_DISCOVERED");
     const at = requestedAtMs(request);
     if (!Number.isFinite(at) || at > input.asOf) refuse("NATIVE_REQUEST_DATE_INVALID");
+    const addresses = input.addressesAt(request.hmac);
+    refuseUnproven(request, input.rails.get(request.hmac), addresses);
     const rail = railsFactsOf(request, {
       rails: input.rails,
       moved: input.moved ?? [],
       deleted: input.deleted ?? new Set(),
       listed: input.listed ?? new Map(),
     });
-    if (!rail) {
+    // The facts can be others than the ones at this address: a member an operator moved here
+    // has their own under the address they left. So Rails has to have that same account at
+    // this address, and the address has to be the one it left behind for it.
+    const railsUserId = rail?.resolvedRailsUserId;
+    const theirs =
+      request.provenBy !== DELETED_IN_RAILS ||
+      (typeof railsUserId === "string" &&
+        input.rails.get(request.hmac)?.resolvedRailsUserId === railsUserId &&
+        addresses.every((address) => isRailsScrubbedEmailOf(address, railsUserId)));
+    if (!rail || !theirs) {
       findings.set(request.hmac, [NATIVE_REQUEST_INELIGIBLE]);
       continue;
     }
