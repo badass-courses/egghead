@@ -32,9 +32,12 @@ export type Neighbour = {
   readonly goes: "address" | "account" | "nothing";
   /** Why the person holds, if they do. */
   readonly hold?: string | undefined;
-  /** Both only for the desk's private file. */
+  /** These three only for the desk's private file. */
   readonly hasAccountHere: boolean;
-  readonly paysOnOldSite: boolean;
+  /** Null if the evidence isn't surely this account's, or is older than the index. */
+  readonly paysInRails: boolean | null;
+  /** What the index says, on any of its rows. It can be from before a plan ended. */
+  readonly paysInIndex: boolean;
   /** Its own at Stripe, if it goes: a running plan of its holds the person too. */
   readonly customerIds: readonly string[];
   readonly subscriptionIds: readonly string[];
@@ -52,7 +55,7 @@ export function judgeNeighbour(input: {
    */
   readonly askedFor: "yes" | "no" | "unclear";
   readonly hasAccountHere: boolean;
-  readonly paysOnOldSite: boolean;
+  readonly paysInRails: boolean;
   readonly usedSince: boolean;
 }): Pick<Neighbour, "goes" | "hold"> {
   if (input.deleted) return { goes: "address" };
@@ -65,7 +68,7 @@ export function judgeNeighbour(input: {
   // Rails never hears of a move here, so its yes doesn't settle whose move it was.
   if (input.askedFor === "unclear" || input.released === "unreadable")
     return { goes: "nothing", hold: SHARED_ADDRESS_UNCLEAR };
-  if (input.paysOnOldSite) return { goes: "account", hold: SHARED_ADDRESS_STILL_PAYS };
+  if (input.paysInRails) return { goes: "account", hold: SHARED_ADDRESS_STILL_PAYS };
   return input.usedSince
     ? { goes: "account", hold: SHARED_ADDRESS_USED_SINCE }
     : { goes: "account" };

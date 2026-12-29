@@ -146,7 +146,7 @@ const judge = (more: Partial<Parameters<typeof judgeNeighbour>[0]>) =>
     released: "no",
     askedFor: "yes",
     hasAccountHere: false,
-    paysOnOldSite: false,
+    paysInRails: false,
     usedSince: false,
     ...more,
   });
@@ -154,15 +154,15 @@ const judge = (more: Partial<Parameters<typeof judgeNeighbour>[0]>) =>
 void test("another old account at the address: what becomes of its rows, and who holds", () => {
   assert.deepEqual(judge({}), { goes: "account" });
   // Whatever an account has or pays doesn't matter once it is deleted, or has left.
-  const everything = { hasAccountHere: true, paysOnOldSite: true, usedSince: true };
+  const everything = { hasAccountHere: true, paysInRails: true, usedSince: true };
   assert.deepEqual(judge({ ...everything, deleted: true }), { goes: "address" });
   assert.deepEqual(judge({ ...everything, released: "yes" }), { goes: "nothing" });
   assert.deepEqual(judge({ ...everything, askedFor: "no" }), { goes: "nothing" });
   const holds = (more: Parameters<typeof judge>[0]) => judge(more).hold;
   assert.equal(holds(everything), "SHARED_ADDRESS_NEEDS_OWN_REQUEST");
   assert.equal(holds({ ...everything, askedFor: "unclear" }), "SHARED_ADDRESS_NEEDS_OWN_REQUEST");
-  assert.equal(holds({ askedFor: "unclear", paysOnOldSite: true }), "SHARED_ADDRESS_UNCLEAR");
-  assert.equal(holds({ paysOnOldSite: true, usedSince: true }), "SHARED_ADDRESS_STILL_PAYS");
+  assert.equal(holds({ askedFor: "unclear", paysInRails: true }), "SHARED_ADDRESS_UNCLEAR");
+  assert.equal(holds({ paysInRails: true, usedSince: true }), "SHARED_ADDRESS_STILL_PAYS");
   // A move is on record, but no longer whose: Rails' yes doesn't settle that.
   assert.deepEqual(judge({ released: "unreadable" }), {
     goes: "nothing",

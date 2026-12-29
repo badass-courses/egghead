@@ -8,6 +8,7 @@ import {
 import { releasedRailsIds } from "../apps/web/src/signup/signup-route";
 import { date } from "./erasure-cb-date";
 import {
+  LEGACY_INDEX_RUN_TABLE,
   LEGACY_INDEX_TABLE,
   legacyIndexSubject,
   type LegacyIndexAccess,
@@ -23,6 +24,8 @@ const indexRows = z.array(
     emailHmac: z.string(),
     railsUserId: railsIdSchema,
     paying: z.union([z.literal(0), z.literal(1)]),
+    // DATETIME holds UTC. The load read its export before this.
+    loadedAt: z.string().transform((text) => Date.parse(`${text.replace(" ", "T")}Z`)),
   }),
 );
 const railsIdRows = z.array(z.object({ railsUserId: railsIdSchema }));
@@ -35,10 +38,11 @@ function askedFor(
   railsUserId: string,
 ): Parameters<typeof judgeNeighbour>[0]["askedFor"] {
   if (!facts) return "unclear";
-  // Rails deleted the person, and every other login there now is newer than that.
-  if (facts.newerRailsAccounts !== undefined) return "no";
-  // `coverage` is partial whenever nobody is found, so it can't tell a whole read.
-  if (railsNeverKnew(facts)) return facts.preAxiomReadComplete === true ? "no" : "unclear";
+  // Rails deleted the person, and every other login there now is newer than that. If
+  // it's the deleted one that isn't theirs, nobody here asked for that deletion.
+  if (facts.newerRailsAccounts !== undefined)
+    return facts.ownRailsUserId === railsUserId ? "unclear" : "no";
+  if (railsNeverKnew(facts)) return "no";
   const only = onlyRailsAccount(facts);
   if (only === null) return "unclear";
   // Another login has the address, and Rails gives it to only one.
@@ -69,6 +73,7 @@ export async function readNeighbours(input: {
   rail: RailsFacts | undefined;
   /** What Rails has at an address, by its suppression hash, whoever's it is. */
   factsAt: (hmac: string) => RailsFacts | undefined;
+  evidenceTakenAt: number;
   deadlineAt: number;
 }): Promise<Neighbour[]> {
   const { db, access, key, match } = input;
@@ -104,7 +109,7 @@ export async function readNeighbours(input: {
   // All their rows: a plan can be on one at another address.
   const rows = indexRows.parse(
     await read(
-      `SELECT emailHmac, CAST(railsUserId AS CHAR) AS railsUserId, hasLiveRailsSubscription AS paying FROM ${LEGACY_INDEX_TABLE} WHERE railsUserId IN (${marks(ids)})`,
+      `SELECT i.emailHmac AS emailHmac, CAST(i.railsUserId AS CHAR) AS railsUserId, i.hasLiveRailsSubscription AS paying, CAST(r.startedDbAt AS CHAR) AS loadedAt FROM ${LEGACY_INDEX_TABLE} AS i INNER JOIN ${LEGACY_INDEX_RUN_TABLE} AS r ON r.seq = i.sourceRunSeq WHERE i.railsUserId IN (${marks(ids)})`,
       ids,
     ),
   );
@@ -158,15 +163,20 @@ export async function readNeighbours(input: {
     );
     const answers = new Set(shared.map(({ facts }) => askedFor(facts, railsUserId)));
     const [answer = "unclear"] = answers;
+    // It began to pay since the evidence, as far as anybody can tell.
+    const newlyPays = theirs.some(
+      (row) => row.paying === 1 && !(row.loadedAt < input.evidenceTakenAt),
+    );
     // Two addresses with a yes each: nothing says which facts are whole.
-    const asked = answers.size > 1 || (answer === "yes" && shared.length > 1) ? "unclear" : answer;
+    const asked =
+      answers.size > 1 || (answer === "yes" && (shared.length > 1 || newlyPays))
+        ? "unclear"
+        : answer;
+    // A yes means that Rails' facts are this account's, whole, and no older than the
+    // index: then they decide who pays, with Stripe. The index can still say so from
+    // before a plan ended, and sealed it always will.
     const facts = asked === "yes" ? shared[0]?.facts : undefined;
-    // A yes means that Rails' facts are this account's, and whole: then they decide,
-    // with Stripe. The index can still say it pays from before its plan ended, and
-    // sealed it always will.
-    const paysOnOldSite = facts
-      ? facts.subscriptions.some((plan) => plan.live)
-      : theirs.some((row) => row.paying === 1);
+    const paysInRails = facts ? facts.subscriptions.some((plan) => plan.live) : null;
     const { goes, hold } = judgeNeighbour({
       deleted: deleted.has(railsUserId),
       released:
@@ -178,14 +188,15 @@ export async function readNeighbours(input: {
             : "no",
       askedFor: asked,
       hasAccountHere,
-      paysOnOldSite,
+      paysInRails: paysInRails === true,
       usedSince: usedSince(facts, input.rail?.erasureAt),
     });
     const theirFacts = goes === "account" ? facts : undefined;
     return {
       railsUserId,
       hasAccountHere,
-      paysOnOldSite,
+      paysInRails,
+      paysInIndex: theirs.some((row) => row.paying === 1),
       goes,
       hold,
       customerIds: theirFacts?.customerIds ?? [],
@@ -197,11 +208,12 @@ export async function readNeighbours(input: {
 /**
  * Of these logins, the ones the index has at the address they are named with: the
  * address's suppression hash, and the Rails id. The same id at another address
- * doesn't count.
+ * doesn't count, also if that one is theirs too.
  */
 export async function listedRailsIds(
   db: Db,
   access: LegacyIndexAccess,
+  key: string,
   logins: readonly {
     readonly hmac: string;
     readonly emails: readonly string[];
@@ -216,9 +228,12 @@ export async function listedRailsIds(
           await Promise.all(
             [...new Set(emails.map(normalizeLegacyIdentityEmail))]
               .filter(Boolean)
-              .map((email) => legacyIdentityHmac(email, access.key)),
+              .map(async (email) => ({
+                at: await suppressionHmac(email, key),
+                emailHmac: await legacyIdentityHmac(email, access.key),
+              })),
           )
-        ).map((emailHmac) => ({ hmac, emailHmac, railsUserId })),
+        ).flatMap(({ at, emailHmac }) => (at === hmac ? [{ hmac, emailHmac, railsUserId }] : [])),
       ),
     )
   ).flat();

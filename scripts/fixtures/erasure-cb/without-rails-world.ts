@@ -217,7 +217,7 @@ export async function world(f: Fixture) {
   }) => {
     const bytes = await readFile(`${out()}.shared-addresses.json`, "utf8");
     const { accounts } = z
-      .object({ version: z.literal(2), accounts: z.array(z.record(z.string(), z.unknown())) })
+      .object({ version: z.literal(3), accounts: z.array(z.record(z.string(), z.unknown())) })
       .parse(JSON.parse(bytes));
     assert.deepEqual(plan.sharedAddresses, { accounts: accounts.length, sha256: sha(bytes) });
     return accounts;

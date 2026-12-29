@@ -919,7 +919,7 @@ export async function runCli(
         request.oldMember ? [request.hmac] : [],
       ),
     );
-    const moved = await readMovedMembers(
+    const { moved, byNobodyKnown } = await readMovedMembers(
       db,
       tables,
       key,
@@ -1009,6 +1009,7 @@ export async function runCli(
     const listed = await listedRailsIds(
       db,
       legacyIndex,
+      key,
       [...matches.values()].flatMap((match) => {
         const railsUserId = evidenceAt.get(match.hmac)?.resolvedRailsUserId;
         return requestedHashes.has(match.hmac) && railsUserId
@@ -1098,6 +1099,7 @@ export async function runCli(
         match,
         rail: rails.get(match.hmac),
         factsAt: (hmac) => evidenceAt.get(hmac),
+        evidenceTakenAt: Date.parse(railsFile.capturedAt),
         deadlineAt,
       });
     const neighbours = new Map<string, readonly Neighbour[]>();
@@ -1264,6 +1266,7 @@ export async function runCli(
           legacyIndex,
           neighbours,
           leftRailsIds,
+          leftByNobodyKnown: byNobodyKnown,
         }),
       );
     });
@@ -1354,10 +1357,11 @@ export async function runCli(
         goes: other.goes,
         code: other.hold ?? null,
         hasAccountHere: other.hasAccountHere,
-        paysOnOldSite: other.paysOnOldSite,
+        paysInRails: other.paysInRails,
+        paysInIndex: other.paysInIndex,
       })),
     );
-    const sharedBytes = JSON.stringify({ version: 2, accounts }) + "\n";
+    const sharedBytes = JSON.stringify({ version: 3, accounts }) + "\n";
     if (!args.apply && accounts.length)
       await writeFile(`${out}.shared-addresses.json`, sharedBytes, { mode: 0o600, flag: "wx" });
     const remainingApplyMs = plan.candidates
@@ -1814,6 +1818,7 @@ export async function runCli(
             legacyIndex,
             neighbours,
             leftRailsIds,
+            leftByNobodyKnown: byNobodyKnown,
           });
           // Kept for the zero-row readback: the user row is gone after commit.
           indexSubjects.set(

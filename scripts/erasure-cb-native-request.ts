@@ -299,12 +299,13 @@ export function requestedAtMs(request: NativeRequest): number {
  * The exporter's `coverage` is `complete` only for exactly one Rails user, so a
  * subject with none is always `partial`; and `resolvedRailsUserId` is null for
  * none or several. Only `railsUserCount === 0` proves none, so it is required,
- * and `partial` is accepted only then. Evidence without the count never
- * qualifies. */
+ * and `partial` is accepted only then. `preAxiomReadComplete` says that the
+ * exporter read everything. Evidence without either never qualifies. */
 export function railsNeverKnew(rail: RailsFacts | undefined): boolean {
   return (
     rail !== undefined &&
     rail.railsUserCount === 0 &&
+    rail.preAxiomReadComplete === true &&
     (rail.coverage === "complete" || rail.coverage === "partial") &&
     rail.erasureAt === null &&
     rail.authoritySource === undefined &&
