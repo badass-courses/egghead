@@ -1,3 +1,4 @@
+import { InngestTestEngine } from "@inngest/test";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
   RECEIPT_CHECK_FUNCTION_ID,
@@ -195,6 +196,8 @@ it("checks 50 invoices in a step", async () => {
     "check receipts 2",
     "check receipts 3",
   ]);
+  // Each one once.
+  expect(result.missing).toHaveLength(102);
   expect(new Set(result.missing.map((row) => row.invoiceId)).size).toBe(102);
 });
 
@@ -431,6 +434,16 @@ it("runs while sending is on without a moment, and tries again five minutes late
   // A connection of its own for each step that reads.
   expect(mocks.connect).toHaveBeenCalledTimes(3);
   expect(mocks.end).toHaveBeenCalledTimes(3);
+  // Inngest's own engine calls the job again after each step, and gets to the same end.
+  errors.mockClear();
+  const engine = new InngestTestEngine({
+    function: subscriptionReceiptCheck,
+    events: [{ name: "inngest/scheduled.timer", data: {}, ts: RUN * 1000 }],
+    // The engine can't pass the time by itself.
+    steps: [{ id: "wait before looking again", handler: () => undefined }],
+  });
+  expect((await engine.execute()).result).toEqual({ status: "checked", missing: 1 });
+  expect(errors).toHaveBeenCalledOnce();
 });
 it("closes its connection when a step fails, and lets Inngest try that step again", async () => {
   for (const [key, value] of Object.entries(settings)) vi.stubEnv(key, value);
