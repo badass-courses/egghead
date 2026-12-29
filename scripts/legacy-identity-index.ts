@@ -4,7 +4,9 @@
 // matching the pinned export file, and --confirm-target user@host:port/database
 // matching both DATABASE_URL and the connected schema. It records a run marker,
 // upserts in batches, reads back, then marks the run complete. It never deletes.
-// Both modes need EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: every batch withholds,
+// --check-seal <run id> only reads: may this load seal the index, and is a sealed one
+// still whole? It exits 1 when not. See legacy-identity-seal.ts.
+// A load, dry or applied, needs EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: every batch withholds,
 // under the loader lock, rows whose address has an unlifted erasure tombstone,
 // and apply reports how many (erasedWithheld).
 // Output is counts, the export file's sha256 and fixed refusal codes only;
@@ -31,6 +33,8 @@ import {
   assertSourceRunId,
   legacyIdentityIndexWriter,
 } from "../apps/web/src/signup/legacy-identity-index";
+import { LEGACY_INDEX_SEAL_ENV } from "../apps/web/src/signup/signup-route";
+import { readSealFacts, sealReport, type SealTerms } from "./legacy-identity-seal";
 import {
   LegacyIdentityLoadFailed,
   LegacyIdentityLoadRefused,
@@ -70,6 +74,15 @@ function cliArguments() {
         "batch-size": { type: "string", default: "1000" },
         "abandon-run": { type: "string" },
         "rotate-markers": { type: "boolean", default: false },
+        "check-seal": { type: "string" },
+        "expect-rows": { type: "string" },
+        "expect-marked": { type: "string" },
+        "expect-erasures": { type: "string" },
+        "expect-left-out": { type: "string" },
+        "expect-left-out-since-last-load": { type: "string" },
+        "expect-missing": { type: "string" },
+        trial: { type: "boolean", default: false },
+        "sealed-run": { type: "string" },
         manifest: { type: "string" },
         "expect-manifest-sha256": { type: "string" },
         "max-rails-user-id": { type: "string" },
@@ -83,11 +96,11 @@ function cliArguments() {
 
 type CliArguments = ReturnType<typeof cliArguments>;
 
-/** Approval, the runtime allowlist, and a typed-back target that must equal the
- * options used to connect and the schema the server reports.
+/** Approval for a write, the runtime allowlist, and a typed-back target that must
+ * equal the options used to connect and the schema the server reports.
  */
-async function openConfirmedTarget(values: CliArguments) {
-  if (process.env["EGGHEAD_LEGACY_IDENTITY_LOAD_APPROVED"] !== "true")
+async function openConfirmedTarget(values: CliArguments, access: "write" | "read" = "write") {
+  if (access === "write" && process.env["EGGHEAD_LEGACY_IDENTITY_LOAD_APPROVED"] !== "true")
     throw new LegacyIdentityLoadRefused("approval_missing");
   if (!values["confirm-target"]) throw new LegacyIdentityLoadRefused("target_unconfirmed");
   // Operator maintenance capability: keep the runtime target allowlist, and
@@ -102,7 +115,7 @@ async function openConfirmedTarget(values: CliArguments) {
   // Confirmed and connected with the same object: what is typed back is what is used.
   if (values["confirm-target"] !== connectionTarget(connection))
     throw new LegacyIdentityLoadRefused("wrong_target");
-  if (process.env["EGGHEAD_DB_READ_ONLY"] === "true")
+  if (access === "write" && process.env["EGGHEAD_DB_READ_ONLY"] === "true")
     throw new LegacyIdentityLoadRefused("read_only_requested");
   const db = await mysql.createConnection(connection);
   try {
@@ -148,6 +161,85 @@ function previousKey() {
   });
 }
 
+const COUNT = /^\d{1,9}$/;
+
+/** Mean nothing without --check-seal. */
+const SEAL_COUNTS = [
+  "expect-rows",
+  "expect-marked",
+  "expect-erasures",
+  "expect-left-out",
+  "expect-missing",
+  "expect-left-out-since-last-load",
+] as const;
+
+/** The counts of the day the index was sealed: the first four. On that day itself, all but
+ * rows and erasures, which confirm what the check found. */
+function sealTerms(values: CliArguments): SealTerms {
+  const [rows, marked, erasures, leftOut, missing, leftOutSinceLastLoad] = SEAL_COUNTS.map(
+    (name) => {
+      const value = values[name];
+      if (value === undefined) return undefined;
+      if (!COUNT.test(value)) throw new LegacyIdentityLoadRefused("seal_baseline_invalid");
+      return Number(value);
+    },
+  );
+  const { trial } = values;
+  if (rows === undefined && erasures === undefined)
+    return {
+      baseline: null,
+      missing: missing ?? 0,
+      marked: marked ?? null,
+      leftOut: leftOut ?? 0,
+      leftOutSinceLastLoad: leftOutSinceLastLoad ?? 0,
+      trial,
+    };
+  if (
+    rows === undefined ||
+    marked === undefined ||
+    erasures === undefined ||
+    leftOut === undefined ||
+    missing !== undefined ||
+    leftOutSinceLastLoad !== undefined
+  )
+    throw new LegacyIdentityLoadRefused("seal_baseline_invalid");
+  return {
+    baseline: { rows, marked, erasures },
+    missing: 0,
+    marked: null,
+    leftOut,
+    leftOutSinceLastLoad: 0,
+    trial,
+  };
+}
+
+/** Read-only: may this load seal the index, and is a sealed one still whole? */
+async function checkSeal(values: CliArguments, runId: string) {
+  try {
+    assertSourceRunId(runId);
+  } catch {
+    throw new LegacyIdentityLoadRefused("run_id_invalid");
+  }
+  if (
+    values.file ||
+    values.apply ||
+    values["dry-run"] ||
+    values["rotate-markers"] ||
+    values["abandon-run"] !== undefined
+  )
+    throw new LegacyIdentityLoadRefused("mode_conflict");
+  const terms = sealTerms(values);
+  const fingerprint = await legacyIdentityKeyFingerprint(await legacyIdentityKey(process.env));
+  const db = await openConfirmedTarget(values, "read");
+  try {
+    const report = sealReport(runId, await readSealFacts(db, runId, fingerprint), terms);
+    console.info(JSON.stringify(report));
+    if (!report.ok) process.exitCode = 1;
+  } finally {
+    await db.end();
+  }
+}
+
 /** Key rotation, step one: re-digest every erased-Rails-id marker under the new
  * key before anything is loaded under it. Approved and target-confirmed like
  * apply. Output is counts only.
@@ -155,6 +247,13 @@ function previousKey() {
 async function rotate(values: CliArguments) {
   if (values.file || values.apply || values["dry-run"] || values["abandon-run"] !== undefined)
     throw new LegacyIdentityLoadRefused("mode_conflict");
+  // Nothing can load a sealed index again, so a new key would lose it for good.
+  if (process.env[LEGACY_INDEX_SEAL_ENV] !== undefined)
+    throw new LegacyIdentityLoadRefused("index_sealed");
+  // The setting is on web and maybe not here, so the operator looks there and says so.
+  if (values["sealed-run"] === undefined)
+    throw new LegacyIdentityLoadRefused("sealed_run_unstated");
+  if (values["sealed-run"] !== "none") throw new LegacyIdentityLoadRefused("index_sealed");
   const raw = values["max-rails-user-id"];
   if (raw === undefined || !/^[1-9][0-9]{0,8}$/.test(raw))
     throw new LegacyIdentityLoadRefused("max_rails_user_id_invalid");
@@ -195,6 +294,12 @@ function manifestCapture(values: CliArguments, exportSha256: string): number {
 async function main() {
   const values = cliArguments();
   const abandonRunId = values["abandon-run"];
+  const sealRunId = values["check-seal"];
+  if (values["sealed-run"] !== undefined && !values["rotate-markers"])
+    throw new LegacyIdentityLoadRefused("mode_conflict");
+  if (sealRunId !== undefined) return checkSeal(values, sealRunId);
+  if (values.trial || SEAL_COUNTS.some((name) => values[name] !== undefined))
+    throw new LegacyIdentityLoadRefused("seal_baseline_invalid");
   if (values["rotate-markers"]) return rotate(values);
   if (abandonRunId !== undefined) return abandon(values, abandonRunId);
   if (!values.file) throw new LegacyIdentityLoadRefused("file_missing");

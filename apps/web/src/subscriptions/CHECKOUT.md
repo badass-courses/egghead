@@ -635,8 +635,8 @@ subscription for it.
 
 **Once this site is egghead.io, nobody is sent to the existing site.** A held
 address gets a sign-in link if it has an account here. Otherwise it gets that
-same email. If the cause is ours (a stale index, the flag off), the email says to
-try again later. An erased address gets nothing. If its suppression was lifted, it
+same email. If the cause is ours (a stale index, the flag off, an old plan we
+couldn't read), the email says to try again later. An erased address gets nothing. If its suppression was lifted, it
 gets the sign-in link when it has an account here, and nothing when it doesn't.
 
 Each address gets at most one of these emails every 5 minutes. The log line is
@@ -697,6 +697,8 @@ that, which changes nothing but raises `paid-checkout-without-access`.
    - `key_refused`: check the web key is set, valid and distinct from the suppression key.
    - `run_read_failed`: check database connectivity and read access to the runs table.
    - `lookup_failed`: check index table access and schema. Never log keys or query values.
+     Once Rails is off, seal the index instead of refreshing it: see "The index without
+     Rails" below.
 4. Keep the individual pilot open (see above). The flag adds guest buyers to
    that pilot. It does not open sales by itself.
 5. Turn on constrained auth (the login-only canary) first. The start stores
@@ -706,6 +708,53 @@ that, which changes nothing but raises `paid-checkout-without-access`.
    still fulfil, but each welcome is skipped with
    `[signup] Native signup welcome skipped`. Those buyers sign in from
    `/login` once auth is back.
+
+### The index without Rails
+
+Without Rails nothing can load the legacy identity index again, and 72 hours later nobody
+new could buy. `EGGHEAD_LEGACY_IDENTITY_SEALED_RUN` on web names the one completed load that
+counts with no age limit. How to choose it, set it and check it every day is in
+"Sealing the index" in `docs/runbooks/erasure-cb-pass.md`.
+
+It seals only when the database has that load, completed, under web's key. Otherwise the 72
+hours count as before, so a typo stops no sale while the daily load runs, and
+`alert=signup-index-seal-unknown` is logged:
+
+- `no_completed_run`: the setting is misspelled, or that load never finished.
+- `key_mismatch`: that load was made under another key than web has.
+
+Fix the setting at once: with no daily load, sales stop when the newest load is 72 hours old.
+To unseal, remove the setting and deploy.
+
+**The mark "still paying on the old site" becomes a question.** The mark never changes again
+after the last load, so for a marked address we ask each time:
+
+1. Does the account with this Rails id still have access from the import?
+2. Does that account pay for an old plan, whatever address Stripe has for it?
+3. Does Stripe have a plan under this address that isn't over and wasn't sold here?
+
+One yes is `live_rails_subscription`, as before. More customers or plans than we read count
+as a yes. Three times no, and they can buy like anyone else.
+
+If one of them can't be read, the answer is "try again", never no:
+
+- The sign-up form and a team invite send the email that says to try again later. The log
+  has `warning=signup-held` with `old_plan_unread`.
+- Checkout asks them to try again (`checkout-retry`), a team checkout too.
+- An order that is already paid isn't parked. Its delivery fails, and the event is sent again.
+
+`old-plan-unreadable` is logged each time. As a `warning=`, Stripe or the database didn't
+answer: nothing to do for one line. As an `alert=`, our own Stripe setup is wrong and nobody
+with a mark can buy: see `plans-unreadable` under "Why a buyer was refused".
+
+**`alert=old-plan-missing`** is no failed read: our import names a plan or a customer that
+Stripe says it doesn't have. Trying again would never help, so it counts as a yes. The buyer
+is refused, and an order that is already paid goes to Support. A signed-in checkout asks the
+same about the buyer's own account, with the seal or without it, and sends them to Support
+(`old-plan-missing`).
+
+Look at once whether somebody has paid, then find out why the import names it. If it comes
+for many people, Stripe's key is for the wrong account.
 
 ### What fulfilment does
 
@@ -1572,7 +1621,8 @@ one sent back because their individual checkout is still pending
 | `live_rails_subscription`                                                                                  | The account has no Rails id, and the identity index shows a running old-site plan under its address.                                                                                                              |
 | `ambiguous_index`, `rails_id_already_linked`, `former_address`, `account_not_found`, `address_unsupported` | The account has no Rails id, and its address points to more than one person, someone else, or no account.                                                                                                         |
 | `index_unavailable`                                                                                        | The account has no Rails id and the index can't be trusted now. See `alert=signup-index-unavailable`.                                                                                                             |
-| `old-site-unread`                                                                                          | The old-site check failed. They are asked to try again.                                                                                                                                                           |
+| `old-site-unread`                                                                                          | The old-site check failed. They are asked to try again. See also `old-plan-unreadable`.                                                                                                                           |
+| `old-plan-missing`                                                                                         | The import names a plan or a customer for this account that Stripe doesn't have. Trying again won't help, so they are sent to Support. See `alert=old-plan-missing`.                                              |
 | `stripe-history`                                                                                           | Stripe shows a plan under the address that isn't over. Or routing didn't clear a past old-site plan. Or the address has too many customers to read, so there may be no such plan.                                 |
 | `unmatched-plan`                                                                                           | Every plan under the address is over, but one on their own customer here doesn't name them: it was someone else's, or it has no name on it. If it was theirs, we refused them by mistake. Support looks.          |
 | `owes`                                                                                                     | Every plan under the address is over, but a Stripe customer still has an open, draft or uncollectible invoice or a balance. A deleted customer counts too, so there may be nothing to settle. Support looks.      |

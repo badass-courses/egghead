@@ -54,7 +54,7 @@ import {
   membershipPortalConfiguration,
 } from "./pilot";
 import { getEggheadMysqlPool } from "../db/local-docker";
-import { paysOnOldSite } from "./imported-billing";
+import { importedPlan } from "../signup/old-plan";
 import { PRO_PRODUCT } from "./public-offer";
 import {
   checkoutBilling,
@@ -382,7 +382,9 @@ export async function membershipBuyerRefusal(user: { id: string; email: string }
   // a seat, or a payment that failed. The billing check further on goes by the
   // account's address, and Stripe may have another.
   try {
-    if (await paysOnOldSite(user.id)) return refuseBuyer("billing-elsewhere", "old-site-plan");
+    const oldPlan = await importedPlan(user.id);
+    if (oldPlan === "running") return refuseBuyer("billing-elsewhere", "old-site-plan");
+    if (oldPlan === "missing") return refuseBuyer("contact-support", "old-plan-missing");
     // That goes by what the import linked. Without a link, ask by address.
     if (unlinked) {
       const refused = await unlinkedBuyerRefusal(

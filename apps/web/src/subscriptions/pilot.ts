@@ -21,6 +21,18 @@ export function isIndividualSelection(offer: unknown, seats: unknown) {
   return offer === "individual" && seats === 1;
 }
 
+/** Whether a plan is egghead's: by its site, or by what it sells. */
+export function isEggheadPlan(plan: {
+  readonly metadata: Readonly<Record<string, string>>;
+  readonly items: { readonly data: readonly unknown[] };
+}) {
+  return (
+    plan.metadata["site"] === "egghead.io" ||
+    plan.metadata["site"] === "egghead" ||
+    plan.items.data.some((item) => isEggheadSubscription({ items: { data: [item] } }, {}))
+  );
+}
+
 /** What a history read found. `ended` names the customers holding ended plans;
  * `own` is the buyer's own CB customer, if it is one of them. */
 type BillingHistory =
@@ -155,11 +167,7 @@ async function historyOver(
         else unmatched = true;
         continue;
       }
-      if (
-        sub.metadata["site"] === "egghead.io" ||
-        sub.metadata["site"] === "egghead" ||
-        sub.items.data.some((item) => isEggheadSubscription({ items: { data: [item] } }, {}))
-      ) {
+      if (isEggheadPlan(sub)) {
         // Everything that isn't over, including cancel_at_period_end, can
         // still bill or still grants Rails access.
         if (!isOver(sub)) return overlap;
@@ -207,7 +215,7 @@ export class MissingCustomerError extends FixedMessageError {
     this.name = "MissingCustomerError";
   }
 }
-const missingAtStripe = (error: unknown) =>
+export const missingAtStripe = (error: unknown) =>
   error instanceof Error && "code" in error && error.code === "resource_missing";
 
 /** Logged here, so that checkout, delivery and the refund tool all say it. */

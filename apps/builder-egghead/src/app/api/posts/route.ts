@@ -12,6 +12,7 @@ import { getAllPostsForUser, getPost } from "@/lib/posts/read";
 import {
   deletePostFromDatabase,
   PostStateConflict,
+  PostUpdateIncomplete,
   writePostUpdateToDatabase,
 } from "@/lib/posts/write-internal";
 import { getUserAbilityForRequest } from "@/server/ability-for-request";
@@ -130,8 +131,7 @@ export async function PUT(request: NextRequest) {
     return NextResponse.json({ error: "Invalid lastKnownState" }, { status: 400, headers: corsHeaders });
   }
 
-  // Let the read after a successful write create the first version. A
-  // conflict must leave even a post with no versions untouched.
+  // CourseBuilder creates versions inside the save, after checking publication.
   const originalPost = await getPost(validatedData.data.id, { initializeVersion: !local });
 
   if (!originalPost) {
@@ -160,6 +160,13 @@ export async function PUT(request: NextRequest) {
       return NextResponse.json(
         { error: error.message, code: "post_state_conflict", currentState: error.currentState },
         { status: 409, headers: corsHeaders },
+      );
+    }
+    if (error instanceof PostUpdateIncomplete) {
+      console.error("Post saved but update incomplete", error.cause);
+      return NextResponse.json(
+        { error: error.message, code: "post_saved_update_incomplete" },
+        { status: 500, headers: corsHeaders },
       );
     }
     console.error("Failed to update post", error);

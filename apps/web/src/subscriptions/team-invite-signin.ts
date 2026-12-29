@@ -14,7 +14,11 @@ import {
   type TeamInviteNoteKind,
 } from "../signup/signup-emails";
 import type { RailsRouteReason, SignupRoute } from "../signup/signup-route";
-import { mysqlSignupRouteReaders, resolvePaidSignupRoute } from "../signup/signup-route";
+import {
+  mysqlSignupRouteReaders,
+  resolvePaidSignupRoute,
+  routeOrOldPlanUnread,
+} from "../signup/signup-route";
 import { getMembershipSqlClient } from "./database";
 import type { InviteSeatState } from "./lifecycle";
 import { getSubscriptionStore } from "./store";
@@ -60,8 +64,9 @@ export type TeamInviteSignInDeps = {
 
 /** The note for an invitee we can't place. A new route reason has to choose one. */
 const NOTES: Record<Exclude<RailsRouteReason, "suppressed">, TeamInviteNoteKind> = {
-  // Ours: these pass once we fix something.
+  // Ours: these pass on their own or once we fix something.
   index_unavailable: "team_invite_unavailable",
+  old_plan_unread: "team_invite_unavailable",
   flag_off: "team_invite_unavailable",
   // Their address: it can only work with another one, or with Support's help.
   live_rails_subscription: "team_invite_help",
@@ -202,7 +207,9 @@ export function runtimeTeamInviteSignInDeps(): TeamInviteSignInDeps {
       return (await getSubscriptionStore().owns({ subscriptionId })) ? details.inviteState : null;
     },
     route: (emailNormalized) =>
-      resolvePaidSignupRoute({ emailNormalized, now: Date.now() }, mysqlSignupRouteReaders(sql)),
+      routeOrOldPlanUnread(() =>
+        resolvePaidSignupRoute({ emailNormalized, now: Date.now() }, mysqlSignupRouteReaders(sql)),
+      ),
     existingUserId: (emailNormalized) => existingUserId(auth(), emailNormalized),
     holdsSeat: async (userId, subscriptionId) =>
       (await getTeamMembershipForUser(userId))?.subscriptionId === subscriptionId,
