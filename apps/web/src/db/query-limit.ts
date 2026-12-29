@@ -29,13 +29,20 @@ function limitsInUse(): typeof QUERY_LIMITS | null {
  * its number for any error of its own, and only the text tells them from the others. */
 const ENDED = /\bcode = (DeadlineExceeded|Aborted|Canceled)\b/;
 
-/** What the database ended the work with, or null for any other error. A deadlock or a wrong
- * table name keeps its own number, and its connection stays. */
+/** It had no room for the statement, and gave up the transaction with it. This one comes with
+ * several numbers, so only the text counts. */
+const NO_ROOM = /\bcode = (ResourceExhausted)\b/;
+
+/** What the database ended the work with, or null for any other error. A wrong table name keeps
+ * its connection. So does a deadlock, which has its own number: its transaction is gone as well,
+ * but whoever runs one stops at the first error, and some try again after a rollback. */
 function endedByDatabase(error: unknown): string | null {
   if (!(error instanceof Error) || !("errno" in error)) return null;
   // Other versions of MySQL and Vitess have numbers for it.
   if (error.errno === 3024 || error.errno === 1317) return String(error.errno);
-  return (error.errno === 1105 && ENDED.exec(error.message)?.[1]) || null;
+  const [, word] =
+    NO_ROOM.exec(error.message) ?? (error.errno === 1105 ? ENDED.exec(error.message) : null) ?? [];
+  return word ?? null;
 }
 
 /**

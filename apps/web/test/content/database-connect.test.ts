@@ -548,6 +548,9 @@ const planetScaleSays = (words: string) => ({
   message: `target: synthetic.-.primary: vttablet: rpc error: ${words}`,
 });
 const RAN_OUT = planetScaleSays("code = DeadlineExceeded desc = context deadline exceeded");
+const NO_ROOM = planetScaleSays(
+  "code = ResourceExhausted desc = transaction pool connection limit exceeded",
+);
 const TRANSACTION_ENDED = planetScaleSays(
   "code = Aborted desc = transaction 1700000000000000001: ended at 2026-01-01 00:00:00.000 UTC (exceeded timeout: 20s)",
 );
@@ -671,6 +674,8 @@ it.each([
     planetScaleSays("code = Canceled desc = context canceled"),
     "Canceled",
   ],
+  ["no room at PlanetScale", "query", NO_ROOM, "ResourceExhausted"],
+  ["no room, with a number of its own", "execute", { ...NO_ROOM, code: 1203 }, "ResourceExhausted"],
   ["MySQL's own number for it", "query", { code: 3024, message: "synthetic" }, "3024"],
   ["Vitess' own number for it", "execute", { code: 1317, message: "synthetic" }, "1317"],
 ] as const)(
