@@ -225,6 +225,18 @@ The target must match runtime, database, host hash and database-user hash. Write
 
 **No lift from the block list while an undo runs.** Ask whoever applies lifts (`returned:lift --command apply`) to stop, and wait until they confirm that none is running and that none will be started. Only then start the real run. Tell them when a real run has ended with 0 (everybody has their old access) or 2 (it is through, and some rows need the desk); the table below has both. After any other exit code nobody applies one, also not between two runs. If the undo is given up, Piston says when lifts can go on. The undo starts by ending the seats the import opened for people on the list, and it doesn't open one again when they come off it later. A lift from a sign-in changes nothing here, because it names no Rails account.
 
+**After the sign-up index is sealed, look at the released addresses first.** The undo also takes off a Rails id that this import gave to an account. For a member who left an address that was released since, that id is what keeps their old row from counting. Without it, whoever has the address now is taken for the old member. The real run has to wait for the answer, so ask Lockjaw to read it with a read-only login:
+
+```sql
+SELECT c.userId, c.createdAt
+FROM egghead_MemberEmailChange AS c
+JOIN egghead_User AS u ON u.id = c.userId
+WHERE c.state = 'released'
+  AND u.fields->>'$.legacyRailsUserLinkedBy' = 'rails_access_delta';
+```
+
+The table has no date for the release, so check everybody the query finds. If the plan of this import has a `user_link` for one of them, don't undo it, and ask Piston. If it finds nobody, go on.
+
 **If a lift was applied anyway,** tell Piston and the Egghead desk who it was. That person can be without their team seat or another grant, and the undo may not list it. Let the undo run on. Before it takes anything more from that person, it looks at everything again. What it already took of the import's access stays gone; their old access comes back only if the undo can still restore it. The next import gives them back what Rails still has for them. Don't open anything by hand.
 
 Then set these in one shell, the way the import had them when it was applied:

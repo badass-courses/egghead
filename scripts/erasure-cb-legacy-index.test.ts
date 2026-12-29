@@ -331,18 +331,36 @@ void test("legacy index custody: rows need the key, and the key must match every
     );
   }));
 
-void test("a lost index table deletes nobody: without it there would be no mark", async () =>
-  fixture(async (f) => {
-    await addLegacyIndex(f);
-    await bindRailsId(f, "777");
-    await f.db.query("DROP TABLE egghead_LegacyIdentityIndex");
-    await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
-    await assert.rejects(dryWith(f, indexEnv(f)), /^ErasureError: LEGACY_INDEX_TABLE_MISSING$/);
-    // Any one of the others says that the index was there.
-    await f.db.query("DROP TABLE egghead_LegacyIdentityIndexRun, egghead_LegacyIdentityIndexLock");
-    await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
-    await assert.rejects(dryWith(f, indexEnv(f)), /^ErasureError: LEGACY_INDEX_TABLE_MISSING$/);
-  }));
+for (const [table, code] of [
+  ["Index", "LEGACY_INDEX_TABLE_MISSING"],
+  ["IndexRun", "LEGACY_INDEX_RUN_TABLE_MISSING"],
+  ["IndexLock", "LEGACY_INDEX_LOCK_TABLE_MISSING"],
+  ["Erasure", "LEGACY_INDEX_MARKER_TABLE_MISSING"],
+] as const)
+  void test(`a lost index table deletes nobody: only egghead_LegacyIdentity${table} is gone`, async () =>
+    fixture(async (f) => {
+      await addLegacyIndex(f);
+      await bindRailsId(f, "777");
+      await f.db.query(`DROP TABLE egghead_LegacyIdentity${table}`);
+      await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
+      await assert.rejects(dryWith(f, indexEnv(f)), { message: code });
+      assert.equal(await targetExists(f), 1);
+    }));
+
+void test("a lost index table deletes nobody: any one table that is left says there was an index", async () => {
+  const all = ["IndexRun", "IndexLock", "Erasure"];
+  await sequence(all, async (left) =>
+    fixture(async (f) => {
+      await addLegacyIndex(f);
+      const gone = ["Index", ...all.filter((table) => table !== left)];
+      await f.db.query(
+        `DROP TABLE ${gone.map((table) => `egghead_LegacyIdentity${table}`).join(", ")}`,
+      );
+      await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
+      await assert.rejects(dryWith(f, indexEnv(f)), { message: "LEGACY_INDEX_TABLE_MISSING" });
+    }),
+  );
+});
 
 void test("legacy index markers: an erasure before any load needs the key, records the Rails id, and a stale export is then withheld", async () =>
   fixture(async (f) => {
