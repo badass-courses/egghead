@@ -4,7 +4,7 @@ import { decryptTransport, transportLineFromCapture } from "./erasure-cb-transpo
 import { test } from "node:test";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { readFile, mkdtemp } from "node:fs/promises";
+import { readFile, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -16,6 +16,7 @@ import { sha } from "./erasure-cb-model";
 import { sequence } from "./erasure-cb-sequence";
 
 const run = promisify(execFile);
+const PAID_UNTIL = "2023-05-07T06:30:00Z";
 const recipient = generateKeyPairSync("rsa", {
   modulusLength: 3072,
   publicKeyEncoding: { type: "spki", format: "pem" },
@@ -130,6 +131,10 @@ void test("actual Ruby exporter runs read-only model fixture and Node opens its 
         Object.entries({
           ...fact.evidence,
           purchases: fact.evidence.purchases.map(({ chargeId: _new, ...purchase }) => purchase),
+          subscriptions: fact.evidence.subscriptions.map(({ createdAt, live }) => ({
+            createdAt,
+            live,
+          })),
         }).filter(
           ([name]) =>
             ![
@@ -197,4 +202,87 @@ void test("actual Ruby exporter runs read-only model fixture and Node opens its 
       return true;
     },
   );
+});
+
+void test("every plan says whether Stripe has it, and until when it was paid", async () => {
+  const vectors = vectorsSchema.parse(
+    JSON.parse(await readFile(file("normalization-vectors.json"), "utf8")),
+  );
+  const models = z
+    .record(z.string(), z.array(z.record(z.string(), z.unknown())))
+    .parse(JSON.parse(await readFile(file("rails-models.json"), "utf8")));
+  const createdAt = "2021-06-01T00:00:00Z";
+  models["AccountSubscription"]?.push(
+    ...["sub_gift_not_in_stripe_0a1b", "sub_not_in_stripe", "cus_not_in_stripe_0a1b"].map((id) => ({
+      account_id: 8,
+      stripe_subscription_id: id,
+      created_at: createdAt,
+      status: "active",
+      current_period_end: id === "sub_not_in_stripe" ? null : Date.parse(PAID_UNTIL) / 1000,
+    })),
+  );
+  // The later of the two, and the day itself still counts.
+  const until = [
+    { currentPeriodEnd: "2023-05-06", expires_on: "2023-05-06T08:00:00Z" },
+    { currentPeriodEnd: "2023-05-05", expires_on: PAID_UNTIL },
+    { currentPeriodEnd: null, expires_on: PAID_UNTIL },
+    {},
+  ];
+  models["Subscription"]?.push(
+    ...until.map((dates) =>
+      Object.assign(dates, {
+        user_id: 1,
+        stripe_id: null,
+        stripe_subscription_id: null,
+        created_at: createdAt,
+        cancelled_on: null,
+        state: "active",
+      }),
+    ),
+  );
+  const dir = await mkdtemp(path.join(process.env["TMPDIR"] ?? tmpdir(), "cb-erasure-gift-"));
+  const modelPath = path.join(dir, "models.json");
+  const output = path.join(dir, "rails.sealed");
+  await writeFile(modelPath, JSON.stringify(models), { mode: 0o600, flag: "wx" });
+  await run("ruby", [file("rails-runner.rb")], {
+    env: {
+      ...process.env,
+      ERASURE_FIXTURE_MODELS: modelPath,
+      ERASURE_SUPPRESSION_HMAC_KEY: vectors.key,
+      EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: vectors.key,
+      ERASURE_EVIDENCE_RECIPIENT_PUBLIC_KEY_PEM: recipient.publicKey,
+      ERASURE_CANDIDATE_FILE: file("candidates.json"),
+      ERASURE_DATE_AUTHORITY_FILE: file("authority.json"),
+      ERASURE_DATE_AUTHORITY_SHA256: sha(await readFile(file("authority.json"), "utf8")),
+      ERASURE_RAILS_EVIDENCE_OUT: output,
+      ERASURE_FIXTURE_RAISE: "0",
+    },
+  });
+  const { facts } = railsEvidenceSchema.parse(
+    openPlan(await readFile(output, "utf8"), vectors.key, "rails-evidence"),
+  );
+  const at = (customer: string) =>
+    facts.find((fact) => fact.evidence.customerIds.includes(customer))?.evidence;
+  assert.deepEqual(at("cus_account")?.subscriptionIds, ["sub_account"]);
+  assert.deepEqual(at("cus_direct")?.subscriptionIds, ["sub_legacy"]);
+  // Stripe can't answer for the made-up ones. Rails still says that they run.
+  assert.equal(at("cus_account")?.subscriptions.filter((plan) => plan.live).length, 3);
+  assert.equal(at("cus_account")?.preAxiomLiveSubscriptions, 3);
+  assert.equal(at("cus_direct")?.subscriptions.filter((plan) => plan.live).length, 5);
+  // How long they were paid for, as nobody else can say it. A real one names its id.
+  const plans = (customer: string) =>
+    at(customer)?.subscriptions.map(({ stripeId, paidUntil }) => [stripeId, paidUntil]);
+  assert.deepEqual(plans("cus_account"), [
+    ["sub_account", null],
+    [null, "2023-05-07T06:30:00.000Z"],
+    [null, null],
+    [null, "2023-05-07T06:30:00.000Z"],
+  ]);
+  assert.deepEqual(plans("cus_direct"), [
+    ["sub_legacy", null],
+    [null, "2023-05-07T00:00:00.000Z"],
+    [null, "2023-05-07T06:30:00.000Z"],
+    [null, "2023-05-07T06:30:00.000Z"],
+    [null, null],
+  ]);
 });

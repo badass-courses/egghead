@@ -1032,6 +1032,8 @@ export async function runCli(
           moved,
           deleted,
           listed,
+          addressesAt: (hmac) =>
+            [...matches.values()].flatMap((match) => (match.hmac === hmac ? match.rawEmails : [])),
           asOf,
         })
       : null;

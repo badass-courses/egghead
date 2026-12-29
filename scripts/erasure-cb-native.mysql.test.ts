@@ -140,6 +140,7 @@ async function capture(input: { requests?: readonly NativeRequest[] } = {}) {
     requests: input.requests ?? requests,
     rails,
     candidates: new Set(hmacs.values()),
+    addressesAt: () => [],
     asOf,
   });
   return buildPlan({
@@ -555,7 +556,14 @@ void test("a request naming no selected subject, or dated after the run, refuses
     provenBy: "own-address" as const,
   };
   assert.throws(
-    () => applyNativeRequests({ requests: [request], rails, candidates: new Set(), asOf }),
+    () =>
+      applyNativeRequests({
+        requests: [request],
+        rails,
+        candidates: new Set(),
+        addressesAt: () => [],
+        asOf,
+      }),
     /NATIVE_REQUEST_SUBJECT_NOT_DISCOVERED/,
   );
   assert.throws(
@@ -564,6 +572,7 @@ void test("a request naming no selected subject, or dated after the run, refuses
         requests: [{ ...request, requestedAt: "2026-12-03T00:00:00.000Z" }],
         rails: new Map([[request.hmac, unknownToRails()]]),
         candidates: new Set([request.hmac]),
+        addressesAt: () => [],
         asOf,
       }),
     /NATIVE_REQUEST_DATE_INVALID/,

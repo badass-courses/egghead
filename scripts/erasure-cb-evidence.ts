@@ -131,7 +131,19 @@ export const railsFactSchema = z.object({
   activityAfterDeletion: z.number().int().nonnegative().optional(),
   subscriptionIds: z.array(z.string().regex(/^sub_[A-Za-z0-9]+$/)).default([]),
   customerIds: z.array(z.string().regex(/^cus_[A-Za-z0-9]+$/)),
-  subscriptions: z.array(z.object({ createdAt: z.iso.datetime(), live: z.boolean() })),
+  subscriptions: z.array(
+    z.object({
+      createdAt: z.iso.datetime(),
+      live: z.boolean(),
+      /** Null for a plan that Stripe never had. Absent in older evidence, as is the next. */
+      stripeId: z
+        .string()
+        .regex(/^sub_[A-Za-z0-9]+$/)
+        .nullable()
+        .optional(),
+      paidUntil: z.iso.datetime().nullable().optional(),
+    }),
+  ),
   purchases: z.array(
     z.object({
       createdAt: z.iso.datetime(),

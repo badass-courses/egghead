@@ -33,6 +33,7 @@ import {
   HERE,
   INDEX_KEY,
   inWorld,
+  railsAccount,
   type World,
 } from "./fixtures/erasure-cb/without-rails-world";
 
@@ -475,6 +476,29 @@ void test("somebody who came here with the address Rails left behind is listed a
         await assert.rejects(build(["101", "102"]), { code: "KEPT_DELETIONS_MISSING:1" });
       },
     );
+  }));
+
+void test("once somebody with a scrambled address is cleared, the next file has nobody like that", () =>
+  inWorld(async (w, f) => {
+    const scrambled = "User_101_0a1b2c3d@Example.com";
+    const build = async () => {
+      const deleted = ["101", "102"];
+      const built = await keep(w, f, [], [], "synthetic-approval", undefined, deleted);
+      return [built.scrambledHere, built.unknownToRails, built.deletedInRailsAndBack];
+    };
+    await w.person("old", scrambled, "101");
+    await w.person("other", "user_102_0a1b2c3d@example.com", "102");
+    await w.listed(OLD_ONLY, "103");
+    await w.seal();
+    assert.deepEqual(await build(), [2, 0, 0]);
+    const requests = [
+      await w.request(scrambled, { oldMember: true, provenBy: "deleted-in-rails" }),
+    ];
+    const rails = railsAccount("101", { loginAtAddress: false });
+    await w.given({ requests }, [[scrambled, rails]]);
+    await erased(w, requests);
+    assert.deepEqual(await build(), [1, 0, 0]);
+    await w.left({ people: ["other"], rows: [["103", OLD_ONLY]], marks: ["101"] });
   }));
 
 void test("an address that is only somebody's contact: the evidence says nobody, and the operator is told", () =>
