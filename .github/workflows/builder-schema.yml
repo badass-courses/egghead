@@ -65,6 +65,14 @@ jobs:
           REFRESH_WEB_MYSQL_TEST_URL: mysql://root:root@127.0.0.1:3306/refresh_web_test
           SITE_ACCESS_MYSQL_TEST_URL: mysql://root:root@127.0.0.1:3306/site_access_test
         run: pnpm exec vitest run --config vitest.workshops.config.ts test/auth/staff-sign-in.mysql.test.ts test/content/invite-identity.mysql.test.ts test/content/post-version-race.mysql.test.ts test/content/refresh-web.mysql.test.ts test/content/site-access.mysql.test.ts
+      # Rails is blocked here: one call to it from any of these cases fails the run,
+      # even a caught one. The MySQL cases make their own tables.
+      - name: Builder without Rails (MySQL)
+        working-directory: apps/builder-egghead
+        env:
+          STAFF_MYSQL_TEST_URL: mysql://root:root@127.0.0.1:3306/staff_test
+          INVITE_MYSQL_TEST_URL: mysql://root:root@127.0.0.1:3306/invite_test
+        run: pnpm exec vitest run --config vitest.switchb.config.ts
       - name: Workshop store, content store and device actor (MySQL)
         working-directory: apps/builder-egghead
         env:
