@@ -1759,8 +1759,8 @@ await test("funds_withdrawn: the dispute cancel's terminal reconcile closes acce
         customerConsidered: true,
         siblingsUnlisted: null,
       }),
-      cancelDisputedSubscription: async (id) => {
-        cancels.push(id);
+      cancelDisputedSubscription: async ({ stripeSubscriptionId }) => {
+        cancels.push(stripeSubscriptionId);
         stripeStatus = "canceled";
         return "cancelled";
       },
