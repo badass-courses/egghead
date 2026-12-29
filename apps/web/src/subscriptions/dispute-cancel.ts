@@ -1,6 +1,13 @@
 import { z } from "zod";
 
-import { reportSubscriptionReceipt, safeErrorSummary, SubscriptionDataError } from "./alerts";
+import {
+  FixedMessageError,
+  reportSubscriptionAlert,
+  reportSubscriptionReceipt,
+  reportSubscriptionWarning,
+  safeErrorSummary,
+  SubscriptionDataError,
+} from "./alerts";
 
 // Policy (Piston, 2026-12-18, under Joel's JFDI; desk card egghead#bfe3f7cb): when
 // the funds of a dispute on a CB-owned customer are withdrawn, CB cancels at once,
@@ -10,23 +17,46 @@ import { reportSubscriptionReceipt, safeErrorSummary, SubscriptionDataError } fr
 // charge, or who has two plans, loses each live egghead subscription. No refund,
 // no proration credit, no final invoice and no customer email. Access then ends
 // through the ordinary reconcile, because each status is terminal.
+//
+// Web finds the plans. Builder ends them, one signed request for each, after it has
+// proved the dispute, its money, the customer and the plan from Stripe itself
+// (apps/builder-egghead/src/server/membership/dispute-cancel.ts).
 
-/** Stripe's parameters for the immediate cancel: no proration credit, no final invoice. */
-export const DISPUTE_CANCEL_PARAMS = { prorate: false, invoice_now: false } as const;
-
-/** The slice of the pinned Stripe client the cancel needs. */
+/** The slice of the pinned Stripe client the plan needs. Reads only. */
 export interface DisputeCancelStripe {
   readonly subscriptions: {
     retrieve(id: string): PromiseLike<unknown>;
-    cancel(id: string, params: typeof DISPUTE_CANCEL_PARAMS): PromiseLike<unknown>;
     /** Auto-paginating, as the Stripe SDK's list result is. */
     list(params: { customer: string; status: "all"; limit: number }): AsyncIterable<unknown>;
   };
   readonly events: { retrieve(id: string): PromiseLike<unknown> };
 }
 
-export const DISPUTE_CANCEL_OUTCOMES = ["cancelled", "already-canceled", "missing"] as const;
+/** What builder answers. `money-returned`: the dispute was won, so the plan runs on.
+ * Anything else is a refusal. */
+export const BUILDER_DISPUTE_ANSWERS = ["cancelled", "already-canceled", "money-returned"] as const;
+/** `missing`: Stripe told web itself that it has no such plan. */
+export const DISPUTE_CANCEL_OUTCOMES = [...BUILDER_DISPUTE_ANSWERS, "missing"] as const;
 export type DisputeCancelOutcome = (typeof DISPUTE_CANCEL_OUTCOMES)[number];
+
+/** What a person reads when the bank didn't keep the money. */
+export const DISPUTE_MONEY_RETURNED =
+  "The dispute's money came back, so the plan wasn't ended. Nothing to cancel; have a look.";
+/** What a person reads when a dispute came while membership changes were off. */
+export const DISPUTE_WRITES_BLOCKED =
+  "A dispute came while membership changes were off, and nothing tries again. Check the dispute in Stripe. If the money is still gone, follow the dispute steps in CHECKOUT.md for all the customer's egghead plans.";
+
+export type DisputeCancelRequest = {
+  readonly disputeId: string;
+  readonly stripeCustomerId: string | null;
+  readonly stripeSubscriptionId: string;
+};
+/** Builder's half (builder-payments.ts). Throws on a refusal or no answer. */
+export type AskBuilderToEnd = (input: {
+  readonly disputeId: string;
+  readonly customerId: string;
+  readonly subscriptionId: string;
+}) => Promise<(typeof BUILDER_DISPUTE_ANSWERS)[number]>;
 
 const subscriptionStatusSchema = z.object({ id: z.string().min(1), status: z.string().min(1) });
 
@@ -43,31 +73,58 @@ async function currentStatus(stripe: DisputeCancelStripe, id: string) {
   return subscription.status;
 }
 
+/** What a person reads when the retries run out. The dispute comes first: the
+ * member may be in the right. */
+function notEnded(): never {
+  throw new FixedMessageError(
+    "A plan wasn't ended after a dispute. Check the dispute in Stripe. If the money is still gone, follow the dispute steps in CHECKOUT.md for all the customer's egghead plans.",
+  );
+}
+
+/** Say in the log why Stripe couldn't be read, then what a person has to do. */
+export function notRead(
+  code: "dispute-plan-unread" | "dispute-status-unread",
+  error: unknown,
+  ids: Record<string, string | null>,
+): never {
+  const { name, type, code: errorCode } = safeErrorSummary(error);
+  reportSubscriptionWarning(code, { ...ids, name, type, code: errorCode });
+  return notEnded();
+}
+
 /**
- * Cancel one subscription at once, idempotently. The status is read first, like
- * the Rails user-deletion cancel, so a replay or a cancel that already landed is
- * `already-canceled`; a subscription Stripe no longer has is `missing`. Any other
- * Stripe error throws, so the Inngest step retries.
+ * End one subscription at once, idempotently, through builder. The status is read
+ * first, like the Rails user-deletion cancel, so a replay or a cancel that already
+ * landed is `already-canceled`; a subscription Stripe no longer has is `missing`.
+ * A refusal or no answer throws `notEnded`, so the Inngest step retries
+ * and then alerts. It never counts as done.
  */
 export async function cancelDisputedSubscription(
   stripe: DisputeCancelStripe,
-  stripeSubscriptionId: string,
+  { disputeId, stripeCustomerId, stripeSubscriptionId }: DisputeCancelRequest,
+  askBuilder: AskBuilderToEnd,
 ): Promise<DisputeCancelOutcome> {
+  // Nobody looked for the customer's other plans, so this one's status doesn't settle it.
+  if (stripeCustomerId === null) notEnded();
   try {
     if (TERMINAL.has(await currentStatus(stripe, stripeSubscriptionId))) return "already-canceled";
   } catch (error) {
     if (isResourceMissing(error)) return "missing";
-    throw error;
+    return notRead("dispute-status-unread", error, { disputeId, stripeSubscriptionId });
   }
+  // Builder can't prove a dispute it can't look up. A person has to.
+  if (disputeId === UNRESOLVED_DISPUTE_ID) notEnded();
   try {
-    await stripe.subscriptions.cancel(stripeSubscriptionId, DISPUTE_CANCEL_PARAMS);
-    return "cancelled";
-  } catch (error) {
-    if (isResourceMissing(error)) return "missing";
-    // A concurrent cancel can win between the read and this call.
+    return await askBuilder({
+      disputeId,
+      customerId: stripeCustomerId,
+      subscriptionId: stripeSubscriptionId,
+    });
+  } catch {
+    // Its answer can get lost after the plan has ended.
     const status = await currentStatus(stripe, stripeSubscriptionId).catch(() => null);
     if (status !== null && TERMINAL.has(status)) return "already-canceled";
-    throw error;
+    return notEnded();
   }
 }
 
@@ -311,7 +368,7 @@ export type DisputeCancelReceipt = {
 };
 
 /** The structured line's `event`. A missing subscription counts as already gone. */
-export function disputeCancelEventName(outcome: DisputeCancelOutcome) {
+export function disputeCancelEventName(outcome: Exclude<DisputeCancelOutcome, "money-returned">) {
   return outcome === "cancelled"
     ? "subscription.dispute_cancelled"
     : "subscription.dispute_already_canceled";
@@ -320,7 +377,8 @@ export function disputeCancelEventName(outcome: DisputeCancelOutcome) {
 /**
  * One support receipt and one structured JSON line per subscription, Stripe ids
  * only. Yolk's alarm joins the line to Rails' `egghead.ownership.dispute_cb_owned`
- * on `dispute_id`.
+ * on `dispute_id`. A plan that runs on because the money came back gets an alert
+ * instead, and no line that says it ended.
  */
 export function reportDisputeCancel(receipt: DisputeCancelReceipt) {
   const ids = {
@@ -329,6 +387,10 @@ export function reportDisputeCancel(receipt: DisputeCancelReceipt) {
     stripe_subscription_id: receipt.stripeSubscriptionId,
     stripe_customer_id: receipt.stripeCustomerId,
   };
+  if (receipt.outcome === "money-returned") {
+    reportSubscriptionAlert("dispute-money-returned", { ...ids, message: DISPUTE_MONEY_RETURNED });
+    return;
+  }
   reportSubscriptionReceipt("dispute-cancel", { ...ids, outcome: receipt.outcome });
   console.info(
     JSON.stringify({

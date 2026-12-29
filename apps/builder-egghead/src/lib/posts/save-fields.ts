@@ -10,7 +10,13 @@ import { eq } from 'drizzle-orm'
  * the same moment the later one could put back what the other had just changed. A
  * field that both of them send still goes to the later one.
  */
-export async function savePostFields(id: string, fields: Record<string, unknown>) {
+export async function savePostFields(
+	id: string,
+	fields: Record<string, unknown>,
+	publicationFields?: (
+		row: typeof contentResource.$inferSelect,
+	) => Record<string, unknown>,
+) {
 	await db.transaction(async (tx) => {
 		const [row] = await tx
 			.select()
@@ -18,9 +24,11 @@ export async function savePostFields(id: string, fields: Record<string, unknown>
 			.where(eq(contentResource.id, id))
 			.for('update')
 		if (!row) throw new Error(`Post with id ${id} not found.`)
+		// Decide what can be published while we still hold the row lock.
+		const publication = publicationFields?.(row)
 		await tx
 			.update(contentResource)
-			.set({ fields: { ...row.fields, ...fields } })
+			.set({ fields: { ...row.fields, ...fields, ...publication } })
 			.where(eq(contentResource.id, id))
 	})
 }

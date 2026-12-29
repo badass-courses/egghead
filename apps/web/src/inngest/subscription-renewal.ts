@@ -37,6 +37,7 @@ export const yearlySubscriptionRenewal = inngest.createFunction(
     return runScheduledRenewals({
       timestamp: event.ts,
       firstDay: process.env["EGGHEAD_RENEWAL_FIRST_DAY"],
+      untilDay: process.env["EGGHEAD_RENEWAL_UNTIL_DAY"],
       baselineTotal: baseline.total,
       enabled: renewalSendingEnabled,
       discover: (day) =>

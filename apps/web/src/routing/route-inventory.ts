@@ -1342,25 +1342,25 @@ export const ROUTE_INVENTORY: readonly RouteInventoryRow[] = [
     "/saml-consume/:all*",
     "teamRoutes",
     "/saml-consume/acme",
-    build("saml-sso", "SAML assertion consumer; a handful of logins."),
+    build("saml-sso", "On app.egghead.io the SAML assertion consumer is retired (410)."),
   ),
   nextRedirect(
     "/saml-login/:all*",
     "teamRoutes",
     "/saml-login/acme",
-    build("saml-sso", "SAML login start."),
+    build("saml-sso", "On app.egghead.io SAML login is retired (410)."),
   ),
   nextRedirect(
     "/saml-metadata/:all*",
     "teamRoutes",
     "/saml-metadata/acme",
-    build("saml-sso", "SAML service-provider metadata."),
+    build("saml-sso", "On app.egghead.io SAML metadata is retired (410)."),
   ),
   nextRedirect(
     "/saml_certificates/:all*",
     "teamRoutes",
     "/saml_certificates/acme",
-    build("saml-sso", "SAML certificates."),
+    build("saml-sso", "On app.egghead.io SAML certificates are retired (410)."),
   ),
 
   // rssRoutes.

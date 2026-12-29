@@ -138,7 +138,9 @@ export async function updatePost(
 		throw new Error('Invalid post update')
 	}
 
-	const currentPost = await getPost(parsedInput.data.id)
+	const currentPost = await getPost(parsedInput.data.id, {
+		initializeVersion: !usesCourseBuilderPosts(),
+	})
 
 	if (!currentPost) {
 		throw new Error(`Post with id ${parsedInput.data.id} not found.`)
