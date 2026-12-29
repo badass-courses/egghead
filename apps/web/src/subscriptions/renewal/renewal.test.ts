@@ -1,6 +1,12 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
-import { chicagoDay, renewalCandidate, renewalDay } from "./policy";
+import {
+  chicagoDay,
+  paymentFailedRenewal,
+  renewalCandidate,
+  renewalDay,
+  renewalDays,
+} from "./policy";
 import { attemptRenewal, renewalCandidates, type RenewalDeps } from "./handler";
 import type { JournalState, RenewalJournal } from "./journal";
 import { renewalEmail, renewalSuppression, sendRenewalNotice } from "./delivery";
@@ -112,8 +118,39 @@ describe("Rails Chicago calendar and eligibility", () => {
     expect(() => renewalDay("2026-02-30")).toThrow();
     expect(() => renewalDay("garbage")).toThrow();
   });
-  it.each(["trialing", "active", "past_due"])("matches enabled Rails status %s", (status) => {
+  it.each(["trialing", "active"])("writes to a plan that is %s", (status) => {
     expect(renewalCandidate(subscription({ status }), day, catalogue)).not.toBeNull();
+    expect(paymentFailedRenewal(subscription({ status }), day, catalogue)).toBeNull();
+  });
+  it("doesn't tell somebody whose payment failed that their plan renews soon", async () => {
+    const failed = subscription({ status: "past_due" });
+    expect(renewalCandidate(failed, day, catalogue)).toBeNull();
+    expect(paymentFailedRenewal(failed, day, catalogue)).not.toBeNull();
+    // Nor when the payment fails between the list and the mail.
+    const { deps, planned, send, states } = setup();
+    deps.retrieveSubscription = async () => failed;
+    expect(await attemptRenewal(deps, planned, day)).toBe("changed");
+    expect(send).not.toHaveBeenCalled();
+    expect(states.size).toBe(0);
+  });
+  it.each([
+    [undefined, undefined, { state: "unset" }],
+    ["", "", { state: "unset" }],
+    [day, undefined, { state: "set", firstDay: day, untilDay: null }],
+    [day, "", { state: "set", firstDay: day, untilDay: null }],
+    [day, "2026-02-22", { state: "set", firstDay: day, untilDay: "2026-02-22" }],
+    [undefined, day, { state: "invalid" }],
+    ["", day, { state: "invalid" }],
+    [day, day, { state: "invalid" }],
+    [day, "2026-02-20", { state: "invalid" }],
+    [day, "2026-02-30", { state: "invalid" }],
+    ["2026-02-30", undefined, { state: "invalid" }],
+    ["2026-2-21", undefined, { state: "invalid" }],
+    [`${day}\n`, undefined, { state: "invalid" }],
+    [` ${day}`, undefined, { state: "invalid" }],
+    [`${day}T00:00:00Z`, undefined, { state: "invalid" }],
+  ])("reads the days %j and %j as %j", (firstDay, untilDay, expected) => {
+    expect(renewalDays({ firstDay, untilDay })).toEqual(expected);
   });
   it.each([
     { status: "canceled" },

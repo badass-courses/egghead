@@ -1,3 +1,4 @@
+import { readFile } from "node:fs/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { emitRenewalReport, runScheduledRenewals, type RenewalBatchInput } from "./batch";
 import {
@@ -14,6 +15,7 @@ function fixture() {
   const never = vi.fn(async () => []);
   const input: RenewalBatchInput = {
     firstDay: day,
+    untilDay: undefined,
     baselineTotal: 0,
     enabled: () => true,
     discover: never,
@@ -115,6 +117,69 @@ describe("scheduled function guard and report branches", () => {
     ).toMatchObject({ status: "disabled", alerts: [] });
     expect(report).not.toHaveBeenCalled();
     expect(never).not.toHaveBeenCalled();
+  });
+  it.each([
+    ["the first day of ours", day, undefined],
+    ["a later one", "2026-03-01", undefined],
+    ["the last one", "2026-03-01", "2026-03-09"],
+  ])("a day of ours without sending is an alarm: %s", async (_name, firstDay, untilDay) => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(console, "info").mockImplementation(() => {});
+    const { input, never } = fixture();
+    const off = { ...input, enabled: () => false, timestamp, firstDay, untilDay };
+    expect(
+      await runScheduledRenewals({ ...off, report: async (output) => emitRenewalReport(output) }),
+    ).toMatchObject({ status: "failed", activationBlocked: true });
+    expect(errors.mock.calls).toEqual([
+      [expect.stringMatching(/^\[egghead-subscriptions\] alert=renewal-day-not-sent /)],
+    ]);
+    expect(never).not.toHaveBeenCalled();
+  });
+  it.each([
+    ["before the first day", "2026-03-09", undefined],
+    ["from the day Rails sends again", "2026-03-01", day],
+  ])("switched off is quiet while Rails sends: %s", async (_name, firstDay, untilDay) => {
+    const { input, never } = fixture();
+    const report = vi.fn(async () => {});
+    const off = { ...input, enabled: () => false, timestamp, firstDay, untilDay, report };
+    expect(await runScheduledRenewals(off)).toMatchObject({ status: "disabled", alerts: [] });
+    expect(report).not.toHaveBeenCalled();
+    expect(never).not.toHaveBeenCalled();
+  });
+  it.each([
+    ["only the day to stop", undefined, day],
+    ["a first day nobody can read", "9 March 2026", undefined],
+    ["a day to stop nobody can read", "2026-03-01", "soon"],
+    ["the same day twice", day, day],
+    ["a day to stop before the first one", day, "2026-03-01"],
+  ])(
+    "days that don't make sense are an alarm, sending or not: %s",
+    async (_name, firstDay, untilDay) => {
+      const { input, never } = fixture();
+      const report = vi.fn(async () => {});
+      const run = (enabled: boolean) =>
+        runScheduledRenewals({
+          ...input,
+          enabled: () => enabled,
+          timestamp,
+          firstDay,
+          untilDay,
+          report,
+        });
+      const alarm = { alerts: [{ code: "renewal-cutover-day-invalid", level: "error" }] };
+      expect(await run(true)).toMatchObject(alarm);
+      expect(await run(false)).toMatchObject(alarm);
+      expect(report).toHaveBeenCalledTimes(2);
+      expect(never).not.toHaveBeenCalled();
+    },
+  );
+  it("the job hands both days on from its settings", async () => {
+    const source = await readFile(
+      new URL("../../inngest/subscription-renewal.ts", import.meta.url),
+      "utf8",
+    );
+    expect(source).toContain('firstDay: process.env["EGGHEAD_RENEWAL_FIRST_DAY"]');
+    expect(source).toContain('untilDay: process.env["EGGHEAD_RENEWAL_UNTIL_DAY"]');
   });
   it("installs the shared retries-exhausted hook and does not leak exception text", () => {
     const errors = vi.spyOn(console, "error").mockImplementation(() => {});

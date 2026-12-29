@@ -71,6 +71,7 @@ function fixture() {
   };
   const input: RenewalBatchInput = {
     firstDay: "2026-01-01",
+    untilDay: undefined,
     baselineTotal: 0,
     enabled: () => deps.enabled(),
     discover: (window) => renewalCandidates(deps, window),
@@ -194,6 +195,32 @@ describe("isolated collection, not replayed emission", () => {
     expect(discover).not.toHaveBeenCalled();
     expect(backlog).not.toHaveBeenCalled();
   });
+  it("the last day of ours is the one before Rails sends again", async () => {
+    const { input } = fixture();
+    const discover = vi.fn(async () => []);
+    const attempt = vi.fn(async () => "sent");
+    const backlog = vi.fn(async () => []);
+    const until = { ...input, untilDay: day, discover, attempt, backlog };
+    const last = await runRenewalBatch({ ...until, day: chicagoDayOffset(day, -1) });
+    expect(last).toMatchObject({ status: "complete", alerts: [] });
+    expect(discover).toHaveBeenCalledTimes(3);
+    discover.mockClear();
+    backlog.mockClear();
+    // Not even the days before: two senders in one run is what the day is there to prevent.
+    const later = [day, chicagoDayOffset(day, 1)];
+    expect(
+      await Promise.all(later.map((today) => runRenewalBatch({ ...until, day: today }))),
+    ).toMatchObject(
+      later.map((today) => ({
+        status: "handed-back",
+        activationBlocked: true,
+        alerts: [{ code: "renewal-handed-back", level: "warning", day: today }],
+      })),
+    );
+    expect(discover).not.toHaveBeenCalled();
+    expect(attempt).not.toHaveBeenCalled();
+    expect(backlog).not.toHaveBeenCalled();
+  });
   it("default off performs no reads and queues no alert", async () => {
     const { input } = fixture();
     const never = vi.fn(async () => {
@@ -203,6 +230,7 @@ describe("isolated collection, not replayed emission", () => {
       await runRenewalBatch({
         ...input,
         day,
+        firstDay: undefined,
         enabled: () => false,
         discover: never,
         attempt: never,
