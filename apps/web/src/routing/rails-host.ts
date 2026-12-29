@@ -50,9 +50,9 @@ const WEBHOOKS = new Set([
 const KIT_EVENTS = /^\/(?:kcd_)?convertkit_events(?:\/|$)/;
 const OLD_MAIL = /^\/(?:mailkick\/subscriptions\/|unsubscribed$|confirm\/)/;
 const PROFILE = /^\/users\/\d+$/;
-const CONTENT_PAGE = /^\/(?:courses|playlists|series|lessons|instructors)\/[a-z0-9][a-z0-9_~-]*$/i;
+const CONTENT_PAGE =
+  /^\/(?:courses|playlists|series|lessons|instructors|articles)\/[a-z0-9][a-z0-9_~-]*$/i;
 const LESSON_EMBED = /^\/lessons\/[a-z0-9][a-z0-9_~-]*\/embed$/i;
-const ARTICLE_PAGE = /^\/articles\/([a-z0-9][a-z0-9_~-]*)$/i;
 const BROWSE = /^\/browse\/[a-z0-9_-]+(?:\/([a-z0-9][a-z0-9_-]*(?:\.[a-z0-9_-]+)*))?$/i;
 
 export function isLegacyGiftPath(path: string) {
@@ -93,8 +93,6 @@ function canonicalPath(path: string): string | null {
   if (exact) return exact;
   if (PROFILE.test(path)) return "/profile";
   if (CONTENT_PAGE.test(path) || LESSON_EMBED.test(path)) return path;
-  const article = ARTICLE_PAGE.exec(path)?.[1];
-  if (article) return `/blog/${article}`;
   const browse = BROWSE.exec(path);
   if (!browse) return null;
   return browse[1] ? `/q/${browse[1]}` : "/q";

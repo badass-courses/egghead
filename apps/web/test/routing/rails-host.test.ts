@@ -15,10 +15,11 @@ import { NextRequest } from "next/server";
 import nextConfig from "../../next.config";
 import { describeResponse, replay } from "../../scripts/rails-host-replay";
 import { config, proxy } from "../../src/proxy";
+import { LEGACY_REDIRECTS } from "../../src/routing/legacy-redirects";
 import { serveLegacyShortLink } from "../../src/routing/legacy-short-links";
 import { railsHostRoute } from "../../src/routing/rails-host";
 import { ROUTE_INVENTORY } from "../../src/routing/route-inventory";
-import { firstMatch, redirects, resolveAppRoute } from "./route-table";
+import { firstMatch, redirectIdFor, redirects, resolveAppRoute } from "./route-table";
 
 const legacyHost = "app.egghead.io";
 const currentHost = "egghead.io";
@@ -55,7 +56,8 @@ void test("legacy page redirects go straight to a real canonical route without c
     ["/lessons/example-lesson", "/lessons/example-lesson"],
     ["/playlists/example-course", "/playlists/example-course"],
     ["/series/example-course", "/series/example-course"],
-    ["/articles/example-article", "/blog/example-article"],
+    ["/articles", "/blog"],
+    ["/articles/example-article", "/articles/example-article"],
     ["/browse/lessons/javascript", "/q/javascript"],
     ["/search", "/q"],
   ] as const;
@@ -66,6 +68,32 @@ void test("legacy page redirects go straight to a real canonical route without c
     assert.ok(resolveAppRoute(to), to);
   }
   assert.equal(proxy(request("/users/sign_in", "POST")).status, 405);
+});
+
+void test("the open source article reaches its new address through the canonical site", () => {
+  const path = "/articles/get-started-contributing-to-javascript-open-source";
+  const location = proxy(request(path)).headers.get("location");
+  assert.equal(location, `https://egghead.io${path}`);
+  assert.equal(
+    firstMatch(redirects, location)?.destination,
+    "/get-started-contributing-to-java-script-open-source~wxufb",
+  );
+});
+
+void test("every named legacy article reaches its own redirect rule", () => {
+  for (const { id, source, destination } of LEGACY_REDIRECTS) {
+    if (!source.startsWith("/articles/") || source.includes(":")) continue;
+    for (const method of ["GET", "HEAD"]) {
+      const response = proxy(request(`${source}/?token=fake`, method));
+      assert.equal(response.status, 301, source);
+      const location = response.headers.get("location");
+      assert.equal(location, `https://egghead.io${source}`, source);
+      const match = firstMatch(redirects, location);
+      assert.ok(match, source);
+      assert.equal(redirectIdFor(match.rule), id, source);
+      assert.equal(match.destination, destination, source);
+    }
+  }
 });
 
 for (const [from, to, status] of [
@@ -390,6 +418,19 @@ function redirect(location: string, status = 302) {
 }
 
 void describe("legacy address replay", () => {
+  for (const [path, kind] of [
+    ["/gifts/sample-code", "redirect"],
+    ["/Gifts/sample-code", "no rule"],
+    ["/gifts%2Fsample-code", "no rule"],
+  ] as const) {
+    void test(`masks ${path} in the report without changing its route`, async () => {
+      const result = await replay(sampleRequest(path));
+      assert.equal(result.rows[0]?.kind, kind);
+      assert.equal(result.rows[0]?.path, "/gifts");
+      assert.doesNotMatch(JSON.stringify(result), /sample-code/);
+    });
+  }
+
   for (const [line, kind] of [
     ["GET\t/missing.txt\t1\t1", "no rule"],
     ["POST\t/login\t1\t1", "no rule"],
@@ -581,7 +622,18 @@ void describe("legacy address replay", () => {
       origin + "/second",
       origin + "/final",
     ]);
+    assert.deepEqual(result.followedRedirects, [{ target, finalPath: "/final" }]);
     assert.equal(result.complete, true);
+  });
+
+  void test("masks gift codes in the final path of a redirect", async (t) => {
+    t.mock.method(globalThis, "fetch", async (url: URL) =>
+      url.pathname === start ? redirect("/Gifts%2fsample-code?discard=yes") : new Response(),
+    );
+    const result = await replay(sampleRequest(start), origin);
+    assert.deepEqual(result.followedRedirects, [{ target, finalPath: "/gifts" }]);
+    assert.doesNotMatch(JSON.stringify(result), /sample-code|discard/);
+    assert.equal(result.exitCode, 0);
   });
 
   for (const [name, steps, reason] of [
@@ -611,6 +663,39 @@ void describe("legacy address replay", () => {
     );
     const result = await replay(sampleRequest(start), origin);
     assert.deepEqual(result.failedTargets, [{ target, status: 404 }]);
+    assert.deepEqual(result.followedRedirects, [{ target, finalPath: "/final" }]);
+  });
+
+  for (const [name, path, answers, status] of [
+    ["unauthorized feed", "/feed", [new Response(null, { status: 401 })], 401],
+    ["course redirect to login", start, [redirect("/login?discard=yes")], 302],
+    [
+      "login after two redirects",
+      start,
+      [redirect("/next"), redirect("/profile"), redirect("/login/")],
+      302,
+    ],
+  ] as const) {
+    void test(`reports an unexpected sign-in as a failure for ${name}`, async (t) => {
+      const pending = [...answers];
+      t.mock.method(globalThis, "fetch", async () => pending.shift());
+      const result = await replay(sampleRequest(path), origin);
+      assert.deepEqual(result.signInRequired, []);
+      assert.deepEqual(result.failedTargets, [
+        { target: origin + path, status, reason: "sign-in-required" },
+      ]);
+      assert.equal(result.complete, false);
+      assert.equal(result.exitCode, 1);
+    });
+  }
+
+  void test("403 remains a failure even for the profile", async (t) => {
+    t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 403 }));
+    const result = await replay(sampleRequest("/profile"), origin);
+    assert.deepEqual(result.failedTargets, [{ target: origin + "/profile", status: 403 }]);
+    assert.deepEqual(result.signInRequired, []);
+    assert.deepEqual(result.followedRedirects, []);
+    assert.equal(result.exitCode, 1);
   });
 
   for (const status of [307, 401]) {
@@ -657,12 +742,12 @@ void describe("legacy address replay", () => {
     assert.deepEqual(calls, [
       "https://example.test/login",
       "https://example.test/courses/sample",
-      "https://example.test/blog/example",
+      "https://example.test/articles/example",
       "https://example.test/feed",
     ]);
     assert.deepEqual(result.failedTargets, [
       { target: "https://example.test/courses/sample", status: "unavailable" },
-      { target: "https://example.test/blog/example", status: 302 },
+      { target: "https://example.test/articles/example", status: 302 },
       { target: "https://example.test/feed", status: 302 },
     ]);
   });

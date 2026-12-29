@@ -8,7 +8,7 @@ import { NextRequest } from "next/server";
 
 import { proxy } from "../src/proxy";
 import { isLegacyShortLinkPath } from "../src/routing/legacy-short-links";
-import { isLegacyGiftPath, RAILS_HOST, railsHostRoute } from "../src/routing/rails-host";
+import { RAILS_HOST, railsHostRoute } from "../src/routing/rails-host";
 
 const help = `pnpm exec tsx apps/web/scripts/rails-host-replay.ts FILE [--check-origin URL]
 
@@ -22,14 +22,19 @@ Rails logs unknown paths as /404. The original path is lost, so omit those rows.
 Offline by default. Offline reports always have complete=false.
 --check-origin checks distinct redirect targets, feeds and pages on the new site.
 It sends one GET at a time, 250 ms apart. It follows up to three redirects
-on the same origin and drops queries. Login redirects and HTTP 401 appear
-in signInRequired. The tool never signs in.
+on the same origin and drops queries. See followedRedirects for the last path
+requested for each redirect chain. Only /profile may ask for sign-in directly.
+Other login redirects and HTTP 401 responses fail. The tool never signs in.
 Short links need a separate check at the edge.
 Exit 2 for any "no rule", "retry" or "not checked" row, even if targets also fail.
 Exit 1 for invalid input, offline runs or failed target checks.
 Exit 0 only when the checked run passes.`;
 
 class InputError extends Error {}
+
+function reportPath(path: string) {
+  return /^\/gifts(?:\/|%2f|$)/i.test(path) ? "/gifts" : path;
+}
 
 export function describeResponse(path: string, response: Response) {
   const { status } = response;
@@ -76,7 +81,7 @@ function replayLine(line: string, index: number) {
   }
   return {
     method,
-    path: isLegacyGiftPath(path) ? "/gifts" : path,
+    path: reportPath(path),
     requests,
     callersAtLeast,
     ...describeResponse(request.nextUrl.pathname, proxy(request)),
@@ -88,8 +93,8 @@ type TargetResult = {
   reason?: "off-origin" | "loop" | "redirect limit" | "sign-in-required";
 };
 
-async function checkTarget(url: URL, visited = new Set<string>()): Promise<TargetResult> {
-  visited.add(url.href);
+async function checkTarget(url: URL, visited: URL[]): Promise<TargetResult> {
+  visited.push(url);
   const response = await fetch(url, {
     method: "GET",
     redirect: "manual",
@@ -113,8 +118,8 @@ async function checkTarget(url: URL, visited = new Set<string>()): Promise<Targe
   }
   next.search = "";
   next.hash = "";
-  if (visited.has(next.href)) return { status, reason: "loop" };
-  if (visited.size > 3) return { status, reason: "redirect limit" };
+  if (visited.some((previous) => previous.href === next.href)) return { status, reason: "loop" };
+  if (visited.length > 3) return { status, reason: "redirect limit" };
   if (/^\/login\/?$/.test(next.pathname)) return { status, reason: "sign-in-required" };
 
   await pause(250);
@@ -124,7 +129,8 @@ async function checkTarget(url: URL, visited = new Set<string>()): Promise<Targe
 async function checkTargets(origin: string | undefined, targets: Set<string>) {
   const failedTargets: (TargetResult & { target: string })[] = [];
   const signInRequired: { target: string; status: number | "unavailable" }[] = [];
-  if (origin === undefined) return { failedTargets, signInRequired };
+  const followedRedirects: { target: string; finalPath: string }[] = [];
+  if (origin === undefined) return { failedTargets, signInRequired, followedRedirects };
   const base = URL.parse(origin);
   if (!base || !["http:", "https:"].includes(base.protocol) || base.href !== base.origin + "/") {
     throw new InputError("Supply an HTTP(S) origin without credentials, path or query.");
@@ -137,9 +143,14 @@ async function checkTargets(origin: string | undefined, targets: Set<string>) {
     if (index > 0) await pause(250);
     const url = new URL(base);
     url.pathname = new URL(target, base).pathname;
+    const visited: URL[] = [];
     try {
-      const result = await checkTarget(url);
-      if (result.reason === "sign-in-required") {
+      const result = await checkTarget(url, visited);
+      if (
+        result.reason === "sign-in-required" &&
+        url.pathname === "/profile" &&
+        visited.length === 1
+      ) {
         signInRequired.push({ target: url.href, status: result.status });
       } else if (result.status !== 200) {
         failedTargets.push({ target: url.href, ...result });
@@ -147,8 +158,12 @@ async function checkTargets(origin: string | undefined, targets: Set<string>) {
     } catch {
       failedTargets.push({ target: url.href, status: "unavailable" });
     }
+    const last = visited.at(-1);
+    if (last && visited.length > 1) {
+      followedRedirects.push({ target: url.href, finalPath: reportPath(last.pathname) });
+    }
   }, Promise.resolve());
-  return { failedTargets, signInRequired };
+  return { failedTargets, signInRequired, followedRedirects };
 }
 
 export async function replay(input: string, origin?: string) {
@@ -158,7 +173,7 @@ export async function replay(input: string, origin?: string) {
     .map(replayLine)
     .toSorted((a, b) => b.requests - a.requests);
   const targets = new Set(rows.flatMap((row) => ("target" in row ? [row.target] : [])));
-  const { failedTargets, signInRequired } = await checkTargets(origin, targets);
+  const { failedTargets, signInRequired, followedRedirects } = await checkTargets(origin, targets);
   const needsReview = rows.some(
     ({ kind }) => kind === "no rule" || kind === "retry" || kind === "not checked",
   );
@@ -169,6 +184,7 @@ export async function replay(input: string, origin?: string) {
     checkedTargets,
     failedTargets,
     signInRequired,
+    followedRedirects,
     complete,
     exitCode: needsReview ? 2 : complete ? 0 : 1,
   };
