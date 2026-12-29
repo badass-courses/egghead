@@ -45,9 +45,7 @@ Pausing sales doesn't stop this.
 
 Each plan gets five tries within 4 to 10 minutes, whatever the reason for the refusal,
 and also when another plan fails. Then the run is over, the alert comes, and nothing
-asks builder again. Only a person can start it again, by running the event again in
-Inngest or sending it again from Stripe. Don't do that once a dispute is settled with
-the member: it would end the plan they kept.
+asks builder again until a person does.
 
 - `receipt=dispute-cancel`: the plan ended, or was over already.
 - **`alert=dispute-money-returned`:** the dispute was won, so the plan runs on.
@@ -68,6 +66,21 @@ the member: it would end the plan they kept.
 - `alert=dispute-cancel-disputed-unresolved`, `-siblings-skipped` or
   `-siblings-unlisted`: we couldn't tell whose plan it is, or list the others.
   Check the customer's plans in Stripe.
+
+**After the alert, cancelling by hand is enough.** Start the job again only when many
+plans are waiting on one cause. Check these first, for each dispute:
+
+1. In Stripe, the money is still gone.
+2. Nobody has settled it with the member. If they keep their plan, don't start the job:
+   it would end that plan.
+3. The cause is fixed. Builder's `[dispute] No plan ended` line has the reason. After
+   `newer-plan` the job refuses again, so a person decides about that plan.
+
+Then rerun the failed run from the start in Inngest. It reads the dispute and the
+customer's plans again, so a plan that's over already does no harm. Don't resend the
+event from Stripe: for 24 hours that starts nothing, though it answers 200 ("Resend a
+delivery"). It worked when `receipt=dispute-cancel` comes for each plan and Stripe shows
+them ended. If no new run starts, cancel by hand.
 
 The same person can't buy again on their own after a dispute ("Buying again after
 a plan bought here has ended").
