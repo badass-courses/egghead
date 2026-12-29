@@ -14,7 +14,6 @@ import {
   cancelDisputedSubscription,
   classifyTenantCheck,
   DISPUTE_MONEY_RETURNED,
-  DISPUTE_NOT_ENDED,
   disputeCancelPlan,
   disputeIdOf,
   type AskBuilderToEnd,
@@ -40,6 +39,8 @@ const SUB_UNRESOLVED = "sub_synthetic_unresolved";
 const CUS = "cus_synthetic";
 const DISPUTE = "dp_synthetic";
 const EVENT = "evt_synthetic_dispute";
+const DISPUTE_NOT_ENDED =
+  "A plan wasn't ended after a dispute. Check the dispute in Stripe, then cancel the plan.";
 
 class FakeStripeError extends Error {
   readonly type = "StripeInvalidRequestError";

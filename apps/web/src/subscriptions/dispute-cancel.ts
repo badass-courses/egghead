@@ -41,10 +41,7 @@ export const DISPUTE_CANCEL_OUTCOMES = [
 ] as const;
 export type DisputeCancelOutcome = (typeof DISPUTE_CANCEL_OUTCOMES)[number];
 
-/** What a person reads when the retries run out. The dispute comes first: the
- * member may be in the right. */
-export const DISPUTE_NOT_ENDED =
-  "A plan wasn't ended after a dispute. Check the dispute in Stripe, then cancel the plan.";
+/** What a person reads when the bank didn't keep the money. */
 export const DISPUTE_MONEY_RETURNED =
   "The dispute's money came back, so the plan wasn't ended. Nothing to cancel; have a look.";
 
@@ -75,11 +72,19 @@ async function currentStatus(stripe: DisputeCancelStripe, id: string) {
   return subscription.status;
 }
 
+/** What a person reads when the retries run out. The dispute comes first: the
+ * member may be in the right. */
+function notEnded(): never {
+  throw new FixedMessageError(
+    "A plan wasn't ended after a dispute. Check the dispute in Stripe, then cancel the plan.",
+  );
+}
+
 /**
  * End one subscription at once, idempotently, through builder. The status is read
  * first, like the Rails user-deletion cancel, so a replay or a cancel that already
  * landed is `already-canceled`; a subscription Stripe no longer has is `missing`.
- * A refusal or no answer throws `DISPUTE_NOT_ENDED`, so the Inngest step retries
+ * A refusal or no answer throws `notEnded`, so the Inngest step retries
  * and then alerts. It never counts as done.
  */
 export async function cancelDisputedSubscription(
@@ -94,8 +99,7 @@ export async function cancelDisputedSubscription(
     throw error;
   }
   // Builder needs both to prove the dispute. Without them a person looks.
-  if (disputeId === UNRESOLVED_DISPUTE_ID || stripeCustomerId === null)
-    throw new FixedMessageError(DISPUTE_NOT_ENDED);
+  if (disputeId === UNRESOLVED_DISPUTE_ID || stripeCustomerId === null) notEnded();
   try {
     return await askBuilder({
       disputeId,
@@ -106,7 +110,7 @@ export async function cancelDisputedSubscription(
     // Its answer can get lost after the plan has ended.
     const status = await currentStatus(stripe, stripeSubscriptionId).catch(() => null);
     if (status !== null && TERMINAL.has(status)) return "already-canceled";
-    throw new FixedMessageError(DISPUTE_NOT_ENDED);
+    return notEnded();
   }
 }
 
