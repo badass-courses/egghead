@@ -42,7 +42,7 @@ To check the coupon tables against Stripe test mode, set `DATABASE_URL`,
 It reads both and writes to neither.
 Use a restricted test key with coupon read access. The tool only requests
 coupons with expanded product restrictions. It rejects live keys and objects.
-A failed check exits 1. So does an active coupon that checkout ignores
+A failed check exits 1. So does an active, unexpired coupon that checkout ignores
 (`ignored` counts them). Rows count each offer and plan from 1.
 
 ## Disposable MySQL

@@ -107,6 +107,8 @@ function pricingNotice(
     readonly email: boolean;
     readonly startAgain: boolean;
     readonly paymentProblem: boolean;
+    /** The card itself says that discounts couldn't be checked. */
+    readonly discountsUnread: boolean;
   },
 ) {
   // With a payment problem there is no checkout to try again. Paying twice is still a risk.
@@ -131,6 +133,7 @@ function pricingNotice(
         ? "Checkout cancelled. Review your team and billing interval before continuing."
         : "Checkout cancelled.";
   }
+  if (guestOfferChanged && below.discountsUnread) return null;
   if (guestOfferChanged)
     return below.plans
       ? "Your offer has changed or expired. Review the current price and confirm your email again to continue."
@@ -283,6 +286,7 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
   // A native signup form error happened before any checkout or email.
   const signupFormError =
     nativeSignup && (query["error"] === "invalid-email" || query["error"] === "unconfirmed");
+  const discountsUnread = country !== null && discounts === null;
   const guestOfferChanged = guestDiscountsAvailable && query["error"] === "offer-changed";
   const interrupted =
     query["cancelled"] !== undefined ||
@@ -326,6 +330,7 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
     email: showsPlans && nativeSignup && !query["resume"],
     startAgain: startAgain && checkBilling && !settled,
     paymentProblem: panel === "payment-problem",
+    discountsUnread,
   });
 
   return (
@@ -441,7 +446,7 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
             options={options}
             defaultPriceId={selection?.priceId ?? products.at(0)?.price?.id}
             regionalPicked={query["ppp"] === "1"}
-            discountsUnread={country !== null && discounts === null}
+            discountsUnread={discountsUnread}
             signedIn={Boolean(user)}
           />
         </div>

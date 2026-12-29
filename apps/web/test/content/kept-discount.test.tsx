@@ -513,6 +513,12 @@ it.each(choices)("a failed coupon read never breaks the way with $selection", as
   const unread = await pricing(PLAN + "&resume=1" + choice.suffix);
   expect(unread).toContain("We couldn’t check for discounts just now, so this is the regular");
   expect(unread).not.toContain("This discount is unavailable");
+  // Back from the email form: nobody knows whether the offer changed.
+  mocks.user.mockResolvedValue(null);
+  const refused = await pricing(PLAN + choice.suffix + "&error=offer-changed");
+  expect(refused).toContain("We couldn’t check for discounts just now");
+  expect(refused).not.toContain("Your offer has changed or expired");
+  mocks.user.mockResolvedValue({ id: "buyer", email: "buyer@example.invalid" });
   // Only what could be a coupon goes into the next address.
   expect(keptUnread({ coupon: "x".repeat(64) })).toBe("coupon:" + "x".repeat(64));
   for (const query of [{ coupon: "x".repeat(65) }, { coupon: "a&b" }, { coupon: ["CODE"] }])
