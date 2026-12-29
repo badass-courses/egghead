@@ -81,6 +81,7 @@ function cliArguments() {
         "expect-marked": { type: "string" },
         "expect-erasures": { type: "string" },
         "expect-left-out": { type: "string" },
+        "expect-left-out-since-last-load": { type: "string" },
         "expect-missing": { type: "string" },
         trial: { type: "boolean", default: false },
         "sealed-run": { type: "string" },
@@ -172,29 +173,47 @@ const SEAL_COUNTS = [
   "expect-erasures",
   "expect-left-out",
   "expect-missing",
+  "expect-left-out-since-last-load",
 ] as const;
 
-/** The counts of the day the index was sealed: the first four. On that day itself, only
- * the last two, which confirm what the check found. */
+/** The counts of the day the index was sealed: the first four. On that day itself, all but
+ * rows and erasures, which confirm what the check found. */
 function sealTerms(values: CliArguments): SealTerms {
-  const [rows, marked, erasures, leftOut, missing] = SEAL_COUNTS.map((name) => {
-    const value = values[name];
-    if (value === undefined) return undefined;
-    if (!COUNT.test(value)) throw new LegacyIdentityLoadRefused("seal_baseline_invalid");
-    return Number(value);
-  });
+  const [rows, marked, erasures, leftOut, missing, leftOutSinceLastLoad] = SEAL_COUNTS.map(
+    (name) => {
+      const value = values[name];
+      if (value === undefined) return undefined;
+      if (!COUNT.test(value)) throw new LegacyIdentityLoadRefused("seal_baseline_invalid");
+      return Number(value);
+    },
+  );
   const { trial } = values;
-  if (rows === undefined && marked === undefined && erasures === undefined)
-    return { baseline: null, missing: missing ?? 0, leftOut: leftOut ?? 0, trial };
+  if (rows === undefined && erasures === undefined)
+    return {
+      baseline: null,
+      missing: missing ?? 0,
+      marked: marked ?? null,
+      leftOut: leftOut ?? 0,
+      leftOutSinceLastLoad: leftOutSinceLastLoad ?? 0,
+      trial,
+    };
   if (
     rows === undefined ||
     marked === undefined ||
     erasures === undefined ||
     leftOut === undefined ||
-    missing !== undefined
+    missing !== undefined ||
+    leftOutSinceLastLoad !== undefined
   )
     throw new LegacyIdentityLoadRefused("seal_baseline_invalid");
-  return { baseline: { rows, marked, erasures }, missing: 0, leftOut, trial };
+  return {
+    baseline: { rows, marked, erasures },
+    missing: 0,
+    marked: null,
+    leftOut,
+    leftOutSinceLastLoad: 0,
+    trial,
+  };
 }
 
 /** Read-only: may this load seal the index, and is a sealed one still whole? */

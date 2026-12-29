@@ -1452,6 +1452,7 @@ const sealReceipt = z.object({
   ok: z.boolean(),
   exportTakenAt: z.string().nullable(),
   leftOut: z.number(),
+  leftOutSinceLastLoad: z.number(),
   problems: z.array(z.string()),
   warnings: z.array(z.string()),
   rows: z.number(),
@@ -1476,17 +1477,42 @@ function checkSeal(args: readonly string[], env: Record<string, string> = {}) {
   assert.equal(run.status, receipt.ok ? 0 : 1);
   return receipt;
 }
+const CONFIRMED = {
+  missing: "--expect-missing",
+  marked: "--expect-marked",
+  leftOut: "--expect-left-out",
+  since: "--expect-left-out-since-last-load",
+} as const;
 /** How the first check confirms what it can't explain. */
-const confirming = (counts: { missing?: number; leftOut?: number }) => [
-  ...(counts.missing === undefined ? [] : ["--expect-missing", String(counts.missing)]),
-  ...(counts.leftOut === undefined ? [] : ["--expect-left-out", String(counts.leftOut)]),
-];
-/** The people whose rows were all written before this load. */
-async function onlyOlder(seq: number) {
+const confirming = (counts: Partial<Record<keyof typeof CONFIRMED, number>>) =>
+  Object.entries(CONFIRMED).flatMap(([name, flag]) =>
+    Object.entries(counts).flatMap(([given, count]) =>
+      given === name ? [flag, String(count)] : [],
+    ),
+  );
+/** What the operator has to confirm about this load, counted from the rows: its marks, the
+ * people whose rows were all written before it, and those the load before still had. */
+async function facing(seq: number) {
+  const [completed] = await db.query(
+    "SELECT CAST(seq AS CHAR) AS seq FROM egghead_LegacyIdentityIndexRun WHERE completedAt IS NOT NULL",
+  );
+  const earlier = z
+    .array(z.object({ seq: z.string() }))
+    .parse(completed)
+    .map((run) => Number(run.seq))
+    .filter((each) => each < seq);
+  const stored = await indexRows();
   const seen = new Map<string, number>();
-  for (const row of await indexRows())
+  for (const row of stored)
     seen.set(row.railsUserId, Math.max(seen.get(row.railsUserId) ?? 0, Number(row.sourceRunSeq)));
-  return [...seen.values()].filter((newest) => newest < seq).length;
+  const gone = [...seen.values()].filter((newest) => newest < seq);
+  return {
+    marked: stored.filter(
+      (row) => Number(row.sourceRunSeq) >= seq && row.hasLiveRailsSubscription === 1,
+    ).length,
+    leftOut: gone.length,
+    since: gone.filter((newest) => newest >= Math.max(0, ...earlier)).length,
+  };
 }
 /** What the deletion pass does to one person: rows by Rails id and address, then a mark. */
 async function erase(railsUserId: number, email: string) {
@@ -1553,10 +1579,10 @@ void test("sealed: a typo, a load that never finished, an abandoned one or anoth
   await refused([...wrong, unfinished]);
   assert.ok(checkSeal(["--check-seal", unfinished]).problems.includes("run_not_completed"));
   // Its first rows are in the table and count too, so the good load isn't the last one.
-  const known = confirming({ leftOut: await onlyOlder(load.seq) });
+  const known = confirming(await facing(load.seq));
   const beside = () => checkSeal(["--check-seal", load.runId, ...known]).problems;
   assert.deepEqual(beside(), ["newer_run"]);
-  // Only a finished load may take marks away in a trial. This one didn't finish.
+  // Only a finished load can explain in a trial that marks are gone. This one didn't finish.
   const day = checkSeal(["--check-seal", load.runId, ...known, "--trial"]);
   const oneMarkGone = (day.daily ?? "").replace(
     `--expect-marked ${day.marked}`,
@@ -1605,17 +1631,35 @@ void test("sealed: a later load from an older or shorter file hides nobody, and 
   assert.notDeepEqual(strangers, ALL_HEALTHY);
   assert.deepEqual(await sealedRoutes(load.runId, 400), ALL_HEALTHY);
   assert.ok(short.seq > load.seq);
-  const known = confirming({ leftOut: await onlyOlder(load.seq) });
+  const known = confirming(await facing(load.seq));
   assert.deepEqual(checkSeal(["--check-seal", load.runId, ...known]).problems, ["newer_run"]);
   const trial = checkSeal(["--check-seal", load.runId, ...known, "--trial"]);
   assert.deepEqual([trial.ok, trial.warnings], [true, ["newer_run"]]);
   // The short one is whole by its own count. Only the older loads know who it lacks.
-  const lacking = await onlyOlder(short.seq);
-  assert.ok(lacking >= full.rows.length - 1);
+  const people = new Set(full.rows.map((row) => row.railsUserId)).size;
+  const lacking = await facing(short.seq);
+  assert.equal(lacking.since, people - 1);
   const alone = checkSeal(["--check-seal", short.runId]);
   assert.deepEqual(
-    [alone.ok, alone.problems, alone.missing, alone.leftOut],
-    [false, ["people_left_out"], 0, lacking],
+    [alone.ok, alone.problems, alone.missing, alone.leftOut, alone.leftOutSinceLastLoad],
+    [
+      false,
+      ["marks_unconfirmed", "people_left_out", "people_left_out_since_last_load"],
+      0,
+      lacking.leftOut,
+      people - 1,
+    ],
+  );
+  // The same short file once more: the load before didn't have them either. The total does.
+  const twice = await completedLoad({ ...full, rows: full.rows.slice(0, 1) });
+  const again = checkSeal([
+    "--check-seal",
+    twice.runId,
+    ...confirming({ marked: (await facing(twice.seq)).marked }),
+  ]);
+  assert.deepEqual(
+    [again.problems, again.leftOut, again.leftOutSinceLastLoad],
+    [["people_left_out"], lacking.leftOut, 0],
   );
 
   // Someone changed their address on Rails, and another person took the old one. With the
@@ -1643,7 +1687,7 @@ void test("sealed: a later load from an older or shorter file hides nobody, and 
 void test("sealed: a later load or a stray write that takes a mark away is told apart", async () => {
   await db.query("DELETE FROM egghead_LegacyIdentityErasure");
   const load = await completedLoad(await plan({ linkableLive: true }));
-  const known = confirming({ leftOut: await onlyOlder(load.seq) });
+  const known = confirming(await facing(load.seq));
   const sealed = checkSeal(["--check-seal", load.runId, ...known]);
   const trial = checkSeal(["--check-seal", load.runId, ...known, "--trial"]);
   const again = (receipt: typeof sealed) => {
@@ -1666,9 +1710,9 @@ void test("sealed: a later load or a stray write that takes a mark away is told 
   // The next day's load: that plan has ended on Rails.
   await completedLoad(await plan());
   assert.deepEqual(again(trial), {
-    ok: true,
-    problems: [],
-    warnings: ["newer_run", "marks_changed"],
+    ok: false,
+    problems: ["marks_changed"],
+    warnings: ["newer_run"],
   });
   assert.deepEqual(again(sealed), {
     ok: false,
@@ -1677,13 +1721,85 @@ void test("sealed: a later load or a stray write that takes a mark away is told 
   });
 });
 
+void test("sealed: an export that lost its marks is whole in every other way, and doesn't pass", async () => {
+  await db.query("DELETE FROM egghead_LegacyIdentityErasure");
+  const good = await completedLoad(await plan());
+  const { marked } = await facing(good.seq);
+  assert.ok(marked > 0);
+  const full = await plan();
+  const load = await completedLoad({
+    ...full,
+    rows: full.rows.map((row) => Object.assign({}, row, { hasLiveRailsSubscription: false })),
+  });
+  // Whoever pays on Rails and has no account here would be a new buyer.
+  const { leftOut, since } = await facing(load.seq);
+  assert.equal(since, 0);
+  const check = (marks: readonly string[]) => {
+    const args = ["--check-seal", load.runId, ...confirming({ leftOut, since }), ...marks];
+    const receipt = checkSeal(args);
+    return [receipt.problems, receipt.missing, receipt.marked, receipt.daily !== undefined];
+  };
+  assert.deepEqual(check([]), [["marks_unconfirmed"], 0, 0, false]);
+  // The number Rails says, and the load before had.
+  assert.deepEqual(check(confirming({ marked })), [["marks_unconfirmed"], 0, 0, false]);
+  assert.deepEqual(check([...confirming({ marked }), "--trial"]), [
+    ["marks_unconfirmed"],
+    0,
+    0,
+    false,
+  ]);
+  assert.deepEqual(check(confirming({ marked: 0 })), [[], 0, 0, true]);
+});
+
+void test("sealed: someone only a load that never finished knew is told apart from those long gone", async () => {
+  const load = await completedLoad(await plan());
+  const settled = await facing(load.seq);
+  await sleep(1100);
+  // One person more than any load before, and it stops after its first row.
+  const extra = await planLegacyIdentityLoad(
+    parseLegacyIdentityExport(
+      `${JSON.stringify({ railsUserId: 7950, email: "between@example.invalid", hasLiveRailsSubscription: false })}\n${exportLines()}`,
+    ),
+    await legacyIdentityKey(keys),
+    SUPPRESSION_KEY,
+  );
+  const between = extra.rows.filter((row) => String(row.railsUserId) === "7950");
+  assert.equal(between.length, 1);
+  const startedAt = Date.now();
+  const digest = exportFileSha256(`seal-${++sealLoads}`);
+  await assert.rejects(
+    applyLegacyIdentityLoad(
+      crashingAfter(1),
+      { ...extra, rows: [...between, ...extra.rows] },
+      {
+        inputSha256: digest,
+        startedAt,
+        exportCapturedAt: Date.now(),
+        batchSize: 1,
+      },
+    ),
+    /writer_failed/,
+  );
+  abandonViaCli(legacyIdentityRunId(digest, startedAt));
+  const last = await completedLoad(await plan());
+  const facts = await facing(last.seq);
+  assert.deepEqual([facts.leftOut, facts.since], [settled.leftOut + 1, 1]);
+  const receipt = checkSeal(["--check-seal", last.runId, ...confirming(facts)]);
+  assert.deepEqual([receipt.problems, receipt.leftOutSinceLastLoad], [[], 1]);
+  await db.query("DELETE FROM egghead_LegacyIdentityIndex WHERE railsUserId = 7950");
+});
+
 void test("sealed: a deletion takes the person out and is no alarm; rows lost any other way are", async () => {
   await db.query("DELETE FROM egghead_LegacyIdentityErasure");
   const load = await completedLoad(await plan());
-  const leftOut = await onlyOlder(load.seq);
+  const facts = await facing(load.seq);
+  const { leftOut } = facts;
   assert.ok(leftOut > 0);
-  assert.deepEqual(checkSeal(["--check-seal", load.runId]).problems, ["people_left_out"]);
-  const known = confirming({ leftOut });
+  assert.deepEqual(checkSeal(["--check-seal", load.runId]).problems, [
+    "marks_unconfirmed",
+    "people_left_out",
+  ]);
+  const known = confirming(facts);
   const sealed = checkSeal(["--check-seal", load.runId, ...known]);
   const [taken] = z
     .array(z.object({ at: z.string() }))
@@ -1700,6 +1816,7 @@ void test("sealed: a deletion takes the person out and is no alarm; rows lost an
     exportTakenAt: new Date(Number(taken?.at)).toISOString(),
     leftOut,
     deletedRows: 0,
+    leftOutSinceLastLoad: 0,
     problems: [],
     warnings: [],
     rows: EXPECTED_COUNTS.indexRows,
@@ -1752,7 +1869,7 @@ void test("sealed: a deletion takes the person out and is no alarm; rows lost an
     // Emptied: every old member would be new. A sale can't tell, this check can.
     await db.query("DELETE FROM egghead_LegacyIdentityIndex");
     assert.deepEqual(daily().problems, ["rows_missing"]);
-    const empty = confirming({ missing: EXPECTED_COUNTS.indexRows });
+    const empty = confirming({ missing: EXPECTED_COUNTS.indexRows, marked: 0 });
     assert.deepEqual(checkSeal(["--check-seal", load.runId, ...empty]).problems, ["rows_missing"]);
     // So are the deletion marks, which a restore of an old copy would lose.
     await db.query("DELETE FROM egghead_LegacyIdentityErasure");
@@ -1778,7 +1895,7 @@ void test("sealed: a restored copy brings deleted people back, and only they are
   await db.query("DELETE FROM egghead_LegacyIdentityErasure");
   const older = await completedLoad(await plan({ emailChanged: true }));
   const load = await completedLoad(await plan());
-  const known = confirming({ leftOut: await onlyOlder(load.seq) });
+  const known = confirming(await facing(load.seq));
   const day = checkSeal(["--check-seal", load.runId, ...known]).daily?.split(" ") ?? [];
   const copy = await indexRows();
   try {
