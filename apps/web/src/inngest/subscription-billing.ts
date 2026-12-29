@@ -285,6 +285,7 @@ async function disputeCancelSteps(
   );
   if (plan.status === "skipped") return plan;
   // Every plan gets all its tries, also when another one is out of them.
+  const failures: unknown[] = [];
   const settled = await Promise.allSettled(
     plan.subscriptionIds.map(async (stripeSubscriptionId) => ({
       stripeSubscriptionId,
@@ -313,10 +314,17 @@ async function disputeCancelSteps(
           });
           reportDisputeCancel({ stripeEventId: input.stripeEventId, ...request, outcome });
           return { status: outcome };
+        }).catch((error: unknown) => {
+          failures.push(error);
+          throw error;
         }),
       ),
     })),
   );
+  // The last failure, not the first. Inngest ends a run at once only for the step error
+  // it handed over last. For any other one it tries the whole run again, and the alarm
+  // would wait for that.
+  if (failures.length > 0) throw failures.at(-1);
   const outcomes = settled.map((result) => {
     if (result.status === "rejected") throw result.reason;
     return result.value;

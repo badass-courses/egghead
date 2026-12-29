@@ -43,6 +43,12 @@ checked the dispute in Stripe itself. Its answers, its log line and the Stripe
 rights it needs are in `apps/builder-egghead/docs/membership-dispute-cancel.md`.
 Pausing sales doesn't stop this.
 
+Each plan gets five tries within 4 to 10 minutes, whatever the reason for the refusal,
+and also when another plan fails. Then the run is over, the alert comes, and nothing
+asks builder again. Only a person can start it again, by running the event again in
+Inngest or sending it again from Stripe. Don't do that once a dispute is settled with
+the member: it would end the plan they kept.
+
 - `receipt=dispute-cancel`: the plan ended, or was over already.
 - **`alert=dispute-money-returned`:** the dispute was won, so the plan runs on.
   There is nothing to cancel. Have a look at the dispute.
