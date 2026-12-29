@@ -9,6 +9,7 @@ import { authTransaction } from "../db/auth-transaction";
 import { parseBetaAuthEmail } from "../coursebuilder/beta-auth-email-identity";
 import { requireAuthSecret } from "../coursebuilder/auth-secret";
 import { signInLinkIdentifier } from "../signup/signin-link";
+import { mapInOrder } from "../subscriptions/grants/in-order";
 import { teamInviteLinkIdentifier, type BoundTeamInvite } from "../subscriptions/team-invite-link";
 
 const tokenRows = z.array(
@@ -87,10 +88,8 @@ export async function consumeLoginOnlyToken(input: {
       [identifier],
     );
     const bound = tokenRows.parse(bindings);
-    await Promise.all(
-      bound.map((binding) =>
-        connection.execute(AUTH_QUERY_FINGERPRINTS.deleteToken, [identifier, binding.token]),
-      ),
+    await mapInOrder(bound, (binding) =>
+      connection.execute(AUTH_QUERY_FINGERPRINTS.deleteToken, [identifier, binding.token]),
     );
     const binding = bound.length === 1 ? bound[0] : undefined;
     return binding?.identifier === identifier && binding.token
@@ -174,15 +173,13 @@ async function burnLink(identifier: string, now: Date): Promise<string | null> {
       [identifier],
     );
     const found = tokenRows.parse(rows);
-    const burned = await Promise.all(
-      found.map(async (row) => {
-        const [result] = await connection.execute(AUTH_QUERY_FINGERPRINTS.deleteToken, [
-          identifier,
-          row.token,
-        ]);
-        return z.object({ affectedRows: z.number() }).parse(result).affectedRows;
-      }),
-    );
+    const burned = await mapInOrder(found, async (row) => {
+      const [result] = await connection.execute(AUTH_QUERY_FINGERPRINTS.deleteToken, [
+        identifier,
+        row.token,
+      ]);
+      return z.object({ affectedRows: z.number() }).parse(result).affectedRows;
+    });
     const [only] = found;
     return found.length === 1 &&
       only &&

@@ -134,6 +134,7 @@ const REASONS: readonly RailsRouteReason[] = [
   "index_unavailable",
   "ambiguous_index",
   "live_rails_subscription",
+  "old_plan_unread",
   "rails_id_already_linked",
   "former_address",
 ];
@@ -427,7 +428,7 @@ const heldLine = (reason: string, team = "no") =>
 
 void test("once this site is egghead.io, every held address gets a way forward, and never a classic link", async (t) => {
   const warned = t.mock.method(console, "warn", () => {});
-  const later = new Set<RailsRouteReason>(["index_unavailable", "flag_off"]);
+  const later = new Set<RailsRouteReason>(["index_unavailable", "old_plan_unread", "flag_off"]);
   await mapInOrder(REASONS, async (reason) => {
     const [member, stranger] = [
       await heldAfterSwitch(reason),

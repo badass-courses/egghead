@@ -31,8 +31,12 @@ export function parseRailsUserId(value: unknown): RailsUserId {
   return parsed.data;
 }
 
+export function isSourceRunId(runId: string) {
+  return RUN_ID.test(runId);
+}
+
 export function assertSourceRunId(runId: string) {
-  if (!RUN_ID.test(runId)) throw new Error("Invalid legacy identity run id");
+  if (!isSourceRunId(runId)) throw new Error("Invalid legacy identity run id");
   return runId;
 }
 
@@ -224,6 +228,15 @@ export function legacyIdentityIndexReader(client: SqlQueryClient) {
       sanitized("index_run_read_failed", async () => {
         const [rows] = await client.query(
           "SELECT CAST(seq AS CHAR) AS seq, CAST(completedAt AS CHAR) AS completedAt, keyFingerprint FROM egghead_LegacyIdentityIndexRun AS run WHERE run.completedAt IS NOT NULL ORDER BY run.seq DESC LIMIT 1",
+        );
+        return completedRows.parse(rows)[0] ?? null;
+      }),
+    /** The completed run with exactly this id, or null. */
+    completedRun: (runId: string): Promise<CompletedRun | null> =>
+      sanitized("index_run_read_failed", async () => {
+        const [rows] = await client.query(
+          "SELECT CAST(seq AS CHAR) AS seq, CAST(completedAt AS CHAR) AS completedAt, keyFingerprint FROM egghead_LegacyIdentityIndexRun WHERE runId = ? AND completedAt IS NOT NULL LIMIT 1",
+          [assertSourceRunId(runId)],
         );
         return completedRows.parse(rows)[0] ?? null;
       }),

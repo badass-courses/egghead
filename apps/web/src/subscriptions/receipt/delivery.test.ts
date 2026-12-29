@@ -88,7 +88,7 @@ describe("receipt transport", () => {
       Headers: [{ Name: "X-egghead-classification", Value: "transactional" }],
     });
     expect(body.HtmlBody).toContain("charged $36.00 on March 08, 2026.");
-    expect(body.TextBody).toContain("( https://egghead.io/profile )");
+    expect(body.TextBody).toContain("( https://egghead.io/invoices )");
   });
   it("an erased owner gets nothing", async () => {
     enable();

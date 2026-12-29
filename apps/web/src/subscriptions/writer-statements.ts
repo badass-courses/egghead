@@ -184,6 +184,8 @@ const membershipStatements = new Set([
   // A buyer whose payment arrived is never sent to pay again. The session is
   // read too, so Stripe can say whether an open order was paid.
   "SELECT state, sessionId FROM egghead_NativeSignupIntent WHERE identityHmac = ? LIMIT 1",
+  // The one load a sealed legacy index names (signup-route.ts). Read-only.
+  "SELECT CAST(seq AS CHAR) AS seq, CAST(completedAt AS CHAR) AS completedAt, keyFingerprint FROM egghead_LegacyIdentityIndexRun WHERE runId = ? AND completedAt IS NOT NULL LIMIT 1",
 ]);
 
 export function statementTemplate(sql: string) {
