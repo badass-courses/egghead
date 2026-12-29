@@ -2600,9 +2600,10 @@ function peopleOnWriterPlans(
  * without a seat, and each plan only a grant knows, open or closed. Rails says
  * nothing about how one of those ended. A grant is theirs by the Rails id on it or by
  * its account, also an account that is linked to nobody and only has their address.
- * So is a team's grant of a plan the export doesn't have, by a seat of theirs there. A
- * closed seat counts too: it can have closed with the plan, and then nothing else says
- * that they were on it. One too many means at most that somebody isn't given the grant.
+ * So is a grant in a team, by a seat of theirs there, when the export doesn't have the
+ * plan, or has it without an account and so without its people. A closed seat counts
+ * too: it can have closed with the plan, and then nothing else says that they were on
+ * it. One too many means at most that somebody isn't given the grant.
  */
 function carryPlansOf(
   list: CarryList,
@@ -2610,6 +2611,8 @@ function carryPlansOf(
     readonly snapshot: CbSnapshot;
     readonly plans: WriterPlans;
     readonly subscriptions: ReadonlyMap<string, RailsSubscription>;
+    /** The ones with an account. Only those name their people. */
+    readonly exported: ReadonlyMap<string, RailsSubscription>;
     readonly planPeople: ReadonlyMap<string, readonly string[]>;
     /** Every account of theirs here, none of them linked to somebody else. */
     readonly accounts: ReadonlyMap<string, ReadonlySet<string>>;
@@ -2647,8 +2650,9 @@ function carryPlansOf(
     withGrant.add(row.sourceId);
     if (plans.isOpen(row)) withOpenGrant.add(row.sourceId);
     addOwner(row.metadata["railsUserId"], row.userId, row.sourceId);
-    if (row.organizationId === null || subscriptions.has(row.sourceId)) continue;
-    for (const { fields, userId } of membersOf.get(row.organizationId) ?? []) {
+    const team = teamOf(row);
+    if (team === null || input.exported.has(row.sourceId)) continue;
+    for (const { fields, userId } of membersOf.get(team) ?? []) {
       addOwner(fields["legacyRailsUserId"], userId, row.sourceId);
     }
   }
@@ -2806,6 +2810,7 @@ export function computeDeltaPlan(
       snapshot,
       plans,
       subscriptions: subscriptionsById,
+      exported: exportedPlans,
       planPeople,
       accounts: ownAccounts(accountsOf(railsExport, snapshot, new Set(carryList.keys())), snapshot),
       nowMs,

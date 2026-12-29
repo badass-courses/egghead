@@ -631,6 +631,31 @@ void describe("every plan of theirs has to be over", () => {
     assert.deepEqual(check(named(null)), ["plan_not_over"]);
     assert.deepEqual(check(named(null), { users }), ["plan_not_over"], "only their address");
     assert.deepEqual(check(named(OTHER), { users }), [], "somebody else's seat");
+    // Only a colleague's grant is left, and it keeps its team where the bridge writes it.
+    const entitlements = before.entitlements
+      .filter((row) => row.userId === null)
+      .map((row) =>
+        Object.assign({}, row, {
+          deletedAt: at(-2),
+          userId: "cb-colleague",
+          organizationId: null,
+          metadata: { railsUserId: OTHER, bridgeOrganizationId: row.organizationId },
+        }),
+      );
+    assert.deepEqual(
+      check(() => ({}), { entitlements }),
+      ["plan_not_over"],
+    );
+    // In the export without an account, a plan names nobody.
+    const unowned = Object.assign({}, plan("past_due", at(-900)), {
+      railsAccountId: null,
+      members: [],
+    });
+    const from = railsExport([unowned], NOW, people, [PERSON]);
+    assert.deepEqual(
+      check(() => ({}), {}, { from }),
+      ["plan_not_over"],
+    );
     // A seat in another team makes nothing theirs.
     assert.deepEqual(
       check(() => ({ organizationId: "another-team" })),
