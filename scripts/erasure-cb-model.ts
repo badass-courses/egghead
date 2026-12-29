@@ -23,7 +23,7 @@ import {
   NATIVE_REQUEST_INELIGIBLE,
   NATIVE_REQUEST_SOURCE,
 } from "./erasure-cb-native-request";
-import { SHARED_ADDRESS_UNANSWERED, type Neighbour } from "./erasure-cb-shared-address";
+import { SHARED_ADDRESS_UNCLEAR, type Neighbour } from "./erasure-cb-shared-address";
 import { scrubSubscriptionFields } from "./erasure-cb-subscription-fields";
 import {
   NATIVE_SIGNUP_INTENT_TABLE,
@@ -137,6 +137,7 @@ export type RailsFacts = {
   custodyUnresolvedUpperBound?: boolean | undefined;
   resolvedRailsUserId?: string | null | undefined;
   railsUserCount?: number | undefined;
+  loginAtAddress?: boolean | undefined;
   onlyOwnScrambledAddress?: boolean | undefined;
   ownRailsUserId?: string | undefined;
   newerRailsAccounts?: NewerRailsAccount[] | undefined;
@@ -354,6 +355,8 @@ export async function buildPlan(input: {
   legacyIndex?: LegacyIndexAccess;
   /** By account id: the other old accounts at their address. Any other row there holds them. */
   neighbours?: ReadonlyMap<string, readonly Neighbour[]>;
+  /** Rails ids that aren't whoever's has the address now: they moved away or are deleted. */
+  leftRailsIds?: ReadonlySet<string>;
 }): Promise<{ candidates: Candidate[]; blockers: string[] }> {
   const { snapshot, columns, key, asOf, stripe } = input;
   const blockers: string[] = [];
@@ -617,7 +620,7 @@ export async function buildPlan(input: {
       ),
     );
     // The subject's index rows: by Rails id or by email HMAC under the index key.
-    // Another old account at the address needs an answer first.
+    // What becomes of another old account at the address: erasure-cb-shared-address.ts.
     const indexSubject = indexSubjects.get(id)?.subject;
     const indexMarkers = indexSubjects.get(id)?.markers ?? [];
     if (indexMarkers.length) candidate.legacyIndexMarkers = indexMarkers;
@@ -640,7 +643,7 @@ export async function buildPlan(input: {
           indexSubject.emailHmacs.includes(row["emailHmac"]),
       );
       if (others.some((row) => !known.has(railsIdOf(row))))
-        candidate.blockers.push(SHARED_ADDRESS_UNANSWERED);
+        candidate.blockers.push(SHARED_ADDRESS_UNCLEAR);
       const stays = indexSubject.stays.filter((railsUserId) =>
         others.some((row) => railsIdOf(row) === railsUserId),
       );
@@ -1144,6 +1147,17 @@ export async function buildPlan(input: {
         }
         candidate.changes.push({ table, key: keyRow, before: row, set });
       }
+    }
+    // Rails deleted somebody who had moved off this address. Whoever has it now
+    // didn't ask for that, and evidence without bindings wouldn't say so below.
+    if (
+      !native &&
+      rail?.resolvedRailsUserId &&
+      input.leftRailsIds?.has(rail.resolvedRailsUserId) &&
+      boundRailsId(user) !== rail.resolvedRailsUserId
+    ) {
+      candidate.blockers.push("RAILS_ACCOUNT_LEFT_ADDRESS");
+      if (reviewedGroup === "delete") candidate.group = "held: unresolved coverage";
     }
     const bindingConflict =
       rail?.resolvedRailsUserId &&

@@ -258,6 +258,8 @@ begin
         extra[:lastDeletionCompletedAt] = source_record['lastCompletedAt']
       end
       extra.merge!(ownRailsUserId: own.id.to_s, newerRailsAccounts: newer_accounts) if apart
+      # An opt-out or a contact can lead here too. Only the login says who has the address.
+      extra[:loginAtAddress] = users.length == 1 && live_users[digest].include?(users.first.id)
       extra[:onlyOwnScrambledAddress] = users.length == 1 && only_own_scrambled_address.call(users.first)
       # Rails keeps the latest sign-in and the one before it, each with its IP address.
       # The addresses themselves stay here.

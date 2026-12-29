@@ -1273,7 +1273,7 @@ void test("a request for anyone Rails knew holds, and a native row without a req
     assert.ok(candidate.blockers.includes(NATIVE_REQUEST_INELIGIBLE), id);
   }
   // Rails has nobody there now, and the index still has an old account at the address.
-  assert.deepEqual(find(plan, "indexed").blockers, ["SHARED_ADDRESS_UNANSWERED"]);
+  assert.deepEqual(find(plan, "indexed").blockers, ["SHARED_ADDRESS_UNCLEAR"]);
   // Rails knew it: the request never supplies an erasure time.
   assert.equal(find(plan, "railsknown").group, "erasure-time-unknown");
   const norequest = find(plan, "norequest");

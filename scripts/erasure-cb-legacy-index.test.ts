@@ -798,9 +798,9 @@ void test("legacy index B1: another old account at the address holds the person,
         { emailHmac: shared, railsUserId: "888" },
       ],
     });
-    // Whose 888 is, only a person can say: erasure-cb-without-rails.mysql.test.ts.
+    // This evidence doesn't say who has the address: erasure-cb-without-rails.mysql.test.ts.
     assert.equal(await dryWith(f, indexEnv(f)), 3);
-    assert.deepEqual(await blockersOf(f), ["SHARED_ADDRESS_UNANSWERED"]);
+    assert.deepEqual(await blockersOf(f), ["SHARED_ADDRESS_UNCLEAR"]);
     assert.deepEqual(await indexRows(f), [`777:${shared}`, `888:${shared}`]);
     assert.deepEqual(await markerRows(f), []);
   }));
@@ -1691,7 +1691,7 @@ void test("a newer Rails account has the address: the old account goes by its ow
     assert.deepEqual(await markerRows(f), [`${marker}:${await indexFingerprint(INDEX_KEY_A)}`]);
   }));
 
-void test("a newer Rails account's index row at the shared address holds the old account", async () =>
+void test("a newer Rails account's index row at the shared address stays when the old account goes", async () =>
   fixture(async (f) => {
     await withNewerRailsAccount(f);
     await loadIndexRun(f, {
@@ -1702,10 +1702,17 @@ void test("a newer Rails account's index row at the shared address holds the old
         { emailHmac: await indexHmac("erase@example.invalid", INDEX_KEY_A), railsUserId: "888" },
       ],
     });
-    assert.equal(await dryNewer(f, indexEnv(f)), 3);
-    const receipt = await newerReceipt(f);
-    assert.equal(receipt.expectedDeleteCount, 0);
-    assert.deepEqual(await blockersOf(f), ["SHARED_ADDRESS_UNANSWERED"]);
+    const env = indexEnv(f);
+    assert.equal(await dryNewer(f, env), 0);
+    assert.equal((await newerReceipt(f)).expectedDeleteCount, 1);
+    const apply = await f.applyArgs();
+    assert.equal(await runCli(apply.argv, env, { http: emptyHttp, emit: f.emit }), 0);
+    assert.equal(await targetExists(f), 0);
+    assert.deepEqual(await indexRows(f), [
+      `888:${await indexHmac("erase@example.invalid", INDEX_KEY_A)}`,
+    ]);
+    const marker = await legacyRailsIdMarker("777", await indexKey(INDEX_KEY_A));
+    assert.deepEqual(await markerRows(f), [`${marker}:${await indexFingerprint(INDEX_KEY_A)}`]);
   }));
 
 void test("a Rails account from before the deletion holds the old account", async () =>

@@ -24,7 +24,6 @@ import {
   canonicalNativeRequests,
   nativeRequestSha,
   type NativeRequest,
-  type NativeRequestFile,
 } from "./erasure-cb-native-request";
 import { sha, TOMBSTONE } from "./erasure-cb-model";
 import { inventory, queryRows } from "./erasure-cb-store";
@@ -70,6 +69,7 @@ const railsAccount = (railsUserId: string, more: Facts = {}): Facts => ({
   coverage: "complete",
   railsUserCount: 1,
   resolvedRailsUserId: railsUserId,
+  loginAtAddress: true,
   ...more,
 });
 const hash = (email: string) => suppressionHmac(email, key);
@@ -138,26 +138,28 @@ async function world(f: Fixture) {
   /** The new owner of a released address names their own account. */
   const newOwner = async (email: string, userId: string) =>
     request(email, { userId, askedHmac: await hash(email) });
-  const shared = async (
-    email: string,
-    railsUserId: string,
-    is: "same-person" | "somebody-else",
-  ) => ({
-    hmac: await hash(email),
-    railsUserId,
-    is,
-    reviewer: "fixture-reviewer",
-    supportReference: "case-fixture",
-  });
+  /** A mark, as the deletion of this Rails id leaves one. */
+  const mark = (railsUserId: string) =>
+    legacyRailsIdMarker(railsUserId, indexKey).then((marker) =>
+      db.execute(
+        "INSERT INTO egghead_LegacyIdentityErasure (railsIdHmac,keyFingerprint) VALUES (?,?)",
+        [marker, fingerprint],
+      ),
+    );
+  /** The block Rails leaves for an address it deleted. */
+  const blockedByRails = async (email: string) => {
+    await db.execute(
+      "INSERT INTO egghead_ErasureSuppression (hmac,source,createdAt) VALUES (?,'rails_mailkick','2026-05-01')",
+      [await hash(email)],
+    );
+  };
 
-  /** Pins a request file and the Rails evidence for exactly these addresses. */
+  /** Pins the Rails evidence for exactly these addresses, and a request file if anybody asked. */
   const given = async (
-    asked: Pick<NativeRequestFile, "sharedAddresses"> & { requests: NativeRequest[] },
+    asked: { requests: NativeRequest[] },
     rails: readonly (readonly [string, Facts])[],
   ) => {
     runs++;
-    const bytes = canonicalNativeRequests({ version: 2, approval: "fixture-review", ...asked });
-    await writeFile(file, bytes);
     const facts = await Promise.all(
       rails.map(async ([email, evidence]) => ({ hmac: await hash(email), evidence })),
     );
@@ -173,7 +175,12 @@ async function world(f: Fixture) {
       "rails-evidence",
     );
     await writeFile(f.railsPath, evidence);
-    argv = [...f.args, "--native-requests", file, "--native-requests-sha", nativeRequestSha(bytes)];
+    argv = [...f.args];
+    if (asked.requests.length) {
+      const bytes = canonicalNativeRequests({ version: 2, approval: "fixture-review", ...asked });
+      await writeFile(file, bytes);
+      argv.push("--native-requests", file, "--native-requests-sha", nativeRequestSha(bytes));
+    }
     argv[argv.indexOf("--rails-sha") + 1] = sha(evidence);
   };
   /** What `pnpm erasure:native-request --apply` does after its preflight. */
@@ -283,7 +290,8 @@ async function world(f: Fixture) {
     moved,
     request,
     newOwner,
-    shared,
+    mark,
+    blockedByRails,
     given,
     block,
     dry,
@@ -534,26 +542,156 @@ void test("a former address that wasn't released is nobody's to delete by", () =
     const requests = [await w.request(FORMER)];
     await w.block(requests);
     await w.given({ requests }, [[FORMER, railsAccount("101")]]);
+    await held(w, ["SHARED_ADDRESS_NEEDS_OWN_REQUEST"]);
+  }));
+
+void test("the old member was deleted by hand: the new owner goes, and the row with them if Rails still has that login there", () =>
+  inWorld(async (w) => {
+    await releasedAddress(w);
+    await w.db.execute("DELETE FROM egghead_User WHERE id = 'old'");
+    const requests = [await w.newOwner(FORMER, "new")];
+    await w.block(requests);
+    // Rails deleted them too, and nobody has the address there: nothing to go by.
+    await w.given({ requests }, [[FORMER, nobody]]);
+    const without = await w.dry();
+    assert.equal(without.expectedDeleteCount, 1);
+    assert.equal(without.legacyIndexStays, 1);
+    assert.equal(without.legacyIndexMarkers, 0);
+    await w.given({ requests }, [[FORMER, railsAccount("101")]]);
+    const plan = await w.dry();
+    assert.equal(plan.expectedDeleteCount, 1);
+    assert.equal(plan.legacyIndexMarkers, 1);
+    assert.equal(await w.apply(), 0);
+    await w.left({ people: [], rows: [], marks: ["101"] });
+  }));
+
+void test("Rails has an old account at the address that isn't in the index: nobody settled it, so it holds", () =>
+  inWorld(async (w) => {
+    await w.person("new", HERE);
+    await w.listed("elsewhere@example.invalid", "202");
+    const requests = [await w.request(HERE)];
+    await w.block(requests);
+    await w.given({ requests }, [[HERE, railsAccount("202")]]);
     await held(w, ["NATIVE_REQUEST_INELIGIBLE"]);
   }));
 
-void test("the old member was deleted by hand and their row stayed: the new owner holds, and nobody else", () =>
+void test("Rails deletes the member who left: whoever has the address now holds, whatever the evidence has", () =>
   inWorld(async (w) => {
     await releasedAddress(w);
-    await w.person("other", "other@example.invalid");
+    await w.blockedByRails(FORMER);
+    const {
+      preAxiomBindings: _bindings,
+      preAxiomUnresolvedBindings: _unresolved,
+      preAxiomReadComplete: _read,
+      preAxiomLiveSubscriptions: _live,
+      loginAtAddress: _login,
+      railsUserCount: _count,
+      ...older
+    } = railsAccount("101", {
+      erasureAt: "2026-05-01T00:00:00.000Z",
+      authoritySource: "axiom-completed-deletion-start",
+      activityAfterDeletion: 0,
+    });
+    const today = { ...older, preAxiomBindings: [], preAxiomUnresolvedBindings: 0 };
+    const refused = async () => {
+      await w.given({ requests: [] }, [[FORMER, today]]);
+      await held(w, ["RAILS_ACCOUNT_LEFT_ADDRESS", "binding_unclear"]);
+      await w.given({ requests: [] }, [[FORMER, older]]);
+      await held(w, ["RAILS_ACCOUNT_LEFT_ADDRESS"]);
+    };
+    await refused();
+    // Deleted here since, and the record of their move with them.
     await w.db.execute("DELETE FROM egghead_User WHERE id = 'old'");
-    const requests = [await w.newOwner(FORMER, "new"), await w.request("other@example.invalid")];
+    await w.db.execute("DELETE FROM egghead_MemberEmailChange");
+    await w.mark("101");
+    await refused();
+  }));
+
+void test("an old member moved onto a released address: their own Rails facts count, not the previous owner's", () =>
+  inWorld(async (w) => {
+    await releasedAddress(w);
+    await w.db.execute("DELETE FROM egghead_User WHERE id = 'new'");
+    const third = "third@example.invalid";
+    await w.person("next", FORMER, "303");
+    await w.moved("next", third, FORMER, "done");
+    await w.listed(third, "303");
+    const requests = [
+      await w.request(FORMER, {
+        oldMember: true,
+        userId: "next",
+        askedHmac: await hash(FORMER),
+      }),
+    ];
+    // The previous owner's plan runs, and holds nobody but them.
+    await w.given({ requests }, [
+      [FORMER, withOldCustomer],
+      [third, railsAccount("303")],
+    ]);
+    assert.deepEqual(
+      await w.handoff(),
+      (await Promise.all([FORMER, third].map((email) => hash(email)))).toSorted(),
+    );
+    const plan = await erased(w, requests, { http: oldPlan });
+    assert.equal(plan.legacyIndexStays, 1);
+    await w.left({ people: ["old"], rows: [["101", FORMER]], marks: ["303"] });
+  }));
+
+void test("a member who moved twice, or away and back, is found where Rails still has them", () =>
+  inWorld(async (w) => {
+    const middle = "middle@example.invalid";
+    await w.person("old", HERE, "101");
+    await w.moved("old", FORMER, middle, "done");
+    await w.moved("old", middle, HERE, "done");
+    await w.listed(FORMER, "101");
+    const back = "back@example.invalid";
+    const away = "away@example.invalid";
+    await w.person("back", back, "404");
+    await w.moved("back", back, away, "done");
+    await w.moved("back", away, back, "done");
+    await w.listed(back, "404");
+    await w.seal();
+    const requests = [
+      await w.request(HERE, { oldMember: true }),
+      await w.request(back, { oldMember: true }),
+    ];
+    await w.given({ requests }, [
+      [HERE, nobody],
+      [middle, nobody],
+      [FORMER, railsAccount("101")],
+      [back, railsAccount("404")],
+      [away, nobody],
+    ]);
+    await erased(w, requests);
+    await w.left({ people: [], rows: [], marks: ["101", "404"] });
+  }));
+
+void test("Rails deleted a member who moved away here: that deletion decides, not their request", () =>
+  inWorld(async (w) => {
+    await releasedAddress(w);
+    const requests = [await w.request(HERE, { oldMember: true })];
     await w.block(requests);
     await w.given({ requests }, [
-      [FORMER, nobody],
-      ["other@example.invalid", nobody],
+      [HERE, nobody],
+      [
+        FORMER,
+        railsAccount("101", {
+          erasureAt: "2026-05-01T00:00:00.000Z",
+          authoritySource: "axiom-completed-deletion-start",
+          activityAfterDeletion: 0,
+        }),
+      ],
     ]);
-    const plan = await w.dry();
-    assert.equal(plan.expectedDeleteCount, 1);
-    assert.deepEqual(
-      plan.targets.flatMap((target) => target.blockers),
-      ["SHARED_ADDRESS_UNANSWERED"],
-    );
+    await held(w, ["NATIVE_REQUEST_INELIGIBLE"]);
+  }));
+
+void test("an account here without a Rails id is nobody's old account, whatever Rails has at the address", () =>
+  inWorld(async (w) => {
+    await w.person("unlinked", HERE);
+    await w.listed(HERE, "101");
+    const requests = [await w.request(HERE, { oldMember: true })];
+    await w.block(requests);
+    await w.given({ requests }, [[HERE, railsAccount("101")]]);
+    await held(w, ["NATIVE_REQUEST_INELIGIBLE"]);
   }));
 
 for (const first of ["old", "new"] as const)
@@ -599,26 +737,72 @@ for (const first of ["old", "new"] as const)
       await w.left({ people: [], rows: [], marks: ["101"] });
     }));
 
-/** Two old accounts at one address; only the first has an account here. */
-async function sharedAddress(w: World, paying = false) {
+/** An operator moved the member to an address that another old account has. */
+async function movedOnto(w: World, paying = false) {
   await w.person("old", HERE, "101");
-  await w.listed(HERE, "101");
+  await w.moved("old", FORMER, HERE, "done");
+  await w.listed(FORMER, "101");
   await w.listed(HERE, "202", paying);
   assert.deepEqual(await w.seal(), []);
 }
-const oneRails = [[HERE, railsAccount("101")]] as const;
-const bothRows = [
-  ["101", HERE],
+const theirRows = [
+  ["101", FORMER],
   ["202", HERE],
 ] as const;
+/** Rails still has each login where it was. */
+const eachAt = (more: Facts = {}) =>
+  [
+    [HERE, railsAccount("202", more)],
+    [FORMER, railsAccount("101")],
+  ] as const;
 
-void test("another old account at the address holds until somebody says whose it is", () =>
+void test("another old account that Rails has at the address goes too, with all its rows and its own mark", () =>
   inWorld(async (w) => {
-    await sharedAddress(w);
+    await movedOnto(w);
+    await w.listed("before@example.invalid", "202");
+    await w.seal();
+    const requests = [await w.request(HERE, { oldMember: true })];
+    await w.given({ requests }, eachAt());
+    const plan = await erased(w, requests);
+    assert.equal(plan.legacyIndexMarkers, 2);
+    assert.equal(plan.legacyIndexStays, 0);
+    await w.left({ people: [], rows: [], marks: ["101", "202"] });
+  }));
+
+void test("a new person's old account from Rails goes with them the same way", () =>
+  inWorld(async (w) => {
+    await w.person("new", HERE);
+    await w.listed(HERE, "202");
+    await w.seal();
+    const requests = [await w.request(HERE)];
+    await w.given({ requests }, [[HERE, railsAccount("202")]]);
+    await erased(w, requests);
+    await w.left({ people: [], rows: [], marks: ["202"] });
+  }));
+
+void test("the other old account pays: both hold, whoever says so", () =>
+  inWorld(async (w) => {
+    await movedOnto(w);
     const requests = [await w.request(HERE, { oldMember: true })];
     await w.block(requests);
-    await w.given({ requests }, oneRails);
-    await held(w, ["SHARED_ADDRESS_UNANSWERED"]);
+    // Rails.
+    await w.given(
+      { requests },
+      eachAt({ subscriptions: [{ createdAt: "2020-01-01T00:00:00.000Z", live: true }] }),
+    );
+    await held(w, ["SHARED_ADDRESS_STILL_PAYS"]);
+    // Stripe, when Rails has it as ended.
+    await w.given({ requests }, eachAt({ customerIds: ["cus_old"] }));
+    assert.deepEqual(
+      (await w.dry({ http: oldPlan })).targets.map((target) => target.group),
+      ["paid"],
+    );
+    await w.given({ requests }, eachAt({ customerIds: ["cus_old"] }));
+    assert.equal((await w.dry()).expectedDeleteCount, 1);
+    // The index, on a row at another address.
+    await w.listed("before@example.invalid", "202", true);
+    await w.given({ requests }, eachAt());
+    await held(w, ["SHARED_ADDRESS_STILL_PAYS"]);
     const { accounts } = z
       .object({ accounts: z.array(z.record(z.string(), z.unknown())) })
       .parse(JSON.parse(await readFile(w.sharedFile(), "utf8")));
@@ -626,26 +810,87 @@ void test("another old account at the address holds until somebody says whose it
       {
         hmac: await hash(HERE),
         railsUserId: "202",
-        code: "SHARED_ADDRESS_UNANSWERED",
+        code: "SHARED_ADDRESS_STILL_PAYS",
         hasAccountHere: false,
-        paysOnOldSite: false,
+        paysOnOldSite: true,
       },
     ]);
-    // An answer about another account, or another address, answers nothing here.
-    const other = await w.shared("other@example.invalid", "202", "somebody-else");
-    await sequence([await w.shared(HERE, "303", "same-person"), other], async (answer) => {
-      await w.given({ requests, sharedAddresses: [answer] }, oneRails);
-      await held(w, ["SHARED_ADDRESS_UNANSWERED"]);
-    });
-    await w.left({ people: ["old"], rows: [...bothRows], marks: [] });
   }));
 
-void test("somebody else's row stays, by its id, and a lifted block opens nothing for it", () =>
-  inWorld(async (w, f) => {
-    await sharedAddress(w);
+/** Stripe doesn't have the plan that Rails names. */
+const planGone: typeof fetch = (raw) => {
+  const url = new URL(raw instanceof Request ? raw.url : raw);
+  return url.pathname === "/v1/subscriptions/sub_gone"
+    ? Promise.resolve(Response.json({ error: { code: "resource_missing" } }, { status: 404 }))
+    : emptyHttp(raw);
+};
+
+void test("the other old account has a plan that Stripe doesn't have: that isn't a plan that is over", () =>
+  inWorld(async (w) => {
+    await movedOnto(w);
     const requests = [await w.request(HERE, { oldMember: true })];
-    const answers = [await w.shared(HERE, "202", "somebody-else")];
-    await w.given({ requests, sharedAddresses: answers }, oneRails);
+    await w.block(requests);
+    await w.given({ requests }, eachAt({ subscriptionIds: ["sub_gone"] }));
+    await held(w, ["STRIPE_ID_UNRESOLVED", "Stripe evidence missing"], { http: planGone });
+  }));
+
+void test("the other old account was used after the request: both hold", () =>
+  inWorld(async (w) => {
+    await movedOnto(w);
+    const requests = [await w.request(HERE, { oldMember: true })];
+    await w.block(requests);
+    const later = "2026-06-02T00:00:00.000Z";
+    await sequence([{ lastSignInAt: later }, { userCreatedAt: later }], async (more) => {
+      await w.given({ requests }, eachAt(more));
+      await held(w, ["SHARED_ADDRESS_USED_SINCE"]);
+    });
+    // Rails deleted that one itself, so there is nothing left to use.
+    await w.given({ requests }, eachAt({ erasureAt: later, loginAtAddress: false }));
+    assert.equal((await w.dry()).expectedDeleteCount, 1);
+  }));
+
+void test("evidence that doesn't say whose login is at the address holds", () =>
+  inWorld(async (w) => {
+    await movedOnto(w);
+    const requests = [await w.request(HERE, { oldMember: true })];
+    await w.block(requests);
+    // An old opt-out leads to it, or the evidence is from before anybody asked for the login.
+    await sequence([false, undefined], async (loginAtAddress) => {
+      await w.given({ requests }, eachAt({ loginAtAddress }));
+      await held(w, ["SHARED_ADDRESS_UNCLEAR"]);
+    });
+    // Two accounts mixed into one set of facts: not even whose request it is is certain.
+    await w.given({ requests }, eachAt({ railsUserCount: 2 }));
+    await held(w, ["AUTHORITY_SOURCE_CONFLICT", "NATIVE_REQUEST_INELIGIBLE"]);
+  }));
+
+void test("an old account that left the address in Rails keeps its row, and holds nobody", () =>
+  inWorld(async (w) => {
+    await movedOnto(w, true);
+    const requests = [await w.request(HERE, { oldMember: true })];
+    await w.given({ requests }, [
+      [HERE, nobody],
+      [FORMER, railsAccount("101")],
+    ]);
+    const plan = await erased(w, requests);
+    assert.equal(plan.legacyIndexMarkers, 1);
+    assert.equal(plan.legacyIndexStays, 1);
+    await w.left({ people: [], rows: [["202", HERE]], marks: ["101"] });
+  }));
+
+/** Two rows at one address, and Rails has only the first login there. */
+async function oldRowHere(w: World) {
+  await w.person("old", HERE, "101");
+  await w.listed(HERE, "101");
+  await w.listed(HERE, "202");
+  assert.deepEqual(await w.seal(), []);
+}
+
+void test("a row that stays, stays by its id: the later scan lets it stand, and a lifted block opens nothing for it", () =>
+  inWorld(async (w, f) => {
+    await oldRowHere(w);
+    const requests = [await w.request(HERE, { oldMember: true })];
+    await w.given({ requests }, [[HERE, railsAccount("101")]]);
     const plan = await erased(w, requests);
     assert.equal(plan.legacyIndexStays, 1);
     assert.equal(plan.legacyIndexMarkers, 1);
@@ -695,130 +940,65 @@ void test("somebody else's row stays, by its id, and a lifted block opens nothin
     }
   }));
 
-void test("the same person's second old account goes with them, and gets its own mark", () =>
+void test("the other old account has an account here: that one goes first, then this person", () =>
   inWorld(async (w) => {
-    await sharedAddress(w);
-    const requests = [await w.request(HERE, { oldMember: true })];
-    const answers = [await w.shared(HERE, "202", "same-person")];
-    await w.given({ requests, sharedAddresses: answers }, oneRails);
-    const plan = await erased(w, requests);
-    assert.equal(plan.legacyIndexMarkers, 2);
-    assert.equal(plan.legacyIndexStays, 0);
-    await w.left({ people: [], rows: [], marks: ["101", "202"] });
-  }));
-
-void test("the same person's second old account still pays on the old site: both hold", () =>
-  inWorld(async (w) => {
-    await sharedAddress(w, true);
+    await movedOnto(w);
+    await w.person("twin", "second@example.invalid", "202");
     const requests = [await w.request(HERE, { oldMember: true })];
     await w.block(requests);
-    const answers = [await w.shared(HERE, "202", "same-person")];
-    await w.given({ requests, sharedAddresses: answers }, oneRails);
-    await held(w, ["SHARED_ADDRESS_STILL_PAYS"]);
-    // Somebody else's plan holds nobody.
-    const theirs = [await w.shared(HERE, "202", "somebody-else")];
-    await w.given({ requests, sharedAddresses: theirs }, oneRails);
-    assert.equal((await w.dry()).expectedDeleteCount, 1);
-  }));
-
-void test("the same person's second account here needs its own request; then both go in one run", () =>
-  inWorld(async (w) => {
-    await sharedAddress(w);
-    const second = "second@example.invalid";
-    await w.person("twin", second, "202");
-    const one = await w.request(HERE, { oldMember: true });
-    const two = await w.request(second, { oldMember: true });
-    const answers = [await w.shared(HERE, "202", "same-person")];
-    await w.block([one]);
-    await w.given({ requests: [one], sharedAddresses: answers }, oneRails);
+    await w.given({ requests }, eachAt());
     await held(w, ["SHARED_ADDRESS_NEEDS_OWN_REQUEST"]);
-    await w.block([two]);
-    await w.given({ requests: [one, two], sharedAddresses: answers }, [
-      ...oneRails,
-      [second, railsAccount("202")],
+    // A request for that one doesn't delete it yet.
+    await w.blockedByRails("second@example.invalid");
+    await w.given({ requests }, [
+      ...eachAt(),
+      ["second@example.invalid", railsAccount("202", { loginAtAddress: false })],
     ]);
     const plan = await w.dry();
-    assert.equal(plan.expectedDeleteCount, 2);
+    assert.equal(plan.expectedDeleteCount, 0);
+    assert.ok(
+      plan.targets.some((target) => target.blockers.includes("SHARED_ADDRESS_NEEDS_OWN_REQUEST")),
+    );
+    await w.left({ people: ["old", "twin"], rows: [...theirRows], marks: [] });
+    // Deleted now. The row at this address was put back by a load, say: it goes too.
+    await w.db.execute("DELETE FROM egghead_User WHERE id = 'twin'");
+    await w.mark("202");
+    await w.given({ requests }, [
+      ...eachAt({ subscriptions: [{ createdAt: "2020-01-01T00:00:00.000Z", live: true }] }),
+    ]);
+    assert.equal((await w.dry()).expectedDeleteCount, 1);
     assert.equal(await w.apply(), 0);
     await w.left({ people: [], rows: [], marks: ["101", "202"] });
   }));
 
-void test("somebody else who shares the address asks later, and their row goes then", () =>
-  inWorld(async (w) => {
-    await sharedAddress(w);
-    const second = "second@example.invalid";
-    await w.person("twin", second, "202");
-    const requests = [await w.request(HERE, { oldMember: true })];
-    const answers = [await w.shared(HERE, "202", "somebody-else")];
-    await w.given({ requests, sharedAddresses: answers }, oneRails);
-    await erased(w, requests);
-    await w.left({ people: ["twin"], rows: [["202", HERE]], marks: ["101"] });
-    const later = [await w.request(second, { oldMember: true })];
-    await w.given({ requests: later }, [[second, railsAccount("202")]]);
-    await erased(w, later);
-    await w.left({ people: [], rows: [], marks: ["101", "202"] });
-  }));
+const deletedInRails = {
+  erasureAt: "2026-05-01T00:00:00.000Z",
+  authoritySource: "axiom-completed-deletion-start",
+  activityAfterDeletion: 0,
+  loginAtAddress: false,
+};
 
-void test("a row of somebody deleted already needs no answer and goes", () =>
+void test("somebody Rails deleted: a row that isn't at the address in Rails any more stays, and holds nobody", () =>
   inWorld(async (w) => {
-    await sharedAddress(w);
-    const access = await legacyIdentityKey(INDEX_KEY);
-    await w.db.execute(
-      "INSERT INTO egghead_LegacyIdentityErasure (railsIdHmac,keyFingerprint) VALUES (?,?)",
-      [await legacyRailsIdMarker("202", access), await legacyIdentityKeyFingerprint(access)],
-    );
-    const requests = [await w.request(HERE, { oldMember: true })];
-    await w.given({ requests }, oneRails);
-    await erased(w, requests);
-    await w.left({ people: [], rows: [], marks: ["101", "202"] });
-  }));
-
-void test("somebody Rails deleted holds the same way, and an answer needs no request of its own", () =>
-  inWorld(async (w) => {
-    await sharedAddress(w);
-    await w.db.execute(
-      "INSERT INTO egghead_ErasureSuppression (hmac,source,createdAt) VALUES (?,'rails_mailkick','2026-05-01')",
-      [await hash(HERE)],
-    );
-    const deletedInRails = [
-      [
-        HERE,
-        railsAccount("101", {
-          erasureAt: "2026-05-01T00:00:00.000Z",
-          authoritySource: "axiom-completed-deletion-start",
-          activityAfterDeletion: 0,
-        }),
-      ],
-    ] as const;
-    // No other test asks for a file with only an unrelated answer in it.
-    const unrelated = [await w.shared("other@example.invalid", "202", "somebody-else")];
-    await w.given({ requests: [], sharedAddresses: unrelated }, deletedInRails);
-    await held(w, ["SHARED_ADDRESS_UNANSWERED"]);
-    const answers = [await w.shared(HERE, "202", "somebody-else")];
-    await w.given({ requests: [], sharedAddresses: answers }, deletedInRails);
-    const plan = await w.dry();
-    assert.equal(plan.expectedDeleteCount, 1);
+    await oldRowHere(w);
+    await w.blockedByRails(HERE);
+    await w.given({ requests: [] }, [[HERE, railsAccount("101", deletedInRails)]]);
+    assert.equal((await w.dry()).expectedDeleteCount, 1);
     assert.equal(await w.apply(), 0);
     await w.left({ people: [], rows: [["202", HERE]], marks: ["101"] });
   }));
 
-void test("somebody who came back to the old site under a new account isn't deleted by an answer", () =>
+void test("somebody Rails deleted, and a newer Rails account at the address: that one keeps its row", () =>
   inWorld(async (w) => {
-    await sharedAddress(w);
-    await w.db.execute(
-      "INSERT INTO egghead_ErasureSuppression (hmac,source,createdAt) VALUES (?,'rails_mailkick','2026-05-01')",
-      [await hash(HERE)],
-    );
-    const at = "2026-05-01T00:00:00.000Z";
-    const facts = [
+    await oldRowHere(w);
+    await w.blockedByRails(HERE);
+    await w.given({ requests: [] }, [
       [
         HERE,
         railsAccount("101", {
-          erasureAt: at,
-          authoritySource: "axiom-completed-deletion-start",
-          firstDeletionStartedAt: at,
-          lastDeletionCompletedAt: at,
-          activityAfterDeletion: 0,
+          ...deletedInRails,
+          firstDeletionStartedAt: deletedInRails.erasureAt,
+          lastDeletionCompletedAt: deletedInRails.erasureAt,
           resolvedRailsUserId: null,
           railsUserCount: 2,
           ownRailsUserId: "101",
@@ -835,37 +1015,32 @@ void test("somebody who came back to the old site under a new account isn't dele
           ],
         }),
       ],
-    ] as const;
-    const answered = async (is: "same-person" | "somebody-else") => {
-      const sharedAddresses = [await w.shared(HERE, "202", is)];
-      await w.given({ requests: [], sharedAddresses }, facts);
-      return w.dry();
-    };
-    assert.equal((await answered("same-person")).expectedDeleteCount, 0);
-    // The new account is somebody else's: they keep it, and its row.
-    assert.equal((await answered("somebody-else")).expectedDeleteCount, 1);
+    ]);
+    assert.equal((await w.dry()).expectedDeleteCount, 1);
     assert.equal(await w.apply(), 0);
     await w.left({ people: [], rows: [["202", HERE]], marks: ["101"] });
   }));
 
-void test("the same person's second account appears here between the plan and the delete: both stay", () =>
-  inWorld(async (w) => {
-    await sharedAddress(w);
-    const requests = [await w.request(HERE, { oldMember: true })];
-    const sharedAddresses = [await w.shared(HERE, "202", "same-person")];
-    await w.block(requests);
-    await w.given({ requests, sharedAddresses }, oneRails);
-    assert.equal((await w.dry()).expectedDeleteCount, 1);
-    assert.equal(
-      await w.apply({
-        beforeTransaction: async () => {
-          await w.person("second", "second@example.invalid", "202");
-        },
-      }),
-      2,
-    );
-    await w.left({ people: ["old", "second"], rows: [...bothRows], marks: [] });
-  }));
+for (const [when, deps] of [
+  ["between the plan and the delete", (add) => ({ beforeTransaction: add })],
+  [
+    "while the delete runs",
+    (add) => ({ beforeRead: (phase) => (phase === "commit-check" ? add() : Promise.resolve()) }),
+  ],
+] satisfies [string, (add: () => Promise<void>) => CliDependencies][])
+  void test(`the other old account gets an account here ${when}: everybody stays`, () =>
+    inWorld(async (w) => {
+      await movedOnto(w);
+      const requests = [await w.request(HERE, { oldMember: true })];
+      await w.block(requests);
+      await w.given({ requests }, eachAt());
+      assert.equal((await w.dry()).expectedDeleteCount, 1);
+      const added = deps(async () => {
+        await w.person("second", "second@example.invalid", "202");
+      });
+      assert.equal(await w.apply(added), 2);
+      await w.left({ people: ["old", "second"], rows: [...theirRows], marks: [] });
+    }));
 
 void test("a row that lands between the plan and the delete holds the person", () =>
   inWorld(async (w) => {
@@ -873,7 +1048,7 @@ void test("a row that lands between the plan and the delete holds the person", (
     await w.listed(HERE, "101");
     const requests = [await w.request(HERE, { oldMember: true })];
     await w.block(requests);
-    await w.given({ requests }, oneRails);
+    await w.given({ requests }, [[HERE, railsAccount("101")]]);
     assert.equal((await w.dry()).expectedDeleteCount, 1);
     assert.equal(
       await w.apply({
