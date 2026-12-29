@@ -122,13 +122,25 @@ settings of `pnpm renewal:dry-run`. That list has to be empty.
 
 **A new moment counts only once both sides have been read back with the same value.** A
 setting changes nothing until that side has been deployed again, so pick a moment at least
-an hour ahead. If only Rails has it, nobody sends and nothing here can know; if only web
-has it, both send. When time runs short, move the moment, don't hurry.
+an hour ahead. This is what happens when only one side has the new value:
+
+| Only this side has it | First moment     | Second moment    |
+| --------------------- | ---------------- | ---------------- |
+| Rails                 | **nobody sends** | both send        |
+| web                   | both send        | **nobody sends** |
+
+Nothing here can see what the other side has. When time runs short, move the moment, don't
+hurry. Set the moments in production only.
 
 **The way back:** set `EGGHEAD_RECEIPT_OLD_PLANS_UNTIL` on both sides, at least an hour
-ahead. Leave sending on until that moment has passed and the last receipts before it are
-out. Taking the first setting away instead moves the past too: a late event for a payment
-we have already receipted would then get a second one from Rails.
+ahead. Leave sending on until that moment has passed, the last receipts before it are out
+and Rails' log shows that it sends again. Taking the first setting away instead moves the
+past too: a late event for a payment we have already receipted would then get a second one
+from Rails.
+
+**To come back to us,** set the new, later first moment first, or change both settings in
+one deploy, on both sides. Never remove the second one first: with the old first moment
+alone, a late event for a payment Rails has receipted gets a second receipt from us.
 
 ## Switching it on
 
