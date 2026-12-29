@@ -166,10 +166,14 @@ async function moveAccount(
     const ended = await endOldAccess(db, move);
     recording = true;
     if (move.undo) {
-      await db.query(
+      const [marked] = await db.query(
         "UPDATE egghead_MemberEmailChange SET state = 'undo_pending' WHERE id = ? AND state = 'done'",
         [plan.id],
       );
+      // `readDatabase` holds this row, so it can't have changed. If it ever could,
+      // the address may be somebody else's by now.
+      if (z.object({ affectedRows: z.number() }).parse(marked).affectedRows !== 1)
+        refuseChange("CHANGED_SINCE");
       // The move back gets its own row, for its time. The erasure pass needs it.
       await db.query(
         "INSERT INTO egghead_MemberEmailChange (id, userId, oldHmac, newHmac, state, createdAt) VALUES (?, ?, ?, ?, 'moved_back', UTC_TIMESTAMP(3))",

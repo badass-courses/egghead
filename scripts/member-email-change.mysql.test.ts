@@ -1744,6 +1744,10 @@ async function releasing(fake: Fake, address: string, request?: string) {
       const result = outcome.parse(await runMemberEmailChange(argv, connect));
       namesNobody(JSON.stringify(result));
       return result;
+    } catch (error) {
+      // What a failed run says reaches the terminal too.
+      namesNobody(String(error));
+      throw error;
     } finally {
       printed.forEach(namesNobody);
     }
@@ -1828,6 +1832,44 @@ void test("a release has no undo, before or after somebody signs up with the add
   await refuses(planned.apply(), "NEW_ADDRESS_TAKEN", "CHANGE_RELEASED");
   assert.deepEqual(await account(who), before);
   assert.deepEqual(await statesAt(who.oldEmail), ["released"]);
+});
+
+void test("an undo whose record isn't the one it read moves nobody back", async () => {
+  const fake = fakeStripe();
+  const { who, run } = await left(fake);
+  const undo = await change(fake, who, { undo: run.receipt });
+  // The run's row lock rules this out today. So the run itself does it, after it looked.
+  const releasedMeanwhile: Hook = (connection) => {
+    const query = connection.query.bind(connection);
+    Object.assign(connection, {
+      query: async (sql: string, values?: unknown[]) => {
+        if (sql.startsWith("UPDATE egghead_MemberEmailChange SET state = 'undo_pending'"))
+          await query("UPDATE egghead_MemberEmailChange SET state = 'released' WHERE userId = ?", [
+            who.userId,
+          ]);
+        return query(sql, values);
+      },
+    });
+  };
+  await refuses(undo.apply(0, script(fake, releasedMeanwhile)), "CHANGED_SINCE");
+  assert.deepEqual(await statesAt(who.oldEmail), ["done"]);
+  assert.deepEqual(await statesAt(who.newEmail), []);
+  assert.equal((await account(who)).email, who.newEmail);
+  assert.equal((await undo.apply()).state, "undone");
+});
+
+void test("a repeated release doesn't call an address open that another change has closed again", async () => {
+  const fake = fakeStripe();
+  const { who } = await left(fake);
+  const release = await releasing(fake, who.oldEmail);
+  await release.apply();
+  const stopped = randomUUID();
+  const at = await hash(who.oldEmail);
+  await db.query(...recordedChange(stopped, "second-leaver", at, "stripe_pending"));
+  assert.deepEqual(await route(who.oldEmail), FORMER_ROUTE);
+  await refuses(release.apply(), "ANOTHER_CHANGE_UNFINISHED");
+  await db.query("DELETE FROM egghead_MemberEmailChange WHERE id = ?", [stopped]);
+  assert.equal((await release.apply())["alreadyDone"], true);
 });
 
 void test("another member can be moved onto a released address, and off it again", async () => {

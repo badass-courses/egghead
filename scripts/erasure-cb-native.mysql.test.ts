@@ -730,14 +730,24 @@ void test("a released address: the new owner's request passes with their account
   const leaver = { owner: "opened", userId: "opened", asked: o };
   await checkOwner(p, { ...leaver, at: "2026-10-02" });
   await assert.rejects(checkOwner(p, { ...leaver, at: "2026-10-04" }), UNPROVEN);
-  // An account moved onto it since then can't be the one that asked.
+  // An account moved onto it since then can't be the one that asked. The pass itself holds
+  // one made since then: "an account made after the request is never erased for it".
   await plantEmailChange("holder", mail("q"), o, "done", october(5));
   await assert.rejects(named("2026-10-04"), UNPROVEN);
   await named("2026-10-06");
-  // Somebody else moved onto it, or off it, in between: it was theirs too.
-  await plantEmailChange("third", o, mail("r"), "done", october(7));
-  await assert.rejects(named("2026-10-06"), FORMER);
-  await db.execute("DELETE FROM egghead_MemberEmailChange WHERE userId = 'third'");
+  // Somebody else moved off it, or onto it, after the request: it was theirs too. A second
+  // release doesn't change that.
+  const third = [
+    [o, mail("r"), "done"],
+    [o, mail("r"), "released"],
+    [mail("r"), o, "done"],
+  ] as const;
+  await sequence(third, async ([from, to, state]) => {
+    await plantEmailChange("third", from, to, state, october(7));
+    await assert.rejects(named("2026-10-06"), FORMER, `${state} ${from}`);
+    await db.execute("DELETE FROM egghead_MemberEmailChange WHERE userId = 'third'");
+  });
+  await named("2026-10-06");
   // Only a release opens it. A former address that is still closed proves nothing.
   await db.execute("UPDATE egghead_MemberEmailChange SET state = 'done' WHERE userId = 'opened'");
   await assert.rejects(named("2026-10-06"), UNPROVEN);

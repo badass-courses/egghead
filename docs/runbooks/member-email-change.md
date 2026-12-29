@@ -460,8 +460,9 @@ the dry run checks the same thing:
 who left was ever invited to a team with it, ask the team's owner whether the new
 person should have a seat.
 
-**Run this, and every Rails access import after it, from the newest `main`.** An older
-copy doesn't know a released address.
+**Run this, and every Rails access import and erasure pass after it, from the newest
+`main`.** An older copy doesn't know a released address, and an older erasure pass could
+take one person's request for the other's.
 
 1. Make a new private folder, as in ["Before you start"](#before-you-start), and write
    `release.json` in it:

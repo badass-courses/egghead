@@ -215,7 +215,9 @@ export async function applyRelease(
   try {
     await db.beginTransaction();
     const facts = await readAddress(deps, email, addressHmac, true);
-    if (!facts.done.length && plan.changes.every((id) => facts.released.includes(id))) {
+    const released = plan.changes.every((id) => facts.released.includes(id));
+    // Another member's change that stopped at Stripe keeps the address closed.
+    if (released && !facts.unfinished && !facts.done.length) {
       await db.rollback();
       return { ...summary, alreadyDone: true };
     }

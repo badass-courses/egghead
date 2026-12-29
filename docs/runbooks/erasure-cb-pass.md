@@ -375,10 +375,13 @@ Activity or payment after the request still holds, as `returned` or `charged aft
 
 ### A released address
 
-An operator can [open a former address again](member-email-change.md#when-someone-else-needs-the-old-address) for somebody new. Two people have had it then, and a request that names it can come from either. So it always refuses with `NATIVE_REQUEST_FORMER_ADDRESS` until it names an account. Support finds out which of the two is asking, with a mail that we send and they answer. **If Support can't tell, stop.**
+An operator can [open a former address again](member-email-change.md#when-someone-else-needs-the-old-address) for somebody new. Two people have had it then, and a request that names it can come from either. So it always refuses with `NATIVE_REQUEST_FORMER_ADDRESS` until it is filed for one of the two. **Run the pass from the newest `main`:** an older copy doesn't know a released address.
 
-- **The member who left:** file it as under "One row" above, with their account's `userId` and the hash of the address they have now.
-- **The new owner:** find the account that has the address now. File the request with that account's `userId`. `hmac` and `askedHmac` are both the hash of this address, and `requestedAt` is the exact time their own message arrived.
+Support finds out who is asking. **Reply to the address the request came from,** whichever it is. **If Support can't tell, stop.**
+
+- **The member who left, and asked before they moved:** file it as under "One row" above, with their account's `userId`, the hash of the address they have now as `hmac`, and the released address as `askedHmac`.
+- **The member who left, and asked after they moved:** file only the hash of the address they have now, with neither `userId` nor `askedHmac`. With them the run refuses, because the account no longer had the released address when they asked.
+- **The new owner:** only if they also answer a mail that we send to the released address, and say there that they want **their own** account erased. An answer that doesn't say so isn't enough: the request may be from the member who left. A request from before the release can't be the new owner's. Then find the account that has the address now, and file the request with that account's `userId`. `hmac` and `askedHmac` are both the hash of this address, and `requestedAt` is the exact time their own message arrived.
 
 The run then checks that nobody was moved off or onto the address since the request, that the named account is the only one that has it, and that the account is older than the request. Withdraw the refused file, as above.
 
