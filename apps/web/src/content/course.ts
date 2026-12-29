@@ -20,7 +20,7 @@ import {
 } from "./publication";
 import { courseAccessFromFields, type CourseAccess } from "./course-access";
 import { collapseCourseCurriculumRows } from "./course-curriculum";
-import { recordedInstructors, type RecordedInstructor } from "./instructors";
+import { instructorsForPage, recordedInstructors, type RecordedInstructor } from "./instructors";
 import { sharedPicture } from "../profile/contracts";
 import { lessonFreeForeverFromFields } from "./lesson-access";
 import { contentResourceSlugSql } from "./resource-slug";
@@ -128,12 +128,13 @@ async function courseInstructors(
   connection: Awaited<ReturnType<typeof createLocalMysqlConnection>>,
   courseId: string,
   fields: Record<string, unknown>,
+  readRecorded: typeof instructorsForPage,
 ): Promise<RecordedInstructor[]> {
   const name = instructorName(fields);
   const image = instructorImage(fields);
   if (name && image) return [{ name, image }];
 
-  const recorded = (await recordedInstructors(connection, [courseId])).get(courseId) ?? [];
+  const recorded = await readRecorded(connection, courseId);
   if (!name) return recorded;
 
   const key = instructorMatchKey(name);
@@ -244,14 +245,19 @@ export async function getCourseBySlug(slug: string): Promise<CourseForPage | nul
   cacheLife("hours");
   cacheTag("egghead-content");
   cacheTag(`egghead-course:${slug}`);
-  const course = await readCourseBySlug(slug);
+  const course = await readCourseBySlug(slug, instructorsForPage);
   // The address as stored: MySQL finds it in capitals too, and a save names this one.
   if (course) cacheTag(`egghead-course:${course.slug}`);
   return course;
 }
 
-/** The same reader without Next cache context, for read-only content tooling. */
-export async function readCourseBySlug(slug: string): Promise<CourseForPage | null> {
+/** The same reader without Next cache context, for read-only content tooling. There it fails when
+ * the names can't be read: "nobody" would be taken for the truth. */
+export async function readCourseBySlug(
+  slug: string,
+  readRecorded: typeof instructorsForPage = async (connection, id) =>
+    (await recordedInstructors(connection, [id])).get(id) ?? [],
+): Promise<CourseForPage | null> {
   const connection = await createLocalMysqlConnection();
 
   try {
@@ -340,7 +346,7 @@ export async function readCourseBySlug(slug: string): Promise<CourseForPage | nu
       visibilityState: stringField(fields, "visibilityState"),
       unlisted: isUnlisted(fields),
       access: courseAccessFromFields(fields),
-      instructors: await courseInstructors(connection, course.id, fields),
+      instructors: await courseInstructors(connection, course.id, fields, readRecorded),
       legacyRailsPlaylistId: numberField(fields, "legacyRailsPlaylistId"),
       lessonCount: numberField(fields, "lessonCount") ?? lessons.length,
       canonicalPath: collectionPath(courseSlug),

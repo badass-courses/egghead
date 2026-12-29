@@ -23,7 +23,7 @@ import {
   lessonHasRailsProContentSignal,
 } from "./lesson-access";
 import { canonicalLessonOrderSql } from "./canonical-order";
-import { recordedInstructors, type RecordedInstructor } from "./instructors";
+import { instructorsForPage, type RecordedInstructor } from "./instructors";
 import { contentResourceSlugSql } from "./resource-slug";
 import { HOT_LESSON_STATIC_PARAMS } from "./hot-lesson-static-params";
 import { collectionEntryPath, legacyLessonPath, standaloneContentPath } from "./routes";
@@ -404,11 +404,11 @@ async function getLessonByWhereClause(input: {
         ? await sameSlugRailsTruthFreeForever(connection, { lessonId: lesson.id, slug })
         : null;
     const videoResource = await videoResourceForLesson(connection, lesson.id);
-    const recorded = await recordedInstructors(connection, [lesson.id]);
+    const instructors = await instructorsForPage(connection, lesson.id);
 
     return lessonFromRows({
       freeForeverOverride,
-      instructors: recorded.get(lesson.id) ?? [],
+      instructors,
       lesson,
       parentCourse,
       requestedSlug: input.requestedSlug,

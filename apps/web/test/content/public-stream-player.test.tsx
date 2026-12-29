@@ -67,6 +67,14 @@ for (const videoHlsUrl of [
   });
 }
 
+// Only the word is for a screen reader alone, and the initials are for the eye alone.
+const read = (part: string) =>
+  [
+    ...part.matchAll(
+      /<span class="sr-only">([^<]+)<\/span><span aria-hidden="true".*?<span class="truncate">([^<]+)</g,
+    ),
+  ].map(([, word, name]) => `${word}${name}`);
+
 it("names who gave a talk, right under its title and text", async () => {
   const people = [
     { name: "Ada Speaker", image: null },
@@ -75,10 +83,12 @@ it("names who gave a talk, right under its title and text", async () => {
   const html = await render({ people, videoHlsUrl: "https://old-host.example/talk.mp4" });
   const [, under = ""] = html.split("A synthetic talk</p>");
   const beforeVideo = under.split("<video")[0] ?? "";
-  const labels = [...beforeVideo.matchAll(/aria-label="([^"]+)"/g)].map(([, label]) => label);
-  expect(labels).toEqual(["Speaker: Ada Speaker", "Speaker: Zoe Speaker"]);
+  expect(read(beforeVideo)).toEqual(["Speaker: Ada Speaker", "Speaker: Zoe Speaker"]);
   expect(html).not.toContain("Instructor");
-  expect(await render({ family: "article", people })).toContain('aria-label="Author: Ada Speaker"');
+  expect(read(await render({ family: "article", people }))).toEqual([
+    "Author: Ada Speaker",
+    "Author: Zoe Speaker",
+  ]);
 });
 
 it("leaves no line and no gap when nobody is recorded", async () => {

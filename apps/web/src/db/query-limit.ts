@@ -33,6 +33,10 @@ const ENDED = /\bcode = (DeadlineExceeded|Aborted|Canceled)\b/;
  * several numbers, so only the text counts. */
 const NO_ROOM = /\bcode = (ResourceExhausted)\b/;
 
+/** PlanetScale's number for any error that MySQL doesn't have. */
+const isErrorOfItsOwn = (error: unknown): error is Error =>
+  error instanceof Error && "errno" in error && error.errno === 1105;
+
 /** What the database ended the work with, or null for any other error. A wrong table name keeps
  * its connection. So does a deadlock, which has its own number: its transaction is gone as well,
  * but whoever runs one stops at the first error, and some try again after a rollback. */
@@ -41,9 +45,15 @@ function endedByDatabase(error: unknown): string | null {
   // Other versions of MySQL and Vitess have numbers for it.
   if (error.errno === 3024 || error.errno === 1317) return String(error.errno);
   const [, word] =
-    NO_ROOM.exec(error.message) ?? (error.errno === 1105 ? ENDED.exec(error.message) : null) ?? [];
+    NO_ROOM.exec(error.message) ??
+    (isErrorOfItsOwn(error) ? ENDED.exec(error.message) : null) ??
+    [];
   return word ?? null;
 }
+
+/** The other words Vitess has for an error. */
+const OTHER_WORD =
+  /\bcode = (AlreadyExists|DataLoss|FailedPrecondition|Internal|InvalidArgument|NotFound|OutOfRange|PermissionDenied|Unauthenticated|Unavailable|Unimplemented|Unknown)\b/;
 
 /**
  * Puts the limits on each new connection of a pool.
@@ -100,6 +110,12 @@ export function queryLimiter(pool: string, planetScale: boolean) {
           const code = endedByDatabase(result[0]);
           // The text of the error names the database's inside. It stays out of the log.
           if (code) cut("database", code);
+          else if (isErrorOfItsOwn(result[0])) {
+            const word = OTHER_WORD.exec(result[0].message)?.[1];
+            console.warn(
+              `[egghead-db] warning=query-error-1105 ${JSON.stringify({ pool, code: word })}`,
+            );
+          }
           Reflect.apply(onResult, command, result);
         });
       if (!waiting()) heard();

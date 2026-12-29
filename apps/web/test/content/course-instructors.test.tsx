@@ -35,7 +35,10 @@ async function page(instructors: CourseForPage["instructors"]) {
 
 /** What stands under the course's title and text. */
 const underTitle = (html: string) => html.split("About it.</p>")[1]?.split("<aside")[0] ?? "";
-const names = (html: string) => [...html.matchAll(/aria-label="Instructor: ([^"]+)"/g)];
+/** The names, each with the word before it that only a screen reader gets. */
+const names = (html: string) => [
+  ...html.matchAll(/<span class="sr-only">Instructor: <\/span>.*?<span class="truncate">([^<]+)</g),
+];
 
 it("leaves no line, no picture and no gap when nobody is recorded", async () => {
   const html = await page([]);
@@ -48,6 +51,8 @@ it("leaves no line, no picture and no gap when nobody is recorded", async () => 
 it("shows the instructor with their picture", async () => {
   const html = await page([{ name: "Ada Teacher", image: picture("ada") }]);
   expect(names(html).map(([, name]) => name)).toEqual(["Ada Teacher"]);
+  // On an element without a role some screen readers skip a label.
+  expect(underTitle(html)).not.toContain("aria-label");
   // One column as wide as the page: a long word in the title breaks instead of widening it.
   expect(html).toMatch(/<div class="grid grid-cols-1 gap-3"[^>]*><header class="grid grid-cols-1 /);
   expect(html).toMatch(/<h1 class="min-w-0 [^"]*\bbreak-words\b/);
@@ -72,7 +77,7 @@ it("shows everybody who taught it, each beside their own picture", async () => {
     { name: "Zoe Teacher", image: picture("zoe") },
   ]);
   expect(names(html).map(([, name]) => name)).toEqual(["Ada Teacher", "Zoe Teacher"]);
-  const [, ada = "", zoe = ""] = html.split('aria-label="Instructor: ');
+  const [, ada = "", zoe = ""] = html.split("Instructor: ");
   expect(ada).toContain(encodeURIComponent(picture("ada")));
   expect(ada).not.toContain(encodeURIComponent(picture("zoe")));
   expect(zoe).toContain(encodeURIComponent(picture("zoe")));
