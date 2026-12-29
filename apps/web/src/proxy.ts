@@ -96,7 +96,14 @@ export function proxy(request: NextRequest) {
         : "This legacy egghead endpoint is gone.\n";
     return new Response(isHead ? null : message, { status: 410, headers: PRIVATE_HEADERS });
   }
-  if (route.kind === "pending-saml" || route.kind === "unmapped") {
+  if (route.kind === "retry-webhook") {
+    // This host never processes deliveries. Ask the sender to retry.
+    return new Response(null, {
+      status: 503,
+      headers: { ...PRIVATE_HEADERS, "retry-after": "300" },
+    });
+  }
+  if (route.kind === "unmapped") {
     // The private edge resolver owns hits. A short link that reaches origin
     // has no approved target here; never send it to the homepage.
     if (isLegacyShortLinkPath(request.nextUrl.pathname)) return legacyShortLinkGone();
@@ -111,7 +118,7 @@ export function proxy(request: NextRequest) {
   if (route.kind === "redirect") {
     return NextResponse.redirect(route.location, { status: 301, headers: PRIVATE_HEADERS });
   }
-  return route.path === request.nextUrl.pathname
+  return route.path === request.nextUrl.pathname && !request.nextUrl.search
     ? NextResponse.next()
     : NextResponse.rewrite(new URL(route.path, request.url));
 }

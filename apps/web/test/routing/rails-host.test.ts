@@ -8,9 +8,11 @@ import {
 import { NextRequest } from "next/server";
 
 import nextConfig from "../../next.config";
+import { describeResponse, replay } from "../../scripts/rails-host-replay";
 import { config, proxy } from "../../src/proxy";
 import { serveLegacyShortLink } from "../../src/routing/legacy-short-links";
 import { railsHostRoute } from "../../src/routing/rails-host";
+import { ROUTE_INVENTORY } from "../../src/routing/route-inventory";
 import { firstMatch, redirects, resolveAppRoute } from "./route-table";
 
 const legacyHost = "app.egghead.io";
@@ -100,6 +102,10 @@ void test("public RSS aliases serve the existing CourseBuilder feed on the legac
     assert.ok(["/feed", "/lessons/feed"].includes(resolveAppRoute(path) ?? ""), path);
     assert.equal(
       proxy(request(`${path}/`)).headers.get("x-middleware-rewrite"),
+      `https://${legacyHost}${path}`,
+    );
+    assert.equal(
+      proxy(request(`${path}?discard=yes`)).headers.get("x-middleware-rewrite"),
       `https://${legacyHost}${path}`,
     );
   }
@@ -230,12 +236,46 @@ void test("the short-link lookup stays on the legacy host and treats store outag
   assert.equal(calls, 1);
 });
 
-void test("SAML stays pending; no permanent retirement or login substitute is shipped", () => {
-  for (const path of ["/saml-login", "/saml-consume", "/saml_sessions/123/saml_metadata"]) {
-    assert.deepEqual(railsHostRoute(path), { kind: "pending-saml" });
-    const response = proxy(request(path));
-    assert.equal(response.status, 404);
-    assert.equal(response.headers.get("location"), null);
+void test("company sign-on is gone only on the legacy host", () => {
+  const samples = ROUTE_INVENTORY.filter(
+    ({ disposition }) => disposition.class === "build" && disposition.lane === "saml-sso",
+  ).map(({ sample }) => sample);
+  for (const path of [
+    "/saml-login",
+    "/saml-consume",
+    "/saml-metadata/",
+    "/saml_sessions/example/saml_metadata",
+    ...samples,
+  ]) {
+    assert.deepEqual(railsHostRoute(path), { kind: "retire", reason: "saml" });
+    for (const method of ["GET", "HEAD", "POST"]) {
+      const response = proxy(request(`${path}?discard=yes`, method));
+      assert.equal(response.status, 410, path);
+      assert.equal(response.headers.get("cache-control"), "no-store");
+      assert.equal(response.headers.get("referrer-policy"), "no-referrer");
+      assert.equal(response.headers.get("location"), null);
+      if (method === "HEAD") assert.equal(response.body, null);
+      assert.equal(proxy(request(path, method, currentHost)).headers.get("x-middleware-next"), "1");
+    }
+  }
+  assert.equal(proxy(request("/saml-login-other")).status, 404);
+});
+
+void test("the legacy host asks webhook senders to retry without redirecting them", () => {
+  for (const path of [
+    "/stripe_events.json",
+    "/webhooks/stripe",
+    "/cio_events/unsubscribe",
+    "/convertkit_events/example",
+  ]) {
+    for (const method of ["GET", "POST"]) {
+      const response = proxy(request(`${path}?discard=yes`, method));
+      assert.equal(response.status, 503, path);
+      assert.equal(response.headers.get("retry-after"), "300");
+      assert.equal(response.headers.get("location"), null);
+      assert.equal(response.headers.get("cache-control"), "no-store");
+      assert.equal(proxy(request(path, method, currentHost)).headers.get("x-middleware-next"), "1");
+    }
   }
 });
 
@@ -255,6 +295,118 @@ void test("Rails tokens and APIs never fall through to CourseBuilder", async () 
     assert.equal(response.status, 404, path);
     assert.equal(response.headers.get("location"), null);
   }
+});
+
+void describe("legacy address replay", () => {
+  void test("runs the proxy offline in request order and preserves method differences", async (t) => {
+    const get = t.mock.method(globalThis, "fetch", async () => new Response());
+    const result = await replay(
+      [
+        "POST\t/users/sign_in\t2\t1",
+        "GET\t/unknown.txt\t9\t1",
+        "HEAD\t/users/sign_in\t5\t2",
+        "GET\t/lessons/feed.rss\t4\t1",
+        "GET\t/s/sample\t3\t2",
+        "POST\t/stripe_events.json\t1\t1",
+      ].join("\r\n"),
+    );
+    assert.equal(get.mock.callCount(), 0);
+    assert.equal(result.checkedTargets, 0);
+    assert.equal(result.exitCode, 0);
+    assert.deepEqual(
+      result.rows.map(({ kind, status }) => [kind, status]),
+      [
+        ["no rule", 404],
+        ["redirect", 301],
+        ["feed", 200],
+        ["gone", 410],
+        ["no rule", 405],
+        ["no rule", 503],
+      ],
+    );
+    assert.deepEqual(result.rows[1], {
+      method: "HEAD",
+      path: "/users/sign_in",
+      requests: 5,
+      callersAtLeast: 2,
+      kind: "redirect",
+      status: 301,
+      target: "https://egghead.io/login",
+    });
+    assert.equal(describeResponse("/example", new Response()).kind, "page");
+  });
+
+  void test("reports every row and flags a missing rule with multiple callers", async () => {
+    const result = await replay(
+      "GET\t/missing/ADDRESS\t3\t2\nPOST\t/saml-consume\t2\t2\nGET\t/token/TOKEN\t1\t1\n",
+    );
+    assert.equal(result.exitCode, 2);
+    assert.deepEqual(
+      result.rows.map(({ kind }) => kind),
+      ["no rule", "gone", "gone"],
+    );
+  });
+
+  void test("stops before any checks and reports only the bad line number", async (t) => {
+    const get = t.mock.method(globalThis, "fetch", async () => new Response());
+    const invalidLines = [
+      "",
+      "GET\t/test\t2",
+      "GET\t/test\t2\t1\textra",
+      "GET\t/test?discard=yes\t1\t1",
+      "GET\t//example.test/x\t1\t1",
+      "GET\t/test#fragment\t1\t1",
+      "GET\ttest\t1\t1",
+      "get\t/test\t1\t1",
+      "GET\t/test\t0\t0",
+      "GET\t/test\t1\t2",
+      "GET\t/test\t3.5\t2",
+      "GET\t/test\t9007199254740992\t1",
+      "GET\t/test\t1\t-1",
+    ];
+    await Promise.all(
+      invalidLines.map((line) =>
+        assert.rejects(replay(`GET\t/\t1\t1\n${line}\n`, "https://example.test"), {
+          message: "Invalid input at line 2.",
+        }),
+      ),
+    );
+    assert.equal(get.mock.callCount(), 0);
+  });
+
+  void test("checks each redirect target once by GET and reports all non-200 answers", async (t) => {
+    const calls: string[] = [];
+    t.mock.method(globalThis, "fetch", async (url: URL, options: RequestInit) => {
+      assert.equal(options.method, "GET");
+      assert.equal(options.redirect, "manual");
+      calls.push(url.href);
+      if (url.pathname === "/courses/sample") throw new Error("offline");
+      return new Response(null, { status: url.pathname === "/login" ? 200 : 302 });
+    });
+    const input = [
+      "GET\t/login\t5\t1",
+      "HEAD\t/users/sign_in\t4\t1",
+      "GET\t/courses/sample\t3\t1",
+      "GET\t/articles/example\t2\t1",
+      "POST\t/lessons/sample\t1\t1",
+      "GET\t/feed\t1\t1",
+    ].join("\n");
+    const invalidOrigins = ["file:///", "https://example.test/?x=y", "https://example.test/sub"];
+    await Promise.all(invalidOrigins.map((invalid) => assert.rejects(replay(input, invalid))));
+    assert.deepEqual(calls, []);
+    const result = await replay(input, "https://example.test");
+    assert.equal(result.checkedTargets, 3);
+    assert.equal(result.exitCode, 1);
+    assert.deepEqual(calls, [
+      "https://example.test/login",
+      "https://example.test/courses/sample",
+      "https://example.test/blog/example",
+    ]);
+    assert.deepEqual(result.failedTargets, [
+      { target: "https://example.test/courses/sample", status: "unavailable" },
+      { target: "https://example.test/blog/example", status: 302 },
+    ]);
+  });
 });
 
 const OLD_MAIL_PAGES = ["/unsubscribed", "/confirmed"];
