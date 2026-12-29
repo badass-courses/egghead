@@ -74,6 +74,7 @@ jobs:
               "scripts/marketing-opt-out.mysql.test.ts" \
               "apps/web/src/signup/**" \
               "scripts/legacy-identity-index*" \
+              "scripts/legacy-identity-seal.ts" \
               "scripts/native-signup*.mysql.test.ts" \
               "scripts/team-checkout-fixture.ts" \
               "scripts/close-refunded-order*" \

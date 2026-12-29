@@ -43,7 +43,8 @@ address, a name or a Stripe id.
 - These environment variables, from approved credential injection and never from
   shell history: `EGGHEAD_RUNTIME`, `DATABASE_URL`, `STRIPE_SECRET_TOKEN`,
   `EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY` and `EGGHEAD_LEGACY_IDENTITY_HMAC_KEY`.
-  Add `EGGHEAD_LEGACY_IDENTITY_SEALED_RUN` with web's value once web has it.
+  Add `EGGHEAD_LEGACY_IDENTITY_SEALED_RUN` with web's value once web has it. See
+  ["Once the index is sealed"](#once-the-index-is-sealed).
   `EGGHEAD_DB_READ_ONLY` must be unset or empty for an apply, or it refuses with
   `APPROVAL_REQUIRED`.
 - A new private folder for each attempt, on durable storage outside the
@@ -101,6 +102,8 @@ used, and that a live Stripe key only ever meets the production database.
      member.** The script keeps them, so check whose each one is, as below.
    - `customersToChange` and `customersLeft` should match what Support knows
      about their billing.
+   - `sealed` must be `true` once web has the seal, and `false` before. If it isn't,
+     stop: the setting is missing or wrong here.
    - `feedTokens` counts feed URLs that keep working. If someone else has the old
      mailbox and this isn't zero, tell Support before you apply.
 
@@ -149,7 +152,8 @@ address. **Deleting it blocks the address.** The member then can't sign in on th
 with it, or gets no access there, even though the account they pay with is fine.
 
 **Park the spare instead of deleting it.** Parking means changing its address in Rails to
-one nobody uses, which blocks nothing.
+one nobody uses, which blocks nothing. Once Rails no longer takes changes,
+[park it here](#a-spare-account-once-sealed) instead.
 
 **Before you touch the spare, both of these must be true. If either isn't, stop and page
 Piston.**
@@ -365,7 +369,8 @@ deals with that.
 Use it for a mistyped address, or when Support finds the request was wrong. If
 Rails owns the member's email, change it back in Rails first and wait for the
 next identity index load. Until the undo runs, the Rails import holds that
-member and its gate fails, so undo soon after the load.
+member and its gate fails, so undo soon after the load. Once the index is sealed,
+there is nothing to change in Rails: undo at once.
 
 **Finish the change first.** An undo refuses with `ANOTHER_CHANGE_UNFINISHED`
 until the change reports `done`. If it stopped partway, run its apply again.
@@ -545,36 +550,96 @@ Then take a fresh export and run the import again. Don't edit or delete the
 
 `emailUpdateHeld` counts other held addresses too, so it isn't always this.
 
+## Once the index is sealed
+
+The identity index says which Rails account an address belongs to. Sealed, it stays as it
+was on the day of its last load, for good. ["Sealing the
+index"](erasure-cb-pass.md#sealing-the-index) says how and when.
+
+**From then on the account says who a member is,** by its own link to Rails, whatever
+address the index has. No Rails step comes first any more, and no index row is changed or
+deleted. The script goes by the same setting as web, `EGGHEAD_LEGACY_IDENTITY_SEALED_RUN`:
+
+- **Without it,** a change refuses with `RAILS_INDEX_UNAVAILABLE` once the last load is 72
+  hours old. Before that it can refuse with `CHANGE_RAILS_FIRST`. Set it, and don't change
+  anything in Rails.
+- **A plan from before the seal starts nothing after it,** and the other way round. It
+  refuses with `PLAN_MISMATCH`. Do a new dry run. A change or an undo that had already
+  started finishes with its own plan, and a receipt from before the seal still undoes.
+
+**Before the seal, finish every open change:** run every apply until it says `done` or
+`undone`. If Rails already has a member's new address, finish that change here too. Sealed,
+the script no longer takes Rails' word that a member has moved, and refuses with
+`ACCOUNT_EMAIL_MISMATCH`.
+
+**`RAILS_IDENTITY_CONFLICT` means another old account has one of the two addresses.** The
+dry run counts them: `otherRailsAccounts` is how many, and `otherRailsAccountsHere` how
+many of those have an account on the new site.
+
+- **Both are the same number:** it can be a spare account. Go on below.
+- **`otherRailsAccountsHere` is smaller:** at least one exists only in the index, and
+  nothing here can move it. Stop and page Piston. Offer the member a different address.
+- **The member's own account isn't linked to Rails** (`onRails` is `false`): the old account
+  can be theirs or somebody else's. Stop and page Piston.
+
+On a release it means that the address belongs to an old account that nobody moved off it.
+Whoever signed up there would be tied to that account. Stop, too.
+
+**Never tell the member that somebody else has the address,** and never name it.
+
+### A spare account, once sealed
+
+The two conditions in ["When the new address belongs to a spare
+account"](#when-the-new-address-belongs-to-a-spare-account) stay: the member has opened a
+link sent to the spare's address, and the spare has nothing of its own. Then:
+
+1. Change the spare's address with this script, to `parked-<spare's Rails id>@example.com`.
+2. [Release](#when-someone-else-needs-the-old-address) the address it had. Both confirmations
+   there come from the same person here. `changes` must be 1.
+3. Do a new dry run for the member, onto the released address.
+
+That is three folders, three dry runs and three applies. Until the third is done, the
+member keeps the address they have.
+
+### Erasing someone who changed their address
+
+- **The member who left:** the erasure pass finds their rows by Rails id, so the row at the
+  old address goes with them. The daily `--check-seal` stays green.
+- **The new owner of a released address: don't run the pass for them yet.** The index still
+  has the old member at that address. The pass holds the new owner, because the row says
+  that Rails knew them. If it ever deleted them by address, it would take the old member's
+  row along, and `--check-seal` would report `rows_missing`. Page Piston with the case.
+
 ## Refusals
 
 **An apply that refuses may already have saved an earlier step.** Follow "If it
 stops partway" before you treat the change as not made.
 
-| Code                                                                                                       | What to do                                                                                                                                                                                                                                                                                 |
-| ---------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `CHANGE_RAILS_FIRST`                                                                                       | Rails still owns this member's email. Change it in Rails, wait for the next identity index load, then dry run again. On a release: Rails still has the address, on the member who left or on somebody else. Whoever has it there changes it first.                                         |
-| `RAILS_BILLING_NOT_MOVED`                                                                                  | Rails bills them and its Stripe customer still has the old address. Rails updates it soon after its own change. If it stays, Rails has to be fixed.                                                                                                                                        |
-| `RAILS_INDEX_UNAVAILABLE`                                                                                  | The identity index is stale or has the wrong key. Load it first.                                                                                                                                                                                                                           |
-| `RAILS_IDENTITY_CONFLICT`                                                                                  | Rails has one of the addresses on another person, or on nobody. A person has to look.                                                                                                                                                                                                      |
-| `NEW_ADDRESS_TAKEN`, `NEW_ADDRESS_WAS_ANOTHER_MEMBERS`                                                     | Another account has it, had it, or has one that only differs by case or accents. Support decides. On a release: there is an account at the address already, so a release wouldn't change anything.                                                                                         |
-| `NEW_ADDRESS_RESERVED`, `CHECKOUT_IN_PROGRESS`                                                             | A sign-up or checkout is open. Wait for it to finish or expire. On a release, a finished sign-up counts too, until its row is deleted about a week after it expires.                                                                                                                       |
-| `ADDRESS_SUPPRESSED`, `ACCOUNT_ERASED`                                                                     | An erasure applies. Stop. The erasure pass can finish even if this change stopped partway.                                                                                                                                                                                                 |
-| `ACCOUNT_BANNED`, `ACCOUNT_IS_STAFF`                                                                       | Not handled here.                                                                                                                                                                                                                                                                          |
-| `ACCOUNT_NOT_FOUND`, `ACCOUNT_EMAIL_MISMATCH`, `NEW_ADDRESS_UNUSABLE`, `SAME_ADDRESS`                      | The request is wrong. Check it with Support.                                                                                                                                                                                                                                               |
-| `STRIPE_CUSTOMER_UNCLEAR`, `STRIPE_CUSTOMER_UNMAPPED`, `STRIPE_EMAIL_UNEXPECTED`, `STRIPE_READ_INCOMPLETE` | A Stripe customer doesn't clearly belong to this member, or its owner is changing. A person has to look. On a release: a customer that still has the address belongs to an account, or still bills.                                                                                        |
-| `BILLING_NOT_THIS_MEMBERS`                                                                                 | Someone else's membership is billed to one of the addresses. A person has to look.                                                                                                                                                                                                         |
-| `ANOTHER_CHANGE_UNFINISHED`                                                                                | An earlier change, or the one you want to undo, is waiting on Stripe. Finish it from its own folder first.                                                                                                                                                                                 |
-| `CHANGE_NOT_RECORDED`, `CHANGE_ALREADY_UNDONE`                                                             | On an undo: there is nothing to undo, or it is undone already. Check that this is the right receipt. On an apply, somebody undid this change. Stop, and don't make it again. On a release: no member was moved off this address, or they were moved back, so something else is in the way. |
-| `CHANGE_RELEASED`                                                                                          | The old address was opened to somebody else. On a release: nothing is left to do. On an undo: stop. If the member wants to go back, that's a new change, and only while nobody else has the address.                                                                                       |
-| `OLD_ADDRESS_HELD_BY_ANOTHER_ACCOUNT`                                                                      | Rails already moved the member, and someone else has the old address now. Ending its access could hurt them. A person has to look.                                                                                                                                                         |
-| `STRIPE_FAILED`                                                                                            | Our database has changed and Stripe may not have. Run the same command again soon.                                                                                                                                                                                                         |
-| `TRY_AGAIN`                                                                                                | Another run, a checkout or a sign-up had the same rows. Another run may have recorded the change. Wait a minute, then run the same command again. If it keeps happening, look for another run before you retry.                                                                            |
-| `UNEXPECTED_FAILURE`                                                                                       | The outcome is unknown. Keep the folder and run the same command again. If it repeats, a person has to look.                                                                                                                                                                               |
-| `PLAN_EXPIRED`                                                                                             | The dry run is over 24 hours old. Do a new one in a new folder.                                                                                                                                                                                                                            |
-| `PLAN_MISMATCH`                                                                                            | The plan file or `--expect-plan` is wrong, or something changed since the dry run. Follow "If it stops partway".                                                                                                                                                                           |
-| `CHANGED_SINCE`                                                                                            | On an undo's dry run, something else about the member changed. On an apply, the account or its record moved during the run, or since it finished. Run the same command once more, and follow "If it stops partway".                                                                        |
-| `CHANGE_PENDING`                                                                                           | It comes with another code, which says what to do. The account has moved, and the change wasn't finished when this run last checked. A refusal without it proves nothing. Either way, the change's row decides.                                                                            |
-| `LINKED_ACCOUNTS_UNCONFIRMED`, `APPROVAL_REQUIRED`, `WRONG_DATABASE`, `KEY_MISMATCH`, `INPUT_INVALID`      | The command, its files or its credentials are wrong. This run wrote nothing.                                                                                                                                                                                                               |
+| Code                                                                                                       | What to do                                                                                                                                                                                                                                                                                                             |
+| ---------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CHANGE_RAILS_FIRST`                                                                                       | Rails still owns this member's email. Change it in Rails, wait for the next identity index load, then dry run again. On a release: Rails still has the address, on the member who left or on somebody else. Whoever has it there changes it first. Once web has the seal, this means that the setting is missing here. |
+| `RAILS_BILLING_NOT_MOVED`                                                                                  | Rails bills them and its Stripe customer still has the old address. Rails updates it soon after its own change. If it stays, Rails has to be fixed. Once Rails is off, stop and page Piston.                                                                                                                           |
+| `RAILS_INDEX_UNAVAILABLE`                                                                                  | The identity index is stale or has the wrong key. Load it first. Once web has the seal: the setting is missing or wrong here.                                                                                                                                                                                          |
+| `RAILS_IDENTITY_CONFLICT`                                                                                  | Rails has one of the addresses on another person, or on nobody. A person has to look. Once sealed, see ["Once the index is sealed"](#once-the-index-is-sealed).                                                                                                                                                        |
+| `NEW_ADDRESS_TAKEN`, `NEW_ADDRESS_WAS_ANOTHER_MEMBERS`                                                     | Another account has it, had it, or has one that only differs by case or accents. Support decides. On a release: there is an account at the address already, so a release wouldn't change anything.                                                                                                                     |
+| `NEW_ADDRESS_RESERVED`, `CHECKOUT_IN_PROGRESS`                                                             | A sign-up or checkout is open. Wait for it to finish or expire. On a release, a finished sign-up counts too, until its row is deleted about a week after it expires.                                                                                                                                                   |
+| `ADDRESS_SUPPRESSED`, `ACCOUNT_ERASED`                                                                     | An erasure applies. Stop. The erasure pass can finish even if this change stopped partway.                                                                                                                                                                                                                             |
+| `ACCOUNT_BANNED`, `ACCOUNT_IS_STAFF`                                                                       | Not handled here.                                                                                                                                                                                                                                                                                                      |
+| `ACCOUNT_NOT_FOUND`, `ACCOUNT_EMAIL_MISMATCH`, `NEW_ADDRESS_UNUSABLE`, `SAME_ADDRESS`                      | The request is wrong. Check it with Support. Once sealed, it also comes when only Rails had moved the member.                                                                                                                                                                                                          |
+| `STRIPE_CUSTOMER_UNCLEAR`, `STRIPE_CUSTOMER_UNMAPPED`, `STRIPE_EMAIL_UNEXPECTED`, `STRIPE_READ_INCOMPLETE` | A Stripe customer doesn't clearly belong to this member, or its owner is changing. A person has to look. On a release: a customer that still has the address belongs to an account, or still bills.                                                                                                                    |
+| `BILLING_NOT_THIS_MEMBERS`                                                                                 | Someone else's membership is billed to one of the addresses. A person has to look.                                                                                                                                                                                                                                     |
+| `ANOTHER_CHANGE_UNFINISHED`                                                                                | An earlier change, or the one you want to undo, is waiting on Stripe. Finish it from its own folder first.                                                                                                                                                                                                             |
+| `CHANGE_NOT_RECORDED`, `CHANGE_ALREADY_UNDONE`                                                             | On an undo: there is nothing to undo, or it is undone already. Check that this is the right receipt. On an apply, somebody undid this change. Stop, and don't make it again. On a release: no member was moved off this address, or they were moved back, so something else is in the way.                             |
+| `CHANGE_RELEASED`                                                                                          | The old address was opened to somebody else. On a release: nothing is left to do. On an undo: stop. If the member wants to go back, that's a new change, and only while nobody else has the address.                                                                                                                   |
+| `OLD_ADDRESS_HELD_BY_ANOTHER_ACCOUNT`                                                                      | Rails already moved the member, and someone else has the old address now. Ending its access could hurt them. A person has to look.                                                                                                                                                                                     |
+| `STRIPE_FAILED`                                                                                            | Our database has changed and Stripe may not have. Run the same command again soon.                                                                                                                                                                                                                                     |
+| `TRY_AGAIN`                                                                                                | Another run, a checkout or a sign-up had the same rows. Another run may have recorded the change. Wait a minute, then run the same command again. If it keeps happening, look for another run before you retry.                                                                                                        |
+| `UNEXPECTED_FAILURE`                                                                                       | The outcome is unknown. Keep the folder and run the same command again. If it repeats, a person has to look.                                                                                                                                                                                                           |
+| `PLAN_EXPIRED`                                                                                             | The dry run is over 24 hours old. Do a new one in a new folder.                                                                                                                                                                                                                                                        |
+| `PLAN_MISMATCH`                                                                                            | The plan file or `--expect-plan` is wrong, or something changed since the dry run. Follow "If it stops partway". The seal counts as a change.                                                                                                                                                                          |
+| `CHANGED_SINCE`                                                                                            | On an undo's dry run, something else about the member changed. On an apply, the account or its record moved during the run, or since it finished. Run the same command once more, and follow "If it stops partway".                                                                                                    |
+| `CHANGE_PENDING`                                                                                           | It comes with another code, which says what to do. The account has moved, and the change wasn't finished when this run last checked. A refusal without it proves nothing. Either way, the change's row decides.                                                                                                        |
+| `LINKED_ACCOUNTS_UNCONFIRMED`, `APPROVAL_REQUIRED`, `WRONG_DATABASE`, `KEY_MISMATCH`, `INPUT_INVALID`      | The command, its files or its credentials are wrong. This run wrote nothing.                                                                                                                                                                                                                                           |
 
 ## Before the first real member
 

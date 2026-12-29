@@ -44,12 +44,14 @@ import {
 } from "../apps/web/src/signup/native-signup-intent-store";
 import { existingUserId } from "../apps/web/src/signup/signin-link";
 import {
+  LEGACY_INDEX_SEAL_ENV,
   mysqlSignupRouteReaders,
   resolvePaidSignupRoute,
 } from "../apps/web/src/signup/signup-route";
 import { closeEggheadMysqlPool, getEggheadMysqlPool } from "../apps/web/src/db/local-docker";
 import { getMembershipDatabase } from "../apps/web/src/subscriptions/database";
 import { PRO_PRODUCT, proSeatCents } from "../apps/web/src/subscriptions/public-offer";
+import { allowedMembershipStatement } from "../apps/web/src/subscriptions/writer-statements";
 import { fixtureStatements } from "./fixtures/erasure-cb/schema";
 import {
   connectFromEnvironment,
@@ -1788,6 +1790,7 @@ void test("a released address takes a new sign-up, and the member who left it ke
   assert.deepEqual(release.dry, {
     mode: "dry-run",
     release: true,
+    sealed: false,
     refusals: [],
     planSha256: bridgeHash(await readFile(release.plan, "utf8")),
     changes: 1,
@@ -2687,4 +2690,388 @@ void test("release moves earlier refusals with the member and keeps later ones o
     delete process.env["EGGHEAD_MARKETING_HMAC_KEY"];
     await db.query("RENAME TABLE egghead_MarketingOptOut TO completed_release_test");
   }
+});
+
+// --- The identity index sealed ---------------------------------------------
+
+/** As once Rails is off: the last load is old, the setting names it, and no other comes. */
+async function sealed(work: () => Promise<void>, runId = RUN_ID) {
+  const loaded = "UPDATE egghead_LegacyIdentityIndexRun SET completedAt = ?";
+  process.env[LEGACY_INDEX_SEAL_ENV] = runId;
+  await db.query(loaded, [1]);
+  try {
+    await work();
+  } finally {
+    Reflect.deleteProperty(process.env, LEGACY_INDEX_SEAL_ENV);
+    await db.query(loaded, [Date.now() - 500]);
+    await clearIndex();
+  }
+}
+/** `oldPlan` is what Stripe and the import would say about somebody the index marks. */
+function routeSealed(emailNormalized: string, oldPlan = false) {
+  // On web these reads go through the membership writer, which has a list.
+  const readers = mysqlSignupRouteReaders({
+    query: async (sql: string, values?: unknown[]) => {
+      assert.ok(allowedMembershipStatement(sql), sql);
+      return db.query(sql, values);
+    },
+  });
+  assert.ok(readers.seal);
+  return resolvePaidSignupRoute(
+    { emailNormalized, now: Date.now() },
+    { ...readers, seal: { ...readers.seal, hasRunningOldPlan: async () => oldPlan } },
+  );
+}
+const from = (oldEmail: string, newEmail: string) => ({ oldEmail, newEmail });
+/** A change between any two addresses, planned and applied. */
+async function moves(fake: Fake, who: Member, addresses: { oldEmail: string; newEmail: string }) {
+  const run = await change(fake, who, { request: await requestFile(who, addresses) });
+  assert.deepEqual(run.dry.refusals, []);
+  assert.equal(run.dry["sealed"], true);
+  assert.equal((await run.apply()).state, "done");
+  assert.equal((await account(who)).email, addresses.newEmail);
+  return run;
+}
+const EXISTING_ROUTE = { kind: "existing_cb_account" };
+const LIVE_ROUTE = { kind: "rails", reason: "live_rails_subscription" };
+const planOf = async (path: string) =>
+  z.record(z.string(), z.unknown()).parse(JSON.parse(await readFile(path, "utf8")));
+
+void test("sealed: an old member changes twice, undoes it, and goes back to the first address", async () => {
+  const fake = fakeStripe();
+  const who = await member({ railsUserId: "9201" });
+  const third = `third-${who.userId}@example.invalid`;
+  await sealed(async () => {
+    await inIndex(who.oldEmail, "9201", 1);
+    const first = await moves(fake, who, from(who.oldEmail, who.newEmail));
+    assert.deepEqual((await planOf(first.plan))["sealed"], true);
+    assert.deepEqual(await routeSealed(who.oldEmail), FORMER_ROUTE);
+    assert.deepEqual(await routeSealed(who.newEmail), EXISTING_ROUTE);
+    // The index has neither of the next two addresses.
+    const second = await moves(fake, who, from(who.newEmail, third));
+    assert.deepEqual(await routeSealed(who.newEmail), FORMER_ROUTE);
+    assert.deepEqual(await routeSealed(third), EXISTING_ROUTE);
+    const undo = await change(fake, who, { undo: second.receipt });
+    assert.deepEqual(undo.dry.refusals, []);
+    assert.equal((await undo.apply()).state, "undone");
+    // Back at the first address, the index speaks for them again, its mark too.
+    await moves(fake, who, from(who.newEmail, who.oldEmail));
+    assert.deepEqual(await routeSealed(who.oldEmail), EXISTING_ROUTE);
+    assert.deepEqual(await routeSealed(who.oldEmail, true), LIVE_ROUTE);
+    // Nothing here touches the index.
+    assert.equal((await readRows("SELECT 1 FROM egghead_LegacyIdentityIndex")).length, 1);
+  });
+  assert.deepEqual(fake.state.updates, []);
+});
+
+void test("sealed: an undo of the first change, and a member the index has at both addresses", async () => {
+  const fake = fakeStripe();
+  const who = await member({ railsUserId: "9211" });
+  const both = await member({ railsUserId: "9212" });
+  await sealed(async () => {
+    await inIndex(who.oldEmail, "9211");
+    const run = await moves(fake, who, from(who.oldEmail, who.newEmail));
+    const undo = await change(fake, who, { undo: run.receipt });
+    assert.deepEqual(undo.dry.refusals, []);
+    assert.equal((await undo.apply()).state, "undone");
+    assert.equal((await account(who)).email, who.oldEmail);
+    assert.deepEqual(await routeSealed(who.oldEmail), EXISTING_ROUTE);
+    await inIndex(both.oldEmail, "9212");
+    await inIndex(both.newEmail, "9212");
+    await moves(fake, both, from(both.oldEmail, both.newEmail));
+  });
+});
+
+void test("sealed: a released address is the new person's, whatever the member who left still pays for", async () => {
+  const fake = fakeStripe();
+  const who = await member({ railsUserId: "9221" });
+  const stays = await member({ railsUserId: "9222" });
+  await sealed(async () => {
+    await inIndex(who.oldEmail, "9221", 1);
+    await inIndex(stays.oldEmail, "9222", 1);
+    await moves(fake, who, from(who.oldEmail, who.newEmail));
+    await moves(fake, stays, from(stays.oldEmail, stays.newEmail));
+    const before = await account(who);
+    const release = await releasing(fake, who.oldEmail);
+    assert.deepEqual(release.dry.refusals, []);
+    assert.equal(release.dry["sealed"], true);
+    assert.deepEqual((await planOf(release.plan))["sealed"], true);
+    assert.deepEqual(await routeSealed(who.oldEmail), FORMER_ROUTE, "a dry run opens nothing");
+    assert.equal((await release.apply()).state, "released");
+    // No Rails account comes with the address, and no plan of theirs stands in the way.
+    assert.deepEqual(await routeSealed(who.oldEmail, true), { kind: "cb_new" });
+    assert.deepEqual(await account(who), { ...before, state: "released" });
+    assert.deepEqual(await routeSealed(who.newEmail, true), EXISTING_ROUTE);
+    // Only this address opened.
+    assert.deepEqual(await routeSealed(stays.oldEmail), FORMER_ROUTE);
+    assert.equal((await release.apply())["alreadyDone"], true);
+    assert.deepEqual((await releasing(fake, who.oldEmail)).dry.refusals, ["CHANGE_RELEASED"]);
+    // The new person's account is asked about as anybody's is.
+    await db.query("INSERT INTO egghead_User (id, email) VALUES (?, ?)", [
+      `next-${who.userId}`,
+      who.oldEmail,
+    ]);
+    assert.deepEqual(await routeSealed(who.oldEmail, true), EXISTING_ROUTE);
+  });
+});
+
+void test("sealed: a member who comes back to a released address, and leaves it again", async () => {
+  const fake = fakeStripe();
+  const who = await member({ railsUserId: "9231" });
+  await sealed(async () => {
+    await inIndex(who.oldEmail, "9231", 1);
+    await moves(fake, who, from(who.oldEmail, who.newEmail));
+    await (await releasing(fake, who.oldEmail)).apply();
+    await moves(fake, who, from(who.newEmail, who.oldEmail));
+    assert.deepEqual(await routeSealed(who.oldEmail, true), LIVE_ROUTE, "their row counts again");
+    await moves(fake, who, from(who.oldEmail, `last-${who.userId}@example.invalid`));
+    // The older release doesn't open it: this move closed it again.
+    assert.deepEqual(await statesAt(who.oldEmail), ["done", "released"]);
+    assert.deepEqual(await routeSealed(who.oldEmail), FORMER_ROUTE);
+    assert.deepEqual(await routeSealed(who.oldEmail, true), FORMER_ROUTE);
+    await (await releasing(fake, who.oldEmail)).apply();
+    assert.deepEqual(await routeSealed(who.oldEmail, true), { kind: "cb_new" });
+  });
+});
+
+void test("sealed: two members left a released address, and only the one who is back has a row there", async () => {
+  const fake = fakeStripe();
+  const back = await member({ railsUserId: "9281" });
+  const away = await member({ railsUserId: "9282" });
+  const never = await member();
+  await sealed(async () => {
+    await inIndex(back.oldEmail, "9281", 1);
+    await inIndex(back.oldEmail, "9282", 1);
+    const at = await hash(back.oldEmail);
+    await mapInOrder([back, away, never], (who) =>
+      db.query(...recordedChange(randomUUID(), who.userId, at, "released")),
+    );
+    const move = (email: string) =>
+      db.query("UPDATE egghead_User SET email = ? WHERE id = ?", [email, back.userId]);
+    // All three are away. One never was on the old site, and stands in nobody's way.
+    await move(back.newEmail);
+    assert.deepEqual(await routeSealed(back.oldEmail, true), { kind: "cb_new" });
+    // Back, however the account spells it: their row counts, the other one still doesn't.
+    await mapInOrder([back.oldEmail, back.oldEmail.toUpperCase()], async (email) => {
+      await move(email);
+      const readers = mysqlSignupRouteReaders(db);
+      assert.deepEqual(
+        [...((await readers.seal?.releasedRailsIds(back.oldEmail)) ?? [])],
+        ["9282"],
+      );
+      assert.deepEqual(await routeSealed(back.oldEmail, true), LIVE_ROUTE);
+    });
+  });
+  assert.deepEqual(fake.state.updates, []);
+});
+
+void test("sealed: who left can't be read, or was deleted by hand: sign-up is held, never a new account", async (t) => {
+  const log = t.mock.method(console, "error", () => {});
+  const HELD = { kind: "rails", reason: "index_unavailable" };
+  const who = await member({ railsUserId: "9285" });
+  await sealed(async () => {
+    await inIndex(who.oldEmail, "9285");
+    const at = await hash(who.oldEmail);
+    await db.query(...recordedChange(randomUUID(), who.userId, at, "released"));
+    await db.query("UPDATE egghead_User SET email = ? WHERE id = ?", [who.newEmail, who.userId]);
+    assert.deepEqual(await routeSealed(who.oldEmail), { kind: "cb_new" });
+    // The read of the releases fails, and only that one.
+    let failed = 0;
+    const readers = mysqlSignupRouteReaders({
+      query: async (sql: string, values?: unknown[]) => {
+        if (sql.includes("c.state = 'released'")) {
+          failed++;
+          throw new Error(`no answer about ${who.oldEmail}`);
+        }
+        return db.query(sql, values);
+      },
+    });
+    assert.deepEqual(
+      await resolvePaidSignupRoute({ emailNormalized: who.oldEmail, now: Date.now() }, readers),
+      HELD,
+    );
+    assert.equal(failed, 1);
+    // Their account is gone, and the record of the move and the row stayed.
+    await db.query("DELETE FROM egghead_User WHERE id = ?", [who.userId]);
+    assert.deepEqual(await routeSealed(who.oldEmail), HELD);
+    assert.deepEqual(
+      log.mock.calls.map((call) => call.arguments),
+      Array.from({ length: 2 }, () => [
+        '[egghead-subscriptions] alert=signup-index-unavailable {"cause":"lookup_failed"}',
+      ]),
+    );
+  });
+  await db.query("DELETE FROM egghead_MemberEmailChange WHERE userId = ?", [who.userId]);
+});
+
+void test("sealed: a release takes the rows of everyone it releases, and stops at anybody else's", async () => {
+  const fake = fakeStripe();
+  const who = await member({ railsUserId: "9241" });
+  const earlier = await member({ railsUserId: "9242" });
+  await sealed(async () => {
+    await inIndex(who.oldEmail, "9241");
+    await moves(fake, who, from(who.oldEmail, who.newEmail));
+    await inIndex(who.oldEmail, "9242");
+    // Only one of the two is recorded as gone from here. The other left another address.
+    await moves(fake, earlier, from(earlier.oldEmail, earlier.newEmail));
+    const conflict: RefusalCode[] = ["RAILS_IDENTITY_CONFLICT"];
+    const early = await releasing(fake, who.oldEmail);
+    assert.deepEqual(early.dry.refusals, conflict);
+    assert.equal(early.dry.planSha256, null);
+    const at = await hash(who.oldEmail);
+    await db.query(...recordedChange(randomUUID(), earlier.userId, at, "done"));
+    const release = await releasing(fake, who.oldEmail);
+    assert.deepEqual([release.dry.refusals, release.dry["changes"]], [[], 2]);
+    // A row for somebody with no account here turns up before the apply.
+    await inIndex(who.oldEmail, "9243");
+    await refuses(release.apply(), ...conflict);
+    assert.deepEqual(await statesAt(who.oldEmail), ["done", "done"]);
+    await db.query("DELETE FROM egghead_LegacyIdentityIndex WHERE railsUserId = 9243");
+    assert.equal((await release.apply()).state, "released");
+    assert.deepEqual(await routeSealed(who.oldEmail, true), { kind: "cb_new" });
+    // One released member's row is left out, not every row at the address.
+    await inIndex(who.oldEmail, "9244");
+    assert.deepEqual(await routeSealed(who.oldEmail), { kind: "cb_link", railsUserId: "9244" });
+  });
+});
+
+void test("sealed: a spare account is parked, its address released, and the member moves onto it", async () => {
+  const fake = fakeStripe();
+  const who = await member({ railsUserId: "9251" });
+  const spare = await member({ railsUserId: "9252" });
+  const ghost = await member({ railsUserId: "9253" });
+  const taking = from(who.oldEmail, spare.oldEmail);
+  await sealed(async () => {
+    await inIndex(who.oldEmail, "9251");
+    await inIndex(spare.oldEmail, "9252");
+    const request = { request: await requestFile(who, taking) };
+    const taken = (await change(fake, who, request)).dry;
+    assert.deepEqual(taken.refusals, ["NEW_ADDRESS_TAKEN", "RAILS_IDENTITY_CONFLICT"]);
+    assert.deepEqual([taken["otherRailsAccounts"], taken["otherRailsAccountsHere"]], [1, 1]);
+    await moves(fake, spare, from(spare.oldEmail, "parked-9252@example.com"));
+    await (await releasing(fake, spare.oldEmail)).apply();
+    await moves(fake, who, taking);
+    assert.deepEqual(await routeSealed(spare.oldEmail), EXISTING_ROUTE);
+    // Without an account here there is nothing to park: a person has to look.
+    await inIndex(ghost.newEmail, "9254");
+    const { dry } = await change(fake, ghost);
+    assert.deepEqual(dry.refusals, ["RAILS_IDENTITY_CONFLICT"]);
+    assert.deepEqual([dry["otherRailsAccounts"], dry["otherRailsAccountsHere"]], [1, 0]);
+    assert.deepEqual(await account(ghost), untouched(ghost));
+  });
+});
+
+void test("sealed: whoever isn't clearly this member still refuses, and so does a mistyped old address", async () => {
+  const fake = fakeStripe();
+  type Case = [RefusalCode, string | null, (who: Member) => Promise<unknown>];
+  const cases: Case[] = [
+    ["RAILS_IDENTITY_CONFLICT", "9261", (who) => inIndex(who.oldEmail, "9291")],
+    ["RAILS_IDENTITY_CONFLICT", "9262", (who) => inIndex(who.newEmail, "9292")],
+    [
+      "RAILS_IDENTITY_CONFLICT",
+      "9263",
+      async (who) => {
+        await inIndex(who.oldEmail, "9263");
+        await inIndex(who.oldEmail, "9293");
+      },
+    ],
+    // No link here: the old account could be theirs or anybody's.
+    ["RAILS_IDENTITY_CONFLICT", null, (who) => inIndex(who.oldEmail, "9294")],
+    ["RAILS_IDENTITY_CONFLICT", null, (who) => inIndex(who.newEmail, "9295")],
+  ];
+  await sealed(async () => {
+    await mapInOrder(cases, async ([code, railsUserId, arrange]) => {
+      const who = await member(railsUserId ? { railsUserId } : {});
+      await arrange(who);
+      const run = await change(fake, who);
+      assert.deepEqual(run.dry.refusals, [code]);
+      assert.deepEqual(await account(who), untouched(who));
+    });
+    // A member who never had a Rails account isn't affected.
+    const fresh = await member();
+    await moves(fake, fresh, from(fresh.oldEmail, fresh.newEmail));
+  });
+  const who = await member({ railsUserId: "9264" });
+  const typo = `mistyped-${who.userId}@example.invalid`;
+  const request = { request: await requestFile(who, from(typo, who.oldEmail)) };
+  // Unsealed, the import may have moved the account: the rest can still follow.
+  await inIndex(who.oldEmail, "9264");
+  const today = (await change(fake, who, request)).dry;
+  assert.deepEqual([today.refusals, today["accountAlreadyMoved"]], [[], true]);
+  await sealed(async () => {
+    assert.deepEqual((await change(fake, who, request)).dry.refusals, ["ACCOUNT_EMAIL_MISMATCH"]);
+  });
+  assert.deepEqual(await statesAt(typo), []);
+});
+
+void test("a plan from before the seal starts nothing after it, and the other way round", async () => {
+  const fake = fakeStripe();
+  const who = await member();
+  const gone = (await left(fake)).who;
+  const before = await change(fake, who);
+  const releaseBefore = await releasing(fake, gone.oldEmail);
+  assert.equal("sealed" in (await planOf(before.plan)), false);
+  assert.equal("sealed" in (await planOf(releaseBefore.plan)), false);
+  await sealed(async () => {
+    await refuses(before.apply(), "PLAN_MISMATCH");
+    await refuses(releaseBefore.apply(), "PLAN_MISMATCH");
+    const later = await change(fake, who);
+    const releaseLater = await releasing(fake, gone.oldEmail);
+    Reflect.deleteProperty(process.env, LEGACY_INDEX_SEAL_ENV);
+    await db.query("UPDATE egghead_LegacyIdentityIndexRun SET completedAt = ?", [Date.now() - 500]);
+    await refuses(later.apply(), "PLAN_MISMATCH");
+    await refuses(releaseLater.apply(), "PLAN_MISMATCH");
+  });
+  assert.deepEqual(await account(who), untouched(who));
+  assert.deepEqual(await statesAt(gone.oldEmail), ["done"]);
+  assert.equal((await before.apply()).state, "done");
+  assert.equal((await releaseBefore.apply()).state, "released");
+});
+
+void test("a change or an undo that stopped at Stripe before the seal finishes after it", async () => {
+  const fake = fakeStripe();
+  const [who, back] = [await member(), await member()];
+  const customers = [await pays(fake, who), await pays(fake, back)];
+  const stopped = await change(fake, who);
+  const finished = await change(fake, back);
+  await finished.apply();
+  const undo = await change(fake, back, { undo: finished.receipt });
+  fake.state.failure = "before";
+  await refuses(stopped.apply(), "STRIPE_FAILED", "CHANGE_PENDING");
+  await refuses(undo.apply(), "STRIPE_FAILED", "CHANGE_PENDING");
+  fake.state.failure = null;
+  await sealed(async () => {
+    assert.equal((await stopped.apply())["resumed"], true);
+    assert.equal((await undo.apply())["resumed"], true);
+    assert.deepEqual(
+      customers.map((id) => fake.customers.get(id)?.email),
+      [who.newEmail, back.oldEmail],
+    );
+    // Asked again, both still say that they are done.
+    assert.equal((await stopped.apply())["alreadyDone"], true);
+    assert.equal((await undo.apply())["alreadyDone"], true);
+    // A receipt from before the seal still undoes its change.
+    const later = await change(fake, who, { undo: stopped.receipt });
+    assert.deepEqual(later.dry.refusals, []);
+    assert.equal((await later.apply()).state, "undone");
+  });
+  assert.deepEqual(await account(who), {
+    ...untouched(who),
+    verified: false,
+    state: "undone",
+    sessions: 0,
+  });
+});
+
+void test("a setting that names no completed load gives nobody the sealed answers", async () => {
+  const fake = fakeStripe();
+  const who = await member({ railsUserId: "9271" });
+  await sealed(async () => {
+    await inIndex(who.oldEmail, "9271");
+    const old = (await change(fake, who)).dry;
+    assert.deepEqual([old.refusals, old["sealed"]], [["RAILS_INDEX_UNAVAILABLE"], false]);
+    await db.query("UPDATE egghead_LegacyIdentityIndexRun SET completedAt = ?", [Date.now() - 500]);
+    const fresh = (await change(fake, who)).dry;
+    assert.deepEqual([fresh.refusals, fresh["sealed"]], [["CHANGE_RAILS_FIRST"], false]);
+  }, "lii-20261224T000000Z-ffffffff");
 });

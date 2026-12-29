@@ -66,6 +66,7 @@ function readers(known: Known = {}): SignupRouteReaders {
       seal: {
         run: async () => ({ seq: 1, completedAt: 0, keyFingerprint: "fixture" }),
         hasRunningOldPlan: sealed,
+        releasedRailsIds: async () => new Set(),
       },
     }),
     isSuppressed: async () => {

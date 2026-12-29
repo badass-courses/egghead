@@ -285,6 +285,7 @@ it("sealed, an old plan that can't be read leaves the billing check unanswered, 
         seal: {
           run: async () => ({ seq: 1, completedAt: 0, keyFingerprint: "fixture" }),
           hasRunningOldPlan,
+          releasedRailsIds: async () => new Set(),
         },
       },
     );

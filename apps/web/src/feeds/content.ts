@@ -764,8 +764,7 @@ export async function readFeedCourse(
 
     return {
       ...hydrated,
-      instructorName: hydrated.instructorName ?? course.instructorName,
-      imageUrl: hydrated.imageUrl ?? course.instructorImage,
+      imageUrl: hydrated.imageUrl ?? course.instructors[0]?.image ?? null,
       lessons,
     };
   });

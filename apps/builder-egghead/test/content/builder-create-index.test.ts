@@ -320,7 +320,9 @@ describe("Builder creation", () => {
       const { paymentMatrix, signedCheckout } = await import("../switchb/payments");
       const { switches } = await import("../switchb/modes");
       const { usesCourseBuilderPosts } = await import("@/lib/posts-new-query");
-      const [draft] = await Promise.all([createPost(input), signedCheckout()]);
+      const [created] = await Promise.all([api(input), signedCheckout()]);
+      expect(created.status).toBe(201);
+      const draft = PostSchema.parse(await created.json());
       await addTagToPost(draft.id, "red");
       const snapshot = tables.map((table) => structuredClone(rows(table)));
       expect(usesCourseBuilderPosts()).toBe(true);
@@ -328,12 +330,14 @@ describe("Builder creation", () => {
       expect(usesCourseBuilderPosts()).toBe(false);
       // The classic profile lookup is available again. Never let the old
       // writer touch a CB-only post, even during a rollback.
-      mocks.profile.mockResolvedValueOnce(null);
-      await Promise.all([
+      mocks.profile.mockResolvedValueOnce(null).mockResolvedValueOnce(null);
+      const [refused] = await Promise.all([
+        api(input),
         paymentMatrix(),
         expect(createPost(input)).rejects.toThrow("instructor profile"),
       ]);
-      expect(mocks.profile).toHaveBeenCalledOnce();
+      expect(refused.status).toBe(401);
+      expect(mocks.profile).toHaveBeenCalledTimes(2);
       expect(tables.map(rows)).toEqual(snapshot);
       for (const flag of switches) vi.stubEnv(flag, "true");
       expect(usesCourseBuilderPosts()).toBe(true);
@@ -407,6 +411,14 @@ describe("Builder creation", () => {
     expect(mocks.send).toHaveBeenCalledWith({ name: "post/created", data: { post } });
   });
 
+  it.each([
+    ["", 400],
+    ["    ", 403],
+  ])("refuses a blank video ID %j from a program, and stores nothing", async (videoResourceId, status) => {
+    expect((await api({ ...input, videoResourceId })).status).toBe(status);
+    for (const table of tables) expect(rows(table)).toEqual([]);
+  });
+
   it("rejects forged identity, foreign video, revoked author and missing permission", async () => {
     rows(contentResource).push({ ...defaults, type: "videoResource", id: "theirs", createdById: "next" });
     const forged = { ...input, createdById: "next" };
@@ -428,6 +440,7 @@ describe("Builder creation", () => {
   it("rolls back all rows and skips the event on version failure", async () => {
     failWrite = contentResourceVersion;
     await expect(createPost(input)).rejects.toThrow("insert failed");
+    expect((await api(input)).status).toBe(500);
     for (const table of tables) expect(rows(table)).toEqual([]);
     expect(mocks.send).not.toHaveBeenCalled();
   });
@@ -870,7 +883,7 @@ describe("staged search writes", () => {
     vi.stubEnv("BUILDER_POST_CREATION_PAUSED", "false");
     vi.stubEnv("BUILDER_INDEX_PAUSED", "true");
     signIn();
-    await createPost(input);
+    expect((await api(input)).status).toBe(201);
     await expect(upsertPostToTypeSense(post, "save")).rejects.toThrow("paused");
     expect(mocks.collections).toHaveBeenCalledTimes(1);
     expect(mocks.upsert).toHaveBeenCalledTimes(1);
