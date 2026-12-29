@@ -151,7 +151,8 @@ export async function claimTeamSeat(formData: FormData) {
 }
 
 /** A lifted address gets its invitation only for an account it has here. Nobody else on the
- * block list gets one, and the owner reads the same answer for everybody. */
+ * block list gets one, and the owner reads "sent" all the same. If the mail service or the
+ * look for the account fails, they read that it couldn't be sent. */
 async function sendInvitation(email: OutboundEmail) {
   const options = { apiKey: getEnv("POSTMARK_API_KEY") };
   const { status } = await sendEmail(email, options);

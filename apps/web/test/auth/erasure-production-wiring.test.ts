@@ -552,6 +552,39 @@ it.skipIf(!mysqlUrl)(
     });
     expect(answers[0]?.target).toBe("/team?notice=invite-sent");
     for (const answer of answers) expect(answer).toEqual(answers[0]);
+    // However the owner types it.
+    fetchEmail.mockClear();
+    expect(await invite(" Invite-Lifted@Example.test ")).toEqual(answers[0]);
+    expect(fetchEmail.mock.calls.map(([, request]) => recipient(request?.body))).toEqual([
+      "invite-lifted@example.test",
+    ]);
+
+    // When the look for their account fails, nothing goes, and the owner reads what they read
+    // for any email that failed.
+    const failed = async (email: string) => {
+      fetchEmail.mockClear();
+      return invite(email);
+    };
+    fetchEmail.mockRejectedValue(new Error("the mail service is down"));
+    const down = await failed("invite-unlisted@example.test");
+    expect(down.target).toBe("/team?error=invite-email-failed");
+    expect(fetchEmail).toHaveBeenCalledOnce();
+    fetchEmail.mockImplementation(async () => Response.json({ MessageID: "synthetic" }));
+    const pool = getEggheadMysqlPool();
+    const query = pool.query.bind(pool);
+    let looks = 0;
+    const spy = vi.spyOn(pool, "query").mockImplementation((...input: unknown[]) => {
+      const sql: unknown = Reflect.get(Object(input[0]), "sql");
+      if (sql === "SELECT email FROM egghead_User WHERE email = ? LIMIT 1") {
+        looks += 1;
+        throw new Error("synthetic");
+      }
+      return Reflect.apply(query, pool, input);
+    });
+    expect(await failed("invite-lifted@example.test")).toEqual(down);
+    expect(looks).toBe(1);
+    expect(fetchEmail).not.toHaveBeenCalled();
+    spy.mockRestore();
     expect(await tokenCount()).toBe(0);
   },
 );

@@ -35,7 +35,7 @@ Only Auth.js's completed email sign-in callback, after verifying and consuming t
 
 **Checkout and the pricing page's form treat a lifted address as open for the account it has here, and for nobody new.** Without an account, or after a new erasure, it stays suppressed. With one, every ordinary rule applies: a running plan elsewhere, an unpaid invoice or a dispute refuses as it does for anyone. Someone buying for themselves on egghead.io then gets one of two emails from the form, the sign-in link or the note that we have their payment. Both go through `sendAccountEmail`, which reads the row again just before the mail and also refuses an address whose `source` is `support_do_not_contact`, lifted or not. A team purchase we hold, or the old checkout selling again after a rollback, still sends a lifted person nothing.
 
-**A team invitation follows the same rule.** The invitation a team owner sends, and the sign-in link or the short note someone gets when they ask for a link on it, also go through `sendAccountEmail` when the lifted address has an account here. The owner's page says the invitation was sent, whoever the address belongs to and whether or not anything went, so it tells nothing about them.
+**A team invitation follows the same rule.** The invitation a team owner sends, and the sign-in link or the short note someone gets when they ask for a link on it, also go through `sendAccountEmail` when the lifted address has an account here. The owner's page says the invitation was sent even when the block list refused it. If the mail service or the look for the account fails, it says the invitation couldn't be sent.
 
 Every other email keeps the generic check. Use `sendAccountEmail` for nothing else.
 
@@ -49,7 +49,7 @@ The requested-link sender is private to the Auth.js provider closure. It takes o
 
 ## Audited paths
 
-- Web Postmark: `apps/web/src/coursebuilder/email-delivery.ts`, including team invitations in `app/team/actions.ts`. `sendAccountEmail` in the same file is for the pricing page's form (`signup/native-signup-defer.ts`), what someone gets who asks for a link on a team invitation (`subscriptions/team-invite-signin.ts`) and the invitation itself (`app/team/actions.ts`).
+- Web Postmark: `apps/web/src/coursebuilder/email-delivery.ts`, including team invitations in `app/team/actions.ts`. `sendAccountEmail` in the same file is for the pricing page's form (`signup/native-signup-defer.ts`), the sign-in link or the short note someone gets when they ask for a link on a team invitation (`subscriptions/team-invite-signin.ts`) and the invitation itself (`app/team/actions.ts`).
 - Web Auth.js: `apps/web/src/coursebuilder/email-provider.ts`, checked before user lookup and rendering.
 - Builder Auth.js SMTP: `apps/builder-egghead/src/coursebuilder/email-provider.ts`.
 - Builder Inngest signup and instructor invitations: `user-created.ts` and `instructor-invite-created.ts`, through `coursebuilder/send-email.ts`. The check runs inside the send step, not a cached earlier step.
