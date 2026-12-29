@@ -2,11 +2,8 @@ import { returnQuery } from "@egghead/core/content-return";
 import type { SignupQuote } from "./signup-discount";
 import { teamPricing, type TeamSelection } from "../subscriptions/team-pricing";
 import type { ProInterval } from "../subscriptions/public-offer";
-import {
-  classicPricing,
-  discountQuery,
-  individualPricing,
-} from "../subscriptions/individual-pricing";
+import { discountQuery } from "@egghead/core/membership-offer";
+import { classicPricing, individualPricing } from "../subscriptions/individual-pricing";
 import type { LimitedEmail } from "../coursebuilder/send-window";
 import type { IssueCheckoutLink } from "./native-signup-intent-store";
 import type { SignupLinkEmailKind } from "./signup-emails";

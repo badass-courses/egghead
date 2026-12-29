@@ -16,11 +16,8 @@ import { redirect } from "next/navigation";
 import { Suspense } from "react";
 import { Container } from "@egghead/ui/container";
 import { getCurrentSubscriptionForUser, hasLibraryAccess } from "../../subscriptions/status";
-import {
-  discountQuery,
-  individualPlan,
-  individualPricing,
-} from "../../subscriptions/individual-pricing";
+import { discountQuery } from "@egghead/core/membership-offer";
+import { individualPlan, individualPricing } from "../../subscriptions/individual-pricing";
 import { getOwnedTeamSubscription } from "../../subscriptions/team";
 import { membershipIntervalLabel } from "../../subscriptions/billing";
 import { getCurrentUser } from "../../coursebuilder/current-user";
@@ -203,6 +200,12 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
       ? discountCountry(await headers())
       : null;
   const teamRegion = team ? teamCountry(await headers()) : "";
+  const hint = query["plan"] ?? query["interval"];
+  const requested = team ? individualPlan(hint) : individual ? individualPlan(query["plan"]) : null;
+  const kept = country === null ? undefined : keptDiscount(query, requested, country);
+  // Back from Stripe with a discount that ended meanwhile: the usual price, and a button.
+  const ended = query["cancelled"] !== undefined && requested !== null && !kept;
+  const chosen = ended ? { ...query, coupon: undefined, ppp: undefined } : query;
   const options: SubscriptionOption[] = products.flatMap((product) =>
     membershipPrices(product)
       .toSorted((a, b) => (a.fields.offer?.position ?? 0) - (b.fields.offer?.position ?? 0))
@@ -225,7 +228,7 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
           {
             productId: product.id,
             volume,
-            ...(volume && country !== null ? pricesFor(query, volume, country) : {}),
+            ...(volume && country !== null ? pricesFor(chosen, volume, country) : {}),
             priceId: price.id,
             name: product.name,
             description: product.fields.description ?? null,
@@ -241,8 +244,6 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
         ];
       }),
   );
-  const hint = query["plan"] ?? query["interval"];
-  const requested = team ? individualPlan(hint) : individual ? individualPlan(query["plan"]) : null;
   const raw =
     query["quantity"] ?? query["seats"] ?? (query["error"] === "invalid-seats" ? "" : "2");
   const seats =
@@ -285,7 +286,6 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
     interrupted &&
     !saysBillingElsewhere(query["error"]) &&
     query["resume"] === undefined;
-  const kept = country === null ? undefined : keptDiscount(query, requested, country);
   const selection = requested ? options.find((option) => option.volume === requested) : null;
   const unavailablePlan = !team && individual && query["plan"] !== undefined && !selection;
   const panel = pricingPanel({

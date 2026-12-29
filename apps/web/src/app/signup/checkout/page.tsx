@@ -33,11 +33,8 @@ import { getCurrentUser } from "../../../coursebuilder/current-user";
 import { isEggheadFreeMode } from "../../../free-mode";
 import { getActiveMembershipProducts, membershipPrices } from "../../../subscriptions/catalog";
 import { subscriptionCheckoutReady } from "../../../subscriptions/configuration";
-import {
-  discountQuery,
-  individualPlan,
-  individualPricing,
-} from "../../../subscriptions/individual-pricing";
+import { discountQuery } from "@egghead/core/membership-offer";
+import { individualPlan, individualPricing } from "../../../subscriptions/individual-pricing";
 import { proOffer, proSeatCents } from "../../../subscriptions/public-offer";
 import { isNativeSignupEnabled } from "../../../signup/signup-route";
 import { continueNativeSignupCheckout } from "./actions";
