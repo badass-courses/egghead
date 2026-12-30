@@ -208,6 +208,30 @@ it('offers the same support link for staff sign-in errors', async () => {
 })
 
 it.each([
+	['a refused key', { ErrorCode: 10, Message: `No valid token for ${email}` }, 10],
+	['an inactive address', { ErrorCode: 406, Message: `${email} is inactive`, To: email }, 406],
+	['an address that must not get mail', { status: 'erased' }, 'none'],
+	['an answer it can’t read', { ErrorCode: `10 ${email}` }, 'none'],
+	['no answer', null, 'none'],
+])('logs only Postmark’s number for %s', async (_, answer, code) => {
+	fixture.send.mockResolvedValue(answer)
+	const failed = await requestLink()
+	expect(failed.headers.get('location')).toContain('/login?error=')
+	// Auth.js says it twice.
+	expect(vi.mocked(console.error).mock.calls).toEqual([
+		['Builder staff sign-in mail was not accepted, ErrorCode', code],
+		['Builder staff sign-in failed'],
+		['Builder staff sign-in failed'],
+	])
+})
+
+it('logs nothing when Postmark takes the mail', async () => {
+	await requestLink()
+	expect(fixture.send).toHaveBeenCalledOnce()
+	expect(console.error).not.toHaveBeenCalled()
+})
+
+it.each([
 	['login', async () => (await import('@/app/(user)/login/page')).default()],
 	['completed invite', async () => {
 		const { default: page } = await import('@/app/(user)/invites/[inviteId]/onboarding/completed/page')
