@@ -159,3 +159,43 @@ Check the linked events and profile history with the list owner before retrying.
 3. Run a new erasure dry run and review its counts before approval. The pass
    follows the direct link, keeps other members' copies and retains address
    hashes without a verified deletion block.
+
+## Mail links
+
+Leave `EGGHEAD_MARKETING_PAGES` unset. By default `/unsubscribed` and
+`/confirmed` still redirect to the old site with the original query.
+The two new POST routes are closed.
+
+**The pages alone cannot stop delivery at Customer.io.** Before enabling them,
+the provider integration must resolve each contact and signed-in member
+separately, record delivery work with the choice and start it immediately.
+Retry failed updates until readback confirms the change. Recheck ownership,
+deletion blocks and newer choices before each attempt. Recover missed work
+hourly and compare the lists nightly. Prove the stop and the return to mail
+with test recipients before the release operator sets
+`EGGHEAD_MARKETING_PAGES=true`. The site needs permission to read and update
+the list as well as insert rows. This setting requires the existing list
+switch and keys. It never enables marketing sends.
+
+An ordinary link shows a form. The script submits it as soon as the page
+is active, even if the logo is still loading. Without the script or for a
+topic that needs confirmation, the visitor clicks the button. The link names a
+contact. A signed-in account has its own event even if the link was
+forwarded. A ten-minute receipt in the form lets that visit take back just
+the choices it saved. A second visit invalidates the first receipt.
+Further reloads keep the same two open page refusals. When the browser
+reports a history visit, Back asks before saving again. A receipt restored
+from memory still works until used, expired or superseded.
+A signed-in member can also confirm their own choices on `/confirmed`.
+Other owners, unresolved profiles and deletion blocks need Support.
+If saving fails, check the count-only alarm and retry. To return to the
+old pages, unset only the pages setting and keep processing saved choices.
+
+For the browser test, run the following command at the repository root and
+open the local URL it prints. The checks use simulated POST responses.
+They cover a blocked script, a slow logo, a refused form, keyboard focus
+after retry, and navigation after saving and undoing.
+
+```sh
+TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx scripts/marketing-pages.browser.ts
+```

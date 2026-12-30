@@ -1,6 +1,7 @@
 import { NextResponse, type NextRequest } from "next/server";
 
 import { retiredMemberFeed } from "./feeds/retired";
+import { mailPagesEnabled } from "./marketing/page-enabled";
 import {
   contentForward,
   contentGapDestination,
@@ -10,7 +11,6 @@ import {
   oldMailDestination,
   recoveryDestination,
 } from "./routing/legacy-redirects";
-import { isLegacyShortLinkPath, legacyShortLinkGone } from "./routing/legacy-short-links";
 import { EGGHEAD_ORIGIN, isRailsHost, railsHostRoute } from "./routing/rails-host";
 import { replacedLessonDestination } from "./routing/replaced-lessons";
 import { workshopInvoicePath } from "./workshops/invoice-address";
@@ -24,6 +24,21 @@ export function proxy(request: NextRequest) {
     const pathname = request.nextUrl.pathname;
     const oldMail = oldMailDestination(pathname, request.nextUrl.search);
     if (oldMail) {
+      if (mailPagesEnabled() && (request.method === "GET" || request.method === "HEAD")) {
+        // A native form needs Origin. Only the origin may leave this page.
+        const headers = {
+          ...PRIVATE_HEADERS,
+          "referrer-policy": "strict-origin",
+          "x-robots-tag": "noindex, nofollow",
+        };
+        const page = new URL(oldMail).pathname;
+        return page === pathname
+          ? NextResponse.next({ headers })
+          : NextResponse.redirect(new URL(page + request.nextUrl.search, EGGHEAD_ORIGIN), {
+              status: 307,
+              headers,
+            });
+      }
       return request.method === "GET" || request.method === "HEAD"
         ? NextResponse.redirect(oldMail, {
             status: 307,
@@ -138,9 +153,6 @@ export function proxy(request: NextRequest) {
     });
   }
   if (route.kind === "unmapped") {
-    // The private edge resolver owns hits. A short link that reaches origin
-    // has no approved target here; never send it to the homepage.
-    if (isLegacyShortLinkPath(request.nextUrl.pathname)) return legacyShortLinkGone();
     return new Response(null, { status: 404, headers: PRIVATE_HEADERS });
   }
   if (request.method !== "GET" && !isHead) {
