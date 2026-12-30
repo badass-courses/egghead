@@ -62,7 +62,6 @@ forwardCourse("/courses/manage-styles-in-react-with-styled-components", "/q?q=st
 forwardCourse("/courses/build-an-elm-application-with-style-elements", "/q/elm");
 
 for (const source of [
-  "/courses/build-an-app-with-the-aws-cloud-development-kit",
   "/courses/getting-started-with-eleventy-53c2",
   "/courses/use-webpack-2-for-production-javascript-applications",
   "/courses/use-typescript-to-develop-react-applications",

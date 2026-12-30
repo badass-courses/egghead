@@ -4,7 +4,7 @@
     "/lessons/node-js-managing-memory-and-garbage-collection-in-node-js"
   ],
   "expected": {
-    "exactPage": 376,
+    "exactPage": 375,
     "parentCourse": 2,
     "topicSearch": 1190,
     "instructorSearch": 68,
@@ -12,5 +12,5 @@
     "closedMembership": 1,
     "home": 551
   },
-  "total": 2190
+  "total": 2189
 }
