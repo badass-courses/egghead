@@ -585,7 +585,7 @@ function publicationFields(
 	}[action]
 	// Public timestamps disappear on archive or unpublish. Keep the first
 	// publication on the stored row so a later publish retains its feed date.
-	// Hundreds of older posts are out without a date. The feeds take the day the
+	// Some older posts are out without a date. The feeds take the day the
 	// row was made for those, so a correction must not date them today.
 	const firstPublishedAt =
 		firstPublication(stored) ??
