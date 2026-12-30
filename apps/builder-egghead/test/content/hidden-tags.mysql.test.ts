@@ -162,6 +162,14 @@ describe.skipIf(!mysqlUrl)("hidden tags in the editor, on MySQL", () => {
     expect((await getTags()).map((tag) => tag.id).toSorted()).toEqual(["tag_1", "tag_3"]);
   });
 
+  // MySQL happens to read these rows by id anyway, so only the statement can tell.
+  it("asks for both lists in a fixed order", async () => {
+    await getTags();
+    await getTopics();
+    expect(statements).toHaveLength(2);
+    for (const sql of statements) expect(sql).toMatch(/ order by .*`id` asc$/);
+  });
+
   it("gives a program the topics but the hidden one", async () => {
     expect((await getTopics()).map((tag) => tag.id)).toEqual(["tag_1"]);
     expect(statements.filter((sql) => !sql.startsWith("select"))).toEqual([]);
