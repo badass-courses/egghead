@@ -197,33 +197,26 @@ function database() {
             .map((edge) => ({ ...edge, resourceOf: resource(edge.resourceOfId) })),
         },
       }));
+  const pages = (query: Query) =>
+    findMany(contentResource)(query).map((post) => ({
+      ...post,
+      contributions: rows(contentContributions)
+        .filter((credit) => credit.contentId === post.id)
+        .map((credit) => ({
+          ...credit,
+          contributionType: { slug: credit.contributionTypeId },
+          user: { name: credit.userId },
+        })),
+      resources: edges({ where: (edge) => edge.resourceOfId === post.id }),
+      tags: rows(contentResourceTag)
+        .filter((edge) => edge.contentResourceId === post.id)
+        .map((edge) => ({ ...edge, tag: rows(tag).find((row) => row.id === edge.tagId) })),
+    }));
   return {
     query: {
       contentResource: {
-        findMany: (query: Query) =>
-          findMany(contentResource)(query).map((row) => ({
-            ...row,
-            resources: edges({ where: (edge) => edge.resourceOfId === row.id }),
-          })),
-        findFirst: ({ where }: Query) => {
-          const post = rows(contentResource).find(where);
-          return (
-            post && {
-              ...post,
-              contributions: rows(contentContributions)
-                .filter((credit) => credit.contentId === post.id)
-                .map((credit) => ({
-                  ...credit,
-                  contributionType: { slug: credit.contributionTypeId },
-                  user: { name: credit.userId },
-                })),
-              resources: edges({ where: (edge) => edge.resourceOfId === post.id }),
-              tags: rows(contentResourceTag)
-                .filter((edge) => edge.contentResourceId === post.id)
-                .map((edge) => ({ ...edge, tag: rows(tag).find((row) => row.id === edge.tagId) })),
-            }
-          );
-        },
+        findMany: pages,
+        findFirst: (query: Query) => pages(query)[0],
       },
       contentResourceResource: {
         findMany: (query: Query) => {
@@ -264,7 +257,7 @@ function database() {
     },
     select: () => ({
       from: (table: Table) => ({
-        // Only the old index asks this way, for a lesson's courses.
+        // Only the old index asks this way, for a lesson's courses and its video's length.
         innerJoin: () => ({ where: async () => [] }),
         where: (where: Predicate) => {
           const found = rows(table).filter(where);

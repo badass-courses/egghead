@@ -14,6 +14,7 @@
 		"start": "next start",
 		"typecheck": "tsc --noEmit",
 		"coupons": "dotenv tsx src/scripts/bootstrap-basic-coupons.ts",
+		"search:check": "SKIP_ENV_VALIDATION=1 NEXT_PUBLIC_APP_NAME=egghead tsx --tsconfig tsconfig.search-check.json scripts/search-check.ts",
 		"test": "vitest run --config vitest.workshops.config.ts",
 		"test:switchb": "vitest run --config vitest.switchb.config.ts",
 		"test:workshops:mysql": "vitest run --config vitest.workshops-mysql.config.ts",

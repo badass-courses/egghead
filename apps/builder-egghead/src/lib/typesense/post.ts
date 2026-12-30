@@ -1,16 +1,14 @@
 import 'server-only'
 
 import { isDeepStrictEqual } from 'node:util'
-import { isListedResource } from '@egghead/core/publication'
 import { EGGHEAD_TYPESENSE_COLLECTION_SCHEMA } from '@egghead/core/typesense-schema'
 import { db } from '@/db'
 import {
 	contentContributions,
 	contentResource,
 	contentResourceResource,
-	contentResourceTag,
 } from '@/db/schema'
-import { and, asc, eq, isNull } from 'drizzle-orm'
+import { and, eq, isNull } from 'drizzle-orm'
 import * as z from 'zod'
 import {
 	instructorMatchKey,
@@ -20,7 +18,6 @@ import { getEggheadResource, getEggheadUserProfile } from '@/lib/egghead'
 import { Post, PostAction } from '@/lib/posts'
 import { activeCredits, teacherCredits } from '@/lib/posts/credits'
 import { getCoursesForPost } from '@/lib/posts/read'
-import { siteAccess } from '@/lib/posts/site-access'
 import { eachInTurn } from '@/lib/utils/each-in-turn'
 
 import { createTypesenseClient, getTypesenseCollectionName } from './client'
@@ -32,6 +29,13 @@ import {
 	removeOldEntries,
 	writeOldEntry,
 } from './old-entries'
+import {
+	isCopiedCourse,
+	parentCourses,
+	publicResource,
+	searchContexts,
+	searchRows,
+} from './search-rows'
 import {
 	TypesenseInstructorSchema,
 	SearchPostFields,
@@ -60,7 +64,9 @@ export async function upsertPostToTypeSense(post: Post, action: PostAction) {
 	const collectionName = getTypesenseCollectionName()
 
 	const shouldIndex =
-		post.fields.state === 'published' && post.fields.visibility === 'public'
+		post.fields.state === 'published' &&
+		post.fields.visibility === 'public' &&
+		!isCopiedCourse(post)
 
 	if (!shouldIndex) {
 		await removePostFromTypeSense(post)
@@ -357,108 +363,14 @@ async function stagedCollection() {
 	return collection
 }
 
-type Resource = typeof contentResource.$inferSelect
-
-/** Whether search may lead to it. The same rule as egghead.io's lists. */
-function publicResource(
-	row: Pick<Resource, 'deletedAt' | 'fields'> | null | undefined,
-) {
-	return row && !row.deletedAt && isListedResource(row.fields ?? {})
-}
-
-async function parentCourses(id: string) {
-	const edges = await db.query.contentResourceResource.findMany({
-		where: and(
-			eq(contentResourceResource.resourceId, id),
-			isNull(contentResourceResource.deletedAt),
-		),
-		with: {
-			resourceOf: {
-				with: {
-					resourceOf: {
-						where: isNull(contentResourceResource.deletedAt),
-						with: { resourceOf: true },
-					},
-				},
-			},
-		},
-	})
-	// Match web's direct and section-based route selection, including ties.
-	const courses = edges
-		.flatMap((edge) => {
-			const parent = edge.resourceOf
-			if (!parent || parent.deletedAt) return []
-			if (parent.type !== 'section') return [edge]
-			// Sections commonly have no independent publication metadata.
-			return isListedResource(parent.fields ?? {}) ? parent.resourceOf : []
-		})
-		.flatMap(({ resourceOf: parent, position }) => {
-			if (
-				!publicResource(parent) ||
-				(parent.type !== 'course' && parent.fields?.postType !== 'course')
-			)
-				return []
-			const slug = parent.fields?.slug
-			if (typeof slug !== 'string' || !slug) return []
-			return [
-				{
-					position,
-					created: parent.createdAt?.getTime() ?? 0,
-					resource: {
-						id: parent.id,
-						type: 'course',
-						path: `/${slug}`,
-						slug,
-						title:
-							typeof parent.fields?.title === 'string'
-								? parent.fields.title
-								: slug,
-						eggheadPlaylistId: parent.fields?.eggheadPlaylistId,
-					},
-				},
-			]
-		})
-	courses.sort(
-		(a, b) =>
-			a.position - b.position ||
-			b.created - a.created ||
-			a.resource.id.localeCompare(b.resource.id),
-	)
-	return [
-		...new Map(courses.map(({ resource }) => [resource.id, resource])).values(),
-	]
-}
-
-/**
- * The row with what search says about it. Avoid getPost's version initialization
- * and its stripping of publication and access metadata. Only select the public
- * name from the creator.
- */
-async function searchRow(id: string) {
-	return db.query.contentResource.findFirst({
-		where: eq(contentResource.id, id),
-		with: {
-			createdBy: { columns: { name: true } },
-			contributions: {
-				where: activeCredits(),
-				with: {
-					contributionType: { columns: { slug: true } },
-					user: { columns: { name: true } },
-				},
-			},
-			tags: { with: { tag: true }, orderBy: asc(contentResourceTag.position) },
-		},
-	})
-}
-
 async function searchDocument(id: string) {
-	const row = await searchRow(id)
+	const [row] = await searchRows([id])
 	if (!row || !publicResource(row)) return null
 	if (row.id !== id || row.type !== 'post')
 		throw new Error('Invalid post identity')
 	const fields = SearchPostFields.parse(row.fields)
 	const { postType: type, slug, title } = fields
-	const parentResources = type === 'lesson' ? await parentCourses(id) : []
+	const parentResources = type === 'lesson' ? ((await parentCourses([id])).get(id) ?? []) : []
 	const courseLinked = parentResources.length > 0
 	const prefix =
 		type === 'podcast' && fields.contentResourceKind !== 'podcast-show'
@@ -582,23 +494,10 @@ async function stagedIndex(): Promise<Index> {
 /** The index the old site left. egghead.io still searches it. */
 const oldIndex: Index = {
 	prepare: async (id) => {
-		const row = await searchRow(id)
+		const [row] = await searchRows([id])
 		if (!row || !publicResource(row)) return { row, next: null }
-		const lesson = kindOf(row.fields) === 'lesson'
-		const [courses, access, children] = await Promise.all([
-			lesson ? parentCourses(id) : [],
-			siteAccess([row]),
-			lesson ? childrenOf(id) : [],
-		])
-		const video = children.find(
-			({ resource }) => resource?.type === 'videoResource' && !resource.deletedAt,
-		)?.resource
-		const duration = video?.fields?.duration
-		const entry = await oldEntry(row, {
-			access: access.get(id),
-			courses,
-			duration: typeof duration === 'number' ? duration : undefined,
-		})
+		const context = await searchContexts([row])
+		const entry = await oldEntry(row, context(id))
 		return { row, next: { entry, write: () => writeOldEntry(row, entry) } }
 	},
 	// By its numbers, so from the row, also when that is deleted. An imported row has

@@ -11,7 +11,8 @@ vi.mock("../../src/db/local-docker", () => ({
 }));
 
 import { getEggheadSitemapEntriesUncached, SITEMAP_STATIC_PATHS } from "../../src/content/sitemap";
-import { DOUBLE_LESSONS, LOOK_ALIKE_COURSES, RECORDED_AGAIN } from "../../src/routing/look-alikes";
+import { DOUBLE_LESSONS, LOOK_ALIKE_COURSES } from "@egghead/core/look-alikes";
+import { RECORDED_AGAIN } from "../../src/routing/look-alikes";
 
 const lists = {
   course: "ORDER BY course.updatedAt",

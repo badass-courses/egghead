@@ -24,6 +24,9 @@ export type Placed = {
 	} | null
 }
 
+/** Entries to look for. Every one that is here must fit. */
+export type Wanted = { ids?: string[]; kinds?: string[]; slugs?: string[] }
+
 /** The last part of a post's id. It's the end of its first address too. */
 const ownId = (id: string) => id.split('_').pop() ?? id
 
@@ -48,7 +51,7 @@ const KINDS = [...OWN_KINDS, 'lesson', 'playlist', 'talk', 'tip']
  * each from 1, so one number can stand for any of them. An id of our own can be
  * all digits too. The kinds keep to our own entries.
  */
-function searchEntries({ id, fields }: Placed) {
+export function searchEntries({ id, fields }: Placed): Wanted[] {
 	const numbered = (key: unknown, kinds: string[]) =>
 		key
 			? [{ kinds, ids: [`${key}`, ...kinds.map((kind) => `${kind}_${key}`)] }]
@@ -73,28 +76,40 @@ function searchEntries({ id, fields }: Placed) {
 
 /** The filter for a post's entries, but not `kept`. */
 export function entriesFilter(post: Placed, kept?: string) {
-	return searchEntries(post)
-		.map(({ kinds, ids }) => ({ kinds, ids: ids.filter((id) => id !== kept) }))
-		.filter(({ ids }) => ids.length)
-		.map(
-			({ kinds, ids }) =>
-				`(id:=[${ids.map((id) => `\`${id}\``).join(', ')}] && type:=[${kinds.join(', ')}])`,
-		)
-		.join(' || ')
+	return filterFor(
+		searchEntries(post)
+			.map(({ kinds, ids = [] }) => ({ kinds, ids: ids.filter((id) => id !== kept) }))
+			.filter(({ ids }) => ids.length),
+	)
 }
+
+const oneOf = (field: string, values?: string[]) =>
+	values ? [`${field}:=[${values.map((value) => `\`${value}\``).join(', ')}]`] : []
+
+export const filterFor = (wanted: Wanted[]) =>
+	wanted
+		.map(({ ids, kinds, slugs }) => {
+			const parts = [
+				...oneOf('id', ids),
+				...oneOf('slug', slugs),
+				...(kinds ? [`type:=[${kinds.join(', ')}]`] : []),
+			]
+			return parts.length > 1 ? `(${parts.join(' && ')})` : parts.join('')
+		})
+		.join(' || ')
 
 /**
  * The id to write under. Its number from Rails if it has one of its kind, so that a
  * save finds the entry it had, else its own. A write goes by the id alone, so where
  * somebody else's entry is, it's the next one that `searchEntries` finds again.
  */
-async function entryId(post: Placed, type: string, ours: Known[]) {
+async function entryId(post: Placed, type: string, ours: Known[], entriesOf: EntriesOf) {
 	const places = searchEntries(post)
-		.filter(({ kinds }) => kinds.includes(type))
-		.flatMap(({ ids }) => ids)
+		.filter(({ kinds }) => kinds?.includes(type))
+		.flatMap(({ ids = [] }) => ids)
 	for (const id of places) {
 		if (ours.some((entry) => entry.id === id)) return id
-		if (!(await entriesOf(`id:=[\`${id}\`]`)).length) return id
+		if (!(await entriesOf([{ ids: [id] }])).length) return id
 	}
 	throw new Error(`No free place in search for post ${post.id} of type ${type}`)
 }
@@ -106,7 +121,7 @@ const oldIndex = () => createTypesenseClient().collections(getTypesenseCollectio
  * An odd value is as good as none: it must not keep a post, or another one, from
  * being saved.
  */
-const KnownEntry = z.object({
+export const KnownEntry = z.object({
 	id: z.string(),
 	slug: z.string().nullish().catch(undefined),
 	path: z.string().nullish().catch(undefined),
@@ -117,17 +132,20 @@ const KnownEntry = z.object({
 })
 type Known = z.infer<typeof KnownEntry>
 
-async function entriesOf(filter_by: string) {
+/** Asks the index, or a copy of it. */
+export type EntriesOf = (wanted: Wanted[]) => Promise<Known[]>
+
+const askIndex: EntriesOf = async (wanted) => {
 	const { hits = [] } = await oldIndex()
 		.documents()
-		.search({ q: '*', filter_by, per_page: 50 })
+		.search({ q: '*', filter_by: filterFor(wanted), per_page: 50 })
 	return hits.map(({ document }) => KnownEntry.parse(document))
 }
 
 /** The old site wrote seconds. Together with our time of the save they'd read as 1970. */
 const inMilliseconds = (time: number) => (time < 1e11 ? time * 1000 : time)
 
-type Post = Placed & {
+export type Post = Placed & {
 	createdById: string
 	createdAt: Date | null
 	updatedAt: Date | null
@@ -158,7 +176,7 @@ const EntryFields = z.object({
 })
 
 const textOf = (value: unknown) => (typeof value === 'string' ? value : '')
-const displayName = (name?: string | null) => (name ? normalizeInstructorDisplayName(name) : '')
+export const displayName = (name?: string | null) => (name ? normalizeInstructorDisplayName(name) : '')
 const names = (entry: Known | undefined, name: string) =>
 	!!name && instructorMatchKey(entry?.instructor_name ?? '') === instructorMatchKey(name)
 
@@ -166,7 +184,7 @@ const names = (entry: Known | undefined, name: string) =>
  * The picture and the feed's address of a teacher, from an entry of another post they
  * are recorded for. A name alone proves nothing: two people can share one.
  */
-async function teacherElsewhere(userId: string, name: string) {
+async function teacherElsewhere(userId: string, name: string, entriesOf: EntriesOf) {
 	const credits = await db.query.contentContributions.findMany({
 		where: and(eq(contentContributions.userId, userId), activeCredits()),
 		with: {
@@ -182,7 +200,7 @@ async function teacherElsewhere(userId: string, name: string) {
 		// A question this long still fits into an address.
 		.slice(0, 10)
 	if (!slugs.length) return
-	const entries = await entriesOf(`slug:=[${slugs.map((slug) => `\`${slug}\``).join(', ')}]`)
+	const entries = await entriesOf([{ slugs }])
 	return entries.find((entry) => entry.instructor && names(entry, name))
 }
 
@@ -190,7 +208,7 @@ async function teacherElsewhere(userId: string, name: string) {
  * The teacher to write. Whoever is recorded as such, else the one who is there
  * already, else the post's owner. The same order as in the mode with Rails.
  */
-async function teacherOf(post: Post, entries: Known[]) {
+async function teacherOf(post: Post, entries: Known[], entriesOf: EntriesOf) {
 	const known = entries.find((entry) => entry.instructor_name) ?? entries[0]
 	const recorded = teacherCredits(post.contributions, post.createdById)
 	const [first] = recorded
@@ -205,14 +223,14 @@ async function teacherOf(post: Post, entries: Known[]) {
 		return known
 	}
 	if (names(known, name)) return known
-	const elsewhere = await teacherElsewhere(teacher?.userId ?? post.createdById, name)
+	const elsewhere = await teacherElsewhere(teacher?.userId ?? post.createdById, name, entriesOf)
 	return elsewhere ?? { instructor_name: name, instructor: { name } }
 }
 
 /** Without the number from Rails: the index has no field for that one yet. */
 const EntryTag = EggheadTagSchema.extend({ fields: EggheadTagFieldsSchema.omit({ id: true }) })
 
-type Context = {
+export type Context = {
 	/** Who can watch it on egghead.io, for a lesson or a course. */
 	access: PostAccess | undefined
 	/** The courses egghead.io shows it in, the main one first. */
@@ -226,19 +244,23 @@ type Context = {
  * Everything comes from our own records or from the entry that is there. The other
  * mode asks Rails for the same.
  */
-export async function oldEntry(post: Post, { access, courses, duration }: Context) {
+export async function oldEntry(
+	post: Post,
+	{ access, courses, duration }: Context,
+	entriesOf = askIndex,
+) {
 	const fields = EntryFields.parse(post.fields)
 	const { slug, title } = fields
 	const kind = kindOf(post.fields)
 	// The old index calls courses that.
 	const type = kind === 'course' ? 'playlist' : kind
-	const found = await entriesOf(entriesFilter(post))
-	const id = await entryId(post, type, found)
+	const found = await entriesOf(searchEntries(post))
+	const id = await entryId(post, type, found, entriesOf)
 	// Its own entry first. Before that, it may have been another kind. The others go
 	// afterwards, so what only they know is kept too.
 	const entries = found.toSorted((a, b) => Number(b.id === id) - Number(a.id === id))
 	const kept = <T>(read: (entry: Known) => T) => entries.map(read).find(Boolean) || undefined
-	const teacher = await teacherOf(post, entries)
+	const teacher = await teacherOf(post, entries, entriesOf)
 	const primary = post.tags.find(({ tagId }) => tagId === fields.primaryTagId)?.tag
 	const primaryTag = EntryTag.safeParse(primary)
 	const primaryImage = textOf(primary?.fields?.image_url)

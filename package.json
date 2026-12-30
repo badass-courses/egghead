@@ -72,6 +72,7 @@
     "signup:index:load": "tsx --tsconfig apps/web/tsconfig.json scripts/legacy-identity-index.ts",
     "access:cold:test": "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test scripts/cold-recovery.test.ts",
     "lessons:import": "tsx --tsconfig apps/web/tsconfig.json scripts/rails-lessons-import.ts",
+    "search:check": "pnpm --silent --filter @egghead/builder search:check",
     "lessons:import:test": "node --import tsx --test scripts/rails-lessons-input.test.ts",
     "lessons:import:mysql-test": "MYSQL_SCHEMA_URL=$LESSONS_IMPORT_MYSQL_URL node --import tsx scripts/mysql-schema-load.ts apps/builder-egghead/test/fixtures/live-schema.sql && node --import tsx --test scripts/rails-lessons-import.mysql.test.ts && pnpm --filter @egghead/web exec vitest run test/content/rails-lessons-player.mysql.test.ts",
     "progress:import": "tsx --tsconfig apps/web/tsconfig.json scripts/progress-import.ts",
