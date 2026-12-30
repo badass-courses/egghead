@@ -80,6 +80,7 @@ describe("the stored addresses", () => {
     "https://",
     "https://github.com@elsewhere.test/a",
     "https://me:secret@github.com/a",
+    "https://:secret@github.com/a",
     42,
     null,
     { href: REPO },
