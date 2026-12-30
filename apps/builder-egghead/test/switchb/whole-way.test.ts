@@ -969,7 +969,7 @@ it.skipIf(!mysqlUrl)(
 		expect(await titled('post_byhanddraft', { state: 'draft', slug: 'old-words~h4nd2' }))
 			.toBe('new-words~h4nd2')
 
-		// The same through the tool alone: a draft, published, renamed, taken back, renamed.
+		// Taken back through the tool, it keeps its address too.
 		await mcp('unpublish_post', { id: 'post_byhandlive' })
 		await mcp('update_post', { id: 'post_byhandlive', fields: { title: 'Newer words' } })
 		expect((await stored('post_byhandlive')).post?.fields).toMatchObject({
@@ -978,7 +978,18 @@ it.skipIf(!mysqlUrl)(
 		await mcp('update_draft', { id: 'post_byhandlive', title: 'Newest words' })
 		expect((await stored('post_byhandlive')).post?.fields.slug).toBe('old-words~h4nd1')
 
-		// Published by somebody else between our reading and our saving.
+		// Renamed by somebody else between our reading and our saving, which sends no title.
+		wires.beforeLock.mockImplementationOnce(async () => {
+			await pool.query(
+				"UPDATE egghead_ContentResource SET fields=JSON_SET(fields,'$.title','Their words','$.slug','their-words~h4nd2') WHERE id='post_byhanddraft'",
+			)
+		})
+		await mcp('update_post', { id: 'post_byhanddraft', fields: { summary: 'Ours' } })
+		expect((await stored('post_byhanddraft')).post?.fields).toMatchObject({
+			title: 'Their words', summary: 'Ours', slug: 'their-words~h4nd2',
+		})
+
+		// Published by somebody else in the same moment.
 		wires.beforeLock.mockImplementationOnce(async () => {
 			await pool.query(
 				"UPDATE egghead_ContentResource SET fields=JSON_SET(fields,'$.state','published') WHERE id='post_byhanddraft'",
@@ -986,7 +997,7 @@ it.skipIf(!mysqlUrl)(
 		})
 		await mcp('update_post', { id: 'post_byhanddraft', fields: { title: 'Newer words' } })
 		expect((await stored('post_byhanddraft')).post?.fields).toMatchObject({
-			title: 'Newer words', state: 'published', slug: 'new-words~h4nd2',
+			title: 'Newer words', state: 'published', slug: 'their-words~h4nd2',
 		})
 		for (const id of ['oldcourse', 'post_e1d1t', 'post_byhandlive', 'post_byhanddraft']) {
 			await pool.query('DELETE FROM egghead_ContentResource WHERE id=?', [id])
