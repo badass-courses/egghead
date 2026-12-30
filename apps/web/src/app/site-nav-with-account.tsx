@@ -4,10 +4,13 @@ import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 
 import {
+  ANONYMOUS_NAV_ACCOUNT,
   NAV_ACCOUNT_LATER_MS,
   onNavAccountChange,
+  onSignedOutInAnotherTab,
   parseNavAccountState,
   shouldRefreshNavAccount,
+  tellOtherTabsSignedOut,
   type NavAccountChange,
   type NavAccountState,
 } from "../coursebuilder/nav-account";
@@ -96,6 +99,9 @@ function settles(change: OpenChange, account: NavAccountState) {
 // That check can come too early, because the action may still be running when its
 // form goes, or it can fail. Then the minute isn't used up, and it is made once
 // more by itself, NAV_ACCOUNT_LATER_MS later. See `settles`.
+//
+// Once the server says that nobody is signed in any more, the other open tabs hear of it.
+// They share the session, so they show it at once and ask nothing.
 export function SiteNavWithAccount({ freeMode = false }: { freeMode?: boolean }) {
   const pathname = usePathname();
   const router = useRouter();
@@ -111,19 +117,35 @@ export function SiteNavWithAccount({ freeMode = false }: { freeMode?: boolean })
   // On its own, not with the checks below: signing out leads to another page, and the
   // form's page can go after those have stopped listening.
   useEffect(() => {
-    const stop = onNavAccountChange((change) => {
-      clearTimeout(open.current?.timer);
-      open.current = { ...change, last: false };
-      // An open check may have been answered before the change.
+    /** An open check may have been answered before what we've just heard. */
+    const dropCheck = () => {
       inFlight.current?.abort();
       inFlight.current = null;
+    };
+    const forget = () => {
+      clearTimeout(open.current?.timer);
+      open.current = null;
+    };
+    const stop = onNavAccountChange((change) => {
+      // Another change doesn't settle a sign-out that's still open.
+      const signsOut = change.signsOut || open.current?.signsOut === true;
+      forget();
+      open.current = { ...change, signsOut, last: false };
+      dropCheck();
       if (change.signsOut) setState("failed");
       setAsked((last) => last + 1);
     });
+    const stopOthers = onSignedOutInAnotherTab(() => {
+      forget();
+      // A check that's dropped doesn't count. Somebody can be signed in again by now.
+      if (inFlight.current) lastStartedAt.current = null;
+      dropCheck();
+      setState(ANONYMOUS_NAV_ACCOUNT);
+    });
     return () => {
       stop();
-      clearTimeout(open.current?.timer);
-      open.current = null;
+      stopOthers();
+      forget();
     };
   }, []);
 
@@ -146,6 +168,7 @@ export function SiteNavWithAccount({ freeMode = false }: { freeMode?: boolean })
 
     const compare = (change: OpenChange, account: NavAccountState) => {
       if (!settles(change, account)) return askLater(change);
+      if (change.signsOut && account.displayName === null) tellOtherTabsSignedOut();
       clearTimeout(change.timer);
       open.current = null;
     };
