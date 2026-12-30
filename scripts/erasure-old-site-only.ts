@@ -470,7 +470,15 @@ async function readFacts(input: {
         (stripe?.paidChargesAfterErasure ?? 0) > 0),
   };
   // Whose contact it also is proves nothing, so it holds nobody. But it is said.
-  const said = { elsewhere, otherAddresses, otherAddressesUnowned, alsoContactOf: contactOf };
+  const said = {
+    elsewhere,
+    otherAddresses,
+    otherAddressesUnowned,
+    // Another address of theirs that is somebody else's login and account here. It isn't
+    // looked at any further, so whoever approves the deletion has to know.
+    otherAddressesOfOthers: excused.size,
+    alsoContactOf: contactOf,
+  };
   return { facts, here, said, railsUserId: person?.id ?? null, contacts, excused };
 }
 
@@ -711,6 +719,7 @@ export async function runOldSiteOnly(
       refusals,
       alsoContactOf: said.alsoContactOf,
       otherAddressesUnowned: said.otherAddressesUnowned,
+      otherAddressesOfOthers: said.otherAddressesOfOthers,
     };
     if (!plan) {
       await writeBridgePrivate(planPath, planText(drafted));
