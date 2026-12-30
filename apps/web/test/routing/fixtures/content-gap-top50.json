@@ -11,7 +11,7 @@
   },
   {
     "source": "/lessons/tools-http-response-codes-3xx-redirection",
-    "destination": "/",
+    "destination": "/tools-http-response-codes-3xx-redirection",
     "rank": 3
   },
   {
@@ -51,7 +51,7 @@
   },
   {
     "source": "/lessons/javascript-use-jest-s-snapshot-testing-feature",
-    "destination": "/q/javascript",
+    "destination": "/javascript-use-jest-s-snapshot-testing-feature",
     "rank": 11
   },
   {
@@ -106,7 +106,7 @@
   },
   {
     "source": "/lessons/html-5-use-the-border-radius-css-property-to-add-rounded-corners-to-elements",
-    "destination": "/q/html",
+    "destination": "/html-5-use-the-border-radius-css-property-to-add-rounded-corners-to-elements",
     "rank": 22
   },
   {
@@ -156,7 +156,7 @@
   },
   {
     "source": "/lessons/cloudflare-set-up-cloudflare-workers-locally-with-cloudflare-wrangler",
-    "destination": "/q/cloudflare",
+    "destination": "/cloudflare-set-up-cloudflare-workers-locally-with-cloudflare-wrangler",
     "rank": 32
   },
   {
@@ -226,7 +226,7 @@
   },
   {
     "source": "/lessons/supabase-create-a-new-supabase-project",
-    "destination": "/q/supabase",
+    "destination": "/supabase-create-a-new-supabase-project",
     "rank": 46
   },
   {
