@@ -14,30 +14,60 @@ export const RAILS_HOST_CONDITION = { type: "host", value: "app\\.egghead\\.io" 
 const PAGE_REDIRECTS = new Map([
   ["/", "/"],
   ["/about", "/"],
+  ["/stories", "/success-stories"],
   ["/robots.txt", "/robots.txt"],
+  ["/favicon.ico", "/favicon.ico"],
   ["/sitemap.xml", "/sitemap.xml"],
+  ["/sitemap.xml.gz", "/sitemap.xml"],
+  ["/video-sitemap.xml", "/sitemap.xml"],
   ["/profile", "/profile"],
+  ["/membership", "/profile"],
+  ["/subscription", "/profile"],
+  ["/card", "/profile"],
+  ["/favorites", "/profile"],
+  ["/watch_later", "/profile"],
   ["/users/edit", "/profile"],
+  ["/invoices", "/invoices"],
+  ["/pricing", "/pricing"],
+  ["/signup", "/pricing"],
+  ["/course_passes/new", "/pricing"],
   ["/login", "/login"],
   ["/users/sign_in", "/login"],
   ["/users/sign_up", "/pricing"],
   ["/users/github_passthrough", "/login"],
   ["/users/password/new", "/login"],
   ["/users/password/edit", "/login"],
+  ["/users/edit_password", "/login"],
+  ["/users/confirmation", "/login"],
+  ["/users/confirmation/new", "/login"],
+  ["/users/unlock", "/login"],
+  ["/users/unlock/new", "/login"],
+  ["/users/auth/github", "/login"],
+  ["/users/auth/github/callback", "/login"],
   ["/courses", "/courses"],
+  ["/courses/for", "/courses"],
   ["/playlists", "/courses"],
+  ["/series", "/courses"],
+  ["/redux-1", "/courses/getting-started-with-redux"],
+  ["/redux-2", "/courses/building-react-applications-with-idiomatic-redux"],
   ["/instructors", "/instructors"],
   ["/lessons", "/lessons"],
+  ["/video", "/lessons"],
+  ["/videos", "/lessons"],
   ["/articles", "/blog"],
   ["/search", "/q"],
   ["/browse", "/q"],
+  ["/tags", "/q"],
+  ["/community", "/q"],
+  ["/technologies", "/q"],
   ["/talks", "/talks"],
 ]);
 
 const PUBLIC_FEEDS = new Set(["/feed", "/feed.rss", "/lessons/feed", "/lessons/feed.rss"]);
 const MEMBER_FEEDS =
   /^\/(?:lessons\/pro_feed|courses\/[^/]+\/course_feed|playlists\/[^/]+\/playlist_feed|instructors\/[^/]+\/feed)(?:\.rss)?$/;
-const LEGACY_MAGIC_LINK = /^\/token\/[^/]+$/;
+// The button on Rails' own sign-in page posts to the bare address.
+const LEGACY_MAGIC_LINK = /^\/token(?:\/[^/]+)?$/;
 const RETIRED_API = /^\/(?:oauth(?:\/|$)|api\/v1(?:\/|$)|graphql(?:\/|$)|current_user(?:\.json)?$)/;
 const RETIRED_SAML =
   /^\/(?:saml-(?:login|consume|metadata)|saml_(?:sessions|certificates))(?:\/|$)/;
@@ -50,12 +80,25 @@ const WEBHOOKS = new Set([
 ]);
 const KIT_EVENTS = /^\/(?:kcd_)?convertkit_events(?:\/|$)/;
 const OLD_MAIL = /^\/(?:mailkick\/subscriptions\/|unsubscribed$|confirm\/)/;
+const INVOICE = /^\/invoice(?:\/|$)/;
+// Requests for payment and quotes were agreed by hand, so a person answers.
+const OLD_OFFER = /^\/(?:ask$|pay\/|payment_requests\/|sales_quotes\/)/;
+const SHORT_LINK = /^\/s\/[^/]+$/;
 const PROFILE = /^\/users\/\d+$/;
 const CONTENT_PAGE =
-  /^\/(?:courses|playlists|series|lessons|instructors|articles)\/[a-z0-9][a-z0-9_~-]*$/i;
+  /^\/(?:courses|playlists|series|lessons|instructors|articles|talks)\/[a-z0-9][a-z0-9_~-]*$/i;
 const PODCAST_PAGE = /^\/podcasts\/(?!new$)[a-z0-9][a-z0-9_~-]*$/i;
+// Pages under a content page that have no page here. Their content does. Old
+// comment emails link to "mute", and this site has no comment threads.
+const CONTENT_SUBPAGE =
+  /^(\/(?:courses|playlists|lessons|articles|podcasts|talks|instructors)\/[a-z0-9][a-z0-9_~-]*)\/edit$|^(\/lessons\/[a-z0-9][a-z0-9_~-]*)\/comments\/\d+\/(?:un)?mute$/i;
 const LESSON_EMBED = /^\/lessons\/[a-z0-9][a-z0-9_~-]*\/embed$/i;
 const BROWSE = /^\/browse\/[a-z0-9_-]+(?:\/([a-z0-9][a-z0-9_-]*(?:\.[a-z0-9_-]+)*))?$/i;
+const TOPIC =
+  /^\/(?:courses\/for|tags|technologies)\/([a-z0-9][a-z0-9_-]*(?:\.[a-z0-9_-]+)*)(?:\/series)?$/i;
+const COMMUNITY_PAGE = /^\/community\/[a-z0-9_-]+$/i;
+const PRICING_PAGE = /^\/pricing\/[a-z0-9_-]+$/i;
+const VIDEO_PAGE = /^\/videos?\/[a-z0-9_-]+$/i;
 
 export function isLegacyGiftPath(path: string) {
   return path === "/gifts" || path.startsWith("/gifts/");
@@ -75,8 +118,14 @@ export function railsHostRoute(pathname: string): RailsHostRoute {
   if (RETIRED_API.test(path)) return { kind: "retire", reason: "legacy-api" };
   if (RETIRED_SAML.test(path)) return { kind: "retire", reason: "saml" };
   if (WEBHOOKS.has(path) || KIT_EVENTS.test(path)) return { kind: "retry-webhook" };
-  if (OLD_MAIL.test(path)) {
+  if (OLD_MAIL.test(path) || OLD_OFFER.test(path)) {
     return { kind: "redirect", location: `${EGGHEAD_ORIGIN}/contact`, status: 307 };
+  }
+  if (INVOICE.test(path)) {
+    return { kind: "redirect", location: `${EGGHEAD_ORIGIN}/invoices`, status: 307 };
+  }
+  if (SHORT_LINK.test(path)) {
+    return { kind: "redirect", location: `${EGGHEAD_ORIGIN}/`, status: 307 };
   }
   if (isLegacyGiftPath(path)) {
     return { kind: "redirect", location: `${EGGHEAD_ORIGIN}/gifts/claim`, status: 307 };
@@ -85,6 +134,10 @@ export function railsHostRoute(pathname: string): RailsHostRoute {
   if (path === "/podcasts" || PODCAST_PAGE.test(path)) {
     return { kind: "redirect", location: EGGHEAD_ORIGIN + path, status: 307 };
   }
+
+  const subpage = CONTENT_SUBPAGE.exec(path);
+  const content = subpage?.[1] ?? subpage?.[2];
+  if (content) return railsHostRoute(content);
 
   const forward = contentForward(pathname);
   if (forward) {
@@ -107,7 +160,10 @@ function canonicalPath(path: string): string | null {
   if (exact) return exact;
   if (PROFILE.test(path)) return "/profile";
   if (CONTENT_PAGE.test(path) || LESSON_EMBED.test(path)) return path;
-  const browse = BROWSE.exec(path);
-  if (!browse) return null;
-  return browse[1] ? `/q/${browse[1]}` : "/q";
+  if (PRICING_PAGE.test(path)) return "/pricing";
+  if (VIDEO_PAGE.test(path)) return "/lessons";
+  if (COMMUNITY_PAGE.test(path)) return "/q";
+  const topic = TOPIC.exec(path) ?? BROWSE.exec(path);
+  if (!topic) return null;
+  return topic[1] ? `/q/${topic[1]}` : "/q";
 }

@@ -16,7 +16,6 @@ import nextConfig from "../../next.config";
 import { describeResponse, replay } from "../../scripts/rails-host-replay";
 import { config, proxy } from "../../src/proxy";
 import { LEGACY_REDIRECTS } from "../../src/routing/legacy-redirects";
-import { serveLegacyShortLink } from "../../src/routing/legacy-short-links";
 import { railsHostRoute } from "../../src/routing/rails-host";
 import { ROUTE_INVENTORY } from "../../src/routing/route-inventory";
 import { firstMatch, redirectIdFor, redirects, resolveAppRoute } from "./route-table";
@@ -123,6 +122,94 @@ for (const [from, to, status] of [
   });
 }
 
+for (const [from, to, status] of [
+  ["/pricing", "/pricing", 301],
+  ["/pricing/annual", "/pricing", 301],
+  ["/signup", "/pricing", 301],
+  ["/course_passes/new", "/pricing", 301],
+  ["/membership", "/profile", 301],
+  ["/subscription", "/profile", 301],
+  ["/card", "/profile", 301],
+  ["/favorites", "/profile", 301],
+  ["/watch_later", "/profile", 301],
+  ["/invoice", "/invoices", 307],
+  ["/invoice/sample-code", "/invoices", 307],
+  ["/invoices", "/invoices", 301],
+  ["/users/edit_password", "/login", 301],
+  ["/users/confirmation", "/login", 301],
+  ["/users/confirmation/new", "/login", 301],
+  ["/users/unlock", "/login", 301],
+  ["/users/unlock/new", "/login", 301],
+  ["/users/auth/github", "/login", 301],
+  ["/users/auth/github/callback", "/login", 301],
+  ["/s/abc123", "/", 307],
+  ["/s/%21", "/", 307],
+  ["/ask", "/contact", 307],
+  ["/pay/sample-code", "/contact", 307],
+  ["/payment_requests/sample-code/accept", "/contact", 307],
+  ["/sales_quotes/sample-code", "/contact", 307],
+  ["/stories", "/success-stories", 301],
+  ["/favicon.ico", "/favicon.ico", 301],
+  ["/sitemap.xml.gz", "/sitemap.xml", 301],
+  ["/video-sitemap.xml", "/sitemap.xml", 301],
+  ["/series", "/courses", 301],
+  ["/courses/for", "/courses", 301],
+  ["/courses/for/react", "/q/react", 301],
+  ["/technologies", "/q", 301],
+  ["/technologies/react", "/q/react", 301],
+  ["/technologies/react/series", "/q/react", 301],
+  ["/tags", "/q", 301],
+  ["/tags/Vue.js", "/q/Vue.js", 301],
+  ["/community", "/q", 301],
+  ["/community/resources", "/q", 301],
+  ["/redux-1", "/courses/getting-started-with-redux", 301],
+  ["/redux-2", "/courses/building-react-applications-with-idiomatic-redux", 301],
+  ["/video", "/lessons", 301],
+  ["/videos", "/lessons", 301],
+  ["/video/sample_Video-1", "/lessons", 301],
+  ["/videos/sample", "/lessons", 301],
+  ["/talks/example-talk", "/talks/example-talk", 301],
+  ["/lessons/example-lesson/edit", "/lessons/example-lesson", 301],
+  ["/courses/example-course/edit", "/courses/example-course", 301],
+  ["/playlists/example-course/edit", "/playlists/example-course", 301],
+  ["/articles/example-article/edit", "/articles/example-article", 301],
+  ["/instructors/example-name/edit", "/instructors/example-name", 301],
+  ["/talks/example-talk/edit", "/talks/example-talk", 301],
+  ["/podcasts/example-episode/edit", "/podcasts/example-episode", 307],
+  ["/lessons/example-lesson/comments/12/mute", "/lessons/example-lesson", 301],
+  ["/lessons/example-lesson/comments/12/unmute", "/lessons/example-lesson", 301],
+  // The lesson moved, so its subpages go straight to the new address.
+  [
+    "/lessons/react-creating-a-d3-force-layout-in-react/comments/12/mute",
+    "/creating-a-d3-force-layout-in-react-eba76101",
+    308,
+  ],
+] as const) {
+  void test(`an old link to ${from} still leads to a page`, () => {
+    for (const path of [from, `${from}/`]) {
+      for (const method of ["GET", "HEAD"]) {
+        const response = proxy(request(`${path}?token=discard`, method));
+        assert.equal(response.status, status, path);
+        assert.equal(response.headers.get("location"), `https://egghead.io${to}`, path);
+        assert.equal(response.headers.get("cache-control"), "no-store");
+        assert.equal(response.headers.get("referrer-policy"), "no-referrer");
+      }
+    }
+    for (const method of ["POST", "PATCH", "PUT", "DELETE"]) {
+      const response = proxy(request(from, method));
+      assert.equal(response.status, 405, method);
+      assert.equal(response.headers.get("location"), null);
+    }
+    assert.ok(resolveAppRoute(to), to);
+  });
+}
+
+void test("an open sign-in page from the old site says where to get a new link", async () => {
+  const response = proxy(request("/token", "POST"));
+  assert.equal(response.status, 410);
+  assert.match(await response.text(), /https:\/\/egghead\.io\/login/);
+});
+
 void test("gift details stay out of headers, bodies, logs and the replay report", async (t) => {
   const log = (["log", "info", "warn", "error", "debug"] as const).map(
     (level) => t.mock.method(console, level, () => {}).mock,
@@ -148,8 +235,8 @@ void test("browse accepts dots only inside a tag and leaves unrelated paths unma
     "/browse/x/one%2Ftwo",
     "/admin",
     "/admin/example",
-    "/tags",
-    "/tags/example",
+    "/tags/one%2Ftwo",
+    "/technologies/one/two",
     "/downloads",
     "/users/auth/example",
     "/gifts-other",
@@ -241,99 +328,6 @@ void test("member feeds are gone only on the legacy host and never repeat tokens
   }
 });
 
-void test("the short-link edge serves only reviewed public targets and never forwards query strings", async () => {
-  const code = "abc123";
-  const path = `/s/${code}`;
-  const lookupPublicTarget = async (key: string) => {
-    assert.equal(key, code);
-    return "http://app.egghead.io/lessons/sample-lesson/";
-  };
-  const hit = await serveLegacyShortLink(request(`${path}?token=fake`, "HEAD"), {
-    lookupPublicTarget,
-  });
-  assert.equal(hit?.status, 301);
-  assert.equal(hit.headers.get("location"), "https://egghead.io/lessons/sample-lesson");
-  assert.equal(hit.body, null);
-
-  const reviewed = "https://example.test/public";
-  const external = await serveLegacyShortLink(request(path), {
-    lookupPublicTarget: async () => reviewed,
-    allowedOffsiteTargets: new Set([reviewed]),
-  });
-  assert.equal(external?.headers.get("location"), reviewed);
-  assert.equal(proxy(request(path)).status, 410, "origin has no private store");
-});
-
-void test("short links use Host even when the request URL names another host", async () => {
-  let lookups = 0;
-  const store = {
-    lookupPublicTarget: async () => {
-      lookups += 1;
-      return "https://egghead.io/lessons/sample";
-    },
-  };
-  const nonLegacy = new Request("https://app.egghead.io/s/abc123", {
-    headers: { host: "beta.egghead.io" },
-  });
-  assert.equal(await serveLegacyShortLink(nonLegacy, store), undefined);
-  assert.equal(lookups, 0);
-
-  const legacy = new Request("https://beta.egghead.io/s/abc123", {
-    headers: { host: legacyHost },
-  });
-  const response = await serveLegacyShortLink(legacy, store);
-  assert.equal(response?.status, 301);
-  assert.equal(response.headers.get("location"), "https://egghead.io/lessons/sample");
-  assert.equal(lookups, 1);
-});
-
-void test("short-link misses and unapproved or credential-bearing targets are 410", async () => {
-  const rejected = [
-    undefined,
-    { location: "https://egghead.io/lessons/sample" },
-    "//egghead.io/lessons/sample",
-    "https://user:password@egghead.io/lessons/sample",
-    "https://egghead.io/lessons/sample?token=fake",
-    "https://egghead.io/token/fake",
-    "https://egghead.io/lessons/%2Fsample",
-    "https://example.test/public",
-    "https://example.test/public?token=fake",
-  ];
-  await Promise.all(
-    rejected.map(async (target) => {
-      const response = await serveLegacyShortLink(request("/s/abc123"), {
-        lookupPublicTarget: async () => target,
-        allowedOffsiteTargets: new Set(["https://example.test/public?token=fake"]),
-      });
-      assert.equal(response?.status, 410);
-      assert.equal(response.headers.get("location"), null);
-    }),
-  );
-});
-
-void test("the short-link lookup stays on the legacy host and treats store outages as retryable", async () => {
-  let calls = 0;
-  const store = {
-    lookupPublicTarget: async () => {
-      calls += 1;
-      throw new Error("not for the response");
-    },
-  };
-  assert.equal(
-    await serveLegacyShortLink(request("/s/abc123", "GET", currentHost), store),
-    undefined,
-  );
-  assert.equal(await serveLegacyShortLink(request("/feed"), store), undefined);
-  assert.equal((await serveLegacyShortLink(request("/s/%21"), store))?.status, 410);
-  assert.equal((await serveLegacyShortLink(request("/s/abc123", "POST"), store))?.status, 405);
-  assert.equal(calls, 0);
-  const outage = await serveLegacyShortLink(request("/s/abc123"), store);
-  assert.equal(outage?.status, 503);
-  assert.equal(outage.headers.get("retry-after"), "300");
-  assert.equal(outage.body, null);
-  assert.equal(calls, 1);
-});
-
 void test("company sign-on is gone only on the legacy host", () => {
   const samples = ROUTE_INVENTORY.filter(
     ({ disposition }) => disposition.class === "build" && disposition.lane === "saml-sso",
@@ -413,7 +407,7 @@ function sampleRequest(path: string) {
   return `GET\t${path}\t1\t1`;
 }
 
-void test("the old host forwards podcast pages but leaves edits and other subpages alone", () => {
+void test("the old host forwards podcast pages but leaves other subpages alone", () => {
   const path = "/podcasts/example-episode";
   assert.deepEqual(railsHostRoute("/podcasts"), {
     kind: "redirect",
@@ -428,7 +422,7 @@ void test("the old host forwards podcast pages but leaves edits and other subpag
   assert.equal(proxy(request("/podcasts/new")).status, 404);
   assert.equal(proxy(request(path, "POST")).status, 405);
   assert.equal(proxy(request(path, "GET", currentHost)).headers.get("location"), null);
-  for (const suffix of ["/edit", "/other", "%2Fedit", ".json"]) {
+  for (const suffix of ["/other", "/other/edit", "%2Fedit", ".json"]) {
     assert.equal(proxy(request(path + suffix)).status, 404);
   }
 });
@@ -583,7 +577,6 @@ void describe("legacy address replay", () => {
     ["GET\t/missing.txt\t1\t1", "no rule"],
     ["POST\t/login\t1\t1", "no rule"],
     ["POST\t/stripe_events.json\t1\t1", "retry"],
-    ["GET\t/s/sample\t1\t1", "not checked"],
   ] as const) {
     void test(`${line} requires review even with a single caller`, async (t) => {
       const get = t.mock.method(globalThis, "fetch", async () => new Response());
@@ -658,7 +651,7 @@ void describe("legacy address replay", () => {
         ["no rule", 404],
         ["redirect", 301],
         ["feed", 200],
-        ["not checked", 410],
+        ["redirect", 307],
         ["no rule", 405],
         ["retry", 503],
       ],

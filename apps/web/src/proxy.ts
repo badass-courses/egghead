@@ -11,7 +11,6 @@ import {
   oldMailDestination,
   recoveryDestination,
 } from "./routing/legacy-redirects";
-import { isLegacyShortLinkPath, legacyShortLinkGone } from "./routing/legacy-short-links";
 import { EGGHEAD_ORIGIN, isRailsHost, railsHostRoute } from "./routing/rails-host";
 import { replacedLessonDestination } from "./routing/replaced-lessons";
 import { workshopInvoicePath } from "./workshops/invoice-address";
@@ -154,9 +153,6 @@ export function proxy(request: NextRequest) {
     });
   }
   if (route.kind === "unmapped") {
-    // The private edge resolver owns hits. A short link that reaches origin
-    // has no approved target here; never send it to the homepage.
-    if (isLegacyShortLinkPath(request.nextUrl.pathname)) return legacyShortLinkGone();
     return new Response(null, { status: 404, headers: PRIVATE_HEADERS });
   }
   if (request.method !== "GET" && !isHead) {
