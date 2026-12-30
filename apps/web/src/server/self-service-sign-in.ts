@@ -15,6 +15,8 @@ import { signIn } from "./auth";
 import { isBetaAuthEnabled, requireBetaAuthSuppressionKey } from "../coursebuilder/auth-capability";
 import { admitLoginOnlyRequest } from "../coursebuilder/login-only-response-floor";
 import { withLoginOnlyDeferredWork } from "../coursebuilder/login-only-deferred-work";
+import { isMembershipApex } from "../membership-host";
+import { oldAccountsBack } from "../signup/signin-link";
 import { redirect } from "next/navigation";
 import { z } from "zod";
 import { parseBetaAuthEmail } from "../coursebuilder/beta-auth-email-identity";
@@ -24,7 +26,7 @@ import { safeCallbackPath } from "./auth-callback-path";
  * public Auth.js route keeps its ordinary config and strict token adapter.
  * There is no client-provided purpose flag or process-wide bypass state.
  */
-async function withOwnFormAdmission<T>(operation: () => Promise<T>) {
+async function withOwnFormAdmission<T>(returnPath: () => unknown, operation: () => Promise<T>) {
   const canary = isLoginOnlyCanary();
   const finish = canary ? admitLoginOnlyRequest() : undefined;
   if (canary && !finish) redirect("/login?error=EmailSignin");
@@ -35,11 +37,21 @@ async function withOwnFormAdmission<T>(operation: () => Promise<T>) {
       await finish?.();
     }
   };
-  return canary ? withLoginOnlyDeferredWork(run) : run();
+  if (!canary) return run();
+  // Only this form on egghead.io offers an old account, never the public Auth.js route. Off,
+  // there is nothing to run, so the request does what it always did.
+  if (!oldAccountsBack() || !isMembershipApex()) return withLoginOnlyDeferredWork(run);
+  return withLoginOnlyDeferredWork(run, async (email, latestStartAt) => {
+    const { sendOldAccountLink } = await import("../signup/old-account");
+    await sendOldAccountLink({ email, next: returnPath(), latestStartAt });
+  });
 }
 
 export function signInFromOwnForm(input: { email: string; form: FormData }) {
-  return withOwnFormAdmission(() => checkedOwnFormSignIn(input));
+  return withOwnFormAdmission(
+    () => input.form.get("redirectTo"),
+    () => checkedOwnFormSignIn(input),
+  );
 }
 
 /** Action entry: admission/timer precede FormData.get, callback validation,
@@ -48,7 +60,8 @@ export function signInFromOwnForm(input: { email: string; form: FormData }) {
  * (no project override). Edge Firewall rules protect that pre-action work.
  */
 export function signInEmailAction(callbackUrl: string, formData: FormData) {
-  return withOwnFormAdmission(async () => {
+  const next = () => callbackUrl;
+  return withOwnFormAdmission(next, async () => {
     const emailValue = formData.get("email");
     const returnPath = safeCallbackPath(callbackUrl);
     const email = isBetaAuthEnabled()

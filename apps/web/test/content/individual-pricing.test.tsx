@@ -1157,6 +1157,24 @@ it.each(unsafeCallbacks)("rejects unsafe callbacks at both sign-in entries %#", 
   expect(await loginLinks(value)).toEqual([accountLink]);
 });
 
+it("the sign-in link page has the same button for a link that brings an old account back", async () => {
+  const linkPage = (query: Record<string, string | string[]>) =>
+    markup(<SignInLinkPage searchParams={Promise.resolve(query)} />);
+  const usual = await linkPage({ t: "a".repeat(43), next: "/lessons/intro" });
+  const old = await linkPage({ a: "eyJ.x_y-z..Q", next: "/lessons/intro" });
+  expect(usual).toContain('name="t"');
+  expect(old).toBe(
+    usual.replace(`name="t" value="${"a".repeat(43)}"`, 'name="a" value="eyJ.x_y-z..Q"'),
+  );
+  // Anything else says that the link is over, as an incomplete one does.
+  const over = await linkPage({});
+  expect(over).toContain("This link has expired or was already used.");
+  await mapInOrder(
+    ["", "me@example.test", '"><script>', "a".repeat(2001), ["one", "two"]],
+    async (a) => expect(await linkPage({ a })).toBe(over),
+  );
+});
+
 it.each(invalidReturns)(
   "discards invalid checkout return %# at every sign-in and pricing entry",
   async (value) => {

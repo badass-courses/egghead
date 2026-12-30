@@ -228,6 +228,50 @@ async function mintPairFor(userId: string, now: Date, expectedEmail: string | nu
   return { email: email.data, token: raw };
 }
 
+/** One emailed link that brings an old free account back (signup/old-account.ts). */
+export type OldAccountLink = { readonly identifier: string; readonly token: string };
+
+async function goodOldAccountLink(
+  client: Pick<AuthSqlPool, "execute">,
+  link: OldAccountLink,
+  now: Date,
+) {
+  const [rows] = await client.execute(
+    { sql: AUTH_QUERY_FINGERPRINTS.tokenByPair, dateStrings: true },
+    [link.identifier, link.token],
+  );
+  const [row] = tokenRows.parse(rows);
+  return (
+    row?.identifier === link.identifier &&
+    row.token === link.token &&
+    row.expires.getTime() > now.getTime()
+  );
+}
+
+/** Whether that link still works. Reads only: its account is made before it's used up, so
+ * that a failure on the way doesn't cost anybody their link. */
+export function oldAccountLinkWorks(link: OldAccountLink, now: Date) {
+  return goodOldAccountLink(getAuthMysqlPool("request"), link, now);
+}
+
+/** Use that link up, and mint for the account at its address. Of two presses at once only
+ * one deletes the row, and the other gets null. */
+export async function mintLoginOnlyTokenForOldAccount(
+  link: OldAccountLink,
+  user: { readonly id: string; readonly email: string },
+  now: Date,
+) {
+  const burned = await authTransaction(async (connection) => {
+    if (!(await goodOldAccountLink(connection, link, now))) return false;
+    const [result] = await connection.execute(AUTH_QUERY_FINGERPRINTS.deleteToken, [
+      link.identifier,
+      link.token,
+    ]);
+    return z.object({ affectedRows: z.number() }).parse(result).affectedRows === 1;
+  }, getAuthMysqlPool("request"));
+  return burned ? mintPairFor(user.id, now, user.email) : null;
+}
+
 const CONSUMED_INVITE: unique symbol = Symbol("ConsumedTeamInviteLink");
 
 /**

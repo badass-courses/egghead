@@ -86,6 +86,19 @@ function start(job: Waiting) {
     );
 }
 
+/** Work that nobody was told about. It runs only when no place is taken, so it never takes
+ * the last one, and one is left for a member's email. Nothing waits then either. Otherwise
+ * it doesn't run, and the answer is false.
+ */
+export async function runSpareLoginOnlyDeferredWork(
+  run: () => Promise<void>,
+  latestStartAt: number,
+): Promise<boolean> {
+  if (active > 0) return false;
+  await runBoundedLoginOnlyDeferredWork(run, latestStartAt);
+  return true;
+}
+
 /** latestStartAt is derived from this request's application-entry time minus
  * pipeline reserve and lifetime margin. Timers also expire blocked waiters
  * while both workers stall. No foreground response reads either deadline.

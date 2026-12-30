@@ -20,6 +20,11 @@ export function signInLinksAvailable() {
   return isAuthEnabled() && isLoginOnlyCanary();
 }
 
+/** Exactly "1" brings old free accounts back at sign-in (old-account.ts). Anything else is
+ * off: no email, and links already sent stop working. Accounts that came back stay. */
+export const oldAccountsBack = () =>
+  process.env["EGGHEAD_OLD_ACCOUNTS_BACK"] === "1" && signInLinksAvailable();
+
 /** A sign-in link is good for one click within this window. */
 export const SIGNIN_LINK_TTL_MS = 24 * 60 * 60 * 1000;
 
@@ -47,6 +52,12 @@ export function signInLinkNext(value: unknown) {
 
 export function parseSignInLinkSecret(value: unknown): string | null {
   return typeof value === "string" && SECRET.test(value) ? value : null;
+}
+
+/** What a link that brings an old account back carries instead of a secret
+ * (old-account.ts). Only the shape: opening it is what proves it. */
+export function parseSealedAddress(value: unknown): string | null {
+  return typeof value === "string" && /^[A-Za-z0-9._-]{1,2000}$/.test(value) ? value : null;
 }
 
 /**

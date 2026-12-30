@@ -3,13 +3,24 @@ import { inspect } from "node:util";
 import { fileURLToPath } from "node:url";
 import { AsyncLocalStorage, AsyncResource } from "node:async_hooks";
 import { EventEmitter } from "node:events";
-import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  expectTypeOf,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest";
 import type { ResponseCookie } from "next/dist/compiled/@edge-runtime/cookies";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { z } from "zod";
 import { LOGIN_ONLY_RESPONSE_FLOOR_MS } from "../../src/coursebuilder/login-only-response-floor";
 import { mapInOrder } from "../../src/subscriptions/grants/in-order";
 import type { ConsumedSignupLink } from "../../src/server/login-only-token";
+import { parseRailsUserId } from "../../src/signup/legacy-identity-index";
+import type { SignupRoute } from "../../src/signup/signup-route";
 
 // Only platform context, SQL transport and outgoing HTTP are replaced. Auth.js,
 // the assembled providers, both storage guards and application routes are real.
@@ -137,7 +148,10 @@ vi.mock("mysql2/promise", () => ({
         if (reader && !/^select /i.test(sql)) throw new Error("Reader cannot write");
         let rows: Array<Record<string, unknown>> = [];
         const [identifier, slot, at] = values;
-        if (typeof identifier === "string" && /-li(?:nk|ft)-send:/.test(identifier)) {
+        if (
+          typeof identifier === "string" &&
+          /-li(?:nk|ft)-send:|^old-account-(?:send|site):/.test(identifier)
+        ) {
           if (fixture.failMarks) throw new Error(`${MEMBER} ${LINK_MATERIAL}`);
           const key = `${identifier} ${String(slot)}`;
           if (sql.startsWith("select "))
@@ -153,7 +167,11 @@ vi.mock("mysql2/promise", () => ({
           if (typeof slot !== "string" || !(at instanceof Date)) throw new Error("Not a marker");
           const held = fixture.marks.get(key);
           if (sql.startsWith("delete ")) {
-            if (held && held.expires <= at) fixture.marks.delete(key);
+            // Given back by its exact expiry, or cleared once it's over.
+            const gone = sql.includes("`expires` <= ?")
+              ? held && held.expires <= at
+              : held?.expires.getTime() === at.getTime();
+            if (gone) fixture.marks.delete(key);
           } else if (held) throw Object.assign(new Error("duplicate"), { code: "ER_DUP_ENTRY" });
           else fixture.marks.set(key, { identifier, token: slot, expires: at });
           return [{ affectedRows: 1 }, []];
@@ -1665,17 +1683,69 @@ it.each(["member", "unknown", "suppressed", "erased", "failed-read"])(
     assertPrivateLogs();
   },
 );
+const OLD = "old-free-account@example.test";
+/** Old free accounts are brought back, and OLD had one. Who is at an address is decided by
+ * the routing's own suites; here it's what `route` says. `reads` has each address asked for,
+ * and each look for a payment that is still being finished. */
+function oldAccounts() {
+  const state = {
+    route: async (email: string): Promise<SignupRoute> =>
+      email === OLD ? { kind: "cb_link", railsUserId: parseRailsUserId(4242) } : { kind: "cb_new" },
+    payment: async (): Promise<{ state: string; sessionId: string | null }[]> => [],
+    /** What the transaction answers at the button. */
+    account: async (): Promise<string | null> => {
+      const user = fixture.users.get("existing");
+      fixture.users.set("came-back", { ...user, id: "came-back", email: OLD });
+      return "came-back";
+    },
+    reads: new Array<string>(),
+  };
+  vi.stubEnv("EGGHEAD_OLD_ACCOUNTS_BACK", "1");
+  vi.stubEnv("NEXT_PUBLIC_APP_URL", "https://egghead.io");
+  vi.doMock("../../src/signup/signup-route", async (importOriginal) => ({
+    ...(await importOriginal<object>()),
+    resolveMembershipIdentity: (input: { emailNormalized: string }) => {
+      state.reads.push(input.emailNormalized);
+      return state.route(input.emailNormalized);
+    },
+  }));
+  vi.doMock("../../src/subscriptions/database", async (importOriginal) => ({
+    ...(await importOriginal<object>()),
+    getMembershipSqlClient: () => ({
+      query: async () => {
+        state.reads.push("payment");
+        return [await state.payment(), []];
+      },
+    }),
+    getMembershipDatabase: () => ({
+      transaction: (work: (transaction: unknown) => unknown) => work({}),
+    }),
+  }));
+  vi.doMock("../../src/subscriptions/account-at-address", () => ({
+    accountAtAddress: () => state.account(),
+    runtimeAccountDeps: {},
+  }));
+  onTestFinished(() => {
+    vi.doUnmock("../../src/signup/signup-route");
+    vi.doUnmock("../../src/subscriptions/database");
+    vi.doUnmock("../../src/subscriptions/account-at-address");
+  });
+  return state;
+}
 it.each(["public", "own-form"])(
   "%s: 30 warm requests per identity share the first bucket and stay within 20ms at median/p90",
   async (surface) => {
-    type Identity = "member" | "unknown" | "suppressed" | "erased";
-    const identities: Identity[] = ["member", "unknown", "suppressed", "erased"];
+    // Somebody with an old free account, while those are brought back.
+    type Identity = "member" | "unknown" | "suppressed" | "erased" | "old account";
+    const identities: Identity[] = ["member", "unknown", "suppressed", "erased", "old account"];
     const samples: Record<Identity, number[]> = {
       member: [],
       unknown: [],
       suppressed: [],
       erased: [],
+      "old account": [],
     };
+    const old = oldAccounts();
     const user = fixture.users.get("existing");
     if (!user) throw new Error("Missing synthetic member");
     const hash = await suppressionHmac(MEMBER, KEY);
@@ -1683,9 +1753,9 @@ it.each(["public", "own-form"])(
     fixture.dbDelayMs = 30;
     const pipelineTimes: number[] = [];
     const sample = async (index: number): Promise<void> => {
-      if (index === 140) return;
-      // Counterbalance both position and predecessor across four-request blocks.
-      const order = [0, 1, 3, 2];
+      if (index === 175) return;
+      // Counterbalance both position and predecessor across five-request blocks.
+      const order = [0, 1, 4, 2, 3];
       const offset = order[index % identities.length];
       if (offset === undefined) throw new Error("Missing timing order");
       const identity =
@@ -1697,12 +1767,15 @@ it.each(["public", "own-form"])(
       fixture.suppressed.clear();
       if (identity === "suppressed" || identity === "erased") fixture.suppressed.add(hash);
       if (identity === "erased") fixture.users.delete("existing");
-      const email = identity === "unknown" ? UNKNOWN : MEMBER;
+      const email = identity === "old account" ? OLD : identity === "unknown" ? UNKNOWN : MEMBER;
+      fixture.marks.clear();
+      old.reads.length = 0;
       const start = performance.now();
       if (surface === "public") await signIn(email, false);
       else await ownForm(email, false);
       const elapsed = performance.now() - start;
-      if (index >= 20) samples[identity].push(elapsed);
+      if (index >= 25) samples[identity].push(elapsed);
+      expect(old.reads).toEqual([]);
       expect(fixture.tokens.size).toBe(0);
       expect(fixture.sql.some(({ sql }) => !sql.startsWith("select "))).toBe(false);
       expect(
@@ -1712,7 +1785,10 @@ it.each(["public", "own-form"])(
       ).toEqual(["suppression", "user", "suppression", "suppression", "user", "suppression"]);
       const afterStart = performance.now();
       await flushAfter();
-      if (identity === "member" && index >= 20) pipelineTimes.push(performance.now() - afterStart);
+      if (identity === "member" && index >= 25) pipelineTimes.push(performance.now() - afterStart);
+      // The public route never offers one.
+      if (identity === "old account")
+        expect(old.reads).toEqual(surface === "public" ? [] : [OLD, "payment"]);
       return sample(index + 1);
     };
     await sample(0);
@@ -1769,7 +1845,7 @@ it.each(["public", "own-form"])(
         new Set(samples[identity].map((ms) => Math.floor(ms / LOGIN_ONLY_RESPONSE_FLOOR_MS))),
       ),
     );
-    expect(buckets).toEqual([[1], [1], [1], [1]]);
+    expect(buckets).toEqual([[1], [1], [1], [1], [1]]);
     process.stdout.write(
       `CANARY_BUCKETS ${JSON.stringify({ surface, buckets, p99GapMs: p99Gap })}\n`,
     );
@@ -3162,7 +3238,14 @@ async function seedSignInLink(
   return identifier;
 }
 async function clickSignInLink(
-  options: { secret?: string; origin?: string | null; next?: string; requestBase?: string } = {},
+  options: {
+    secret?: string;
+    origin?: string | null;
+    next?: string;
+    requestBase?: string;
+    /** The form of a link that brings an old account back, instead of a secret. */
+    form?: URLSearchParams;
+  } = {},
   path = "/signin/link/continue",
 ): Promise<Response> {
   const { NextRequest } = await import("next/server");
@@ -3177,7 +3260,9 @@ async function clickSignInLink(
         "content-type": "application/x-www-form-urlencoded",
         ...(origin ? { origin } : {}),
       },
-      body: new URLSearchParams({ t: options.secret ?? LINK_SECRET, next: options.next ?? RESUME }),
+      body:
+        options.form ??
+        new URLSearchParams({ t: options.secret ?? LINK_SECRET, next: options.next ?? RESUME }),
     }),
   );
   expect(response.headers.get("cache-control")).toBe("no-store");
@@ -3744,6 +3829,423 @@ it("native signup link: only a consumed link reaches the request-phase mint, and
   expect(fixture.tokens.size).toBe(2);
 });
 
+/** The whole line for what became of an old account's request or button. */
+const came = (outcome: string) => [`{"event":"auth.old_account","outcome":"${outcome}"}`];
+describe("an old free account that comes back", () => {
+  const FAILED = `${BASE}/login?error=Verification`;
+  const marks = () => [...fixture.marks.values()].map((mark) => mark.identifier).toSorted();
+  const linkRows = () => [...fixture.tokens.keys()].filter((key) => key.startsWith("old-account"));
+  const ask = async (email = OLD, callbackUrl = "/lessons/intro?a=1") => {
+    const answer = await ownForm(email, false, callbackUrl);
+    await flushAfter();
+    return answer;
+  };
+  /** The form on the page that the emailed link opens. */
+  const button = () => {
+    const link = new URL(capturedLink());
+    expect(link.pathname).toBe("/signin/link");
+    const form = new URLSearchParams(link.search);
+    expect([...form.keys()]).toEqual(["a", "next"]);
+    return form;
+  };
+  const press = async (form = button()) =>
+    (await clickSignInLink({ form })).headers.get("location");
+
+  it("gets the members' email after an answer that is the same as theirs, and one button brings it back", async () => {
+    const old = oldAccounts();
+    const mail = vi.spyOn(globalThis, "fetch");
+    const member = await ownForm(MEMBER, true, "/lessons/intro?a=1");
+    expect(sent).toHaveLength(1);
+    fixture.marks.clear();
+    fixture.tokens.clear();
+    const deferred = () => fixture.sql.filter((one) => one.deferredPool).length;
+    const before = deferred();
+    // Nothing is read for it before the answer, so its timing is a member's too.
+    expect(await ownForm(OLD, false, "/lessons/intro?a=1")).toEqual(member);
+    expect([old.reads, deferred(), sent.length, logs]).toEqual([[], before, 1, []]);
+    await flushAfter();
+    expect(logs).toEqual([notSent("no_account"), came("sent")]);
+    const emails = mail.mock.calls.map(([, init]) =>
+      z
+        .object({
+          To: z.string(),
+          From: z.string(),
+          Subject: z.string(),
+          TextBody: z.string(),
+          HtmlBody: z.string(),
+        })
+        .parse(JSON.parse(z.string().parse(init?.body))),
+    );
+    // Word for word the same email, but for the link and the address.
+    const plain = emails.map((email) => ({
+      ...email,
+      To: "",
+      TextBody: email.TextBody.replaceAll(/https:\S+/g, "LINK").replaceAll(email.To, "TO"),
+      HtmlBody: email.HtmlBody.replaceAll(/https:[^"<\s]+/g, "LINK").replaceAll(email.To, "TO"),
+    }));
+    expect(emails.map((email) => email.To)).toEqual([MEMBER, OLD]);
+    expect(plain[1]).toEqual(plain[0]);
+    // Neither the link nor what we store has the address.
+    const link = decodeURIComponent(capturedLink());
+    expect(link).not.toContain(OLD);
+    expect(link).not.toContain(OLD.split("@")[0]);
+    const own = await suppressionHmac(OLD, KEY);
+    expect(linkRows()).toEqual([`old-account-link:${own}`]);
+    const row = fixture.tokens.get(`old-account-link:${own}`);
+    expect(row?.["token"]).toMatch(/^[0-9a-f]{64}$/);
+    const left = new Date(`${String(row?.["expires"]).replace(" ", "T")}Z`).getTime() - Date.now();
+    expect(left).toBeGreaterThan(23.9 * 60 * 60 * 1000);
+    expect(left).toBeLessThanOrEqual(24 * 60 * 60 * 1000);
+    expect(marks()).toEqual([
+      `old-account-send:${own}`,
+      expect.stringMatching(/^old-account-site:[0-9a-f]{64}$/),
+    ]);
+    // No account yet, and none until the button.
+    expect(fixture.users.has("came-back")).toBe(false);
+    logs.length = 0;
+    old.reads.length = 0;
+    const form = button();
+    expect(await press(form)).toBe(`${BASE}/lessons/intro?a=1`);
+    expect(old.reads).toEqual([OLD, "payment"]);
+    expect(logs).toEqual([came("came_back")]);
+    expect(await (await request("session")).json()).toMatchObject({
+      user: { id: "came-back", email: OLD },
+    });
+    expect(fixture.tokens.size).toBe(0);
+    // The link worked once.
+    expect(await press(form)).toBe(FAILED);
+    expect(fixture.sessions.size).toBe(1);
+    assertPrivateLogs();
+    expect(inspect(logs)).not.toContain(OLD);
+  });
+
+  it("off, everything is as it was: not one more read, no email, and a link already sent is dead", async () => {
+    const old = oldAccounts();
+    await ask();
+    const form = button();
+    const trace = async (value: string | undefined) => {
+      vi.stubEnv("EGGHEAD_OLD_ACCOUNTS_BACK", value);
+      fixture.sql.length = 0;
+      logs.length = 0;
+      old.reads.length = 0;
+      const answer = await ask(UNKNOWN);
+      return { answer, sql: fixture.sql.map((one) => one.sql), logs: [...logs], old: old.reads };
+    };
+    const off = await trace(undefined);
+    expect(off.sql.map((sql) => sql.split(" ").slice(0, 1)[0])).toEqual(
+      Array.from({ length: 6 }, () => "select"),
+    );
+    expect([off.logs, off.old]).toEqual([[notSent("no_account")], []]);
+    // Only exactly "1" is on.
+    await mapInOrder(["", "0", "true"], async (value) => expect(await trace(value)).toEqual(off));
+    expect(await ask()).toEqual(off.answer);
+    expect([sent.length, old.reads]).toEqual([1, []]);
+    // The button reads nothing at all, and the row stays for the sweep.
+    fixture.sql.length = 0;
+    const rows = linkRows();
+    expect(await press(form)).toBe(FAILED);
+    expect(fixture.sql).toEqual([]);
+    expect([linkRows(), old.reads, fixture.users.size]).toEqual([rows, [], 1]);
+    // On again, the same link works.
+    vi.stubEnv("EGGHEAD_OLD_ACCOUNTS_BACK", "1");
+    expect(await press(form)).toBe(`${BASE}/lessons/intro?a=1`);
+  });
+
+  it("only egghead.io's own form offers it: not the public route, and no other deployment", async () => {
+    const old = oldAccounts();
+    await signIn(OLD);
+    vi.stubEnv("NEXT_PUBLIC_APP_URL", BASE);
+    await ask();
+    expect(logs).toEqual([notSent("no_account"), notSent("no_account")]);
+    expect([sent, old.reads, marks()]).toEqual([[], [], []]);
+  });
+
+  it.each<[string, SignupRoute]>([
+    ["never had an account", { kind: "cb_new" }],
+    ["has one here by now", { kind: "existing_cb_account" }],
+    ["is blocked", { kind: "rails", reason: "suppressed" }],
+    ["still has a plan there", { kind: "rails", reason: "live_rails_subscription" }],
+    ["is an address we moved somebody away from", { kind: "rails", reason: "former_address" }],
+    [
+      "has an old account that is somebody else's",
+      { kind: "rails", reason: "rails_id_already_linked" },
+    ],
+    ["names two people", { kind: "rails", reason: "ambiguous_index" }],
+    ["can't be looked up", { kind: "rails", reason: "index_unavailable" }],
+  ])("nothing goes to an address that %s, and nothing is counted", async (_, route) => {
+    const old = oldAccounts();
+    old.route = async () => route;
+    await ask();
+    expect(old.reads).toEqual([OLD]);
+    expect(logs).toEqual([notSent("no_account")]);
+    expect([sent, marks(), linkRows()]).toEqual([[], [], []]);
+  });
+
+  it("nothing goes while a payment for the address is still being finished", async () => {
+    const old = oldAccounts();
+    old.payment = async () => [{ state: "parked", sessionId: "cs_synthetic" }];
+    await ask();
+    expect(old.reads).toEqual([OLD, "payment"]);
+    expect(logs).toEqual([notSent("no_account")]);
+    expect([sent, marks(), linkRows()]).toEqual([[], [], []]);
+  });
+
+  it("a blocked address gets none, also when it was blocked after the answer", async () => {
+    oldAccounts();
+    fixture.suppressed.add(await suppressionHmac(OLD, KEY));
+    await ask();
+    expect(logs).toEqual([notSent("blocked")]);
+    fixture.suppressed.clear();
+    logs.length = 0;
+    await ownForm(OLD, false);
+    fixture.suppressed.add(await suppressionHmac(OLD, KEY));
+    await flushAfter();
+    expect(logs).toEqual([notSent("no_account"), ["erasure_suppression: delivery refused"]]);
+    expect([sent, marks()]).toEqual([[], []]);
+  });
+
+  it("nothing goes when the route, the payment, the markers or the link can't be read or saved", async () => {
+    const old = oldAccounts();
+    const broken = async () => {
+      throw new Error(`${OLD} ${LINK_MATERIAL}`);
+    };
+    const { route, payment } = old;
+    const quiet = async (...between: unknown[][]) => {
+      await ask();
+      expect(logs).toEqual([notSent("no_account"), ...between, came("failed")]);
+      expect([sent, marks(), linkRows()]).toEqual([[], [], []]);
+      assertPrivateLogs();
+      expect(inspect(logs)).not.toContain(OLD);
+      logs.length = 0;
+    };
+    old.route = broken;
+    await quiet();
+    old.route = route;
+    old.payment = broken;
+    await quiet([
+      '[egghead-subscriptions] warning=earlier-payment-unreadable {"source":"database","name":"Error","type":null,"code":null}',
+    ]);
+    old.payment = payment;
+    fixture.failMarks = true;
+    await quiet();
+    fixture.failMarks = false;
+    fixture.failTokenInsert = true;
+    await quiet();
+    fixture.failTokenInsert = false;
+    // The address's own marker is saved, the site's isn't.
+    const set = fixture.marks.set.bind(fixture.marks);
+    const saved = vi.spyOn(fixture.marks, "set").mockImplementation((key, mark) => {
+      if (mark.identifier.startsWith("old-account-site:")) throw new Error("no room");
+      return set(key, mark);
+    });
+    await quiet();
+    expect(saved).toHaveBeenCalledTimes(2);
+    saved.mockRestore();
+    await ask();
+    expect(sent).toHaveLength(1);
+  });
+
+  it("an email that certainly didn't go isn't counted, and one that may have gone is", async () => {
+    oldAccounts();
+    hold = { asked: [], held: true, lift: "Failed" };
+    await ask();
+    expect(logs).toEqual([notSent("no_account"), came("failed")]);
+    expect(marks()).toEqual([`hold-lift-send:${await suppressionHmac(OLD, KEY)}`]);
+    hold = undefined;
+    fixture.marks.clear();
+    logs.length = 0;
+    providerFails = true;
+    await ask();
+    expect(logs).toEqual([notSent("no_account"), came("failed")]);
+    expect(marks()).toHaveLength(2);
+    assertPrivateLogs();
+  });
+
+  it("an address Postmark holds gets its one lift, like a member's", async () => {
+    oldAccounts();
+    hold = { asked: [], held: true, lift: "Deleted" };
+    await ownForm(OLD, false);
+    await flushAfterLift();
+    expect(hold.asked).toEqual(["send", "lift", "send"]);
+    expect(sent).toHaveLength(1);
+    expect(logs.at(-1)).toEqual(came("sent"));
+  });
+
+  it("three a day for an address, whatever its +tag, and each goes to the address as typed", async () => {
+    const old = oldAccounts();
+    old.route = async () => ({ kind: "cb_link", railsUserId: parseRailsUserId(4242) });
+    const [name, host] = OLD.split("@");
+    await ask(`${name}+one@${host}`);
+    await ask(`${name}+two+three@${host}`);
+    await ask(OLD);
+    await ask(OLD);
+    await ask(`${name}+four@${host}`);
+    expect(logs.filter((line) => String(line[0]).includes("old_account"))).toEqual(
+      ["sent", "sent", "sent", "limit", "limit"].map(came),
+    );
+    const own = await suppressionHmac(OLD, KEY);
+    expect(marks().filter((mark) => mark === `old-account-send:${own}`)).toHaveLength(3);
+    const [first] = fixture.marks.values();
+    const left = (first?.expires.getTime() ?? 0) - Date.now();
+    expect(left).toBeGreaterThan(23.9 * 60 * 60 * 1000);
+    expect(left).toBeLessThanOrEqual(24 * 60 * 60 * 1000 + 1000);
+    // Somebody else's address is counted for itself.
+    await ask(`other-${OLD}`);
+    expect(logs.at(-1)).toEqual(came("sent"));
+    // A second email doesn't end the first link.
+    expect(sent).toHaveLength(4);
+  });
+
+  it("goes only while no member's link is being sent, so it never takes the last place", async () => {
+    const old = oldAccounts();
+    const queue = await import("../../src/coursebuilder/login-only-deferred-queue");
+    let release = fixture.onTokenInsert;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const work = queue.runBoundedLoginOnlyDeferredWork(() => gate);
+    await ask();
+    expect(logs).toEqual([notSent("no_account"), came("busy")]);
+    expect([sent, marks(), old.reads]).toEqual([[], [], []]);
+    release();
+    await work;
+    // One is slow: a second one isn't started, and a member's link goes meanwhile.
+    logs.length = 0;
+    let finish = fixture.onTokenInsert;
+    const slow = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    old.payment = async () => {
+      await slow;
+      return [];
+    };
+    await ownForm(OLD, false);
+    const first = flushAfter();
+    await vi.waitFor(() =>
+      expect(queue.getLoginOnlyDeferredWorkStats()).toMatchObject({ active: 1 }),
+    );
+    await ask();
+    expect(logs.at(-1)).toEqual(came("busy"));
+    await ownForm(MEMBER);
+    expect(sent).toHaveLength(1);
+    finish();
+    await first;
+    expect(sent).toHaveLength(2);
+    expect(queue.getLoginOnlyDeferredWorkStats()).toEqual({ active: 0, queued: 0, dropped: 0 });
+  });
+
+  it("the button refuses what we didn't seal, or what is over, and reads nothing about the address", async () => {
+    const old = oldAccounts();
+    await ask();
+    old.reads.length = 0;
+    const form = button();
+    const sealed = form.get("a") ?? "";
+    const { encode } = await import("next-auth/jwt");
+    const made = (over: { secret?: string; salt?: string; maxAge?: number }) =>
+      encode({
+        token: { email: OLD },
+        secret: "synthetic-login-canary-secret",
+        salt: "egghead-old-account-link",
+        maxAge: 60,
+        ...over,
+      });
+    fixture.sql.length = 0;
+    const forged = [
+      "",
+      OLD,
+      `${sealed}x`,
+      sealed.slice(0, -1),
+      await made({ secret: "somebody-else" }),
+      await made({ salt: "authjs.session-token" }),
+      await made({ maxAge: -60 }),
+    ];
+    await mapInOrder(forged, async (a) => {
+      expect(await press(new URLSearchParams({ a, next: "/" }))).toBe(FAILED);
+    });
+    expect(fixture.sql).toEqual([]);
+    // Sealed by us, but no link we sent: the row is asked for, and nothing else.
+    expect(await press(new URLSearchParams({ a: await made({}), next: "/" }))).toBe(FAILED);
+    expect(fixture.sql.map((one) => one.sql.split(" ")[0])).toEqual(["select"]);
+    // The row is over.
+    const row = fixture.tokens.get(linkRows()[0] ?? "");
+    if (!row) throw new Error("Missing link");
+    const { expires } = row;
+    row["expires"] = "2020-01-01 00:00:00.000";
+    expect(await press(form)).toBe(FAILED);
+    expect([old.reads, fixture.users.size, fixture.sessions.size]).toEqual([[], 1, 0]);
+    row["expires"] = expires;
+    expect(await press(form)).toBe(`${BASE}/lessons/intro?a=1`);
+    // Another site's form isn't even read.
+    expect((await clickSignInLink({ form, origin: "https://evil.example.test" })).status).toBe(403);
+    expect(inspect(logs)).not.toContain(OLD);
+  });
+
+  it("asks again at the button, and whatever is refused or fails there leaves the link good", async () => {
+    const old = oldAccounts();
+    await ask();
+    const form = button();
+    const { route, payment, account } = old;
+    const refused = async (lines: unknown[][] = []) => {
+      logs.length = 0;
+      expect(await press(form)).toBe(FAILED);
+      expect(logs).toEqual(lines);
+      expect([linkRows().length, fixture.users.size, fixture.sessions.size]).toEqual([1, 1, 0]);
+      Object.assign(old, { route, payment, account });
+    };
+    const alarm = ["[signup] Sign-in link failed alert=signin-link-failed"];
+    old.route = async () => ({ kind: "rails", reason: "suppressed" });
+    await refused();
+    old.route = async () => ({ kind: "cb_new" });
+    await refused();
+    old.route = async () => {
+      throw new Error(OLD);
+    };
+    await refused([alarm]);
+    old.payment = async () => [{ state: "parked", sessionId: "cs_synthetic" }];
+    await refused();
+    old.account = async () => null;
+    await refused();
+    old.account = async () => {
+      throw new Error(OLD);
+    };
+    await refused([alarm]);
+    expect(await press(form)).toBe(`${BASE}/lessons/intro?a=1`);
+  });
+
+  it("an account made since the email is signed in, and none is counted as come back", async () => {
+    const old = oldAccounts();
+    await ask();
+    fixture.users.set("made-since", {
+      ...fixture.users.get("existing"),
+      id: "made-since",
+      email: OLD,
+    });
+    old.route = async () => ({ kind: "existing_cb_account" });
+    old.account = async () => "made-since";
+    logs.length = 0;
+    expect(await press()).toBe(`${BASE}/lessons/intro?a=1`);
+    expect(logs).toEqual([]);
+    expect(await (await request("session")).json()).toMatchObject({ user: { id: "made-since" } });
+  });
+
+  it("when the sign-in fails after the account was made, the account stays and signs in the ordinary way", async () => {
+    oldAccounts();
+    await ask();
+    fixture.failBindingInsert = true;
+    expect(await press()).toBe(FAILED);
+    fixture.failBindingInsert = false;
+    expect(fixture.users.has("came-back")).toBe(true);
+    await ownForm(OLD);
+    expect((await request(capturedLink())).headers.get("location")).toBe(`${BASE}/profile`);
+  });
+
+  it("a return address that isn't ours becomes the home page", async () => {
+    oldAccounts();
+    await ask(OLD, "//elsewhere.example.test/odd");
+    expect(button().get("next")).toBe("/");
+    expect(await press()).toBe(`${BASE}/`);
+  });
+});
 it("apex without the pilot flag retains scoped login, suppression and paid links through a pause", async () => {
   vi.stubEnv("NEXT_PUBLIC_APP_URL", "https://egghead.io");
   vi.stubEnv("EGGHEAD_LOGIN_ONLY_CANARY", undefined);

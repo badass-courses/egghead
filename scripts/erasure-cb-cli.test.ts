@@ -3957,6 +3957,12 @@ const MARKERS = [
   ["signup-form-send", sha("held:one-press")],
   ["signup-form-send", sha("sent:one-press")],
   ["hold-lift-send", "sent"],
+  // The link that brings an old account back, twice, and what counts it.
+  ["old-account-link", sha("sealed:one")],
+  ["old-account-link", sha("sealed:two")],
+  ["old-account-send", "sent-1"],
+  // Counted for the whole site, never under an address. Erasure looks for it all the same.
+  ["old-account-site", "sent-1"],
 ] as const;
 const plantMarkers = (f: Awaited<ReturnType<typeof setup>>, identityHmac: string) =>
   sequence(MARKERS, async ([purpose, token]) => {

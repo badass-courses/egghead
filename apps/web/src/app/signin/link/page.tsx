@@ -2,7 +2,11 @@ import { PendingAction } from "../../loading-states";
 import Link from "next/link";
 import { Suspense } from "react";
 import { Container } from "@egghead/ui/container";
-import { parseSignInLinkSecret, signInLinkNext } from "../../../signup/signin-link";
+import {
+  parseSealedAddress,
+  parseSignInLinkSecret,
+  signInLinkNext,
+} from "../../../signup/signin-link";
 
 export const metadata = {
   title: "Sign in | egghead",
@@ -16,10 +20,15 @@ type Props = { searchParams: Promise<Record<string, string | string[] | undefine
  */
 async function SignInLinkAction({ searchParams }: Props) {
   const query = await searchParams;
+  const old = parseSealedAddress(query["a"]);
   const secret = parseSignInLinkSecret(query["t"]);
-  return secret ? (
+  return old || secret ? (
     <form action="/signin/link/continue" method="post">
-      <input name="t" type="hidden" value={secret} />
+      {old ? (
+        <input name="a" type="hidden" value={old} />
+      ) : (
+        <input name="t" type="hidden" value={secret ?? ""} />
+      )}
       <input name="next" type="hidden" value={signInLinkNext(query["next"])} />
       <button
         className="w-full rounded-md bg-foreground px-4 py-3 font-bold text-background"

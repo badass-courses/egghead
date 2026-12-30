@@ -15,6 +15,10 @@ export const NATIVE_SIGNUP_INTENT_TABLE = "egghead_NativeSignupIntent";
  *   an address (coursebuilder/send-window.ts). Under `signup-form-send` the token is
  *   a SHA-256 made from one press of "Send the link": one while the request is at
  *   work, one once its email has gone.
+ * - an old free account (signup/old-account.ts): `old-account-link` isn't a limit but
+ *   the emailed link itself, with the SHA-256 of what the link carries as its token.
+ *   `old-account-send` counts those emails for one address, and `old-account-site` all
+ *   of them, "sent-1" to "sent-60", under one fixed HMAC that is no address's.
  */
 /** How long a spent link still leads its own click's repeats to the same checkout. */
 export const SIGNUP_CLICK_REPEAT_MS = 2 * 60 * 1000;
@@ -46,6 +50,9 @@ export const SEND_WINDOW_PURPOSES = [
   "payment-note-send",
   "signup-form-send",
   "hold-lift-send",
+  "old-account-link",
+  "old-account-send",
+  "old-account-site",
 ] as const;
 export type SendWindowPurpose = (typeof SEND_WINDOW_PURPOSES)[number];
 export function sendWindowIdentifier(purpose: SendWindowPurpose, identityHmac: string): string {

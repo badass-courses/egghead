@@ -200,7 +200,7 @@ export function getLoginOnlyAuthStorage() {
     ) {
       const member = await eligibility(token.identifier, requestReader);
       if (!member.user) {
-        if (member.refusal) deferLoginOnlyNotSent(member.refusal);
+        if (member.refusal) deferLoginOnlyNotSent(member.refusal, token.identifier);
         return token;
       }
       const userId = member.user.id;
