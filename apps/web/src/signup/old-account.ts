@@ -38,7 +38,7 @@ type OldAccountOutcome =
   | "busy"
   /** Something couldn't be read, saved or sent. */
   | "failed"
-  /** The button was pressed and the account made. */
+  /** The button was pressed and the account made, once for each account. */
   | "came_back";
 
 export const OLD_ACCOUNT_EVENT = "auth.old_account";
@@ -167,16 +167,17 @@ export async function sendOldAccountLink(input: {
 class Refused extends Error {}
 
 /** One transaction: the account with its old number, or nothing at all. */
-async function bringBack(email: string) {
+async function bringBack(email: string, newId: string) {
   const route = await identity(email);
   if (!route || (route.kind !== "cb_link" && route.kind !== "existing_cb_account")) return null;
   try {
     const id = await getMembershipDatabase().transaction(async (transaction) => {
-      const userId = await accountAtAddress(transaction, { email, route }, runtimeAccountDeps);
+      const deps = { ...runtimeAccountDeps, newUserId: () => newId };
+      const userId = await accountAtAddress(transaction, { email, route }, deps);
       if (!userId) throw new Refused();
       return userId;
     });
-    return { id, made: route.kind === "cb_link" };
+    return { id, made: id === newId };
   } catch (error) {
     if (error instanceof Refused) return null;
     throw error;
@@ -199,9 +200,11 @@ export async function openOldAccount(value: unknown, now: Date) {
   const link = linkRow(await signupIdentityHmac(email), sealed);
   if (!(await oldAccountLinkWorks(link, now))) return null;
   // When another press wrote first, this one tries again and finds the account that made.
-  const account = await retryIdentityWrite(() => bringBack(email));
+  // Only the press that made it knows this id, in every one of its tries.
+  const newId = runtimeAccountDeps.newUserId();
+  const account = await retryIdentityWrite(() => bringBack(email, newId));
   if (!account) return null;
-  const minted = await mintLoginOnlyTokenForOldAccount(link, { id: account.id, email }, now);
-  if (minted && account.made) report("came_back");
-  return minted;
+  // Counted here, whoever signs in: of two presses at once, that can be the other one.
+  if (account.made) report("came_back");
+  return mintLoginOnlyTokenForOldAccount(link, { id: account.id, email }, now);
 }
