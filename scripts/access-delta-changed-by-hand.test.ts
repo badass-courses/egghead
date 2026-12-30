@@ -167,6 +167,30 @@ void describe("somebody taken off an old team", () => {
     assert.deepEqual(rowsOf(next(before).after), rowsOf(before));
   });
 
+  void test("their own plan has ended at Rails, so the export has no line for them", () => {
+    const first = run([team(at(30)), ownPlan(5)], EMPTY, { people, pro: [] }).after;
+    const before: CbSnapshot = {
+      ...first,
+      memberships: taken(first).memberships.map((row) =>
+        row.organizationId === ids.org("7501")
+          ? row
+          : Object.assign({}, row, {
+              fields: first.memberships.find(({ id }) => id === row.id)?.fields,
+            }),
+      ),
+    };
+    const result = run([team(at(60), [OTHER])], before, { people: [OTHER], pro: [] });
+    assert.deepEqual(result.analysis.changedByHand, [PERSON]);
+    assert.deepEqual(rowsOf(result.after), rowsOf(before));
+    // What ended is named, and a person decides.
+    assert.ok(result.analysis.missedChanges.length > 0);
+    assert.ok(result.analysis.missedChanges.every(({ railsUserId }) => railsUserId === PERSON));
+    const { proCrossCheck, gate } = receipt(result);
+    assert.equal(gate.failures.length, 1);
+    const yes = { acceptChangedByHand: proCrossCheck.changedByHand.sha256 };
+    assert.deepEqual(receipt(result, yes).gate.failures, []);
+  });
+
   void test("an undo gives them back to the import", () => {
     const undone = taken(imported(), null);
     assert.deepEqual([...changedByHandPeople(railsExport([]), undone)], []);
@@ -213,6 +237,32 @@ void describe("somebody put on an old team", () => {
     assert.deepEqual(rowsOf(result.after), rowsOf(flagged(mark("added"))));
   });
 
+  void test("back on the team they were taken off, with nothing else at Rails: no line in the export", () => {
+    const left = run([team(at(30), [OTHER])], imported(), { people: [OTHER], pro: [] }).after;
+    assert.equal(hasPro(left, NOW), false);
+    const seated = (by: OldTeamMark | null): CbSnapshot => ({
+      ...left,
+      memberships: left.memberships.map((row) =>
+        row.userId === own()
+          ? Object.assign({}, row, {
+              fields: Object.assign({}, row.fields, {
+                hasAccountMemberRole: true,
+                ...(by === null ? {} : { [OLD_TEAM_MARK]: by }),
+              }),
+            })
+          : row,
+      ),
+    });
+    const lines = [team(at(60), [OTHER])];
+    const renewed = (snapshot: CbSnapshot) => run(lines, snapshot, { people: [OTHER], pro: [] });
+    assert.equal(hasPro(renewed(seated(null)).after, NOW), false, "without the mark it's gone");
+    const result = renewed(seated(mark("added")));
+    assert.deepEqual(result.analysis.changedByHand, [PERSON]);
+    assert.deepEqual(rowsOf(result.after), rowsOf(seated(mark("added"))));
+    assert.equal(hasPro(result.after, NOW + 45 * DAY), true);
+    assert.deepEqual(receipt(result).gate.failures, []);
+  });
+
   void test("somebody the old site never had is nobody's business here", () => {
     const before = imported();
     const seated = { ...before, memberships: [...before.memberships, added({ userId: "new" })] };
@@ -237,7 +287,9 @@ void describe("somebody put on an old team", () => {
     const deleted = railsExport(lines, NOW, [OTHER], []);
     assert.deepEqual(deleted.orphanRailsUserIds, [PERSON]);
     // By the Rails id on the seat, or by the one on their account.
-    for (const row of [added({ railsUserId: PERSON }), added()]) {
+    // Or the seat alone says it, and nothing else ties them to who Rails deleted.
+    const onlyTheSeat = added({ userId: "new", railsUserId: PERSON });
+    for (const row of [added({ railsUserId: PERSON }), added(), onlyTheSeat]) {
       const analysis = analyze(
         deleted,
         { ...before, memberships: [...before.memberships, row] },
@@ -330,6 +382,44 @@ void describe("the second look", () => {
     assert.deepEqual(found(seated({ railsUserId: PERSON }), Object.values(ops), [PERSON]), []);
   });
 
+  void test("of two Rails ids, only the deleted one is left out", () => {
+    // The seat names one, their account the other.
+    const two: CbSnapshot = {
+      ...seated({ railsUserId: PERSON }),
+      users: [account(own(), "somebody@example.test", OTHER)],
+    };
+    const ofLiving = opsOfEveryKind({
+      userId: own(),
+      railsUserId: OTHER,
+      email: "somebody@example.test",
+      grantId,
+      seatId: "another-seat",
+      organizationId: ids.org("7601"),
+      madeEmail: "else@example.test",
+    });
+    const theirs = DELTA_OP_KINDS.filter(
+      (kind) => kind !== "user_create" && WHO_AN_OP_IS_ABOUT[kind] !== "nobody",
+    );
+    for (const kind of theirs) {
+      const op = ofLiving[kind];
+      // Ops for a seat find its owner by the row, and this one isn't in the snapshot.
+      const byRow = "membershipId" in op;
+      assert.deepEqual(found(two, [op], [PERSON]), byRow ? [] : [op.key], kind);
+      assert.deepEqual(found(two, [op], [PERSON, OTHER]), [], kind);
+    }
+    // What belongs to the deleted id may still be planned: their old seat, and what names them.
+    const made = { ...ofLiving.user_create, railsUserId: PERSON };
+    assert.deepEqual(found(two, [made]), [made.key]);
+    assert.deepEqual(found(two, [made], [PERSON]), []);
+    const ofSeat = Object.values(ops).filter((op) => "membershipId" in op);
+    assert.ok(ofSeat.length > 0);
+    assert.deepEqual(
+      found(two, ofSeat),
+      ofSeat.map((op) => op.key),
+    );
+    assert.deepEqual(found(two, ofSeat, [PERSON]), []);
+  });
+
   void test("and any of them stops the run", () => {
     const result = next(taken(imported()));
     const onChangedByHand = [ops.entitlement_grant.key];
@@ -343,6 +433,22 @@ void describe("the second look", () => {
     assert.deepEqual(only(analysis, [OTHER]).blockedOps.onChangedByHand, []);
   });
 });
+
+const owners = (snapshot: CbSnapshot) =>
+  snapshot.memberships
+    .filter((row) => row.fields["hasAccountOwnerRole"] === true)
+    .map((row) => row.userId);
+/** A team they run, with whoever is on it. */
+const theirTeam = (on: readonly string[]) =>
+  subscription(
+    "9601",
+    "7601",
+    "active",
+    5,
+    at(30),
+    on.map((person) => member(`91${person}`, person, { member: true, owner: person === PERSON })),
+  );
+const giftUntil = (ends: number) => backingGrant("gift", "12", PERSON, { expiresAt: at(ends) });
 
 void describe("what else Rails has for them", () => {
   /** Taken off the team after an import with these lines. */
@@ -360,10 +466,11 @@ void describe("what else Rails has for them", () => {
     assert.deepEqual(others, []);
     assert.deepEqual(failures(result, sha256), []);
     assert.equal(failures(result, railsIdListSha256([PERSON])).length, 1, "a yes to another list");
-    return missed.map(({ railsUserId, kind, source, until }) => ({
+    return missed.map(({ railsUserId, kind, source, grant, until }) => ({
       railsUserId,
       kind,
       source,
+      grant,
       until,
     }));
   };
@@ -387,6 +494,7 @@ void describe("what else Rails has for them", () => {
         railsUserId: PERSON,
         kind: "entitlement_extend",
         source: "rails_managed_subscription:88:301",
+        grant: "changes",
         // Thirty days after the team's paid-to day.
         until: `${at(81).slice(0, 10)}T00:00:00.000Z`,
       },
@@ -408,6 +516,7 @@ void describe("what else Rails has for them", () => {
         railsUserId: PERSON,
         kind: "entitlement_grant",
         source: "rails_gift:12:301",
+        grant: "opens",
         until: at(90),
       },
     ]);
@@ -436,9 +545,134 @@ void describe("what else Rails has for them", () => {
     };
     const missed = askedFor(run([team(at(60)), second("canceled")], before, { people, pro: [] }));
     assert.deepEqual(
-      missed.map(({ kind, source }) => [kind, source]),
-      [["entitlement_revoke", "rails_account_subscription:9601"]],
+      missed.map(({ kind, source, grant }) => [kind, source, grant]),
+      [["entitlement_revoke", "rails_account_subscription:9601", "closes"]],
     );
+  });
+
+  void test("who runs the team they were changed on, both ways", () => {
+    const by = (owner: string): Line =>
+      subscription(
+        "9501",
+        "7501",
+        "active",
+        3,
+        at(60),
+        people.map((person) =>
+          member(`85${person}`, person, { member: true, owner: person === owner }),
+        ),
+      );
+    const asked = (before: CbSnapshot, owner: string) => {
+      const result = run([by(owner)], before, { people, pro: [] });
+      const { missed } = receipt(result).proCrossCheck.changedByHand;
+      assert.equal(failures(result).length, 1);
+      // Only that, and nothing about their seat or their own access.
+      assert.deepEqual(
+        missed.map(({ railsUserId, kind, grant }) => [railsUserId, kind, grant]),
+        [[PERSON, "membership_update", null]],
+      );
+      return { owner: missed[0]?.owner, after: owners(result.after) };
+    };
+    // Rails gives them the team. This import takes it from the owner before.
+    assert.deepEqual(asked(after([]), PERSON), { owner: "starts", after: [] });
+    // They ran it, and Rails gives it to somebody else: then there are two.
+    const ran = run([by(PERSON)], EMPTY, { people, pro: [] }).after;
+    assert.deepEqual(asked(taken(ran), OTHER), { owner: "stops", after: [own(OTHER), own()] });
+  });
+
+  void test("the team's own renewal goes through, also when somebody with a mark runs it", () => {
+    const by = (ends: number) =>
+      subscription(
+        "9501",
+        "7501",
+        "active",
+        3,
+        at(ends),
+        people.map((person) =>
+          member(`85${person}`, person, { member: true, owner: person === PERSON }),
+        ),
+      );
+    const before = taken(run([by(30)], EMPTY, { people, pro: [] }).after);
+    const result = run([by(60)], before, { people, pro: [] });
+    const teamGrant = result.after.entitlements.find((row) => row.userId === null);
+    assert.equal(teamGrant?.expiresAt, at(60));
+    assert.equal(hasPro(result.after, NOW + 45 * DAY, OTHER), true);
+    assert.deepEqual(result.analysis.missedChanges, []);
+    assert.deepEqual(failures(result), []);
+  });
+
+  void test("a colleague whom Rails puts on another team of theirs gets the seat", () => {
+    const third = "303";
+    const everybody = [...people, third];
+    const imports = (lines: readonly Line[], from: CbSnapshot) =>
+      run(lines, from, { people: everybody, pro: [] });
+    const first = imports([team(at(30)), theirTeam([PERSON])], EMPTY).after;
+    const before: CbSnapshot = {
+      ...first,
+      memberships: first.memberships.map(
+        (row) =>
+          (row.organizationId === ids.org("7501")
+            ? taken(first).memberships.find(({ id }) => id === row.id)
+            : row) ?? row,
+      ),
+    };
+    const result = imports([team(at(30)), theirTeam([PERSON, third])], before);
+    assert.equal(hasPro(result.after, NOW, third), true);
+    // Nothing that is only missing because of the mark goes unnamed.
+    const unmarked: CbSnapshot = {
+      ...before,
+      memberships: before.memberships.map((row) =>
+        Object.assign({}, row, {
+          fields: Object.fromEntries(
+            Object.entries(row.fields).filter(([name]) => name !== OLD_TEAM_MARK),
+          ),
+        }),
+      ),
+    };
+    const others = (from: CbSnapshot) => {
+      const { ops } = imports([team(at(30)), theirTeam([PERSON, third])], from).plan;
+      const theirs = new Set(about(ops));
+      return ops.filter((op) => !theirs.has(op));
+    };
+    assert.ok(others(before).length > 0);
+    assert.deepEqual(others(before), others(unmarked));
+  });
+
+  void test("a yes to one address isn't a yes to another, and a closed grant says so", () => {
+    const before = after([]);
+    const asOf = (email: string) => {
+      const source = railsExport([team(at(60))], NOW, people, []);
+      const users = source.users.map((user) =>
+        user.railsUserId === PERSON ? Object.assign({}, user, { email }) : user,
+      );
+      const moved = { ...source, users };
+      const base = run([team(at(60))], before, { people, pro: [] });
+      return Object.assign({}, base, { source: moved, analysis: analyze(moved, before, NOW) });
+    };
+    const [one, two] = [asOf("one@example.test"), asOf("two@example.test")];
+    const { missed, sha256 } = receipt(one).proCrossCheck.changedByHand;
+    const [change] = missed;
+    assert.equal(change?.kind, "user_email_update");
+    assert.deepEqual([change?.grant, change?.owner, change?.until], [null, null, null]);
+    assert.equal(two.analysis.missedChanges[0]?.key, change?.key);
+    assert.deepEqual(failures(one, sha256), []);
+    assert.equal(failures(two, sha256).length, 1);
+    // The same list again has the same sha.
+    assert.equal(receipt(asOf("one@example.test")).proCrossCheck.changedByHand.sha256, sha256);
+
+    const pro = [PERSON];
+    const has: CbSnapshot = {
+      ...after([giftUntil(90)], pro),
+      entitlements: after([giftUntil(90)], pro).entitlements.map((row) =>
+        row.sourceType === "rails_gift" ? Object.assign({}, row, { deletedAt: null }) : row,
+      ),
+    };
+    const grants = (lines: readonly Line[], rails: readonly string[]) =>
+      run([team(at(60)), ...lines], has, { people, pro: rails }).analysis.missedChanges.map(
+        ({ grant, until }) => [grant, until],
+      );
+    assert.deepEqual(grants([giftUntil(120)], pro), [["changes", at(120)]]);
+    assert.deepEqual(grants([], []), [["closes", null]]);
   });
 
   void test("an identity pass asks only about their address", () => {
@@ -525,6 +759,19 @@ void describe("who is held", () => {
       PERSON,
     ]);
     assert.deepEqual(held({ users, memberships }), [PERSON]);
+  });
+
+  void test("also somebody the export has no line for, by the row's Rails id or the account's", () => {
+    // As the real export is: a line only for people Rails still gives something.
+    const without = railsExport([], NOW, [OTHER]);
+    const users = [account("theirs", "x@example.test", PERSON)];
+    const memberships = [added({ userId: "theirs" })];
+    assert.deepEqual(held({ users, memberships }, without), [PERSON]);
+    const byRow = [added({ userId: "gone", railsUserId: PERSON })];
+    assert.deepEqual(held({ memberships: byRow }, without), [PERSON]);
+    // Nobody can be named without either, or without a mark.
+    assert.deepEqual(held({ memberships }, without), []);
+    assert.deepEqual(held({ users, memberships: [added({ userId: "x", by: null })] }, without), []);
   });
 
   void test("not somebody whose account only has the same address", () => {

@@ -1205,3 +1205,61 @@ void test("mail pages stay on the old site until opted in, then serve private pa
     else process.env["EGGHEAD_RUNTIME"] = runtime;
   }
 });
+
+void test("old unsubscribe links on app.egghead.io lead to our page once it's open", () => {
+  const names = ["EGGHEAD_MARKETING_PAGES", "EGGHEAD_RUNTIME"] as const;
+  const before = names.map((name) => [name, process.env[name]] as const);
+  const page = "https://egghead.io/unsubscribed";
+  const contact = "https://egghead.io/contact";
+  const links = [
+    ["/unsubscribed", page],
+    ["/unsubscribed/", page],
+    ["/unsubscribed?cio_id=0a1b2c3d4e5f", `${page}?cio_id=0a1b2c3d4e5f`],
+    // The topic decides whether the page asks first.
+    [
+      "/unsubscribed?from=onboarding&utm_source=x&cio_id=0a1b",
+      `${page}?cio_id=0a1b&from=onboarding`,
+    ],
+    // Two contacts stay two, so the page can refuse them.
+    ["/unsubscribed?cio_id=a&cio_id=b", `${page}?cio_id=a&cio_id=b`],
+    ["/unsubscribed?cio_id=co_0a1b-2c&email=me%40example.test", `${page}?cio_id=co_0a1b-2c`],
+    // One value that isn't plain takes the whole query with it.
+    ["/unsubscribed?cio_id=me%40example.test", page],
+    ["/unsubscribed?cio_id=0a1b&from=me%40example.test", page],
+    ["/unsubscribed?cio_id=0a1b&cio_id=me%40example.test&from=onboarding", page],
+    ["/unsubscribed?cio_id=a%26from%3Db%23c", page],
+    ["/unsubscribed?cio_id=0a1b%0A", page],
+    ["/unsubscribed?cio_id=0a1b&cio_id=", page],
+    ["/mailkick/subscriptions/TOKEN/unsubscribe?cio_id=0a1b", page],
+  ] as const;
+  const ask = (path: string, method = "GET") => askOldMail(path, method, legacyHost);
+  const leadsTo = (path: string, target: string) => {
+    for (const method of ["GET", "HEAD"]) {
+      const answer = ask(path, method);
+      assert.equal(answer.status, 307, path);
+      assert.equal(answer.headers.get("location"), target, path);
+      assert.equal(answer.headers.get("cache-control"), "no-store");
+      assert.equal(answer.headers.get("referrer-policy"), "no-referrer");
+    }
+  };
+  try {
+    process.env["EGGHEAD_RUNTIME"] = "local";
+    process.env["EGGHEAD_MARKETING_PAGES"] = "true";
+    for (const [path, target] of links) leadsTo(path, target);
+    leadsTo("/confirm/TOKEN", contact);
+    assert.equal(ask("/unsubscribed?cio_id=0a1b", "POST").status, 405);
+    assert.equal(ask("/unsubscribed/other").status, 404);
+
+    // Beta has no page, so its answer stays the contact page.
+    process.env["EGGHEAD_RUNTIME"] = "beta";
+    for (const [path] of links) leadsTo(path, contact);
+    process.env["EGGHEAD_RUNTIME"] = "local";
+    delete process.env["EGGHEAD_MARKETING_PAGES"];
+    for (const [path] of links) leadsTo(path, contact);
+  } finally {
+    for (const [name, value] of before) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
+});

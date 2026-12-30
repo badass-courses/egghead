@@ -1,5 +1,7 @@
 // What an import leaves out for people `pnpm old-team:member` changed. It holds them whole,
 // so a change in Rails that has nothing to do with that team doesn't reach them either.
+import { createHash } from "node:crypto";
+import { canonicalBridge } from "../apps/web/src/access/access-bridge-model";
 import { changedByHand, OLD_TEAM_MARK } from "../apps/web/src/access/old-team-mark";
 import {
   accountsOf,
@@ -21,9 +23,20 @@ export interface MissedChange {
   readonly key: string;
   /** Where a grant comes from, like `rails_gift:12`. Null for a seat or an account. */
   readonly source: string | null;
-  /** The end a grant would have after it. Null for none, and for everything but a grant. */
+  /** What it would do to that grant. Null for a seat or an account. */
+  readonly grant: "opens" | "changes" | "closes" | null;
+  /** The end the grant would have after it. Null for none, and when it closes. */
   readonly until: string | null;
+  /** Whether they'd start or stop running that team. Null when that stays as it is. */
+  readonly owner: "starts" | "stops" | null;
+  /** Of the whole op, so that a yes is for exactly this one. */
+  readonly opSha256: string;
 }
+const grantChange = (kind: DeltaOpKind): MissedChange["grant"] => {
+  if (!kind.startsWith("entitlement_")) return null;
+  if (kind === "entitlement_grant") return "opens";
+  return kind === "entitlement_revoke" || kind === "entitlement_expire" ? "closes" : "changes";
+};
 
 /** As if nobody had been changed by hand. */
 const withoutMarks = (snapshot: CbSnapshot): CbSnapshot => ({
@@ -39,7 +52,10 @@ const withoutMarks = (snapshot: CbSnapshot): CbSnapshot => ({
   ),
 });
 
-/** The plan without the marks has it, and it isn't about the team they were changed on. */
+/**
+ * The plan without the marks has it, and it's more than their own place on the team they
+ * were changed on: that place is what the operator decided. Who runs the team isn't.
+ */
 export function missedChanges(
   railsExport: RailsAccessExport,
   snapshot: CbSnapshot,
@@ -60,6 +76,15 @@ export function missedChanges(
     if ("membershipId" in op) return seats.get(op.membershipId)?.organizationId ?? null;
     return null;
   };
+  const ownerChange = (op: DeltaOp): MissedChange["owner"] => {
+    const id =
+      "membership" in op ? op.membership.id : "membershipId" in op ? op.membershipId : null;
+    if (id === null) return null;
+    const runs = seats.get(id)?.fields["hasAccountOwnerRole"] === true;
+    const wouldRun = "membership" in op && op.membership.fields["hasAccountOwnerRole"] === true;
+    if (runs === wouldRun) return null;
+    return wouldRun ? "starts" : "stops";
+  };
   const grantOf = (op: DeltaOp) => {
     if ("entitlement" in op) return op.entitlement;
     return "entitlementId" in op ? grants.get(op.entitlementId) : undefined;
@@ -77,11 +102,21 @@ export function missedChanges(
         const op = byKey.get(key);
         if (op === undefined) return [];
         const team = teamOf(op);
-        if (team !== null && theirTeams.has(team)) return [];
-        const grant = grantOf(op);
-        const source = grant === undefined ? null : `${grant.sourceType}:${grant.sourceId}`;
-        const until = "entitlement" in op ? op.entitlement.expiresAt : null;
-        return [{ railsUserId, kind: op.kind, key, source, until }];
+        const owner = ownerChange(op);
+        if (owner === null && team !== null && theirTeams.has(team)) return [];
+        const row = grantOf(op);
+        return [
+          {
+            railsUserId,
+            kind: op.kind,
+            key,
+            source: row === undefined ? null : `${row.sourceType}:${row.sourceId}`,
+            grant: grantChange(op.kind),
+            until: "entitlement" in op ? op.entitlement.expiresAt : null,
+            owner,
+            opSha256: createHash("sha256").update(canonicalBridge(op)).digest("hex"),
+          },
+        ];
       });
     },
   );

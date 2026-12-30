@@ -189,7 +189,8 @@ const bringsPlaceholder = (op: DeltaOp) =>
   (op.kind === "user_create" && isEmptiedAddress(op.user.email)) ||
   (op.kind === "user_email_update" && isEmptiedAddress(op.email));
 
-/** By the mark alone. Somebody Rails deleted isn't held, so ops may touch them. */
+/** By the mark alone. Whom Rails deleted isn't held, so ops may touch what is theirs: of
+ * two Rails ids, only the deleted one is left out. */
 function opsOnChangedByHand(
   railsExport: Pick<RailsAccessExport, "orphanRailsUserIds">,
   ops: readonly DeltaOp[],
@@ -201,15 +202,19 @@ function opsOnChangedByHand(
     if (!changedByHand(row.fields)) return [];
     const named = [row.fields["legacyRailsUserId"], linkedTo.get(row.userId)];
     const railsUserIds = named.filter((id) => typeof id === "string");
-    return railsUserIds.some((id) => deleted.has(id)) ? [] : [{ userId: row.userId, railsUserIds }];
+    const living = railsUserIds.filter((id) => !deleted.has(id));
+    // Somebody the old site never had has no Rails id at all.
+    if (living.length === 0 && railsUserIds.length > 0) return [];
+    return [{ userId: row.userId, railsUserIds: living }];
   });
   if (theirs.length === 0) return [];
+  const ofDeleted = new Set(opsTouching(ops, snapshot, new Set(), deleted));
   return opsTouching(
     ops,
     snapshot,
     new Set(theirs.map((person) => person.userId)),
     new Set(theirs.flatMap((person) => person.railsUserIds)),
-  );
+  ).filter((key) => !ofDeleted.has(key));
 }
 
 /** Written apart from the plan's own hold, so a slip there shows here. */

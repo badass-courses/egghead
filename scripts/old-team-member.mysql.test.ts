@@ -297,7 +297,7 @@ const ownGrant = (
   team: Pick<Team, "organizationId" | "sourceId" | "ends">,
   who: Person,
   id: string,
-  options: { closed?: boolean; source?: string } = {},
+  options: { closed?: boolean; source?: string; ends?: Date } = {},
 ) =>
   db.query(
     "INSERT INTO egghead_Entitlement (id, entitlementType, userId, organizationId, organizationMembershipId, sourceType, sourceId, metadata, expiresAt, deletedAt) VALUES (?, 'egghead_all_access_subscription', ?, ?, ?, ?, ?, '{\"status\":\"active\"}', ?, ?)",
@@ -308,7 +308,7 @@ const ownGrant = (
       `${team.organizationId}-${who.userId}`,
       options.source ?? "rails_account_subscription",
       team.sourceId,
-      team.ends,
+      options.ends ?? team.ends,
       options.closed ? inDays(-10) : null,
     ],
   );
@@ -571,7 +571,7 @@ void test("the owner can take a seat of their own team", async () => {
   assert.equal((await seatFields(team, team.owner.userId))["hasAccountOwnerRole"], true);
 });
 
-void test("whoever the records name as the owner can't be taken off, whatever their row says", () => {
+void test("an owner can't be taken off, by the records or by their row", () => {
   const boss = { userId: "boss", email: "boss@example.invalid" };
   const request: OldTeamRequest = {
     version: 1,
@@ -582,7 +582,7 @@ void test("whoever the records name as the owner can't be taken off, whatever th
     supportReference: "case-1",
     reviewer: "Synthetic Reviewer",
   };
-  const judged = (userId: string) =>
+  const judged = (userId: string, isOwner = false) =>
     judge(
       { request, receipt: null, stripe: { running: true, paid: 3 } },
       { organizationId: "team", railsPlanId: "1", owner: boss, grantOpen: true, taken: 1 },
@@ -592,13 +592,14 @@ void test("whoever the records name as the owner can't be taken off, whatever th
         railsUserId: null,
         unavailable: false,
         blocked: false,
-        seat: { membershipId: "seat", onTeam: true, isOwner: false, mark: null },
+        seat: { membershipId: "seat", onTeam: true, isOwner, mark: null },
         grants: [],
         alsoHas: [],
         reached: true,
       },
     );
   assert.deepEqual(judged("boss"), ["IS_THE_OWNER"]);
+  assert.deepEqual(judged("somebody else", true), ["IS_THE_OWNER"]);
   assert.deepEqual(judged("somebody else"), []);
 });
 
@@ -765,7 +766,10 @@ void test("the import finds whoever this command changed, and nobody else", asyn
   const source = railsExport([], Date.now(), known);
   const held = async () => {
     const snapshot = await readCbSnapshot(drizzle(db, { mode: "default", schema: tables }), source);
-    return [...changedByHandPeople(source, snapshot)].toSorted((a, b) => Number(a) - Number(b));
+    // Other tests leave people here, too.
+    return [...changedByHandPeople(source, snapshot)]
+      .filter((id) => known.includes(id))
+      .toSorted((a, b) => Number(a) - Number(b));
   };
   assert.deepEqual(await held(), []);
   const out = await remove(fake, team, team.mate.email);
@@ -926,6 +930,26 @@ void test("somebody put on stays on, though the old site doesn't have them on th
   await mapInOrder([...joined, team.owner.userId], async (userId) =>
     assert.deepEqual(await opens(userId), []),
   );
+});
+
+void test("somebody put back on stays on, though the old site's list doesn't name them at all", async () => {
+  const fake = fakeStripe();
+  const team = await importedTeam(fake);
+  // The old site takes them off, and they have nothing else there: no line in its export.
+  const without = [BOSS, JOINER];
+  await importFrom([onOldSite(30, [BOSS])], without);
+  assert.deepEqual(await opens(team.mate.userId), []);
+  await inIndex(team.mate.email, MATE);
+  const back = await add(fake, team, team.mate.email);
+  assert.deepEqual(await back.apply(), applied());
+  assert.deepEqual(await opens(team.mate.userId), TEAM);
+  await writerSays(60);
+  assert.deepEqual(await importFrom([onOldSite(60, [BOSS])], without), [MATE]);
+  assert.deepEqual(await opens(team.mate.userId), TEAM);
+  // And with the change undone, the next import finds nothing to do.
+  await (await runOf(fake, team, { undo: back.receipt })).apply();
+  assert.deepEqual(await opens(team.mate.userId), []);
+  assert.deepEqual(await importFrom([onOldSite(60, [BOSS])], without), []);
 });
 
 void test("an identity import and one for some people see the marks too", async () => {
@@ -1093,6 +1117,55 @@ void test("the person: who can't be taken out", async () => {
   // Something else than the import gave them access through this team.
   await ownGrant(team, team.mate, `odd-${team.n}`, { source: "manual" });
   await refuses(remove(fake, team, team.mate.email), "TEAM_RECORDS_DISAGREE");
+});
+
+void test("somebody whose old grant only ran out can come back, and an undo leaves that grant", async () => {
+  const fake = fakeStripe();
+  const team = await teamOf(fake);
+  const former = await person();
+  await seat(team, former, { onTeam: false });
+  const [old, gift] = [`over-${team.n}`, `over-gift-${team.n}`];
+  await ownGrant(team, former, old, { ends: inDays(-40) });
+  await ownGrant(team, former, gift, { ends: inDays(-40), source: "manual" });
+  const before = [await grantOf(old), await grantOf(gift)];
+  assert.deepEqual((await remove(fake, team, former.email)).refusals, ["NOT_ON_TEAM"]);
+  const back = await add(fake, team, former.email);
+  assert.deepEqual(back.refusals, []);
+  assert.deepEqual(await back.apply(), applied());
+  assert.deepEqual(await opens(former.userId), TEAM);
+  const undo = await runOf(fake, team, { undo: back.receipt });
+  assert.deepEqual(await undo.apply(), undone());
+  assert.deepEqual(await opens(former.userId), []);
+  assert.deepEqual([await grantOf(old), await grantOf(gift)], before);
+});
+
+void test("what comes alive again after an add is closed by its undo", async () => {
+  const fake = fakeStripe();
+  const team = await teamOf(fake);
+  const former = await person();
+  await seat(team, former, { onTeam: false });
+  const old = `revived-${team.n}`;
+  await ownGrant(team, former, old, { ends: inDays(-40) });
+  const back = await add(fake, team, former.email);
+  await back.apply();
+  // The grant writer gives every open grant of the plan its new date.
+  await db.query("UPDATE egghead_Entitlement SET expiresAt = ? WHERE id = ?", [inDays(60), old]);
+  await (await runOf(fake, team, { undo: back.receipt })).apply();
+  assert.deepEqual(await opens(former.userId), []);
+  assert.equal((await grantOf(old))?.["open"], 0);
+});
+
+void test("taking somebody out also closes what only ran out, so it can't come alive again", async () => {
+  const fake = fakeStripe();
+  const team = await teamOf(fake);
+  const [old, gift] = [`ran-out-${team.n}`, `ran-out-gift-${team.n}`];
+  await ownGrant(team, team.mate, old, { ends: inDays(-40) });
+  await ownGrant(team, team.mate, gift, { ends: inDays(-40), source: "manual" });
+  const out = await remove(fake, team, team.mate.email);
+  assert.deepEqual(await out.apply(), applied());
+  assert.equal((await grantOf(old))?.["open"], 0);
+  assert.equal((await grantOf(gift))?.["open"], 1);
+  assert.deepEqual(await opens(team.mate.userId), []);
 });
 
 void test("the team: every reason it isn't one this command changes", async () => {

@@ -998,8 +998,8 @@ export function withoutPeople(
 
 /**
  * People `pnpm old-team:member` put on an old team or took off one. Rails doesn't know
- * of it, so the export says the opposite. Somebody deleted in Rails isn't kept: Rails
- * grants them nothing, and neither does the import.
+ * of it, so the export says the opposite. Somebody the export shows as deleted in Rails
+ * isn't kept: Rails grants them nothing, and neither does the import.
  */
 export function changedByHandPeople(
   railsExport: Pick<RailsAccessExport, "users" | "orphanRailsUserIds">,
@@ -1009,7 +1009,15 @@ export function changedByHandPeople(
   if (marked.length === 0) return new Set();
   const accounts = new Set(marked.map((row) => row.userId));
   const named = new Set(marked.map((row) => row.fields["legacyRailsUserId"]));
-  const everybody = new Set(railsExport.users.map((user) => user.railsUserId));
+  const linked = snapshot.users.flatMap((user) =>
+    accounts.has(user.id) ? [user.legacyRailsUserId] : [],
+  );
+  // The export has a line only for people Rails still gives something, so somebody who has
+  // nothing but this team can be missing from it. Their row or their account names them.
+  const everybody = new Set([
+    ...railsExport.users.map((user) => user.railsUserId),
+    ...[...named, ...linked].filter((id) => typeof id === "string"),
+  ]);
   const theirs = [...ownAccounts(accountsOf(railsExport, snapshot, everybody), snapshot)].flatMap(
     ([railsUserId, userIds]) =>
       named.has(railsUserId) || [...userIds].some((userId) => accounts.has(userId))
