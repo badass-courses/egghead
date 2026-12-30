@@ -83,10 +83,10 @@ notice and doesn't get a second one from our catch-up. All other plans end as
 
 **Don't let a plan move from midnight Chicago time until Rails' run for that day has
 finished.** Rails asks who has the plan at the moment it gets to it. If its job is late, that
-isn't 00:10. Then both sites could write, or neither. The run has finished when its log has
-`subscription.renewal_batch_started` and its job is no longer running, waiting or due for a
-retry in Sidekiq. Don't go by the number of lines after that one: a plan that has moved to us
-has none.
+isn't 00:10. Then both sites could write, or neither. The run has finished when that worker's log
+has `job.completed` for `AccountSubscriptionRenewalWorker`, from after 00:10 that day. Without
+that line, nothing moves. After a `job.failed` it's tried again, so wait for the next
+`job.completed`.
 
 **A marker nobody can read** is `alert=renewal-owner-unreadable`, and we don't send. Rails
 counts such a plan as its own and writes. Before you repair the marker, look at the plan's
