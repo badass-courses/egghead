@@ -3,7 +3,7 @@ import type { Socket } from "node:net";
 
 import { endLogin, loginSocket, type Asked } from "./connect";
 import { socketOf } from "./close-connection";
-import { queryLimiter } from "./query-limit";
+import { atPlanetScale, queryLimiter } from "./query-limit";
 
 /** From the first packet to the end of the login. mysql2's own `connectTimeout` ends with the
  * server's first word, and after that a login that goes quiet keeps its place for good. */
@@ -39,10 +39,10 @@ export function createPool(
     return socket;
   };
   const pool = mysql.createPool({ ...options, stream });
-  const limit = queryLimiter(name, options.host?.endsWith(".connect.psdb.cloud") ?? false);
+  const limit = queryLimiter(name);
   // The connection has logged in. The one inside the promise pool says so.
   pool.pool.on("connection", (connection) => {
-    limit(connection);
+    limit(connection, atPlanetScale(options));
     const socket = socketOf(connection);
     if (!socket) return;
     clearTimeout(limits.get(ends(socket)));
