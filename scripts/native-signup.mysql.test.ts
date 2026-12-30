@@ -4,6 +4,7 @@
 // the membership writer, so every statement is checked against its allowlist.
 // SIGNUP_MYSQL_TEST_URL=mysql://root@127.0.0.1:3306/ pnpm signup:mysql-test
 import assert from "node:assert/strict";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 import { quoteTeam } from "@egghead/core/team-offer";
 import type { SignupStartPlan } from "../apps/web/src/signup/native-signup-start";
@@ -886,6 +887,209 @@ void test("who the pricing page's form and an invitation's button may email when
     await db.query("DELETE FROM egghead_ErasureSuppression");
     await db.query("DELETE FROM egghead_LegacyIdentityIndexRun");
     await db.query("DELETE FROM egghead_User");
+  }
+});
+
+void test("a click on a discounted link that lost its offer counts and emails a new one, in the sign-in mode egghead.io runs", async (t) => {
+  const previous = { ...process.env };
+  const realFetch = globalThis.fetch;
+  const sent: { to: string; subject: string; text: string }[] = [];
+  let answer = 200;
+  let held = false;
+  /** Postmark refuses this many more after a lift. */
+  let late = 0;
+  globalThis.fetch = async (input, init) => {
+    if (
+      held &&
+      input === "https://api.postmarkapp.com/message-streams/outbound/suppressions/delete"
+    ) {
+      held = false;
+      late = 1;
+      return Response.json({ Suppressions: [{ Status: "Deleted" }] });
+    }
+    assert.equal(input, "https://api.postmarkapp.com/email");
+    if (held || late-- > 0) return Response.json({ ErrorCode: 406 }, { status: 422 });
+    const mail = z
+      .object({ To: z.string(), Subject: z.string(), TextBody: z.string() })
+      .parse(JSON.parse(z.string().parse(init?.body)));
+    if (answer !== 200) return Response.json({ ErrorCode: 1 }, { status: answer });
+    sent.push({ to: mail.To, subject: mail.Subject, text: mail.TextBody });
+    return Response.json({ MessageID: "synthetic" });
+  };
+  const errors = t.mock.method(console, "error", () => {});
+  // Sign-in has a database login of its own, with these rights and no others.
+  const login = `signin_${process.pid}`;
+  await admin.query(`CREATE USER '${login}'@'%' IDENTIFIED BY ''`);
+  await mapInOrder(
+    [
+      "SELECT ON `egghead_User`",
+      "SELECT ON `egghead_ErasureSuppression`",
+      "SELECT, INSERT, DELETE ON `egghead_VerificationToken`",
+    ].map((right) => right.replace("ON ", `ON \`${schema}\`.`)),
+    (right) => admin.query(`GRANT ${right} TO '${login}'@'%'`),
+  );
+  const signIn = new URL(schemaUrl);
+  signIn.username = login;
+  signIn.password = "";
+  Object.assign(process.env, {
+    EGGHEAD_LOGIN_ONLY_CANARY: "1",
+    AUTH_DATABASE_URL: signIn.href,
+    AUTH_SECRET: "synthetic",
+    EGGHEAD_NATIVE_SIGNUP_ENABLED: "1",
+    EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: "synthetic-suppression-key-not-a-real-secret",
+    EGGHEAD_LEGACY_IDENTITY_HMAC_KEY: "a1".repeat(32),
+    SEND_EMAILS: "true",
+    POSTMARK_API_KEY: "synthetic",
+    POSTMARK_FROM_EMAIL: "f@example.invalid",
+  });
+  const { getAuthMysqlPool } = await import("../apps/web/src/db/auth-database");
+  const { withLoginOnlyRequestPhase } =
+    await import("../apps/web/src/coursebuilder/login-only-deferred-work");
+  const { isLoginOnlyCanary } = await import("../apps/web/src/coursebuilder/login-only-canary");
+  try {
+    assert.equal(isLoginOnlyCanary(), true);
+    const { legacyIdentityKey, legacyIdentityKeyFingerprint } =
+      await import("../apps/web/src/signup/legacy-identity-hmac");
+    const { continueSignupCheckout } =
+      await import("../apps/web/src/signup/native-signup-checkout");
+    const { runtimeSignupCheckoutDeps } =
+      await import("../apps/web/src/signup/native-signup-checkout-runtime");
+    await db.query(
+      "INSERT INTO egghead_LegacyIdentityIndexRun (runId, inputSha256, rowCount, startedAt, startedDbAt, completedAt, keyFingerprint) VALUES ('lii-20261215T113000Z-00000000', ?, 1, ?, UTC_TIMESTAMP(3), ?, ?)",
+      [
+        "0".repeat(64),
+        Date.now() - 1000,
+        Date.now() - 500,
+        await legacyIdentityKeyFingerprint(await legacyIdentityKey(process.env)),
+      ],
+    );
+    /** A link sent while the buyer's team checkout was open, clicked once that has closed.
+     * Every part of the click is the site's own, and only the mail service isn't there. But
+     * the team checkout is closed here before the click, so the click doesn't close it. */
+    const clickLost = async (email: string) => {
+      sent.length = 0;
+      errors.mock.resetCalls();
+      const identityHmac = await signupIdentityHmac(email);
+      issued(await issue(identityHmac, new Date(), email));
+      await asTeam(identityHmac, "pay_open");
+      const link = issued(
+        await store.issueSignupCheckoutLink(writer, {
+          identityHmac,
+          emailNormalized: email,
+          now: new Date(),
+          quote: SIGNUP_QUOTE,
+        }),
+      );
+      await asTeam(identityHmac, "pay_expired");
+      const live = runtimeSignupCheckoutDeps("https://egghead.example");
+      let failure: unknown;
+      const outcome = await continueSignupCheckout(
+        {
+          linkToken: link,
+          offer: async () => SIGNUP_QUOTE,
+          selection: {
+            priceId: "egghead-pro-monthly",
+            quotedCents: "2000",
+            plan: "monthly",
+            origin: "https://egghead.example",
+            country: "US",
+          },
+        },
+        {
+          ...live,
+          reissue: (input) =>
+            live.reissue(input).catch((error: unknown) => {
+              failure = error;
+              throw error;
+            }),
+        },
+      );
+      const [counted] = await db.query<mysql.RowDataPacket[]>(
+        "SELECT token FROM egghead_VerificationToken WHERE identifier = ?",
+        [sendWindowIdentifier("checkout-link-send", identityHmac)],
+      );
+      return {
+        outcome,
+        failure,
+        counted: counted.length,
+        alarms: errors.mock.calls.map((call) => call.arguments),
+      };
+    };
+    // Outside its phase it fails like any other failure: the caller waits for a promise.
+    const finished = await withLoginOnlyRequestPhase(async () => AsyncLocalStorage.snapshot());
+    await assert.rejects(
+      finished(() =>
+        runtimeSignupCheckoutDeps("https://egghead.example").reissue({
+          emailNormalized: "nobody@example.invalid",
+          plan: "monthly",
+          quote: SIGNUP_QUOTE,
+        }),
+      ),
+    );
+    assert.equal(sent.length, 0);
+
+    const buyer = "lost-offer@example.invalid";
+    const first = await clickLost(buyer);
+    assert.ifError(first.failure);
+    assert.deepEqual(first, {
+      outcome: { kind: "check_email" },
+      failure: undefined,
+      counted: 1,
+      alarms: [],
+    });
+    assert.deepEqual(
+      sent.map(({ to, subject }) => [to, subject]),
+      [[buyer, "Continue to your egghead membership"]],
+    );
+    // The link in that email works, and has the offer.
+    const token = /[?&]t=([^&\s]+)/.exec(sent[0]?.text ?? "")?.[1] ?? "";
+    assert.deepEqual(
+      await store.reviewSignupQuote(writer, decodeURIComponent(token), new Date()),
+      SIGNUP_QUOTE,
+    );
+
+    const retry = { kind: "refused", reason: "checkout-retry" };
+    const alarm = [["[signup] Native signup new link failed alert=signup-new-link-failed"]];
+    // The mail service says no: it isn't counted, and we hear of it.
+    answer = 422;
+    const refused = await clickLost("lost-refused@example.invalid");
+    assert.ok(refused.failure);
+    assert.deepEqual([refused.outcome, refused.counted, refused.alarms], [retry, 0, alarm]);
+    // No clear answer: it may have gone, so it counts.
+    answer = 500;
+    const unclear = await clickLost("lost-unclear@example.invalid");
+    assert.deepEqual([unclear.outcome, unclear.counted, unclear.alarms], [retry, 1, alarm]);
+
+    // Postmark holds the address back: the hold is lifted once, and the email goes at the
+    // second try. The page waits a second for it.
+    answer = 200;
+    held = true;
+    const lifted = await clickLost("lost-held@example.invalid");
+    assert.ifError(lifted.failure);
+    assert.deepEqual([lifted.outcome, lifted.counted], [{ kind: "check_email" }, 1]);
+    assert.deepEqual([held, sent.length], [false, 1]);
+    held = true;
+    // Right after that lift, so this one waits too, and gives up after a few seconds.
+    const again = await clickLost("lost-held@example.invalid");
+    assert.deepEqual([again.outcome, again.counted, again.alarms], [retry, 1, alarm]);
+    held = false;
+
+    // The third is the last in this quarter of an hour. That is no failure.
+    assert.deepEqual((await clickLost(buyer)).outcome, { kind: "check_email" });
+    assert.deepEqual((await clickLost(buyer)).outcome, { kind: "check_email" });
+    const warnings = t.mock.method(console, "warn", () => {});
+    const fourth = await clickLost(buyer);
+    warnings.mock.restore();
+    assert.deepEqual(fourth, { outcome: retry, failure: undefined, counted: 3, alarms: [] });
+    assert.deepEqual(sent, []);
+  } finally {
+    await withLoginOnlyRequestPhase(() => getAuthMysqlPool("request").end());
+    process.env = previous;
+    globalThis.fetch = realFetch;
+    await admin.query(`DROP USER '${login}'@'%'`);
+    await db.query("DELETE FROM egghead_LegacyIdentityIndexRun");
+    await db.query("DELETE FROM egghead_NativeSignupIntent");
+    await db.query("DELETE FROM egghead_VerificationToken");
   }
 });
 

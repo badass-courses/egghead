@@ -166,15 +166,17 @@ export async function signupIdentityHmac(emailNormalized: string) {
 }
 
 /**
- * Production dependencies for a deferred start. Route reads and intent writes
- * use the membership writer's guarded primary pool; sign-in links use the
- * auth facade's deferred-token pool. Call only inside deferred work.
+ * Production dependencies for a start. Route reads and intent writes use the
+ * membership writer's guarded primary pool. Sign-in links and the count of emails
+ * use the auth facade, whose two pools each work in one place only:
+ * "deferred-token" inside deferred work, "request" inside withLoginOnlyRequestPhase.
  */
-const auth = () => getAuthMysqlPool("deferred-token");
-
-export function runtimeSignupStartDeps(): SignupStartPlanDeps {
+export function runtimeSignupStartDeps(
+  pool: "deferred-token" | "request" = "deferred-token",
+): SignupStartPlanDeps {
+  const auth = () => getAuthMysqlPool(pool);
   const sql = getMembershipSqlClient();
-  // One for this start. Its pool opens only inside deferred work, so not before it's asked.
+  // One for this start. Its pool may not be open to us yet, so not before it's asked.
   let limit: ReturnType<typeof emailLimit> | null = null;
   const counted = () => (limit ??= emailLimit(auth()));
   return {
