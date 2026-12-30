@@ -378,6 +378,8 @@ describe("an old free account that comes back", () => {
       expect(answers.filter((answer) => answer === REFUSED)).toHaveLength(2);
       expect((await users()).filter((user) => user["email"] === email)).toHaveLength(1);
       expect(await sessions()).toHaveLength(round);
+      // Counted once, whichever of them signs in.
+      expect(logs.filter((line) => String(line[0]).includes("came_back"))).toHaveLength(round);
       // The slower ones are refused in the ordinary way, without an alarm.
       expect(inspect(logs)).not.toContain("alert=");
       expect(await linkRows()).toEqual([]);

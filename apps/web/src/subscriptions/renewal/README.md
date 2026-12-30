@@ -296,14 +296,10 @@ The transport applies the fresh subscription-bound check itself. It independentl
 checks the default-off flag, SEND_EMAILS, runtime and suppression key before rendering
 or sending. A successful response must prove Postmark ErrorCode 0 and a message id;
 unknown responses remain ambiguous. Generic mail must not gain this exception.
-The erasure-suppression packet (PR 105) lands first; its mandatory all-tombstone check
-must still refuse the same lifted person for generic mail.
-**Pending until PR 105 lands:** add the in-packet regression with
-`isSuppressed: async () => false` and prove generic mail still refuses the erased
-person. The private composition check passes against committed PR105 source, but
-that is not evidence that the dependency has landed; no skipped test hides this gate. Erased notices are counted in
-the batch; per-notice logs contain only subscription suffix and status. Off means
-no rendered recipient preview, Stripe reads, connection, journal claim or send.
+It refuses the same lifted person that a renewal notice may go to, and
+`transport.test.ts` holds it to that. Erased notices are counted in the batch; per-notice
+logs contain only subscription suffix and status. Off means no rendered recipient preview,
+Stripe reads, connection, journal claim or send.
 
 ## Dry run and parity
 
@@ -350,13 +346,14 @@ The dry run does not consult the journal and is not a definitive send list.
    can be older than Stripe's. A member whose day has moved could get two notices around the
    change, or none. So for every difference, have Rails read the plan from Stripe again, or
    write down why it's right. Review suppressed and unknown owners too.
-5. Land PR 105 and reprove generic refusal. Set EGGHEAD_RENEWAL_FIRST_DAY to the same day
-   here and in Rails, and read both back (see "Whose day it is"). The new journal cannot
-   deduplicate an old Rails send; do not backdate the day. On the morning before the
-   first day, check Rails' last run (see "Rails' last run").
-6. Only egghead-web production can send. With separate approval, turn off Stripe’s
-   upcoming-renewal email and enable EGGHEAD_RENEWAL_SEND_ENABLED=true in the same
-   step. Verify SEND_EMAILS=true. Checkout stays open.
+5. Set EGGHEAD_RENEWAL_FIRST_DAY to the same day here and in Rails, and read both back
+   (see "Whose day it is"). The new journal cannot deduplicate an old Rails send; do not
+   backdate the day. On the morning before the first day, check Rails' last run (see
+   "Rails' last run").
+6. Only egghead-web production can send. With separate approval, set
+   EGGHEAD_RENEWAL_SEND_ENABLED=true. Verify SEND_EMAILS=true. Checkout stays open.
+   **Leave Stripe’s own upcoming-renewal email on.** Turning it off is a separate decision,
+   after our notices have gone out for two weeks without a gap.
 7. Verify Inngest registered yearly-subscription-renewal with
    `TZ=America/Chicago 10 0 * * *`, then monitor counts and journal outcomes.
 

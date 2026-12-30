@@ -20,7 +20,12 @@ import {
   legacyRailsIdMarker,
 } from "../apps/web/src/signup/legacy-identity-hmac";
 import { paidPrivatePath } from "./access-bridge-private";
-import { errorCode, railsEvidenceSchema, refuse } from "./erasure-cb-evidence";
+import {
+  assertEverythingAsked,
+  errorCode,
+  railsEvidenceSchema,
+  refuse,
+} from "./erasure-cb-evidence";
 import {
   assertKept,
   buildKeptFile,
@@ -319,6 +324,8 @@ export async function runKeptFile(
     erasureAuthoritySha256: shaOf(bytes),
     facts,
   });
+  // A file from before the last questions. The pass would refuse the same, only later.
+  assertEverythingAsked(evidence.facts);
   const contacts = contactOnly(file, hmacs);
   if (contacts.length)
     await writeNew(

@@ -152,12 +152,24 @@ Rails' web service, they do nothing, which is the row "web" above.
 Nothing here can see what the other side has. When time runs short, move the moment, don't
 hurry. Set the moments in production only.
 
+**To see what Rails did,** look in that worker's own log. The logs of Rails' other services
+don't have these lines:
+
+- `stripe.receipt.enqueued`: Rails sends the receipt.
+- `stripe.receipt.skipped` with the reason `sent_by_new_site`: Rails leaves it to us.
+- `stripe.receipt.skipped` with `no_account_subscription`: Rails has no plan for that
+  payment, so it sends none.
+
 **The way back:** set `EGGHEAD_RECEIPT_OLD_PLANS_UNTIL` on both sides, at least an hour
 ahead. Leave sending on until that moment has passed, the last receipts before it are out
 and Rails' log shows that it sends again. Taking the first setting away instead moves the
 past too. Rails sends only when it records a payment for the first time, and it records
 them while we send as well, so an event that comes twice still gets no second receipt. But
 one that reaches Rails for the first time after that would get one from both.
+
+**So take the settings away only when no older payment job is left in Rails.** Look for
+`RecordTransactionWorker` in the `critical` queue and among the jobs that wait to be tried
+again. A payment Rails hasn't recorded yet can have its receipt from us already.
 
 **To come back to us,** set the new, later first moment and take the second one away in one
 deploy, on both sides. Never one after the other. With the old first moment alone, a late
@@ -197,6 +209,10 @@ Each payment is looked at on two mornings, also when the clocks change, so a mis
 receipt is named twice, and one run that didn't happen loses nothing. After two in a row,
 a day of payments is never looked at.
 
+**After a moment has moved,** it can also name an invoice that Rails has receipted since: we
+took it on and failed, and only then did it become Rails' to send. Our row still says so, on
+both mornings. If Rails' log has the receipt, there's nothing to do.
+
 It runs while sending is on, and as soon as a first moment for the plans Rails still bills
 is set. On the first two mornings after switching sending on, it also names payments from
 before that: they had no receipt from us either.
@@ -206,7 +222,12 @@ What it can't see:
 - a plan of ours that neither the catalogue nor our database knows. `otherSitePrices` of
   the dry run shows its price;
 - whether Rails has the same moments as we do. After each change, compare `rails` in
-  `leftOut` with what Rails logged for the same hours;
+  `leftOut` with what Rails logged for the same hours. Once the 50 hours lie wholly after
+  the first moment, and there's no second one, `rails` has to be 0. Anything else means
+  that our side has lost the first moment. If Rails still has it, nobody sent those
+  receipts;
+- whether sending is on, once a first moment is set. The check runs either way then, and a
+  morning without a payment for us looks the same;
 - whether a mail arrived: `sent` means that Postmark took it. Or whether somebody got two;
 - whether an `erased` mark is right.
 

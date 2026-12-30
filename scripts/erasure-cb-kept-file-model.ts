@@ -10,7 +10,7 @@ import { gunzipSync, gzipSync } from "node:zlib";
 import { normalizeSuppressionEmail, suppressionHmac } from "@egghead/core/erasure-suppression";
 import { z } from "zod";
 import { date } from "./erasure-cb-date";
-import { railsEvidenceSchema, refuse } from "./erasure-cb-evidence";
+import { assertEverythingAsked, railsEvidenceSchema, refuse } from "./erasure-cb-evidence";
 import type { RailsFacts } from "./erasure-cb-model";
 import { sequence } from "./erasure-cb-sequence";
 
@@ -255,6 +255,7 @@ export function buildKeptFile(input: {
   // After this nobody can ask Rails again.
   if (deletions.some((row) => row.evidence.preAxiomReadComplete !== true))
     refuse("KEPT_DELETIONS_INCOMPLETE");
+  assertEverythingAsked(deletions);
   // A login at a deleted person's address is a newer account, and the evidence has to
   // name it. Otherwise it would be taken for the one that was deleted.
   const logins = byLogin(people);
@@ -435,7 +436,16 @@ const runs = (plan: KeptPerson["plans"][number], now: number) =>
 /** What Rails would have said about this one account. */
 export function personFacts(person: KeptPerson, now: number): RailsFacts {
   const subscriptions = person.plans.flatMap((plan) =>
-    plan.createdAt === null ? [] : [{ createdAt: plan.createdAt, live: runs(plan, now) }],
+    plan.createdAt === null
+      ? []
+      : [
+          {
+            createdAt: plan.createdAt,
+            live: runs(plan, now),
+            stripeId: plan.stripeId,
+            paidUntil: plan.paidUntil,
+          },
+        ],
   );
   return {
     ...NOBODY,

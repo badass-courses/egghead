@@ -902,6 +902,108 @@ it("an instance that was frozen reads what has arrived before it cuts", async ()
   await pool.end();
 });
 
+/** A statement hangs, and time passes as we say. Frozen, the clock goes on and no timer runs. */
+async function hanging() {
+  limitQueries();
+  const db = await database("greet");
+  holdClocks();
+  let now = 0;
+  vi.spyOn(performance, "now").mockImplementation(() => now);
+  const pool = await planetScale(db);
+  const connection = await pool.getConnection();
+  await connection.query("SELECT 1");
+  db.behaviour.ignoreStatements = true;
+  const state: { ended?: unknown } = {};
+  void failure(connection.query("SELECT 'hangs'")).then((error) => (state.ended = error));
+  await until(() => db.statements.length === 3);
+  db.behaviour.ignoreStatements = false;
+  const pass = async (ms: number, frozen = 0) => {
+    now += ms + frozen;
+    await vi.advanceTimersByTimeAsync(ms);
+    await pause(50);
+  };
+  return { db, pool, connection, pass, state };
+}
+/** The server's "OK". */
+const OK = [7, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0] as const;
+
+it.each([1, 2])(
+  "after waking up, an answer has two seconds more to come in (frozen %i times)",
+  async (times) => {
+    const { db, pool, connection, pass, state } = await hanging();
+    await pass(1000);
+    await pass(QUERY_LIMITS.ours - 1000, 60_000);
+    if (times === 2) await pass(2000, 60_000);
+    await pass(1999);
+    expect(state.ended).toBeUndefined();
+    db.send(...OK);
+    await until(() => state.ended === null);
+    // Nor later: from here the connection counts as any other.
+    await pass(QUERY_LIMITS.ours * 2);
+    expect(vi.getTimerCount()).toBe(0);
+    connection.release();
+    await pool.query("SELECT 'next'");
+    expect(db.connects()).toBe(1);
+    expect(warnings).not.toHaveBeenCalled();
+    await pool.end();
+  },
+);
+
+it("after waking up, a statement without an answer ends two seconds later", async () => {
+  const { db, pool, connection, pass, state } = await hanging();
+  await pass(QUERY_LIMITS.ours, 60_000);
+  await pass(1999);
+  expect(state.ended).toBeUndefined();
+  await pass(1);
+  expect(state.ended).toMatchObject({ code: "CONNECTION_CLOSED_HERE" });
+  cutLine("us");
+  expect(warnings).toHaveBeenCalledTimes(1);
+  connection.release();
+  await pool.query("SELECT 'next'");
+  expect(db.connects()).toBe(2);
+  await pool.end();
+});
+
+it("a word of the answer after waking up gives it the full 18 seconds again", async () => {
+  const { db, pool, connection, pass, state } = await hanging();
+  await pass(QUERY_LIMITS.ours, 60_000);
+  db.send(...OK.slice(0, 4));
+  await pause(50);
+  // The two seconds are over with it: a second timer could outlive the connection.
+  expect(vi.getTimerCount()).toBe(1);
+  await pass(QUERY_LIMITS.ours - 1);
+  expect(state.ended).toBeUndefined();
+  db.send(...OK.slice(4));
+  await until(() => state.ended === null);
+  expect(warnings).not.toHaveBeenCalled();
+  connection.release();
+  await pool.end();
+});
+
+it("a process that is only busy for a second cuts as always", async () => {
+  const { pool, connection, pass, state } = await hanging();
+  await pass(QUERY_LIMITS.ours, 1000);
+  expect(state.ended).toMatchObject({ code: "CONNECTION_CLOSED_HERE" });
+  cutLine("us");
+  connection.release();
+  await pool.end();
+});
+
+it("a connection closed while it was waking up leaves nothing behind", async () => {
+  const { db, pool, connection, pass, state } = await hanging();
+  await pass(QUERY_LIMITS.ours, 60_000);
+  expect(vi.getTimerCount()).toBeGreaterThan(0);
+  // To mysql2 the statement still runs after this, for good.
+  connection.destroy();
+  // Asking whether it's still there would send it something, and that ends the wait as well.
+  await until(() => vi.getTimerCount() === 0);
+  expect(await db.stillThere()).toBe(0);
+  await pass(4000);
+  expect(state.ended).toBeUndefined();
+  expect(warnings).not.toHaveBeenCalled();
+  await pool.end();
+});
+
 it("says nothing about a connection that somebody else has closed", async () => {
   limitQueries();
   const db = await database("greet");

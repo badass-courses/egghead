@@ -5,12 +5,13 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { test } from "node:test";
+import { z } from "zod";
 import { markerRow } from "../apps/web/src/marketing/marker";
 import {
   mysqlSignupRouteReaders,
   resolvePaidSignupRoute,
 } from "../apps/web/src/signup/signup-route";
-import type { CliDependencies } from "./erasure-cb-pass";
+import { openPlan, sealPlan, type CliDependencies } from "./erasure-cb-pass";
 import { errorCode } from "./erasure-cb-evidence";
 import { sha, TOMBSTONE } from "./erasure-cb-model";
 import { queryRows } from "./erasure-cb-store";
@@ -275,8 +276,6 @@ void test("deleted in Rails before, with a plan Rails still calls running: Strip
     assert.deepEqual(await answer(gift), [["delete"]]);
     assert.deepEqual(await answer({ ...gift, paidUntil: "2099-01-01T00:00:00.000Z" }), [["paid"]]);
     assert.deepEqual(await answer({ ...gift, paidUntil: null }), [["paid"]]);
-    // Evidence from before this says neither.
-    assert.deepEqual(await answer({}), [["paid"]]);
     // For everybody else Rails' own word still holds them.
     assert.deepEqual(await answer(old, "canceled", "ordinary"), [["paid"]]);
     assert.deepEqual(await answer(gift, null, "ordinary"), [["paid"]]);
@@ -655,7 +654,47 @@ void test("Rails has an old account at the address that isn't in the index: nobo
     await held(w, ["NATIVE_REQUEST_INELIGIBLE"]);
   }));
 
-/** Rails deleted this account, in evidence from before it said whose the address is. */
+void test("evidence from an exporter that didn't ask everything is refused by name, before anybody is read", () =>
+  inWorld(async (w, f) => {
+    await w.person("asked", HERE, "101");
+    await w.listed(HERE, "101");
+    const requests = [await w.request(HERE, { oldMember: true })];
+    await w.block(requests);
+    const plan = {
+      createdAt: "2020-01-01T00:00:00.000Z",
+      live: false,
+      stripeId: null,
+      paidUntil: "2023-12-01T00:00:00.000Z",
+    };
+    const facts = (more: object = {}, plans: object = {}) =>
+      railsAccount("101", { subscriptions: [{ ...plan, ...plans }], ...more });
+    const older = [
+      facts({ loginAtAddress: undefined }),
+      facts({}, { stripeId: undefined }),
+      facts({}, { paidUntil: undefined }),
+    ];
+    const unread: CliDependencies = { connect: () => assert.fail("somebody was read") };
+    const outdated = { code: "RAILS_EVIDENCE_OUTDATED" };
+    await sequence(older, async (evidence) => {
+      await w.given({ requests }, [[HERE, evidence]]);
+      await assert.rejects(w.dry(unread), outdated);
+    });
+    // Asked, and there was nothing: that goes through.
+    await w.given({ requests }, [[HERE, facts({}, { paidUntil: null })]]);
+    assert.equal((await w.dry()).expectedDeleteCount, 1);
+    // An approved dry run can't be applied with older evidence either.
+    const approved = await readFile(f.railsPath, "utf8");
+    const { loginAtAddress: _login, ...before } = facts({}, { paidUntil: null });
+    const sealed = z.looseObject({}).parse(openPlan(approved, key, "rails-evidence"));
+    const hmac = await hash(HERE);
+    const old = { ...sealed, facts: [{ hmac, evidence: before }] };
+    await w.repinned(sealPlan(old, key, "rails-evidence"));
+    await assert.rejects(w.apply(unread), outdated);
+    await w.repinned(approved);
+    assert.equal(await w.apply(), 0);
+  }));
+
+/** Rails deleted this account, in evidence that doesn't say how many it has there. */
 const olderDeletion = (railsUserId: string): Facts => {
   const {
     preAxiomBindings: _bindings,
@@ -1128,11 +1167,9 @@ void test("evidence that doesn't say whose login is at the address holds", () =>
     await movedOnto(w);
     const requests = [await w.request(HERE, { oldMember: true })];
     await w.block(requests);
-    // An old opt-out leads to it, or the evidence is from before anybody asked for the login.
-    await sequence([false, undefined], async (loginAtAddress) => {
-      await w.given({ requests }, eachAt({ loginAtAddress }));
-      await held(w, ["SHARED_ADDRESS_UNCLEAR"]);
-    });
+    // An old opt-out leads to it.
+    await w.given({ requests }, eachAt({ loginAtAddress: false }));
+    await held(w, ["SHARED_ADDRESS_UNCLEAR"]);
     // Nobody found there isn't a no if the exporter didn't say that it read everything.
     await w.given({ requests }, [
       [HERE, { ...nobody, preAxiomReadComplete: undefined }],
