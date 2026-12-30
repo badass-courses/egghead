@@ -24,6 +24,7 @@ import {
   lessonHasRailsProContentSignal,
 } from "./lesson-access";
 import { canonicalLessonOrderSql } from "./canonical-order";
+import { type CodeLinks, codeLinksFromFields } from "./code-links";
 import { courseLinksSql, courseResourceCondition, homeCourseOrderSql } from "./home-course";
 import { instructorsForPage, type RecordedInstructor } from "./instructors";
 import { contentResourceSlugSql } from "./resource-slug";
@@ -61,6 +62,7 @@ export type LessonForPage = {
   instructors: RecordedInstructor[];
   headDescription?: string;
   body: string | null;
+  codeLinks: CodeLinks;
   duration: number | null;
   freeForever: boolean;
   isProContent: boolean;
@@ -311,6 +313,7 @@ function lessonFromRows(input: {
     instructors: input.instructors,
     headDescription: headExcerpt(fields),
     body: markdownField(fields),
+    codeLinks: codeLinksFromFields(fields),
     duration: numberField(fields, "duration") ?? numberField(videoFields, "duration"),
     freeForever: input.freeForeverOverride ?? lessonFreeForeverFromFields(fields),
     isProContent: lessonExplicitlyProFromFields(fields),

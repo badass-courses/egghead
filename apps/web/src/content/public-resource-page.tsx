@@ -9,6 +9,7 @@ import { InstructorNames } from "./instructor-names";
 import { MarkdownContent } from "./markdown-content";
 import { PERSON_TITLES, type PublicContentResource } from "./public-resource";
 import { PublicStreamPlayer } from "./public-stream-player";
+import { ViewCode } from "./view-code";
 
 export async function PublicContentPage({
   eyebrow,
@@ -69,6 +70,7 @@ export async function PublicContentPage({
           width={1200}
         />
       ) : null}
+      <ViewCode kind={resource.family} links={resource.codeLinks} />
       <MarkdownContent label={`${eyebrow} body`}>{resource.body}</MarkdownContent>
     </Container>
   );

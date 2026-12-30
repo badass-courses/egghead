@@ -38,6 +38,7 @@ import type { LessonForPage } from "./lesson";
 import { getLessonPlayback } from "./lesson-playback";
 import { MarkdownContent } from "./markdown-content";
 import { collectionPath } from "./routes";
+import { ViewCode } from "./view-code";
 
 function LessonVideoPlaceholder({
   accessState = "pending",
@@ -389,6 +390,7 @@ function LessonMain({
           <InstructorNames instructors={lesson.instructors} />
         </div>
         <Suspense fallback={<LessonAccessFallback lesson={lesson} />}>{accessComponent}</Suspense>
+        <ViewCode kind="lesson" links={lesson.codeLinks} />
         <MarkdownContent label="Lesson body">{lesson.body}</MarkdownContent>
         <Suspense>
           <LessonTranscriptSection lesson={lesson} />
@@ -480,6 +482,7 @@ export async function CourseLessonPageStatic({
           >
             {factsComponent}
           </Suspense>
+          <ViewCode kind="lesson" links={lesson.codeLinks} />
           <MarkdownContent label="Lesson body">{lesson.body}</MarkdownContent>
           <Suspense>
             <LessonTranscriptSection lesson={lesson} />
