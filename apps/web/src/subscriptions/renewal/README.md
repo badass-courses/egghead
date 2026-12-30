@@ -125,7 +125,7 @@ that day:
    or our catch-up mails everybody Rails has already written to. In Rails, take the yearly
    plans that are enabled, not cancelled, and renew 15 days after the missed day. Leave out
    the ids that have a line, and those that have moved to us. Send
-   `RenewalMailer.reminder` for each one left. The settings stop only the nightly job, not
+   `RenewalMailer.reminder` for each one left, except to an address on the block list. The settings stop only the nightly job, not
    this mailer. Compare the list with `pnpm renewal:dry-run` for that day first, and have a
    second person look at it. This is a send to customers, so it needs its own approval.
 
@@ -175,6 +175,8 @@ Each committed claim permits **at most one automatic send attempt**, not exactly
 email delivery. Only the separately approved reset of a confirmed provider error can
 start a fresh claim; sent, claimed and ambiguous rows must never be reset.
 An operator must investigate claimed/ambiguous rows against provider evidence.
+**Before anybody sends a notice by hand, look at the block list for the owner's address
+today.** Such a row can belong to somebody who has been erased, and by hand nothing checks.
 Never clear a claim merely because a run failed. Preserve the journal on rollback.
 Postmark 401/403/429 are our authentication/authorization/throttle failures:
 provider-error, with renewal-provider-error alerts, never labelled bad recipients.
@@ -235,13 +237,19 @@ A lift for another account opens no older plan, so one the erased account owned 
 suppressed. So does an older plan whose owner has no known Rails id, or whose address was
 lifted by a sign-in, which names no account.
 
-**No answer is not a no.** A lookup that fails, a row that can't be read, or a plan that
-starts later than our clock never sends, and never counts as erased either. The job asks
-before the claim: without an answer it throws, there is no row, and the step tries again.
-When the tries run out, that's `alert=renewal-failed`, and the next two days' runs catch up.
-The transport asks again after the claim, because somebody may have been erased since. If
-that second lookup gives no answer, the row becomes `ambiguous`, with its alert. A missing
-or unusable suppression key stops the job before it opens a connection.
+**No answer is not a no.** A lookup that fails, a row that can't be read, an unusable key,
+or a plan that starts later than our clock never sends, and never counts as erased either.
+The same goes for a lift or a return that lies ahead of our clock, if it would open the
+plan once the clock gets there. A new erasure is looked at first and always blocks, and
+one row that blocks wins over any other.
+
+The job asks before the claim: without an answer it throws, there is no row, and the step
+tries again. When the tries run out, that's `alert=renewal-failed`, and the next two days'
+runs catch up. The transport asks again after the claim, because somebody may have been
+erased since. If that second lookup gives no answer, the row becomes `ambiguous`, or stays
+`claimed` if that can't be written either. Both raise an alert. Each time, the log has a
+`subscription.renewal` line with the plan's suffix and the status `blocklist-unreadable`.
+A missing or unusable suppression key stops the job before it opens a connection.
 No tombstone mutation or consent inference.
 
 The transport applies the fresh subscription-bound check itself. It independently

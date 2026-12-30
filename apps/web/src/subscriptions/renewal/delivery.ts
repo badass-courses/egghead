@@ -1,6 +1,6 @@
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { z } from "zod";
-import { liftedForAccount } from "../../access/account-lift";
+import { storedLiftOpensFor } from "../../access/account-lift";
 import { isEmailDeliveryEnabled, type OutboundEmail } from "../../coursebuilder/email-delivery";
 import { isReadOnlyBeta } from "../../runtime";
 import { WEB_PROJECT } from "../production";
@@ -55,6 +55,33 @@ async function suppressionRows(db: RenewalSql, email: string, key: string) {
   )[0];
 }
 
+type Tombstone = z.infer<typeof tombstones>[0][number];
+/** What one row says about this plan. A lift or a return later than our clock is no
+ * answer, if the row would be open once the clock gets there: clocks differ by seconds,
+ * and "blocked" is for good. Everything else that isn't open is blocked. */
+function rowAnswer(
+  row: Tombstone,
+  plan: { created: number; ownerRailsUserId: string | null },
+  now: number,
+): "open" | "blocked" | "unanswered" {
+  const { liftedAt } = row;
+  if (liftedAt === null) return "blocked";
+  // Erased again since the lift. This comes before any question about clocks.
+  if (row.reErasedAt !== null && row.reErasedAt.getTime() >= liftedAt.getTime()) return "blocked";
+  const lift = {
+    liftedAt: liftedAt.toISOString(),
+    railsReturnedAt: row.railsReturnedAt?.toISOString() ?? null,
+    railsReturnedUserId: row.railsReturnedUserId,
+    reErasedAt: row.reErasedAt?.toISOString() ?? null,
+  };
+  const openAt = (time: number) =>
+    liftedAt.getTime() <= time &&
+    (plan.created * 1000 > liftedAt.getTime() ||
+      storedLiftOpensFor(lift, plan.ownerRailsUserId, time));
+  if (openAt(now)) return "open";
+  return openAt(Number.POSITIVE_INFINITY) ? "unanswered" : "blocked";
+}
+
 /** Mail about someone's own plan: its renewal notice and its receipts. A lifted address
  * gets it in two cases only. Either the plan started after the lift, or the lift names
  * the Rails account that owns the plan. The address is the owner's address today. */
@@ -65,8 +92,9 @@ export function renewalSuppression(input: {
   ownerRailsUserId: string | null;
   subscriptionCreated: number;
   now: () => number;
-  /** Told when there is no real answer: the address's row couldn't be read, or the plan
-   * starts later than our clock says it is. The answer is still "suppressed". */
+  /** Told when there is no real answer: the address's row couldn't be read, or the plan,
+   * or the lift that would open it, is later than our clock. The answer is still
+   * "suppressed". */
   onUnreadable?: () => void;
 }) {
   const unanswered = () => {
@@ -86,52 +114,35 @@ export function renewalSuppression(input: {
         return unanswered();
       const rows = await suppressionRows(input.db, email, input.key).catch(() => null);
       if (rows === null) return unanswered();
-      if (rows.length === 0) return false;
-      return rows.some((row) => {
-        if (
-          row.liftedAt === null ||
-          !Number.isFinite(row.liftedAt.getTime()) ||
-          row.liftedAt.getTime() > now ||
-          (row.reErasedAt !== null &&
-            (!Number.isFinite(row.reErasedAt.getTime()) ||
-              row.reErasedAt.getTime() >= row.liftedAt.getTime()))
-        )
-          return true;
-        if (input.subscriptionCreated * 1000 > row.liftedAt.getTime()) return false;
-        return (
-          input.ownerRailsUserId === null ||
-          row.railsReturnedAt === null ||
-          row.railsReturnedUserId === null ||
-          !liftedForAccount(
-            {
-              liftedAt: row.liftedAt.toISOString(),
-              railsReturnedAt: row.railsReturnedAt.toISOString(),
-              railsReturnedUserId: row.railsReturnedUserId,
-              reErasedAt: row.reErasedAt?.toISOString() ?? null,
-            },
-            input.ownerRailsUserId,
-            now,
-          )
-        );
-      });
+      const plan = { created: input.subscriptionCreated, ownerRailsUserId: input.ownerRailsUserId };
+      const answers = new Set(rows.map((row) => rowAnswer(row, plan, now)));
+      if (answers.has("blocked")) return true;
+      return answers.has("unanswered") ? unanswered() : false;
     } catch {
       return unanswered();
     }
   };
+}
+/** A key that cannot be right must stop the send, never turn into a permanent 'erased'
+ * row: the renewal check reports a missing key as suppressed. Surrounding whitespace
+ * would change every digest, so no tombstone would match. */
+export function isUsableSuppressionKey(key: string | undefined): key is string {
+  return key !== undefined && key.length >= 32 && key.trim() === key;
 }
 /** The block list's answer about this address. No answer throws, it never means "blocked":
  * a claim is for good, so the renewal job asks this once before it claims. */
 export async function blockListAnswer(
   input: Omit<Parameters<typeof renewalSuppression>[0], "onUnreadable"> & { email: string },
 ) {
-  let unreadable = false;
+  // Checked here for both lookups: a cut key matches nobody, which would read as "free".
+  let unreadable = !isUsableSuppressionKey(input.key);
   const suppressed = renewalSuppression({
     ...input,
     onUnreadable: () => {
       unreadable = true;
     },
   });
-  const answer = await suppressed(input.email);
+  const answer = unreadable || (await suppressed(input.email));
   if (unreadable) throw new FixedMessageError("Renewal suppression lookup unavailable");
   return answer;
 }

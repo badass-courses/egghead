@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
+import { isUsableSuppressionKey } from "../renewal/delivery";
 import type { RenewalSql } from "../renewal/journal";
 import type { RenewalRecipient } from "../renewal/recipient";
-import { isUsableSuppressionKey, prepareStripeReceipt, receiptSendingEnabled } from "./delivery";
+import { prepareStripeReceipt, receiptSendingEnabled } from "./delivery";
 
 const recipient = {
   userId: "owner",
@@ -141,6 +142,22 @@ describe("receipt transport", () => {
       ["nobody with a Rails id", null],
     ])("gets nothing for a plan owned by %s", async (_case, legacyUserId) => {
       const { prepared, fetchEmail } = await ready(legacyUserId, async () => [[lifted], []]);
+      expect(prepared).toEqual({ status: "erased" });
+      expect(fetchEmail).not.toHaveBeenCalled();
+    });
+    it.each([
+      ["the lift", { liftedAt: new Date(1_800_000_001_000) }],
+      ["the return", { railsReturnedAt: new Date(1_800_000_001_000) }],
+    ])("throws before any claim while %s is ahead of our clock", async (_case, change) => {
+      const execute = async () => [[{ ...lifted, ...change }], []];
+      await expect(ready("20", execute)).rejects.toThrow("Receipt suppression lookup unavailable");
+    });
+    it("a new deletion stays erased, wherever the clocks stand", async () => {
+      const at = new Date(1_800_000_001_000);
+      const { prepared, fetchEmail } = await ready("20", async () => [
+        [{ ...lifted, liftedAt: at, reErasedAt: at }],
+        [],
+      ]);
       expect(prepared).toEqual({ status: "erased" });
       expect(fetchEmail).not.toHaveBeenCalled();
     });

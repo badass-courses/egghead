@@ -1,9 +1,9 @@
 import mysql from "mysql2/promise";
 import { grantDatabaseOptions } from "../grants/mysql-store";
 import { createShadowStripeReader } from "../shadow/stripe-reader";
-import { isUsableSuppressionKey } from "../receipt/delivery";
 import {
   blockListAnswer,
+  isUsableSuppressionKey,
   renewalSendingEnabled,
   renewalSuppression,
   sendRenewalNotice,
