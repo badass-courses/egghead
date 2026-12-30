@@ -28,6 +28,27 @@ export async function fakeTypesenseServer(collection: string) {
     cut: false,
     beforeSearch: async (_filter: string): Promise<void> => {},
     afterWrite: () => {},
+    /**
+     * Whether a search still has the old state of an entry that was just written. `read`
+     * counts the searches since the write, `nth` the entries of it, both from 0.
+     */
+    lag: (_read: number, _nth: number): boolean => false,
+  };
+  let written: { id: string; old: Entry | undefined }[] = [];
+  let read = 0;
+  const isWriting = (ids: string[]) => {
+    written = ids.map((id) => ({ id, old: entries.get(id) }));
+    read = 0;
+  };
+  const seen = () => {
+    const now = new Map(entries);
+    for (const [nth, { id, old }] of written.entries())
+      if (hooks.lag(read, nth)) {
+        if (old) now.set(id, old);
+        else now.delete(id);
+      }
+    read++;
+    return [...now.values()];
   };
   const base = `/collections/${collection}`;
   const server = createServer((request, response) => {
@@ -46,16 +67,18 @@ export async function fakeTypesenseServer(collection: string) {
         return answer(200, (hooks.cut ? all.slice(1) : all).map((entry) => JSON.stringify(entry)).join("\n"), "text/plain");
       if (call === "GET /documents/search") {
         await hooks.beforeSearch(filter);
-        const hits = [...entries.values()].filter(reads(filter)).slice(0, Number(url.searchParams.get("per_page") ?? 10));
+        const hits = seen().filter(reads(filter)).slice(0, Number(url.searchParams.get("per_page") ?? 10));
         return answer(200, JSON.stringify({ hits: hits.map((document) => ({ document })) }));
       }
       if (call === "POST /documents/import" || call === "POST /documents") {
+        isWriting(linesOf(body).map(({ id }) => id));
         for (const entry of linesOf(body)) entries.set(entry.id, stored(entry));
         hooks.afterWrite();
         return answer(200, linesOf(body).map(() => '{"success":true}').join("\n"), "text/plain");
       }
       if (call === "DELETE /documents") {
         const gone = all.filter(reads(filter));
+        isWriting(gone.map(({ id }) => id));
         for (const { id } of gone) entries.delete(id);
         hooks.afterWrite();
         return answer(200, JSON.stringify({ num_deleted: gone.length }));
@@ -69,6 +92,10 @@ export async function fakeTypesenseServer(collection: string) {
     url: `http://127.0.0.1:${port}`,
     port,
     hooks,
+    /** Every server has the last write now. */
+    catchUp() {
+      written = [];
+    },
     async put(entry: Entry) {
       entries.set(entry.id, stored(entry));
     },
