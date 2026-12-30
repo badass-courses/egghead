@@ -40,16 +40,13 @@ vi.mock("@/lib/posts/client-update", () => ({
   trustedPostUpdate: vi.fn(),
 }));
 vi.mock("@/lib/posts-new-query", () => ({ writeNewPostToDatabase: vi.fn() }));
-vi.mock("@/lib/egghead", () => ({ getEggheadUserProfile: vi.fn() }));
 vi.mock("@/lib/tags", () => ({ EggheadTagSchema: {} }));
-vi.mock("@/lib/tags-query", () => ({ getTopics: vi.fn() }));
 vi.mock("@/inngest/inngest.server", () => ({ inngest: { send: vi.fn() } }));
 import { POST as issue } from "../../src/app/oauth/token/route";
 import { POST as revoke } from "../../src/app/oauth/revoke/route";
 import { GET as userinfo } from "../../src/app/oauth/userinfo/route";
 import * as posts from "../../src/app/api/posts/route";
 import { POST as content } from "../../src/app/api/content-mcp/route";
-import { GET as tags } from "../../src/app/api/tags/route";
 import { POST as tagPost } from "../../src/app/api/tags/[postId]/route";
 import { GET as video } from "../../src/app/api/videos/[videoResourceId]/route";
 import { POST as upload } from "../../src/app/api/uploads/new/route";
@@ -162,7 +159,6 @@ async function expectBearerDenied(token: string) {
     posts.PUT(request("/api/posts", token, "PUT")),
     posts.DELETE(request("/api/posts?id=not-deleted", token, "DELETE")),
     content(request("/api/content-mcp", token, "POST")),
-    tags(request("/api/tags", token)),
     tagPost(request("/api/tags/post", token, "POST"), {
       params: Promise.resolve({ postId: "post" }),
     }),

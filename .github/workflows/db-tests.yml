@@ -89,11 +89,6 @@ jobs:
         env:
           KEPT_FILE_TEST_PG_URL: postgresql://postgres:postgres@localhost:5432/rails_export_test
         run: pnpm erasure:kept-file:pg-test
-      - name: Builder saves and the access in Rails (Postgres)
-        working-directory: apps/builder-egghead
-        env:
-          RAILS_ACCESS_TEST_PG_URL: postgresql://postgres:postgres@localhost:5432/rails_export_test
-        run: pnpm exec vitest run --config vitest.workshops.config.ts test/content/rails-access.pg.test.ts
 
   # The three jobs below were one of about 20 minutes. None needs anything from
   # another, so they run side by side.

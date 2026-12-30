@@ -15,12 +15,6 @@ import { describe, expect, it } from 'vitest'
  * not covered.
  */
 
-/** Callable without an editor session, and why that is safe. */
-const PUBLIC_ACTIONS: Record<string, string> = {
-	'app/(user)/login/actions.ts#getCsrf':
-		"The sign-in pages run it before anyone is signed in. It returns the caller's own token.",
-}
-
 const GUARD =
 	/\b(requireCanManageResource|requireContentEditor|requireAdmin|requireManagedStructure(Moves|Rows)|getServerAuthSession)\(/
 const DATA = /\b(db|trx|courseBuilderAdapter)\.|eggheadPgQuery\(|inngest\.send\(|fetch\(|revalidate(Path|Tag)\(/
@@ -150,7 +144,6 @@ describe("every export of a 'use server' file", () => {
 	it('is found, through re-exports too (inventory sanity)', () => {
 		expect([...actions.keys()]).toEqual(
 			expect.arrayContaining([
-				'app/(user)/login/actions.ts#getCsrf',
 				'lib/products-query.ts#addResourceToProduct',
 				'lib/products-query.ts#archiveProduct',
 				'lib/products-query.ts#updateProduct',
@@ -160,13 +153,9 @@ describe("every export of a 'use server' file", () => {
 		)
 	})
 
-	it('calls a guard before its first data call, unless listed as public', () => {
-		const failing = [...actions].filter(([key, result]) => result !== 'checked' && !(key in PUBLIC_ACTIONS))
+	it('calls a guard before its first data call', () => {
+		const failing = [...actions].filter(([, result]) => result !== 'checked')
 		expect(failing).toEqual([])
-	})
-
-	it('is still there if it is listed as public', () => {
-		expect(Object.keys(PUBLIC_ACTIONS).filter((key) => !actions.has(key))).toEqual([])
 	})
 })
 

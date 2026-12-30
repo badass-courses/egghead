@@ -43,16 +43,11 @@ fi
 
 If you used `attach_video`, set `video` by hand to the attached ID. Check the current video with `content call get_post "$work/post.json"` before continuing. If an ID is missing, check the saved reply for that step before retrying.
 
-### Check the mode before creating a post
+### Publishing and search
 
-Publishing needs all four settings together. The CLI never switches them on.
+Use staff sign-in to approve the device. The builder saves posts in CourseBuilder and keeps the collection egghead.io searches (`TYPESENSE_COLLECTION_NAME`) up to date. With `BUILDER_TYPESENSE_STAGED_COLLECTION` set, every save also goes to that collection. If either write fails, the other still runs. On `SavedIncomplete`, send `update_post` with only the ID to retry.
 
-- `EGGHEAD_BUILDER_NATIVE_STAFF_LOGIN=true` enables native staff sign-in.
-- `BUILDER_CB_POSTS=true` selects CourseBuilder post writers.
-- `BUILDER_CB_INDEX=true` updates search from CourseBuilder records, without Rails. It keeps the index egghead.io searches (`TYPESENSE_COLLECTION_NAME`) current. With `BUILDER_TYPESENSE_STAGED_COLLECTION` set, every save also goes to that new collection. If one of the two fails, the other is still written and the save answers `SavedIncomplete`; sending `update_post` with only the ID puts it right.
-- `BUILDER_HEADLESS_PUBLISHING=true` exposes the publishing tools.
-
-If any setting is off, `create_post` below returns `UnknownTool`. Stop and check the settings. MCP lists only `list_posts`, `get_post`, `create_draft` and `update_draft`. The original draft store creates unlisted drafts without a retry key. After a lost `create_draft` reply, check `list_posts` first. The post and upload APIs keep their previous behavior. The CLI refuses upload in this mode. Existing pauses on creation, publishing, indexing and course editing still apply.
+Staff sign-in, post creation, publishing, indexing and course editing each have a pause control. If a command says it is paused, stop and ask Support.
 
 ## 2. Create and edit a draft
 
@@ -92,7 +87,7 @@ When you create or edit a post or draft, the tool trims whitespace from both end
 
 - `create_post` accepts `lesson`, `article`, `podcast` or `course`, a title, and optional `body`, `fields` and `videoResourceId`. Draft fields are `description`, `summary`, `image`, `ogImage`, `github` and `gitpod`.
 - `update_post` changes only supplied fields, including `title`, `body`, `access` and `visibility` (public, unlisted or private). Send the last read `version` alongside `id` to check for text changes. Use state-changing tools to publish or withdraw.
-- `create_draft` requires `title`, `postType`, `body`, `fields` and, in publishing mode, `idempotencyKey`. Empty body and `{}` are valid. `update_draft` takes `id` and optional `title`, `body` and `fields`. It checks the post is still a draft.
+- `create_draft` requires `title`, `postType`, `body`, `fields` and `idempotencyKey`. Empty body and `{}` are valid. `update_draft` takes `id` and optional `title`, `body` and `fields`. It checks the post is still a draft.
 - To find a post again, call `list_posts` with `{"limit":10}`. Pass `nextCursor` as `cursor` until it is null. Limits range from 1 to 50.
 
 ## 3. Upload and check the video
@@ -240,6 +235,6 @@ For direct uploads, request `GET /api/uploads/signed-url?objectName=…`, PUT th
 | `InvalidTranscript` | Start from timestamped results. Match caption words to sentence text and check times. |
 | `TranscriptSavedIncomplete` | Read the saved correction and resubmit with the new version to refresh captions. |
 | `SavedIncomplete`, `post_saved_update_incomplete` | The save committed. Check the post or order. Refresh with `update_post` using just the ID for each affected post or `failedIds` entry you manage. Ask other owners to refresh theirs. Repeat a delete only to finish your own confirmed deletion. |
-| `StoreUnavailable`, `RequestFailed`, `InvalidOutput`, HTTP 5xx | Check the stored result before retrying a write. For `create_draft`, look with `list_posts` first. In publishing mode repeat creation with the same key. After an uncertain restart wait a few minutes, then call `get_transcript`. Retry `redo_transcript` if the version is unchanged or there is still no transcript. |
+| `StoreUnavailable`, `RequestFailed`, `InvalidOutput`, HTTP 5xx | Check the stored result before retrying a write. For `create_draft`, look with `list_posts` first. Repeat creation with the same key. After an uncertain restart wait a few minutes, then call `get_transcript`. Retry `redo_transcript` if the version is unchanged or there is still no transcript. |
 
 The post API also uses `unsupported_post`, `unsupported_credits`, `author_unavailable`, `invalid_transcript`, `transcript_unavailable`, `video_parent_conflict`, `transcript_saved_incomplete`, `unsupported_course`, `structure_paused`, `lesson_access_change` and `post_version_collision` for the corresponding tool errors.

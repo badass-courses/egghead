@@ -182,29 +182,3 @@ export async function getAllPostsForUser(
 
 	return withSiteAccess(postsParsed.data, posts)
 }
-
-/**
- * Get all courses that include this post
- */
-export async function getCoursesForPost(postId: string) {
-	return await db
-		.select({
-			courseId: contentResource.id,
-			courseTitle: sql`JSON_EXTRACT(${contentResource.fields}, '$.title')`,
-			courseSlug: sql`JSON_EXTRACT(${contentResource.fields}, '$.slug')`,
-			eggheadPlaylistId: sql`JSON_EXTRACT(${contentResource.fields}, '$.eggheadPlaylistId')`,
-		})
-		.from(contentResource)
-		.innerJoin(
-			contentResourceResource,
-			eq(contentResource.id, contentResourceResource.resourceOfId),
-		)
-		.where(
-			and(
-				eq(contentResourceResource.resourceId, postId),
-				isNull(contentResource.deletedAt),
-				isNull(contentResourceResource.deletedAt),
-				sql`JSON_EXTRACT(${contentResource.fields}, '$.postType') = 'course'`,
-			),
-		)
-}

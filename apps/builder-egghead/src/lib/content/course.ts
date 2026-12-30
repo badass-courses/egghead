@@ -15,7 +15,7 @@ import { contentResource, contentResourceResource as links } from "@/db/schema";
 import { PostSchema } from "@/lib/posts";
 import {
   addLink,
-  courseBuilderStructure,
+  requireCourseWrites,
   moveLink,
   removeLink,
   type CourseTransaction,
@@ -302,7 +302,7 @@ async function saveCourseOrder(
       changes,
       message: "This order would change who can watch. Nothing was saved.",
     });
-  // The post index and editor can only update lesson posts.
+  // The post index and content tools can only update lesson posts.
   for (const row of rows.values()) {
     if (row.type === "lesson" && !isDeepStrictEqual(before.get(row.id), after.get(row.id))) {
       if (outline.hidden.has(row.id)) throw missing(row.id);
@@ -329,7 +329,7 @@ async function saveCourseOrder(
 }
 
 export async function writeCourseOrder(ability: AppAbility, input: Change, audit: ContentAudit) {
-  if (!courseBuilderStructure()) throw conflict("Course editing is disabled.");
+  requireCourseWrites();
   const { result, refresh } = await db.transaction(async (tx) => {
     const outline = await load(tx, ability, input.id, true);
     if (!isDeepStrictEqual(outline.order, input.lastKnown))

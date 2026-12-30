@@ -620,16 +620,6 @@ export const UNREAD_GUARDS: ReadonlyArray<{
   readonly why: string;
 }> = [
   {
-    file: "apps/builder-egghead/test/content/invite-identity.mysql.test.ts",
-    guard: ".skipIf(!mysqlUrl)",
-    definition: [
-      'const explicitUrl = process.env["INVITE_MYSQL_TEST_URL"];',
-      'const mysqlUrl = localTestDatabase(explicitUrl ?? process.env["DATABASE_URL"]);',
-    ].join("\n"),
-    needs: { all: false, names: ["DATABASE_URL", "INVITE_MYSQL_TEST_URL"] },
-    why: "either setting will do, checked for a local *_test database",
-  },
-  {
     file: "apps/web/src/progress/import.test.ts",
     guard: ".skipIf(!exportTestPgUrl)",
     definition:
@@ -916,10 +906,6 @@ export function databaseSuites(): string[] {
  * workflow starts running it.
  */
 export const NOT_RUN: ReadonlyArray<{ readonly suite: string; readonly why: string }> = [
-  {
-    suite: "apps/builder-egghead/test/workshops/egghead-pg-sql.test.ts",
-    why: "It only builds Postgres query text and needs no database; pnpm check runs it with the builder's tests.",
-  },
   {
     suite: "scripts/subscription-shadow-mysql-test.ts",
     why: "It leases a PlanetScale fixture credential from this machine's secret store, and CI has no secrets.",

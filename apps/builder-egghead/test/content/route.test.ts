@@ -81,12 +81,7 @@ it("HTTP refuses unauthenticated calls and invalid agent labels before opening t
   expect(response.status).toBe(200);
   expect(await response.json()).toMatchObject({
     result: {
-      tools: [
-        { name: "list_posts" },
-        { name: "get_post" },
-        { name: "create_draft" },
-        { name: "update_draft" },
-      ],
+      tools: ["list_posts", "get_post", ...writes].map((name) => ({ name })),
     },
   });
   expect(storeOpened).toHaveBeenCalledOnce();
@@ -128,44 +123,34 @@ const writes = [
   "redo_transcript",
 ];
 
-const settings = [
-  "BUILDER_HEADLESS_PUBLISHING",
-  "BUILDER_CB_POSTS",
-  "BUILDER_CB_INDEX",
-  "EGGHEAD_BUILDER_NATIVE_STAFF_LOGIN",
-];
-
-async function toolsWithSettings(missing?: string) {
+async function listedTools() {
   const user = { id: "author", name: null, roles: [] };
   identityLookup.mockResolvedValue({ user, tokenId: "token-hash", ability: getAbility({ user }) });
-  for (const name of settings) vi.stubEnv(name, missing === name ? undefined : "true");
   const listed = await (await POST(request("test-agent"))).json();
   const draft = listed.result.tools.find((tool: { name: string }) => tool.name === "create_draft");
-  expect(draft.inputSchema.required.includes("idempotencyKey")).toBe(!missing);
-  expect(draft.annotations.idempotentHint).toBe(!missing);
-  expect(draft.outputSchema.required.includes("created")).toBe(!missing);
-  if (!missing) {
-    const description = (name: string) =>
-      listed.result.tools.find((tool: { name: string }) => tool.name === name).description;
-    expect(description("create_draft")).toMatch(/created=false.*nothing was written.*stored text/i);
-    expect(description("get_transcript")).toMatch(/no words.*redo_transcript/i);
-    expect(description("set_transcript")).toMatch(/punctuated_word.*sentence.*text/i);
-    expect(description("redo_transcript")).toMatch(/replaces.*corrections.*while.*wait/i);
-    const remove = listed.result.tools.find((tool: { name: string }) => tool.name === "delete_empty_section");
-    expect(remove.annotations.destructiveHint).toBe(true);
-    expect(remove.inputSchema.required).toEqual(["id", "sectionId", "lastKnown"]);
-    for (const name of ["get_post", "update_post", "publish_post"])
-      expect(description(name)).toMatch(/lesson list.*order/i);
-  }
+  expect(draft.inputSchema.required.includes("idempotencyKey")).toBe(true);
+  expect(draft.annotations.idempotentHint).toBe(true);
+  expect(draft.outputSchema.required.includes("created")).toBe(true);
+  const description = (name: string) =>
+    listed.result.tools.find((tool: { name: string }) => tool.name === name).description;
+  expect(description("create_draft")).toMatch(/created=false.*nothing was written.*stored text/i);
+  expect(description("get_transcript")).toMatch(/no words.*redo_transcript/i);
+  expect(description("set_transcript")).toMatch(/punctuated_word.*sentence.*text/i);
+  expect(description("redo_transcript")).toMatch(/replaces.*corrections.*while.*wait/i);
+  const remove = listed.result.tools.find((tool: { name: string }) => tool.name === "delete_empty_section");
+  expect(remove.annotations.destructiveHint).toBe(true);
+  expect(remove.inputSchema.required).toEqual(["id", "sectionId", "lastKnown"]);
+  for (const name of ["get_post", "update_post", "publish_post"])
+    expect(description(name)).toMatch(/lesson list.*order/i);
   return listed.result.tools.map((tool: { name: string }) => tool.name);
 }
 
-it("lists publishing tools when all settings are enabled", async () => {
-  expect(await toolsWithSettings()).toEqual(["list_posts", "get_post", ...writes]);
+it("lists all publishing tools without mode settings", async () => {
+  expect(await listedTools()).toEqual(["list_posts", "get_post", ...writes]);
 });
 
 it.each(["create_draft", "create_post"])("reports all missing or invalid inputs for %s", async (name) => {
-  await toolsWithSettings();
+  await listedTools();
   const response = await POST(
     new NextRequest(request("test-agent"), {
       body: JSON.stringify({
@@ -182,27 +167,4 @@ it.each(["create_draft", "create_post"])("reports all missing or invalid inputs 
   expect(error.code).toBe("InvalidInput");
   for (const field of ["title", "postType", "idempotencyKey"]) expect(error.message).toContain(field);
   expect(error.message).not.toContain("invalid-value");
-});
-
-it.each(settings)("keeps the original tools without %s", async (missing) => {
-  expect(await toolsWithSettings(missing)).toEqual([
-    "list_posts",
-    "get_post",
-    "create_draft",
-    "update_draft",
-  ]);
-  const response = await POST(
-    new NextRequest(request("test-agent"), {
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "tools/call",
-        params: { name: "create_post", arguments: {} },
-      }),
-    }),
-  );
-  expect((await response.json()).result).toMatchObject({
-    isError: true,
-    content: [{ text: "Unknown content capability" }],
-  });
 });

@@ -1,5 +1,5 @@
-/** What is on in Production, all six. A second search collection isn't. */
-export const switches = [
+/** The rehearsal must work without any of the old mode settings. */
+export const retiredSettings = [
 	'EGGHEAD_BUILDER_NATIVE_STAFF_LOGIN',
 	'EGGHEAD_BUILDER_LOCAL_PROFILES',
 	'EGGHEAD_BUILDER_CB_JOBS',
@@ -10,8 +10,6 @@ export const switches = [
 
 export const pauses = [
 	'EGGHEAD_BUILDER_STAFF_PAUSED',
-	'EGGHEAD_BUILDER_TAG_WRITES_PAUSED',
-	'EGGHEAD_BUILDER_PROFILE_WRITES_PAUSED',
 	'BUILDER_PUBLISHING_PAUSED',
 	'BUILDER_STRUCTURE_PAUSED',
 	'BUILDER_POST_CREATION_PAUSED',

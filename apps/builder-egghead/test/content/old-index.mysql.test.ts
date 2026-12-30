@@ -6,7 +6,6 @@ import { EGGHEAD_TYPESENSE_COLLECTION_SCHEMA } from "@egghead/core/typesense-sch
 import { PostSchema } from "../../src/lib/posts";
 import {
   refreshPostInTypeSense,
-  removePostFromTypeSense,
   upsertPostToTypeSense,
 } from "../../src/lib/typesense/post";
 import { searchResultFromLegacyDocument } from "../../../web/src/content/search";
@@ -14,8 +13,7 @@ import { instructorPodcastDate, parseInstructorPodcastDocuments } from "../../..
 import { fakeOldIndex } from "./fake-old-index";
 
 /**
- * The index the old site left, which egghead.io searches, as the mode without Rails
- * keeps it: read back with egghead.io's own reader, from rows in MySQL.
+ * Read back the index egghead.io searches with the site's own reader, from rows in MySQL.
  */
 
 // Opt in with OLD_INDEX_MYSQL_TEST_URL pointing at an empty local *_test schema.
@@ -41,9 +39,6 @@ const wires = vi.hoisted(() => {
   process.env["NEXT_PUBLIC_APP_NAME"] = "egghead";
   process.env["SKIP_ENV_VALIDATION"] = "1";
   return {
-    rails: vi.fn(() => {
-      throw new Error("Rails is gone");
-    }),
     stagedOffline: false,
     beforeStaged: async () => {},
     beforeQuery: async (_sql: string) => {},
@@ -54,10 +49,6 @@ vi.mock("next/cache", () => ({ unstable_cache: (read: unknown) => read }));
 vi.mock("@/lib/utils/logger", () => ({ logger: {} }));
 vi.mock("@/server/auth", () => ({ getServerAuthSession: vi.fn() }));
 vi.mock("@/inngest/inngest.server", () => ({ inngest: { send: vi.fn() } }));
-vi.mock("@/lib/egghead", () => ({
-  getEggheadResource: wires.rails,
-  getEggheadUserProfile: wires.rails,
-}));
 vi.mock("@/lib/typesense/client", () => ({
   getTypesenseCollectionName: () => "content_test",
   createTypesenseClient: () => ({
@@ -148,7 +139,7 @@ const link = (parent: string, child: string, position = 0) =>
     "INSERT INTO egghead_ContentResourceResource (resourceOfId, resourceId, position) VALUES (?, ?, ?)",
     [parent, child, position],
   );
-/** As the old site or the other mode put it in. */
+/** An existing search document. */
 const inSearch = (entry: Fields & { id: string; type: string }) =>
   old.entries.set(entry.id, { title: "Before", updated_at_timestamp: 1_700_000_000, ...entry });
 const ids = () => [...old.entries.keys()].toSorted();
@@ -176,11 +167,6 @@ function slowWrite(meanwhile: () => Promise<unknown>) {
     await write?.(written);
   });
 }
-/** The same mode as before the switch. It asks Rails, so only what it takes out is tried here. */
-const goBack = () => {
-  vi.stubEnv("BUILDER_CB_INDEX", undefined);
-  vi.stubEnv("BUILDER_CB_POSTS", undefined);
-};
 async function postOf(id: string) {
   const [[row]] = await pool.query<RowDataPacket[]>(
     "SELECT * FROM egghead_ContentResource WHERE id = ?",
@@ -190,7 +176,7 @@ async function postOf(id: string) {
   return PostSchema.parse({ ...row, fields, resources: [] });
 }
 
-describe.skipIf(!mysqlUrl)("the old index in the mode without Rails", () => {
+describe.skipIf(!mysqlUrl)("the index egghead.io searches", () => {
   let log: ReturnType<typeof vi.spyOn>;
   beforeAll(async () => {
     if (!mysqlUrl) return;
@@ -227,8 +213,6 @@ describe.skipIf(!mysqlUrl)("the old index in the mode without Rails", () => {
     await pool?.end();
   });
   beforeEach(async () => {
-    vi.stubEnv("BUILDER_CB_INDEX", "true");
-    vi.stubEnv("BUILDER_CB_POSTS", "true");
     vi.stubEnv("BUILDER_INDEX_PAUSED", undefined);
     vi.stubEnv("BUILDER_TYPESENSE_STAGED_COLLECTION", undefined);
     old = fakeOldIndex();
@@ -241,7 +225,6 @@ describe.skipIf(!mysqlUrl)("the old index in the mode without Rails", () => {
       await pool.query(`DELETE FROM egghead_${table}`);
   });
   afterEach(() => {
-    expect(wires.rails).not.toHaveBeenCalled();
     log.mockRestore();
     vi.unstubAllEnvs();
   });
@@ -264,7 +247,7 @@ describe.skipIf(!mysqlUrl)("the old index in the mode without Rails", () => {
       ["a case study whose id is all digits", "12345", { postType: "case-study" }, "12345", "case-study"],
       ["a story whose id is all digits", "post_12345", { postType: "success-story" }, "12345", "success-story"],
       ["a tip with a number", "post_abcde", { postType: "tip", eggheadLessonId: 10 }, "10", "tip"],
-    ])("is found again for %s, in both modes", async (_, id, fields, expected, type) => {
+    ])("is found again for %s", async (_, id, fields, expected, type) => {
       const others = [
         ["podcast_10", "podcast"],
         ["podcast_20", "podcast"],
@@ -285,15 +268,6 @@ describe.skipIf(!mysqlUrl)("the old index in the mode without Rails", () => {
       await refreshPostInTypeSense(id);
       expect(ids()).toEqual(before);
 
-      // Also after going back: the other mode takes out what this one put in.
-      await change(id, { state: "published" });
-      await refreshPostInTypeSense(id);
-      expect(ids()).toContain(expected);
-      goBack();
-      if (["lesson", "course", "article", "podcast"].includes(String(fields.postType ?? "lesson"))) {
-        await removePostFromTypeSense(await postOf(id));
-        expect(ids()).toEqual(before);
-      }
     });
 
     it("stays the only one when the kind changes or the old site had called it otherwise", async () => {
@@ -345,13 +319,8 @@ describe.skipIf(!mysqlUrl)("the old index in the mode without Rails", () => {
       await refreshPostInTypeSense(id);
       expect([...old.entries.values()]).toEqual([before]);
 
-      // The other mode finds it there too.
       await change(id, { state: "published" });
       await refreshPostInTypeSense(id);
-      goBack();
-      await removePostFromTypeSense(await postOf(id));
-      expect([...old.entries.values()]).toEqual([before]);
-      vi.stubEnv("BUILDER_CB_INDEX", "true");
 
       // Once that is free, it's the usual one again.
       await refreshPostInTypeSense(id);
@@ -391,9 +360,9 @@ describe.skipIf(!mysqlUrl)("the old index in the mode without Rails", () => {
       inSearch({ id: "lesson_10", type: "lesson" });
       await drop();
       // An imported one never was ours to take out.
-      await removePostFromTypeSense({ ...post, type: "lesson" });
+      await refreshPostInTypeSense(id, { ...post, type: "lesson" });
       expect(ids()).toEqual(["10", "lesson_10"]);
-      await removePostFromTypeSense(post);
+      await refreshPostInTypeSense(id, post);
       expect(ids()).toEqual([]);
 
       // The same when the row goes while a save is on its way.
@@ -623,11 +592,11 @@ describe.skipIf(!mysqlUrl)("the old index in the mode without Rails", () => {
       await insert("post_cours", { postType: "course", title: "The course", slug: "the-course" });
       await insert("post_abcde", {});
       await link("post_cours", "post_abcde");
-      await upsertPostToTypeSense(await postOf("post_cours"), "save");
+      await upsertPostToTypeSense(await postOf("post_cours"));
       expect(shown("abcde")?.course).toEqual({ title: "The course", href: "/the-course" });
       expect(entry("abcde").resources).toEqual([{ id: "post_cours", title: "The course", slug: "the-course" }]);
       await change("post_cours", { title: "Another name" });
-      await upsertPostToTypeSense(await postOf("post_cours"), "save");
+      await upsertPostToTypeSense(await postOf("post_cours"));
       expect(shown("abcde")?.course?.title).toBe("Another name");
       await pool.query("DELETE FROM egghead_ContentResourceResource");
       await refreshPostInTypeSense("post_abcde");
@@ -810,7 +779,7 @@ describe.skipIf(!mysqlUrl)("the old index in the mode without Rails", () => {
 
     it("follow it also when one doesn't say that it is a lesson", async () => {
       await change("post_klmno", { postType: null });
-      await upsertPostToTypeSense(await postOf("post_cours"), "save");
+      await upsertPostToTypeSense(await postOf("post_cours"));
       expect(courses()).toEqual(["The course", "The course", "The course"]);
     });
 
@@ -818,7 +787,7 @@ describe.skipIf(!mysqlUrl)("the old index in the mode without Rails", () => {
       vi.stubEnv("BUILDER_TYPESENSE_STAGED_COLLECTION", "staged_test");
       wires.stagedOffline = true;
       const course = await postOf("post_cours");
-      await expect(upsertPostToTypeSense(course, "publish")).rejects.toThrow("staged is down");
+      await expect(upsertPostToTypeSense(course)).rejects.toThrow("staged is down");
       expect(entry("cours").title).toBe("The course");
       expect(courses()).toEqual(["The course", "The course", "The course"]);
     });
@@ -834,7 +803,7 @@ describe.skipIf(!mysqlUrl)("the old index in the mode without Rails", () => {
           if (written.id === broken) throw new Error(`${broken} is broken`);
           await write?.(written);
         });
-        await expect(upsertPostToTypeSense(course, "save")).rejects.toThrow(`${broken} is broken`);
+        await expect(upsertPostToTypeSense(course)).rejects.toThrow(`${broken} is broken`);
         expect(courses()).toEqual(expected);
       }
     });

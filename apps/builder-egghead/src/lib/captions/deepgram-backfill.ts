@@ -5,9 +5,8 @@ import { z } from 'zod'
  * Mux, so each gets `fields.srt` and then a Mux caption track.
  *
  * Each order goes to Deepgram through the builder's own provider
- * (`deepgramTranscriptProvider`), with the signed callback. It does not send
- * `video/resource-created`, which would also run the builder's Rails
- * `UPDATE lessons` sync. Deepgram's callback then does what an upload does:
+ * (`deepgramTranscriptProvider`), with the signed callback.
+ * Deepgram's callback then does what an upload does:
  * it writes `fields.transcript`, `srt` and `wordLevelSrt` and sends
  * `video/srt-ready`. It also sends `video/transcript-ready`. That used to
  * cost one LLM call for a parent with no description; the builder no longer

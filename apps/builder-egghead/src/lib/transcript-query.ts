@@ -8,7 +8,6 @@ import { subject } from '@casl/ability'
 import { createHash } from 'node:crypto'
 import type { ContentAudit } from '@egghead/core/content'
 import { ContentFailure } from '@egghead/core/contracts/content'
-import { headlessPublishingEnabled } from './content/headless'
 import { recordPostWrite } from './posts/post-audit'
 import { inngest } from '@/inngest/inngest.server'
 import { canEditVideoThroughPosts } from '@/server/video-parent-access'
@@ -36,7 +35,7 @@ async function checkedVideo(tx: Transaction, ability: AppAbility, id: string, re
 	const [video] = await tx.select().from(contentResource)
 		.where(and(eq(contentResource.id, id), eq(contentResource.type, 'videoResource'), isNull(contentResource.deletedAt)))
 		.for('update')
-	const restrictDetails = headlessPublishingEnabled() && ability.cannot('manage', 'all')
+	const restrictDetails = ability.cannot('manage', 'all')
 	if (!video || video.id !== id || video.fields?.state === 'deleted')
 		throw restrictDetails ? unauthorized() : unavailable('Video not found.')
 	const links = await tx.select({ post: contentResource }).from(contentResourceResource)

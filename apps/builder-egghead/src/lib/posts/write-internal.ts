@@ -1,16 +1,14 @@
 import 'server-only'
 
 import { revalidateTag } from 'next/cache'
-import { courseBuilderAdapter, db } from '@/db'
+import { db } from '@/db'
 import {
-	contentContributions,
 	contentResource,
 	contentResourceResource,
 	contentResourceTag as contentResourceTagTable,
 	tag,
 } from '@/db/schema'
 import {
-	generateContentHash,
 	Post,
 	PostAccess,
 	PostAction,
@@ -18,65 +16,31 @@ import {
 	PostState,
 	PostStateSchema,
 	postVersion,
-	PostUpdate,
 	updatePostSlug,
 } from '@/lib/posts'
-import { guid } from '@coursebuilder/utils/guid'
 import { and, eq, inArray, isNull } from 'drizzle-orm'
-import readingTime from 'reading-time'
-
-import { getMuxAsset } from '@coursebuilder/video-processing/mux'
-
-import {
-	clearLessonPublishedAt,
-	clearPlaylistPublishedAt,
-	createEggheadLessonVersion,
-	determineEggheadAccess,
-	determineEggheadLessonState,
-	determineEggheadVisibilityState,
-	endEggheadLesson,
-	endEggheadPlaylist,
-	setLessonPublishedAt,
-	setPlaylistPublishedAt,
-	updateEggheadLesson,
-	updateEggheadPlaylist,
-	writeLegacyTaggingsToEgghead,
-} from '../egghead'
-import { createNewPostVersion } from '../posts-version-query'
 import { EggheadTag } from '../tags'
-import { requireEggheadProfile, usesCourseBuilderPosts } from '../posts-new-query'
 import {
 	refreshCourseChildren,
 	refreshPostInTypeSense,
-	removePostFromTypeSense,
 	upsertPostToTypeSense,
 } from '../typesense/post'
 import type { ClientPostUpdate } from './client-update'
 import type { ContentAudit } from '@egghead/core/content'
 import { recordPostWrite } from './post-audit'
 import { getPost } from './read'
-import { pagesBeforeDelete, refreshWeb } from './refresh-web'
+import { refreshWeb } from './refresh-web'
 import { savePostFields } from './save-fields'
 import { accessMarks, trackCoursePublication, type LessonAccessChange } from './site-access'
 import { eachInTurn } from '../utils/each-in-turn'
 
-/**
- * Unguarded post writers. Server-only, so none of them gets a Next action id.
- * Callers check the caller first: the guarded actions in ./write, the
- * device-token API routes (getUserAbilityForRequest plus a row check) and
- * Inngest (sec-20261214-041).
- */
-
+// Device routes and content tools check permissions before calling these writers.
 function requirePublishingOpen() {
 	if (process.env.BUILDER_PUBLISHING_PAUSED === 'true')
 		throw new Error('Publishing paused')
 }
 
-// The staged refresh helpers intentionally do nothing with the index off.
-// A CB-only writer must never report such a refresh as successful.
-export function requireStagedIndex() {
-	if (process.env.BUILDER_CB_INDEX !== 'true')
-		throw new Error('CourseBuilder indexing required')
+export function requireIndexOpen() {
 	if (process.env.BUILDER_INDEX_PAUSED === 'true')
 		throw new Error('Post indexing paused')
 }
@@ -99,7 +63,7 @@ export async function replaceCourseBuilderTags(
 	device?: { ownerId: string; primaryTagId: string | null; audit: ContentAudit },
 ) {
 	requirePublishingOpen()
-	requireStagedIndex()
+	requireIndexOpen()
 	await db.transaction(async (tx) => {
 		const [post] = await tx
 			.select()
@@ -164,30 +128,10 @@ export async function replaceCourseBuilderTags(
  */
 export async function updatePostTags(postId: string, tags: EggheadTag[]) {
 	requirePublishingOpen()
-	if (usesCourseBuilderPosts())
-		return replaceCourseBuilderTags(postId, [...new Set(tags.map(({ id }) => id))])
-	await db
-		.transaction(async (trx) => {
-			await trx
-				.delete(contentResourceTagTable)
-				.where(eq(contentResourceTagTable.contentResourceId, postId))
-
-			await trx.insert(contentResourceTagTable).values(
-				tags.map((tag) => ({
-					contentResourceId: postId,
-					tagId: tag.id,
-				})),
-			)
-		})
-		.then(() => {
-			refreshWeb([postId])
-			return writeLegacyTaggingsToEgghead(postId)
-		})
+	return replaceCourseBuilderTags(postId, [...new Set(tags.map(({ id }) => id))])
 }
 
-/**
- * Writes post updates to the database and syncs with external systems
- */
+/** Commit the post before refreshing its page and search entry. */
 export async function writePostUpdateToDatabase(input: {
 	currentPost?: Post
 	postUpdate: ClientPostUpdate
@@ -206,10 +150,8 @@ export async function writePostUpdateToDatabase(input: {
 	}
 }) {
 	requirePublishingOpen()
-	const local = usesCourseBuilderPosts()
-	if (input.device && !local) throw new Error('CourseBuilder posts required')
 	const {
-		currentPost = await getPost(input.postUpdate.id, { initializeVersion: !local }),
+		currentPost = await getPost(input.postUpdate.id, { initializeVersion: false }),
 		chosenAccess,
 		lastKnownState,
 		action = 'save',
@@ -220,51 +162,12 @@ export async function writePostUpdateToDatabase(input: {
 		throw new Error(`Post with id ${input.postUpdate.id} not found.`)
 	}
 
-	const stored = currentPost.fields
 	const sent = input.postUpdate.fields
-	const postUpdate: PostUpdate = {
-		...input.postUpdate,
-		fields: {
-			...sent,
-			postType: sent.postType ?? stored.postType,
-			visibility: sent.visibility ?? stored.visibility,
-			access: chosenAccess ?? stored.access,
-			state: sent.state ?? stored.state,
-			body: sent.body === undefined ? stored.body : sent.body,
-		},
-	}
-
-	if (!postUpdate.fields.title && (!input.device || input.device.titleSupplied)) {
+	if (!sent.title && (!input.device || input.device.titleSupplied)) {
 		throw new Error('Title is required')
 	}
-
-	const postSlug = updatePostSlug(currentPost, postUpdate.fields.title)
-	const { eggheadLessonId } = currentPost.fields
-	// Set whenever this save needs a version, because the fields hashed below are
-	// the ones stored. The hashes can only differ if someone else's save landed
-	// in between, and that save adds its own version.
-	let eggheadUserId: number | undefined
-	if (!local) {
-		const nextHash = generateContentHash({
-			...currentPost,
-			fields: { ...currentPost.fields, ...postUpdate.fields, slug: postSlug },
-		})
-		// A changed lesson gets a new version in this person's name. Look them up
-		// first: from here on, a failure would leave the edit half saved.
-		if (eggheadLessonId && nextHash !== versionHash(currentPost))
-			eggheadUserId = (await requireEggheadProfile(updatedById)).id
-		const postGuid = postSlug.split('~')[1] || guid()
-		await syncLegacyPost(
-			currentPost,
-			postUpdate,
-			action,
-			postSlug,
-			postGuid,
-			chosenAccess,
-		)
-	}
-
-	if (local) requireStagedIndex()
+	const postSlug = updatePostSlug(currentPost, sent.title)
+	requireIndexOpen()
 	const patch = sentFields(sent)
 	// A partial edit leaves a concurrent title and its address together.
 	const keepTitle = input.device && !input.device.titleSupplied
@@ -276,65 +179,27 @@ export async function writePostUpdateToDatabase(input: {
 			...(!keepTitle && { slug: postSlug }),
 			...(chosenAccess && accessMarks(chosenAccess)),
 		},
-		local
-			? {
-					updatedById,
-					audit: input.device?.audit,
-					videoResourceId: input.device?.videoResourceId,
-					publishing: action === 'publish',
-					checkCourseAccess: !!input.device?.reportAccess,
-					publicationFields: (row) =>
-						publicationFields(
-							row,
-							currentPost,
-							sent.visibility,
-							action,
-							lastKnownState,
-							input.device?.draftOnly,
-							input.device?.version,
-						),
-				}
-			: undefined,
+		{
+			updatedById,
+			audit: input.device?.audit,
+			videoResourceId: input.device?.videoResourceId,
+			publishing: action === 'publish',
+			checkCourseAccess: !!input.device?.reportAccess,
+			publicationFields: (row) =>
+				publicationFields(
+					row,
+					currentPost,
+					sent.visibility,
+					action,
+					lastKnownState,
+					input.device?.draftOnly,
+					input.device?.version,
+				),
+		},
 	)
 
 	if (changes) input.device?.reportAccess?.(changes)
-	if (local)
-		return finishCourseBuilderUpdate(currentPost, action, !!input.device)
-
-	refreshWeb([currentPost.id], [currentPost.fields.slug])
-	const updatedPost = await getPost(currentPost.id)
-	if (!updatedPost) {
-		throw new Error(`Post with id ${currentPost.id} not found.`)
-	}
-
-	const newContentHash = generateContentHash(updatedPost)
-	try {
-		if (newContentHash !== versionHash(currentPost)) {
-			await createNewPostVersion(updatedPost, updatedById)
-			if (eggheadLessonId && eggheadUserId) {
-				await createEggheadLessonVersion({
-					eggheadLessonId,
-					eggheadUserId,
-					versionNote: 'Post metadata updated',
-				})
-			} else if (eggheadLessonId) {
-				console.error(
-					`Post ${updatedPost.id} got no egghead.io version: nobody was looked up`,
-				)
-			}
-		}
-	} catch (error) {
-		// The edit is saved by now, so carry on and update search.
-		console.error(`Post ${updatedPost.id} saved without a new version`, error)
-	}
-
-	try {
-		await upsertPostToTypeSense(updatedPost, action)
-	} catch (error) {
-		console.error('Error in upsertPostToTypeSense', error)
-	}
-
-	return updatedPost
+	return finishCourseBuilderUpdate(currentPost, !!input.device)
 }
 
 export class PostUpdateIncomplete extends Error {
@@ -348,11 +213,7 @@ export class PostUpdateIncomplete extends Error {
 	}
 }
 
-async function finishCourseBuilderUpdate(
-	current: Post,
-	action: PostAction,
-	device: boolean,
-) {
+async function finishCourseBuilderUpdate(current: Post, device: boolean) {
 	const { id } = current
 	try {
 		invalidatePosts([id])
@@ -371,7 +232,7 @@ async function finishCourseBuilderUpdate(
 				)
 		}
 		if (!post || post.id !== id) throw new Error('Post unavailable')
-		await upsertPostToTypeSense(post, action)
+		await upsertPostToTypeSense(post)
 		return post
 	} catch (error) {
 		// The edit is committed. Refresh by ID even if we could not load the post.
@@ -394,97 +255,6 @@ function sentFields({ access: _shown, ...sent }: ClientPostUpdate['fields']) {
 	return Object.fromEntries(
 		Object.entries(sent).filter(([, value]) => value !== undefined),
 	)
-}
-
-const versionHash = (post: Post) => post.currentVersionId?.split('~')[1]
-
-async function syncLegacyPost(
-	currentPost: Post,
-	postUpdate: PostUpdate,
-	action: PostAction,
-	postSlug: string,
-	postGuid: string,
-	chosenAccess: PostAccess | undefined,
-) {
-	const lessonState = await determineEggheadLessonState(
-		action,
-		postUpdate.fields.state,
-	)
-
-	const lessonVisibilityState = await determineEggheadVisibilityState(
-		postUpdate.fields.visibility,
-		postUpdate.fields.state,
-	)
-
-	const isPublished = postUpdate.fields.state === 'published'
-
-	const access = chosenAccess && (await determineEggheadAccess(chosenAccess))
-
-	const duration = await getVideoDuration(currentPost.resources)
-	const timeToRead = Math.floor(
-		readingTime(currentPost.fields.body ?? '').time / 1000,
-	)
-
-	const videoResourceId =
-		postUpdate.videoResourceId ??
-		currentPost.resources?.find(
-			(resource) => resource.resource.type === 'videoResource',
-		)?.resourceId
-
-	const videoResource = videoResourceId
-		? await courseBuilderAdapter.getVideoResource(videoResourceId)
-		: null
-
-	if (currentPost.fields.eggheadLessonId) {
-		await updateEggheadLesson({
-			title: postUpdate.fields.title,
-			slug: postSlug, // probably bypassing friendly id here, does it matter?
-			guid: postGuid,
-			body: postUpdate.fields.body ?? '',
-			eggheadLessonId: currentPost.fields.eggheadLessonId,
-			state: lessonState,
-			visibilityState: lessonVisibilityState,
-			access,
-			duration: duration > 0 ? duration : timeToRead,
-			...(videoResource?.muxPlaybackId && {
-				hlsUrl: `https://stream.mux.com/${videoResource.muxPlaybackId}.m3u8`,
-			}),
-			published: isPublished,
-		})
-
-		if (action === 'publish') {
-			await setLessonPublishedAt(
-				currentPost.fields.eggheadLessonId,
-				new Date().toISOString(),
-			)
-		}
-
-		if (action === 'unpublish') {
-			await clearLessonPublishedAt(currentPost.fields.eggheadLessonId)
-		}
-	} else if (currentPost.fields.eggheadPlaylistId) {
-		await updateEggheadPlaylist({
-			title: postUpdate.fields.title,
-			slug: postSlug,
-			guid: postGuid,
-			body: postUpdate.fields.body ?? '',
-			eggheadPlaylistId: currentPost.fields.eggheadPlaylistId,
-			state: lessonState,
-			visibilityState: lessonVisibilityState,
-			accessState: chosenAccess,
-		})
-
-		if (action === 'publish') {
-			await setPlaylistPublishedAt(
-				currentPost.fields.eggheadPlaylistId,
-				new Date().toISOString(),
-			)
-		}
-
-		if (action === 'unpublish') {
-			await clearPlaylistPublishedAt(currentPost.fields.eggheadPlaylistId)
-		}
-	}
 }
 
 type StoredResource = typeof contentResource.$inferSelect
@@ -597,57 +367,24 @@ function publicationFields(
 	}
 }
 
-/**
- * Retire the post in CourseBuilder or use the legacy Rails delete path.
- */
 export async function deletePostFromDatabase(
 	id: string,
 	device?: DeviceDelete & { post: Post },
 ) {
 	requirePublishingOpen()
-	if (device && !usesCourseBuilderPosts()) throw new Error('CourseBuilder posts required')
 	const post = device?.post ?? PostSchema.nullish().parse(await getPost(id))
 
 	if (!post) {
 		throw new Error(`Post with id ${id} not found.`)
 	}
 
-	if (usesCourseBuilderPosts()) {
-		if (post.id !== id || post.type !== 'post')
-			throw new Error('Post unavailable')
-		await deleteCourseBuilderResource(
-			id,
-			'post',
-			device && { ...device, ownerId: post.createdById },
-		)
-		return true
-	}
-
-	const pages = await pagesBeforeDelete(id)
-	if (post.fields.eggheadLessonId) {
-		await endEggheadLesson(post.fields.eggheadLessonId)
-	} else if (post.fields.eggheadPlaylistId) {
-		await endEggheadPlaylist(post.fields.eggheadPlaylistId)
-	}
-
-	// The versions stay: they are the only way back to a deleted post's text.
-	await db.transaction(async (tx) => {
-		await tx
-			.delete(contentResourceResource)
-			.where(eq(contentResourceResource.resourceOfId, id))
-		await tx
-			.delete(contentContributions)
-			.where(eq(contentContributions.contentId, id))
-		await tx.delete(contentResource).where(eq(contentResource.id, id))
-	})
-	refreshWeb([id], [post.fields.slug], pages)
-	try {
-		await removePostFromTypeSense(post)
-	} catch (error) {
-		// The post is gone. An error here would say it isn't.
-		console.error(`Post ${id} deleted, but not taken out of search`, error)
-	}
-
+	if (post.id !== id || post.type !== 'post')
+		throw new Error('Post unavailable')
+	await deleteCourseBuilderResource(
+		id,
+		'post',
+		device && { ...device, ownerId: post.createdById },
+	)
 	return true
 }
 
@@ -664,7 +401,7 @@ export async function deleteCourseBuilderResource(
 	type: 'post' | 'section',
 	device?: DeviceDelete & { ownerId: string },
 ) {
-	requireStagedIndex()
+	requireIndexOpen()
 	const { row, changes } = await db.transaction(async (tx) => {
 		const [resource] = await tx
 			.select()
@@ -733,20 +470,4 @@ export async function deleteCourseBuilderResource(
 		if (!device) throw error
 		throw new PostUpdateIncomplete(error, id, 'delete')
 	}
-}
-
-/**
- * Gets the duration of a video for a post
- */
-export async function getVideoDuration(
-	resources: Post['resources'],
-): Promise<number> {
-	const videoResource = resources?.find(
-		(resource) => resource.resource.type === 'videoResource',
-	)
-	if (videoResource) {
-		const muxAsset = await getMuxAsset(videoResource.resource.fields.muxAssetId)
-		return muxAsset?.duration ? Math.floor(muxAsset.duration) : 0
-	}
-	return 0
 }
