@@ -97,8 +97,9 @@ asks once who has the plan. So nothing may change from 00:00 to 00:30.
   after 00:30.
 - A handback that you start waits from 23:30 to 00:30. So does one that was cut off before it
   asked Stripe for anything: run the same command again after 00:30.
-- **Once the marker may have gone out, every run goes on, at any time.** So does a return that
-  the tool starts itself after a failed step. A team between two owners is worse.
+- **Once the marker is out, every run goes on, at any time.** So does a return that the tool
+  starts itself after a failed step. A team between two owners is worse. If a run was cut off
+  while it was writing the marker, it first looks at Stripe whether it's there.
 - `--list` and `--confirm-renewal` work at any time.
 
 **On a day the old site sends notices, first see that its run has finished.** It asks who has
