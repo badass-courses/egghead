@@ -237,7 +237,9 @@ void describe("somebody put on an old team", () => {
     const deleted = railsExport(lines, NOW, [OTHER], []);
     assert.deepEqual(deleted.orphanRailsUserIds, [PERSON]);
     // By the Rails id on the seat, or by the one on their account.
-    for (const row of [added({ railsUserId: PERSON }), added()]) {
+    // Or the seat alone says it, and nothing else ties them to who Rails deleted.
+    const onlyTheSeat = added({ userId: "new", railsUserId: PERSON });
+    for (const row of [added({ railsUserId: PERSON }), added(), onlyTheSeat]) {
       const analysis = analyze(
         deleted,
         { ...before, memberships: [...before.memberships, row] },

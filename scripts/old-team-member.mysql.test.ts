@@ -571,7 +571,7 @@ void test("the owner can take a seat of their own team", async () => {
   assert.equal((await seatFields(team, team.owner.userId))["hasAccountOwnerRole"], true);
 });
 
-void test("whoever the records name as the owner can't be taken off, whatever their row says", () => {
+void test("an owner can't be taken off, by the records or by their row", () => {
   const boss = { userId: "boss", email: "boss@example.invalid" };
   const request: OldTeamRequest = {
     version: 1,
@@ -582,7 +582,7 @@ void test("whoever the records name as the owner can't be taken off, whatever th
     supportReference: "case-1",
     reviewer: "Synthetic Reviewer",
   };
-  const judged = (userId: string) =>
+  const judged = (userId: string, isOwner = false) =>
     judge(
       { request, receipt: null, stripe: { running: true, paid: 3 } },
       { organizationId: "team", railsPlanId: "1", owner: boss, grantOpen: true, taken: 1 },
@@ -592,13 +592,14 @@ void test("whoever the records name as the owner can't be taken off, whatever th
         railsUserId: null,
         unavailable: false,
         blocked: false,
-        seat: { membershipId: "seat", onTeam: true, isOwner: false, mark: null },
+        seat: { membershipId: "seat", onTeam: true, isOwner, mark: null },
         grants: [],
         alsoHas: [],
         reached: true,
       },
     );
   assert.deepEqual(judged("boss"), ["IS_THE_OWNER"]);
+  assert.deepEqual(judged("somebody else", true), ["IS_THE_OWNER"]);
   assert.deepEqual(judged("somebody else"), []);
 });
 
