@@ -2114,7 +2114,8 @@ it.skipIf(!mysqlUrl)(
 			// Deliver both events, even if the queue would normally collapse them into one.
 			for (const [event] of events) {
 				expect(event).toMatchObject({
-					id: first.videoResourceId, data: { fileName: first.videoResourceId, parentResourceId: uploadDraft.id },
+					id: first.videoResourceId,
+					data: { resourceId: first.videoResourceId, fileName: first.videoResourceId, parentResourceId: uploadDraft.id },
 				})
 				await Reflect.apply(videoUploaded.handler, undefined, [{
 					event, db: courseBuilderAdapter,

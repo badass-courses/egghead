@@ -78,14 +78,16 @@ export const POST = async (request: NextRequest) => {
 		)
 		if (id && await findStoredVideo(id)) return success()
 
+		// The handler uses resourceId as the new row's id: mint it here, never
+		// from the client (sec-20261214-041). The name stays as the title.
+		const resourceId = id ?? newUploadedVideoId(validatedBody.file.name)
 		await inngest.send({
 			...(id && { id }),
 			name: VIDEO_UPLOADED_EVENT,
 			data: {
 				originalMediaUrl: validatedBody.file.url,
-				// The handler uses fileName as the new row's id: mint it here, never
-				// from the client (sec-20261214-041). The name stays as the title.
-				fileName: id ?? newUploadedVideoId(validatedBody.file.name),
+				resourceId,
+				fileName: resourceId,
 				title: validatedBody.file.name || 'untitled',
 				parentResourceId: id ? parent.id : validatedBody.metadata.parentResourceId,
 			},

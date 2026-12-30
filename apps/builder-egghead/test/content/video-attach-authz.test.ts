@@ -426,8 +426,13 @@ const runUploadHandler = async (event: unknown) =>
   );
 const sentUploadEvents = () =>
   mocks.send.mock.calls.map(([event]) => event).filter((event) => isRecord(event) && event.name === VIDEO_UPLOADED_EVENT);
-const uploadedId = (event: unknown) =>
-  isRecord(event) && isRecord(event.data) ? String(event.data.fileName) : "";
+const uploadedId = (event: unknown) => {
+  const data = isRecord(event) && isRecord(event.data) ? event.data : {};
+  // The handler takes the id from resourceId. Without one it makes up another id
+  // than the upload was told.
+  expect(data).toMatchObject({ resourceId: expect.any(String), fileName: data.resourceId });
+  return String(data.resourceId);
+};
 
 const uploadThroughRoute = (parentResourceId: string, name: string, idempotencyKey?: string, url = "https://files.test/upload.mp4") =>
   uploadNew(
@@ -489,6 +494,7 @@ describe("fresh uploads belong to the uploader, and uploads check their parent (
       const first = await upload();
       expect(first.videoResourceId).toEqual(expect.any(String));
       expect(await upload()).toEqual(first);
+      expect(sentUploadEvents().slice(-2).map(uploadedId)).toEqual([first.videoResourceId, first.videoResourceId]);
       expect((await uploadThroughRoute("post_b", "intro.mp4", "same")).status).toBe(403);
       const otherKey = await upload("post_a", "another");
       const otherFile = await upload("post_a", "same", "https://files.test/next.mp4");

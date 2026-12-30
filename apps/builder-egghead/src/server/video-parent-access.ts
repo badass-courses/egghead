@@ -88,10 +88,9 @@ export async function canAttachVideo(
 /**
  * The id for a freshly uploaded video, chosen here and never by the client.
  * The upload handler (`@coursebuilder/video-processing` video-uploaded) uses
- * this as the row id, and on a duplicate id it falls back to the existing row
- * and links that under the upload's parent, so a client-chosen name could
- * attach someone else's video (sec-20261214-041). The original name stays as
- * the title.
+ * this as the row id, and on a duplicate id it goes on with the existing row if
+ * that has the same uploader and file. The original name stays as the title
+ * (sec-20261214-041).
  */
 export function newUploadedVideoId(originalName: string | undefined) {
 	return getUniqueFilename(originalName || 'untitled')
