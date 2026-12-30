@@ -11,6 +11,7 @@ import Balancer from 'react-wrap-balancer'
 import { Button, Input, Label } from '@coursebuilder/ui'
 
 import { Icon } from './icons'
+import { StaffSupportLink } from './staff-support-link'
 
 export type LoginTemplateProps = {
 	csrfToken: string
@@ -72,6 +73,7 @@ export const Login: React.FC<React.PropsWithChildren<LoginTemplateProps>> = ({
 			) : mode === 'native' ? (
 				<form
 					data-providers-container=""
+					className="max-sm:px-5"
 					onSubmit={async (event) => {
 						event.preventDefault()
 						const email = new FormData(event.currentTarget).get('email')
@@ -93,7 +95,11 @@ export const Login: React.FC<React.PropsWithChildren<LoginTemplateProps>> = ({
 						}
 					}}
 				>
-					{error && <p role="alert">We couldn’t sign you in. Request a new link or contact support.</p>}
+					{error && (
+						<p role="alert" className="pb-3 text-pretty">
+							We couldn’t sign you in. Request a new link or email <StaffSupportLink />.
+						</p>
+					)}
 					<Label htmlFor="staff-email">Staff email address</Label>
 					<Input id="staff-email" name="email" type="email" autoComplete="email" required />
 					<Button data-button="" type="submit" disabled={sending}>

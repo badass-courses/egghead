@@ -1,11 +1,13 @@
 import type { AdapterSession, VerificationToken } from '@auth/core/adapters'
 import { NextRequest } from 'next/server'
-import { renderToReadableStream } from 'react-dom/server'
+import { createElement } from 'react'
+import { renderToReadableStream, renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
 const fixture = vi.hoisted(() => ({
 	invite: vi.fn(),
 	csrf: vi.fn(),
+	searchParams: vi.fn(),
 	users: vi.fn(),
 	roles: vi.fn(),
 	suppressed: vi.fn(),
@@ -52,7 +54,7 @@ vi.mock('@/env.mjs', () => ({ env: { NEXT_PUBLIC_SITE_TITLE: 'Builder' } }))
 vi.mock('next/headers', () => ({ headers: async () => new Headers() }))
 vi.mock('@/app/(user)/login/actions', () => ({ getCsrf: fixture.csrf }))
 vi.mock('@/components/app/layout', () => ({ Layout: 'div' }))
-vi.mock('next/navigation', () => ({ useSearchParams: () => new URLSearchParams() }))
+vi.mock('next/navigation', () => ({ useSearchParams: fixture.searchParams }))
 vi.mock('@/components/icons', () => ({ Icon: () => null }))
 vi.mock('@coursebuilder/ui', () => ({ Button: 'button', Input: 'input', Label: 'label' }))
 vi.mock('react-wrap-balancer', () => ({ default: 'span' }))
@@ -83,6 +85,7 @@ beforeEach(() => {
 	delivered = ''
 	fixture.invite.mockResolvedValue({ inviteState: 'COMPLETED' })
 	fixture.csrf.mockResolvedValue('synthetic-csrf')
+	fixture.searchParams.mockReturnValue(new URLSearchParams())
 	fixture.users.mockResolvedValue([user])
 	fixture.roles.mockResolvedValue([assignment('admin')])
 	fixture.lookup.mockResolvedValue(user)
@@ -121,13 +124,13 @@ function cookies(response: Response) {
 }
 
 // Drive the actual route handlers, including Auth.js CSRF and link hashing.
-async function requestLink(callbackUrl = '/posts', address = email) {
+async function requestLink(callbackUrl = '/posts', address = email, headers: Record<string, string> = {}) {
 	const { GET, POST } = await import('@/server/auth')
 	const csrf = await GET(new NextRequest(origin + '/api/auth/csrf'))
 	const { csrfToken } = await csrf.json()
 	return POST(new NextRequest(origin + '/api/auth/signin/staff', {
 		method: 'POST',
-		headers: { cookie: cookies(csrf), 'content-type': 'application/x-www-form-urlencoded' },
+		headers: { cookie: cookies(csrf), 'content-type': 'application/x-www-form-urlencoded', ...headers },
 		body: new URLSearchParams({ email: address, csrfToken, callbackUrl }),
 	}))
 }
@@ -144,6 +147,64 @@ it('keeps Rails OAuth as the sole default and switches providers lazily', async 
 	expect(await providers()).toEqual(['egghead'])
 	vi.stubEnv('EGGHEAD_BUILDER_NATIVE_STAFF_LOGIN', 'true')
 	expect(await providers()).toEqual(['staff'])
+})
+
+it('shows the same address and instructions with or without staff access', async () => {
+	const { GET } = await import('@/server/auth')
+	const { proxy } = await import('@/proxy')
+	const { default: CheckYourEmail } = await import('@/app/(user)/check-your-email/page')
+	async function followLinkRequest() {
+		// next-auth/react navigates to the URL returned by the sign-in POST.
+		const response = await requestLink('/posts', email, { 'X-Auth-Return-Redirect': '1' })
+		const { url } = await response.json()
+		const verify = new NextRequest(url)
+		expect((await proxy(verify))?.headers.get('x-middleware-next')).toBe('1')
+		const redirect = await GET(verify)
+		expect(redirect.status).toBe(302)
+		const destination = new URL(redirect.headers.get('location') ?? '', url)
+		expect(destination.href).toBe(origin + '/check-your-email?provider=staff&type=email')
+		expect((await proxy(new NextRequest(destination)))?.headers.get('x-middleware-next')).toBe('1')
+		fixture.searchParams.mockReturnValue(destination.searchParams)
+		return renderToStaticMarkup(createElement(CheckYourEmail))
+	}
+
+	const staff = await followLinkRequest()
+	fixture.roles.mockResolvedValue([])
+	expect(await followLinkRequest()).toBe(staff)
+	fixture.users.mockResolvedValue([])
+	expect(await followLinkRequest()).toBe(staff)
+	expect(fixture.send).toHaveBeenCalledOnce()
+	expect(staff).not.toContain(email)
+	expect(staff).toContain('If this email address has access to the builder')
+	expect(staff).toContain('works once and expires in 15 minutes')
+	expect(staff).toContain('after a few minutes')
+	expect(staff).toContain('spam folder')
+	expect(staff).toContain('href="mailto:support@egghead.io"')
+})
+
+it('renders OAuth email instructions unchanged when native sign-in is off', async () => {
+	vi.stubEnv('EGGHEAD_BUILDER_NATIVE_STAFF_LOGIN', undefined)
+	const { default: CheckYourEmail } = await import('@/app/(user)/check-your-email/page')
+	const html = renderToStaticMarkup(createElement(CheckYourEmail))
+	expect(html).toContain('Check your email')
+	expect(html).toContain('A login link will be sent to your email! Use it and you&#x27;ll be able to access your account.')
+	expect(html).not.toContain('mailto:')
+})
+
+it('offers the same support link for staff sign-in errors', async () => {
+	const { default: login } = await import('@/app/(user)/login/page')
+	fixture.searchParams.mockReturnValue(new URLSearchParams('error=Verification'))
+	const html = renderToStaticMarkup(await login())
+	expect(html).toContain('role="alert"')
+	expect(html).not.toContain('Verification')
+	fixture.send.mockResolvedValue({ ErrorCode: 500 })
+	const failed = await requestLink()
+	const destination = new URL(failed.headers.get('location') ?? '', origin)
+	expect(destination.pathname).toBe('/login')
+	expect(destination.searchParams.has('error')).toBe(true)
+	fixture.searchParams.mockReturnValue(destination.searchParams)
+	expect(renderToStaticMarkup(await login())).toBe(html)
+	expect(html).toContain('href="mailto:support@egghead.io"')
 })
 
 it.each([
