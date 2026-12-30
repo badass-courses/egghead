@@ -167,6 +167,30 @@ void describe("somebody taken off an old team", () => {
     assert.deepEqual(rowsOf(next(before).after), rowsOf(before));
   });
 
+  void test("their own plan has ended at Rails, so the export has no line for them", () => {
+    const first = run([team(at(30)), ownPlan(5)], EMPTY, { people, pro: [] }).after;
+    const before: CbSnapshot = {
+      ...first,
+      memberships: taken(first).memberships.map((row) =>
+        row.organizationId === ids.org("7501")
+          ? row
+          : Object.assign({}, row, {
+              fields: first.memberships.find(({ id }) => id === row.id)?.fields,
+            }),
+      ),
+    };
+    const result = run([team(at(60), [OTHER])], before, { people: [OTHER], pro: [] });
+    assert.deepEqual(result.analysis.changedByHand, [PERSON]);
+    assert.deepEqual(rowsOf(result.after), rowsOf(before));
+    // What ended is named, and a person decides.
+    assert.ok(result.analysis.missedChanges.length > 0);
+    assert.ok(result.analysis.missedChanges.every(({ railsUserId }) => railsUserId === PERSON));
+    const { proCrossCheck, gate } = receipt(result);
+    assert.equal(gate.failures.length, 1);
+    const yes = { acceptChangedByHand: proCrossCheck.changedByHand.sha256 };
+    assert.deepEqual(receipt(result, yes).gate.failures, []);
+  });
+
   void test("an undo gives them back to the import", () => {
     const undone = taken(imported(), null);
     assert.deepEqual([...changedByHandPeople(railsExport([]), undone)], []);
@@ -211,6 +235,32 @@ void describe("somebody put on an old team", () => {
     const result = next(flagged(mark("added")), lines);
     assert.equal(hasPro(result.after, NOW + 45 * DAY), true);
     assert.deepEqual(rowsOf(result.after), rowsOf(flagged(mark("added"))));
+  });
+
+  void test("back on the team they were taken off, with nothing else at Rails: no line in the export", () => {
+    const left = run([team(at(30), [OTHER])], imported(), { people: [OTHER], pro: [] }).after;
+    assert.equal(hasPro(left, NOW), false);
+    const seated = (by: OldTeamMark | null): CbSnapshot => ({
+      ...left,
+      memberships: left.memberships.map((row) =>
+        row.userId === own()
+          ? Object.assign({}, row, {
+              fields: Object.assign({}, row.fields, {
+                hasAccountMemberRole: true,
+                ...(by === null ? {} : { [OLD_TEAM_MARK]: by }),
+              }),
+            })
+          : row,
+      ),
+    });
+    const lines = [team(at(60), [OTHER])];
+    const renewed = (snapshot: CbSnapshot) => run(lines, snapshot, { people: [OTHER], pro: [] });
+    assert.equal(hasPro(renewed(seated(null)).after, NOW), false, "without the mark it's gone");
+    const result = renewed(seated(mark("added")));
+    assert.deepEqual(result.analysis.changedByHand, [PERSON]);
+    assert.deepEqual(rowsOf(result.after), rowsOf(seated(mark("added"))));
+    assert.equal(hasPro(result.after, NOW + 45 * DAY), true);
+    assert.deepEqual(receipt(result).gate.failures, []);
   });
 
   void test("somebody the old site never had is nobody's business here", () => {
@@ -527,6 +577,19 @@ void describe("who is held", () => {
       PERSON,
     ]);
     assert.deepEqual(held({ users, memberships }), [PERSON]);
+  });
+
+  void test("also somebody the export has no line for, by the row's Rails id or the account's", () => {
+    // As the real export is: a line only for people Rails still gives something.
+    const without = railsExport([], NOW, [OTHER]);
+    const users = [account("theirs", "x@example.test", PERSON)];
+    const memberships = [added({ userId: "theirs" })];
+    assert.deepEqual(held({ users, memberships }, without), [PERSON]);
+    const byRow = [added({ userId: "gone", railsUserId: PERSON })];
+    assert.deepEqual(held({ memberships: byRow }, without), [PERSON]);
+    // Nobody can be named without either, or without a mark.
+    assert.deepEqual(held({ memberships }, without), []);
+    assert.deepEqual(held({ users, memberships: [added({ userId: "x", by: null })] }, without), []);
   });
 
   void test("not somebody whose account only has the same address", () => {

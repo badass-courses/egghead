@@ -766,7 +766,10 @@ void test("the import finds whoever this command changed, and nobody else", asyn
   const source = railsExport([], Date.now(), known);
   const held = async () => {
     const snapshot = await readCbSnapshot(drizzle(db, { mode: "default", schema: tables }), source);
-    return [...changedByHandPeople(source, snapshot)].toSorted((a, b) => Number(a) - Number(b));
+    // Other tests leave people here, too.
+    return [...changedByHandPeople(source, snapshot)]
+      .filter((id) => known.includes(id))
+      .toSorted((a, b) => Number(a) - Number(b));
   };
   assert.deepEqual(await held(), []);
   const out = await remove(fake, team, team.mate.email);
@@ -927,6 +930,26 @@ void test("somebody put on stays on, though the old site doesn't have them on th
   await mapInOrder([...joined, team.owner.userId], async (userId) =>
     assert.deepEqual(await opens(userId), []),
   );
+});
+
+void test("somebody put back on stays on, though the old site's list doesn't name them at all", async () => {
+  const fake = fakeStripe();
+  const team = await importedTeam(fake);
+  // The old site takes them off, and they have nothing else there: no line in its export.
+  const without = [BOSS, JOINER];
+  await importFrom([onOldSite(30, [BOSS])], without);
+  assert.deepEqual(await opens(team.mate.userId), []);
+  await inIndex(team.mate.email, MATE);
+  const back = await add(fake, team, team.mate.email);
+  assert.deepEqual(await back.apply(), applied());
+  assert.deepEqual(await opens(team.mate.userId), TEAM);
+  await writerSays(60);
+  assert.deepEqual(await importFrom([onOldSite(60, [BOSS])], without), [MATE]);
+  assert.deepEqual(await opens(team.mate.userId), TEAM);
+  // And with the change undone, the next import finds nothing to do.
+  await (await runOf(fake, team, { undo: back.receipt })).apply();
+  assert.deepEqual(await opens(team.mate.userId), []);
+  assert.deepEqual(await importFrom([onOldSite(60, [BOSS])], without), []);
 });
 
 void test("an identity import and one for some people see the marks too", async () => {
