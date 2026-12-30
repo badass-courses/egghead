@@ -345,7 +345,10 @@ export async function prepareRefusal(tx: Transaction, input: Refusal, batch?: Im
 
 export async function writeRefusal(
   tx: Transaction,
-  action: Awaited<ReturnType<typeof prepareRefusal>>,
+  action: Pick<
+    Awaited<ReturnType<typeof prepareRefusal>>,
+    "pending" | "source" | "eventKey" | "refusedAt"
+  >,
 ) {
   const { pending, source, eventKey, refusedAt } = action;
   if (!pending.length) return [];

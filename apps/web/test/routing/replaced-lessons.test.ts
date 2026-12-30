@@ -38,7 +38,8 @@ void test("both addresses of the older name go straight to the newer one", () =>
 
 void test("a player on another site gets the newer name's player", () => {
   for (const [slug, target] of REPLACED_LESSONS) {
-    const player = `/lessons${target}/embed`;
+    // Always /lessons/<one part>/embed, also when the lesson is in a course.
+    const player = `/lessons/${target.split("/").at(-1)}/embed`;
     for (const path of [`/lessons/${slug}/embed`, `/lessons/${slug.toUpperCase()}/embed`]) {
       const response = visit(path);
       assert.equal(response.status, 308, path);
