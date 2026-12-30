@@ -105,6 +105,40 @@ them ended. If no new run starts, cancel by hand.
 The same person can't buy again on their own after a dispute ("Buying again after
 a plan bought here has ended").
 
+### The daily try
+
+`egghead-dispute-path-check` runs at 8:15 in the morning, Los Angeles time. It asks builder
+to end a plan that ended long ago, exactly as after a real dispute, because a broken key
+would otherwise go unnoticed until the next one. It first reads the plan in Stripe itself and
+asks nothing unless the plan is over, so it can't end one that runs.
+
+`EGGHEAD_DISPUTE_PATH_CHECK` names what it asks about: `dp_…,cus_…,sub_…`, a dispute the
+bank decided for the member (`lost` in Stripe), its customer and the plan. Without it the job
+does nothing and logs nothing. If that person's account is deleted, name another one. The
+deletion itself never reads this setting.
+
+- **`receipt=dispute-path-check`:** builder answered that the plan is over. Both sides have
+  the same signing key, and builder's Stripe key can read the dispute, its invoice and the
+  plan.
+- **`alert=dispute-path-check`:** until it's fixed, assume that a real dispute ends no plan.
+  Then the steps by hand above apply to every dispute. `reason` says where it stopped:
+  - `builder-refused`: four tries, no usable answer. Look at builder's `[dispute] No plan
+ended` line. Without one, look at `SUBSCRIPTION_BUILDER_HMAC_KEY` on both sides and
+    at `EGGHEAD_MEMBERSHIP_ADAPTER` on builder.
+  - `plan-unread`: web couldn't read the plan in Stripe, or the id is wrong.
+  - `web-not-ready`: web's own membership settings are incomplete.
+  - `setting-malformed`, `plan-not-over` or `money-returned`: the setting names the wrong
+    thing, and the way itself may be fine. Put in other ids.
+  - `cancelled`: builder ended a plan. That must never happen. Look at that plan first.
+  - `unknown`: the run failed in some other way. Look at it in Inngest.
+- `skipped reason=writes-blocked` with this function's name: membership changes are off, so
+  nobody asked.
+
+**It doesn't prove that builder may end a plan.** Nothing is cancelled, so a key without that
+right passes. Nor does it read customers or products while the plan's product is in our
+catalogue. Look up those three rights in Stripe's dashboard: Subscriptions write, Customers
+and Products read.
+
 ## Local proof
 
 Run `pnpm check` and `pnpm subscription:mysql-test` from the app repository. The second command requires a disposable UTC MySQL database in `SUBSCRIPTION_MYSQL_URL`, applies the local schema and uses the existing erasure suppression fixture. It exercises signed deliveries, the published CourseBuilder transport, the app’s handlers and the lesson access query. Stripe network calls and Inngest delivery use fixtures. See [subscription behaviors](../../tests/behaviors/subscriptions.md) for database requirements.
