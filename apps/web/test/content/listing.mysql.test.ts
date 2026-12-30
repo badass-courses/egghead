@@ -443,9 +443,11 @@ describe.skipIf(!testUrl)("archive plans and public listing parity", () => {
     });
 
     it("keeps the older courses' lessons out of the sitemap, and opens each in its course", async () => {
+      // The other lessons came into courses that were here before. Those are open to find.
+      const older = new Set(imported.courses);
       const inCourse = Object.entries(imported.lessons).flatMap(([lesson, address]) => {
-        const [course, entry] = address.slice(1).split("/");
-        return course && entry ? [{ lesson, course, address }] : [];
+        const [course = ""] = address.slice(1).split("/");
+        return older.has(course) ? [{ lesson, course, address }] : [];
       });
       expect(inCourse).toHaveLength(116);
       const none: string[] = [];
