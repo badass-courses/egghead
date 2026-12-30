@@ -1,7 +1,9 @@
+import { headExcerpt } from "./head-excerpt";
 import type { RowDataPacket } from "mysql2";
 import { cacheLife, cacheTag } from "next/cache";
 
 import { createLocalMysqlConnection } from "../db/local-docker";
+import { type CodeLinks, codeLinksFromFields, NO_CODE } from "./code-links";
 import { descriptionField, fieldsFromJson, markdownField, stringField } from "./fields";
 import { instructorsForPage, type RecordedInstructor } from "./instructors";
 import { isUnlisted, publishedResourceSql } from "./publication";
@@ -35,7 +37,13 @@ export type PublicContentResource = {
   title: string;
   slug: string;
   description: string;
+  headDescription?: string;
+  visibilityState?: string | null;
+  datePublished?: string | undefined;
+  dateModified?: string | undefined;
   body: string | null;
+  /** Of an article or a talk. The old site showed none on the other kinds. */
+  codeLinks: CodeLinks;
   /** Who is recorded for it. Never who created the entry, and nobody for a kind without a title. */
   people: RecordedInstructor[];
   canonicalPath: string;
@@ -50,6 +58,12 @@ export type PublicContentResource = {
   sourcePath: string;
   sourceDisposition: string;
 };
+
+function articleDate(value: string | null) {
+  if (!value || !/^\d{4}-\d{2}-\d{2}(T.*(?:Z|[+-]\d{2}:?\d{2}))?$/.test(value)) return undefined;
+  const parsed = new Date(value);
+  return Number.isFinite(parsed.getTime()) ? parsed.toISOString() : undefined;
+}
 
 export function pathForPublicContentFamily(family: PublicContentFamily, slug: string) {
   return canonicalPublicContentPath(family, slug);
@@ -120,7 +134,23 @@ export async function getPublicContentBySlug(
       title: stringField(fields, "title") ?? "Untitled",
       slug: resourceSlug,
       description: descriptionField(fields),
+      headDescription: headExcerpt(fields),
+      visibilityState: stringField(fields, "visibilityState"),
+      ...(resource.family === "article"
+        ? {
+            datePublished: articleDate(
+              stringField(fields, "publishedAt") ?? stringField(fields, "published_at"),
+            ),
+            dateModified: articleDate(
+              stringField(fields, "updatedAt") ?? stringField(fields, "updated_at"),
+            ),
+          }
+        : {}),
       body: markdownField(fields),
+      codeLinks:
+        resource.family === "article" || resource.family === "talk"
+          ? codeLinksFromFields(fields)
+          : NO_CODE,
       people,
       canonicalPath:
         resource.family === "podcast"

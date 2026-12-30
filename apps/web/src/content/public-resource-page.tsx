@@ -1,3 +1,4 @@
+import { StructuredData, publicHead } from "./page-head";
 import Image from "next/image";
 
 import { Container } from "@egghead/ui/container";
@@ -8,6 +9,7 @@ import { InstructorNames } from "./instructor-names";
 import { MarkdownContent } from "./markdown-content";
 import { PERSON_TITLES, type PublicContentResource } from "./public-resource";
 import { PublicStreamPlayer } from "./public-stream-player";
+import { ViewCode } from "./view-code";
 
 export async function PublicContentPage({
   eyebrow,
@@ -26,6 +28,7 @@ export async function PublicContentPage({
 
   return (
     <Container as="main" size="narrow">
+      <StructuredData page={publicHead(resource)} />
       {resource.people.length > 0 ? (
         <div className="grid grid-cols-1 gap-3">
           {header}
@@ -67,6 +70,7 @@ export async function PublicContentPage({
           width={1200}
         />
       ) : null}
+      <ViewCode kind={resource.family} links={resource.codeLinks} />
       <MarkdownContent label={`${eyebrow} body`}>{resource.body}</MarkdownContent>
     </Container>
   );

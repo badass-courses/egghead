@@ -138,7 +138,7 @@ export async function runImport(args: string[], onCommit?: (result: Outcome) => 
     const loginSha256 = sha256(user);
     async function checkedCatalog() {
       const catalog = await readCatalog(db);
-      checkPublicText(lines, catalog.playbackIds);
+      checkPublicText(lines, catalog.allPlaybackIds);
       return catalog;
     }
     if (mode === "dry-run") {

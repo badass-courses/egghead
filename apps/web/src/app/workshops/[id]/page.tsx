@@ -1,3 +1,5 @@
+import { headExcerpt } from "../../../content/head-excerpt";
+import { sitePage, pageMetadata, StructuredData } from "../../../content/page-head";
 import { WorkshopLoading } from "../workshop-loading";
 import type { Metadata } from "next";
 import { cache, Suspense } from "react";
@@ -20,13 +22,15 @@ const readWorkshop = cache(async (id: string) => {
 export async function generateMetadata({ params }: WorkshopProps): Promise<Metadata> {
   const workshop = await readWorkshop((await params).id);
   if (!workshop) return { title: "Workshop not found | egghead" };
-  return {
-    title: `${workshop.fields.title} | egghead`,
-    description: workshop.fields.description,
-    alternates: {
-      canonical: `https://egghead.io/workshops/${encodeURIComponent(workshop.id)}`,
-    },
-  };
+  return pageMetadata(workshopHead(workshop));
+}
+
+function workshopHead(workshop: NonNullable<Awaited<ReturnType<typeof readWorkshop>>>) {
+  return sitePage(
+    workshop.fields.title,
+    headExcerpt({ description: workshop.fields.description }) || "A workshop on egghead.",
+    `/workshops/${encodeURIComponent(workshop.id)}`,
+  );
 }
 
 async function PublishedWorkshopPage({ params }: WorkshopProps) {
@@ -43,12 +47,15 @@ async function PublishedWorkshopPage({ params }: WorkshopProps) {
       startsAt: workshop.fields.startsAt,
     });
   return (
-    <WorkshopLandingPage
-      workshop={workshop}
-      offer={offer}
-      checkoutAvailable={checkoutAvailable}
-      preview={false}
-    />
+    <>
+      <StructuredData page={workshopHead(workshop)} />
+      <WorkshopLandingPage
+        workshop={workshop}
+        offer={offer}
+        checkoutAvailable={checkoutAvailable}
+        preview={false}
+      />
+    </>
   );
 }
 export default function WorkshopPage(props: WorkshopProps) {

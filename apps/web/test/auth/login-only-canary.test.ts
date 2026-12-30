@@ -8,6 +8,7 @@ import type { ResponseCookie } from "next/dist/compiled/@edge-runtime/cookies";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { z } from "zod";
 import { LOGIN_ONLY_RESPONSE_FLOOR_MS } from "../../src/coursebuilder/login-only-response-floor";
+import { mapInOrder } from "../../src/subscriptions/grants/in-order";
 import type { ConsumedSignupLink } from "../../src/server/login-only-token";
 
 // Only platform context, SQL transport and outgoing HTTP are replaced. Auth.js,
@@ -19,6 +20,8 @@ const fixture = vi.hoisted(() => ({
   // identifier, so each is kept under the table's own (identifier, token) key.
   marks: new Map<string, { identifier: string; token: string; expires: Date }>(),
   failMarks: false,
+  /** In use right now. */
+  connections: 0,
   sessions: new Map<string, Record<string, unknown>>(),
   suppressed: new Set<string>(),
   sql: new Array<{
@@ -134,7 +137,7 @@ vi.mock("mysql2/promise", () => ({
         if (reader && !/^select /i.test(sql)) throw new Error("Reader cannot write");
         let rows: Array<Record<string, unknown>> = [];
         const [identifier, slot, at] = values;
-        if (typeof identifier === "string" && identifier.includes("-link-send:")) {
+        if (typeof identifier === "string" && /-li(?:nk|ft)-send:/.test(identifier)) {
           if (fixture.failMarks) throw new Error(`${MEMBER} ${LINK_MATERIAL}`);
           const key = `${identifier} ${String(slot)}`;
           if (sql.startsWith("select "))
@@ -245,6 +248,7 @@ vi.mock("mysql2/promise", () => ({
         end: async () => {},
         pool: { on: () => {} },
         getConnection: async () => {
+          fixture.connections += 1;
           await dbLatency();
           const saved = new Map(fixture.tokens);
           return {
@@ -256,7 +260,10 @@ vi.mock("mysql2/promise", () => ({
               fixture.tokens.clear();
               for (const [key, value] of saved) fixture.tokens.set(key, value);
             },
-            release: () => {},
+            release: () => {
+              fixture.connections -= 1;
+            },
+            destroy: () => {},
           };
         },
       };
@@ -272,6 +279,11 @@ const LINK_MATERIAL = "synthetic-private-token-material";
 const sent: string[] = [];
 const logs: unknown[][] = [];
 let providerFails = false;
+/** Postmark's hold on an address: what it answers to a send, and to a lift. After a lift it
+ * still refuses `more` sends, as the real one does for a while. */
+let hold:
+  | { asked: string[]; held: boolean; lift: "Deleted" | "Failed" | "none"; more?: number }
+  | undefined;
 
 beforeEach(async () => {
   vi.resetModules();
@@ -337,12 +349,27 @@ beforeEach(async () => {
     vi.stubEnv(name, value);
   vi.stubEnv("EGGHEAD_AUTH_ENABLED", undefined);
   vi.stubGlobal("AsyncLocalStorage", AsyncLocalStorage);
+  hold = undefined;
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
     if (
-      (typeof input === "string" ? input : input instanceof URL ? input.href : input.url) !==
-      "https://api.postmarkapp.com/email"
-    )
-      throw new Error("Unexpected network");
+      hold &&
+      url === "https://api.postmarkapp.com/message-streams/outbound/suppressions/delete"
+    ) {
+      hold.asked.push("lift");
+      if (hold.lift === "none") throw new Error(`${MEMBER} ${LINK_MATERIAL}`);
+      if (hold.lift === "Deleted") hold.held = false;
+      return Response.json({ Suppressions: [{ EmailAddress: MEMBER, Status: hold.lift }] });
+    }
+    if (url !== "https://api.postmarkapp.com/email") throw new Error("Unexpected network");
+    hold?.asked.push("send");
+    const refuses = hold !== undefined && (hold.held || (hold.more ?? 0) > 0);
+    if (hold && !hold.held && hold.more) hold.more -= 1;
+    if (refuses)
+      return Response.json(
+        { ErrorCode: 406, Message: `Found inactive addresses: ${MEMBER}.` },
+        { status: 422 },
+      );
     if (fixture.providerDelayMs)
       await new Promise((resolve) => setTimeout(resolve, fixture.providerDelayMs));
     if (providerFails) throw new Error(`${MEMBER} ${LINK_MATERIAL}`);
@@ -351,7 +378,7 @@ beforeEach(async () => {
     const text = typeof body === "object" && body ? Reflect.get(body, "TextBody") : null;
     if (typeof text !== "string") throw new Error("Missing synthetic text");
     const link = text.match(
-      /https:\/\/login-canary\.example\.test\/api\/auth\/callback\/postmark\?[^\s<>]+/,
+      /https:\/\/login-canary\.example\.test\/(?:api\/auth\/callback\/postmark\?|signin\/link\?|team\/invite\/)[^\s<>]+/,
     )?.[0];
     if (!link) throw new Error("Missing synthetic sign-in link");
     sent.push(link.replaceAll("&amp;", "&"));
@@ -388,6 +415,29 @@ function median(values: number[]) {
 }
 async function flushAfter() {
   await Promise.all(fixture.afterTasks.splice(0).map((task) => task()));
+}
+/** The same, with the waits after a lift on a made-up clock. It stands still while there is
+ * work to do, however slow the machine is, and then goes straight to the end of the wait. */
+async function flushAfterLift() {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+  try {
+    let done = false;
+    const work = flushAfter().finally(() => {
+      done = true;
+    });
+    const pass = async (): Promise<void> => {
+      await new Promise((resolve) => setImmediate(resolve));
+      if (done) return;
+      // A connection in use has a timer too: its time limit.
+      if (fixture.connections === 0 && vi.getTimerCount() > 0)
+        await vi.advanceTimersToNextTimerAsync();
+      return pass();
+    };
+    await pass();
+    await work;
+  } finally {
+    vi.useRealTimers();
+  }
 }
 async function request(
   path: string,
@@ -1390,6 +1440,142 @@ it.each([-5000, 5000])(
     assertPrivateLogs();
   },
 );
+const wentAfterLift = (waited: number) =>
+  `[email] A requested email went after Postmark lifted its hold cause=held-lifted waited=${waited}`;
+const HELD_LINE = [
+  "[auth] Login-only email delivery failed cause=held alert=signin-email-not-sent",
+];
+for (const entry of ["public", "own form"] as const) {
+  const ask = async (email = MEMBER) => {
+    const answer =
+      entry === "public"
+        ? (await signIn(email, false)).headers.get("location")
+        : await ownForm(email, false);
+    expect(logs).toEqual([]);
+    await flushAfterLift();
+    return answer;
+  };
+
+  const liftMark = () => {
+    const mark = [...fixture.marks.values()].find(({ identifier }) =>
+      identifier.startsWith("hold-lift-send:"),
+    );
+    if (!mark) throw new Error("No mark");
+    return mark;
+  };
+  const minutesPass = (minutes: number) => {
+    const mark = liftMark();
+    mark.expires = new Date(mark.expires.getTime() - minutes * 60_000);
+  };
+
+  /** The day's lift is taken, and how many of the few links. */
+  const marks = () => {
+    const kinds = [...fixture.marks.values()].map(({ identifier }) => identifier.split(":")[0]);
+    return {
+      lift: kinds.includes("hold-lift-send"),
+      links: kinds.filter((kind) => kind === "signin-link-send").length,
+    };
+  };
+
+  it(`${entry}: a member whose address Postmark holds gets a link that works, and it counts once`, async () => {
+    const usual = await ask(UNKNOWN);
+    logs.length = 0;
+    hold = { asked: [], held: true, lift: "Deleted", more: 2 };
+    expect(await ask()).toEqual(usual);
+    expect(hold.asked).toEqual(["send", "lift", "send", "send", "send"]);
+    expect(sent).toHaveLength(1);
+    expect(marks()).toEqual({ lift: true, links: 1 });
+    expect(logs).toEqual([[wentAfterLift(3)]]);
+    assertPrivateLogs();
+    await request(capturedLink());
+    expect(await (await request("session")).json()).toMatchObject({ user: { id: "existing" } });
+  });
+
+  it(`${entry}: a second press while the first one waits for Postmark gets a link that works too`, async () => {
+    hold = { asked: [], held: true, lift: "Deleted", more: 100 };
+    await ask();
+    expect(sent).toHaveLength(0);
+    expect(logs).toEqual([
+      ["[auth] Login-only email delivery failed cause=held-lifted alert=signin-email-not-sent"],
+    ]);
+    logs.length = 0;
+    minutesPass(1);
+    hold = { asked: [], held: false, lift: "Deleted", more: 3 };
+    await ask();
+    expect(hold.asked).toEqual(["send", "send", "send", "send"]);
+    expect(sent).toHaveLength(1);
+    expect(marks()).toEqual({ lift: true, links: 1 });
+    expect(logs).toEqual([[wentAfterLift(7)]]);
+    assertPrivateLogs();
+    await request(capturedLink());
+    expect(await (await request("session")).json()).toMatchObject({ user: { id: "existing" } });
+  });
+
+  it(`${entry}: an address that is really gone gets one lift a day, however often somebody asks`, async () => {
+    const usual = await ask(UNKNOWN);
+    const again = async () => {
+      logs.length = 0;
+      // The last email bounced.
+      hold = { asked: [], held: true, lift: "Deleted" };
+      expect(await ask()).toEqual(usual);
+      return hold.asked;
+    };
+    expect(await again()).toEqual(["send", "lift", "send"]);
+    minutesPass(3);
+    await mapInOrder(["second", "third", "fourth"], async () => {
+      expect(await again()).toEqual(["send"]);
+      expect(logs).toEqual([HELD_LINE]);
+      // Only the one that went counts.
+      expect(marks()).toEqual({ lift: true, links: 1 });
+    });
+    expect(sent).toHaveLength(1);
+    const lift = liftMark();
+    const hours = (lift.expires.getTime() - Date.now()) / 3_600_000;
+    expect(hours).toBeGreaterThan(23.9);
+    expect(hours).toBeLessThan(24.1);
+    lift.expires = new Date(0);
+    expect(await again()).toEqual(["send", "lift", "send"]);
+    assertPrivateLogs();
+  });
+
+  it(`${entry}: a hold that stays looks the same on the page, says why in the log and uses up no link`, async () => {
+    const usual = await ask(UNKNOWN);
+    logs.length = 0;
+    // Postmark never answers the lift: another press may try again.
+    hold = { asked: [], held: true, lift: "none" };
+    expect(await ask()).toEqual(usual);
+    expect(logs).toEqual([HELD_LINE]);
+    expect(marks()).toEqual({ lift: false, links: 0 });
+    assertPrivateLogs();
+    logs.length = 0;
+    // It says no, as after a complaint: nobody asks again today.
+    hold.lift = "Failed";
+    expect(await ask()).toEqual(usual);
+    expect(logs).toEqual([HELD_LINE]);
+    minutesPass(3);
+    logs.length = 0;
+    expect(await ask()).toEqual(usual);
+    expect(logs).toEqual([HELD_LINE]);
+    expect(hold.asked).toEqual(["send", "lift", "send", "lift", "send"]);
+    expect(sent).toHaveLength(0);
+    expect(marks()).toEqual({ lift: true, links: 0 });
+    assertPrivateLogs();
+  });
+
+  it(`${entry}: somebody blocked here while Postmark was asked keeps the hold`, async () => {
+    hold = { asked: [], held: true, lift: "Deleted" };
+    const { asked } = hold;
+    const digest = await suppressionHmac(MEMBER, KEY);
+    vi.spyOn(asked, "push").mockImplementation((what) => {
+      fixture.suppressed.add(digest);
+      return Reflect.set(asked, asked.length, what) ? asked.length : 0;
+    });
+    await ask();
+    expect(asked).toEqual(["send"]);
+    expect(sent).toHaveLength(0);
+    assertPrivateLogs();
+  });
+}
 it("mail failure after the response keeps the fixed redacted operational signal", async () => {
   providerFails = true;
   const response = await signIn(MEMBER, false);
@@ -1400,7 +1586,9 @@ it("mail failure after the response keeps the fixed redacted operational signal"
   expect(sent).toHaveLength(0);
   expect(logs).toEqual([]);
   await flushAfter();
-  expect(logs).toEqual([["[auth] Login-only email delivery failed"]]);
+  expect(logs).toEqual([
+    ["[auth] Login-only email delivery failed cause=unanswered alert=signin-email-not-sent"],
+  ]);
   // The mail service was asked and gave no answer: the email may have gone, so it counts.
   expect(fixture.marks.size).toBe(1);
   assertPrivateLogs();
@@ -1417,7 +1605,9 @@ it("the assembled synthetic preview failure logs only after the acknowledgment",
   expect(logs).toEqual([]);
   expect(sent).toHaveLength(0);
   await flushAfter();
-  expect(logs).toEqual([["[auth] Login-only email delivery failed"]]);
+  expect(logs).toEqual([
+    ["[auth] Login-only email delivery failed cause=other alert=signin-email-not-sent"],
+  ]);
   expect(sent).toHaveLength(0);
   expect(JSON.stringify(logs)).not.toContain(email);
   // The mail service was never asked, so none of the three emails is used up.
@@ -1438,7 +1628,9 @@ it("failed after scheduling stays generic and emits the same fixed signal", asyn
   await signIn(MEMBER);
   expect(fixture.tokens.size).toBe(0);
   expect(sent).toHaveLength(0);
-  expect(logs).toEqual([["[auth] Login-only email delivery failed"]]);
+  expect(logs).toEqual([
+    ["[auth] Login-only email delivery failed cause=other alert=signin-email-not-sent"],
+  ]);
   assertPrivateLogs();
 });
 it.each(["member", "unknown", "suppressed", "erased", "failed-read"])(
@@ -2176,6 +2368,11 @@ it("route and own-form action statically configure the same 300-second after lif
     [
       ["../../src/app/api/auth/[...nextauth]/route.ts", "/api/auth/[...nextauth]"],
       ["../../src/app/login/page.tsx", "/login"],
+      // Their buttons email somebody, most of them after the answer.
+      ["../../src/app/pricing/page.tsx", "/pricing"],
+      ["../../src/app/signup/checkout/page.tsx", "/signup/checkout"],
+      ["../../src/app/team/invite/[token]/page.tsx", "/team/invite/[token]"],
+      ["../../src/app/team/page.tsx", "/team"],
     ].map(async ([source, page]) => {
       if (!source || !page) throw new Error("Missing duration probe source");
       // The installed App analyzer ignores pageType, but its shared d.ts
@@ -2192,10 +2389,9 @@ it("route and own-form action statically configure the same 300-second after lif
       return z.object({ maxDuration: z.number() }).parse(result);
     }),
   );
-  expect(info.map((result) => result.maxDuration)).toEqual([
-    queue.LOGIN_ONLY_MAX_DURATION_SECONDS,
-    queue.LOGIN_ONLY_MAX_DURATION_SECONDS,
-  ]);
+  expect(info.map((result) => result.maxDuration)).toEqual(
+    Array.from({ length: 6 }, () => queue.LOGIN_ONLY_MAX_DURATION_SECONDS),
+  );
 });
 
 it("cached foreground clients and captured methods cannot be used after acknowledgment", async () => {
@@ -2761,8 +2957,12 @@ it.each([
     expect(outcomes[1]).toEqual(outcomes[0]);
     expect(outcomes[2]).toEqual(outcomes[0]);
     if (failure === "provider") {
-      const signals = logs.filter((args) => args[0] === "[auth] Login-only email delivery failed");
-      expect(signals).toEqual([["[auth] Login-only email delivery failed"]]);
+      const signals = logs.filter((args) =>
+        String(args[0]).startsWith("[auth] Login-only email delivery failed"),
+      );
+      expect(signals).toEqual([
+        ["[auth] Login-only email delivery failed cause=unanswered alert=signin-email-not-sent"],
+      ]);
     }
     if (failure === "token-store") {
       expect(
@@ -3725,6 +3925,7 @@ async function requestInvite(token: string, email: string, facts: InviteFacts = 
       issueSignInLink: (input) => issueSignInLink(auth(), input),
       issueInviteLink: (input) => issueTeamInviteLink(auth(), input),
       reserveSend: (address, now) => reserveTeamInviteSend(auth(), address, now),
+      liftHold: async () => async () => {},
       now: () => new Date(),
     }),
     async (plan, to) => {
@@ -3841,6 +4042,72 @@ async function inviteOrigin() {
   const { getSiteUrl } = await import("../../src/coursebuilder/stripe-provider");
   return signInLinkOrigin(getSiteUrl);
 }
+it.each([
+  {
+    what: "a new invitee gets the link",
+    route: { kind: "cb_new" },
+    lift: "Deleted",
+    asked: ["send", "lift", "send"],
+  },
+  {
+    what: "a new invitee after a complaint gets none",
+    route: { kind: "cb_new" },
+    lift: "Failed",
+    asked: ["send", "lift"],
+  },
+  {
+    what: "somebody with an account gets the link",
+    route: { kind: "existing_cb_account" },
+    lift: "Deleted",
+    asked: ["send", "lift", "send"],
+  },
+  {
+    what: "a note doesn't lift it",
+    route: { kind: "rails", reason: "former_address" },
+    lift: "Deleted",
+    asked: ["send"],
+  },
+] as const)(
+  "team invite, while Postmark holds the address: $what",
+  async ({ route, lift, asked }) => {
+    openInvites();
+    const { deferTeamInviteSignIn } = await import("../../src/subscriptions/team-invite-signin");
+    hold = { asked: [], held: true, lift };
+    const outcome = await deferTeamInviteSignIn(
+      {
+        inviteToken: await inviteToken(MEMBER),
+        invite: { subscriptionId: TEAM, email: MEMBER },
+        origin: BASE,
+      },
+      () => ({
+        inviteState: async () => "open",
+        route: async () => route,
+        existingUserId: async () => (route.kind === "existing_cb_account" ? "existing" : null),
+        holdsSeat: async () => false,
+        issueSignInLink: async () => LINK_SECRET,
+        issueInviteLink: async () => LINK_SECRET,
+        reserveSend: async () => true,
+        liftHold: async () => async () => {},
+        now: () => new Date(),
+      }),
+    );
+    await flushAfterLift();
+    expect(outcome).toBe("accepted");
+    expect(hold.asked).toEqual(asked);
+    const lines = logs
+      .map((args) => String(args[0]))
+      .filter((line) => !line.includes("invite-held"));
+    expect(lines).toEqual(
+      asked.length === 3
+        ? [wentAfterLift(0)]
+        : [
+            `[email] An email somebody asked for failed cause=${route.kind === "rails" ? "refused" : "held"}`,
+            "[team] Invitee sign-in email failed alert=team-invite-email-failed",
+          ],
+    );
+    expect(inspect(logs)).not.toContain(MEMBER);
+  },
+);
 it("team invite: with AUTH_URL set, the link and the join check both use it, not the site URL", async () => {
   openInvites();
   vi.stubEnv("NEXT_PUBLIC_APP_URL", SITE);

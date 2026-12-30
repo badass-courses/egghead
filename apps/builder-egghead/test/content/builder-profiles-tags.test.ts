@@ -154,14 +154,19 @@ describe('topic cutover', () => {
 		})
 	}
 
-	it('reads all tag types without a filter before cutover', async () => {
+	it('reads all tag types except hidden tags before cutover', async () => {
 		const category = { ...topic(5), type: 'category' }
 		h.list.mockResolvedValue([previous, category])
 		h.fetch.mockResolvedValue(Response.json([]))
 		h.pg.mockResolvedValue({ rows: [] })
 		expect(await getEditorTags()).toEqual([previous, category])
 		expect(await getTags()).toEqual([previous, category])
-		expect(h.list.mock.calls).toEqual([[], []])
+		expect(h.list).toHaveBeenCalledTimes(2)
+		for (const [query] of h.list.mock.calls)
+			expect(new MySqlDialect().sqlToQuery(query.where)).toMatchObject({
+				sql: expect.stringMatching(/^`\w+_Tag`\.`deletedAt` is null$/),
+				params: [],
+			})
 	})
 
 	it.each(['unset', 'before freeze', 'no parity'])(

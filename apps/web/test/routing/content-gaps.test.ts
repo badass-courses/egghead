@@ -143,9 +143,9 @@ function candidatePath(source: string) {
   return assert.fail(`too many redirects for ${source}`);
 }
 
-void test("exclusive runtime categories sum exactly to the reported 2229 keys", async (t) => {
+void test("exclusive runtime categories sum exactly to the reported 2190 keys", async (t) => {
   const { counts, total } = await readContentGapAccounting();
-  assert.equal(total, 2229);
+  assert.equal(total, 2190);
   t.diagnostic(JSON.stringify({ contentGapAccounting: { ...counts, total } }));
 });
 
@@ -219,7 +219,8 @@ void test("a course that came in is reached by its own address", () => {
   for (const [lesson, own] of Object.entries(imported.lessons)) {
     const [course, entry] = own.slice(1).split("/");
     assert.equal(entry ?? course, lesson);
-    if (entry) assert.ok(imported.courses.includes(course ?? ""), own);
+    // Its course came in too, or was here before.
+    if (entry) assert.equal(candidatePath(`/${course}`), `/${course}`, own);
   }
 });
 

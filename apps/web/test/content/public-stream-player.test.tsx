@@ -22,6 +22,7 @@ const talk: PublicContentResource = {
   slug: "synthetic-talk",
   description: "A synthetic talk",
   body: null,
+  codeLinks: { github: null, playground: null },
   people: [],
   canonicalPath: "/synthetic-talk",
   unlisted: false,

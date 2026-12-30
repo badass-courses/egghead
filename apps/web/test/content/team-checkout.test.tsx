@@ -66,9 +66,17 @@ vi.mock("../../src/subscriptions/status", () => ({
   hasLibraryAccess: async () => false,
   hasCheckoutSeat: f.seat,
 }));
-vi.mock("../../src/subscriptions/team", () => ({ getOwnedTeamSubscription: f.team }));
+vi.mock("../../src/access/evaluate", () => ({
+  evaluateContentAccessForUser: async () => ({ granted: false, entitlementTypes: [] }),
+}));
+vi.mock("../../src/app/profile/actions", () => ({ manageMembership: vi.fn() }));
+vi.mock("../../src/subscriptions/team", () => ({
+  getTeamMembershipForUser: async () => null,
+  getOwnedTeamSubscription: f.team,
+}));
 vi.mock("../../src/subscriptions/billing", async (original) => ({
   ...(await original<object>()),
+  getMemberBilling: async () => null,
   getMembershipBillingSummary: async () => null,
 }));
 vi.mock("../../src/subscriptions/catalog", () => ({
@@ -552,7 +560,7 @@ describe("plain pricing", () => {
     const html = await plainPage();
     expect(html).toContain(memberForm + 'annual"');
     expect(html).not.toContain('aria-label="Membership type"');
-    expect(await page()).toContain("Your account already has access.");
+    expect(await page()).toContain("Manage team seats");
   });
 
   it("sends a buyer who comes back from paying to their confirmation", async () => {
@@ -779,6 +787,7 @@ it("uses a neutral guest start, reviewed email link and locked guest inbox", asy
     allowEmail: async () => true,
     emailSent: async () => {},
     giveBackEmail: async () => {},
+    liftHold: async () => async () => {},
     firstRequest: async () => true,
     issueCheckoutLink: async () => ({ kind: "issued" as const, linkToken: "synthetic" }),
     existingUserId: async () => owner.id,
@@ -981,6 +990,8 @@ it("a log line that fails doesn't change a refusal", async () => {
 it("gives an owner management instead of a second team, even without a seat", async () => {
   f.team.mockResolvedValue({ id: "owned", ownerHasSeat: false });
   const html = await page();
+  expect(html).not.toContain("Active");
+  expect(html).not.toContain("already has access");
   expect(html).toContain('href="/team"');
   expect(html).not.toContain('name="quotedCents"');
   const refused = refusals();

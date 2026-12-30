@@ -170,6 +170,14 @@ export async function updatePost(
 	})
 }
 
+/** Refuses a tag that is hidden or doesn't exist. Ids differ in case, MySQL's `=` doesn't. */
+async function requireTag(client: Pick<typeof db, 'query'>, tagId: string) {
+	const existing = await client.query.tag.findFirst({
+		where: and(eq(tag.id, tagId), isNull(tag.deletedAt)),
+	})
+	if (!existing || existing.id !== tagId) throw new Error('Unknown tag')
+}
+
 async function changeCourseBuilderTag(
 	postId: string,
 	tagId: string,
@@ -191,10 +199,7 @@ async function changeCourseBuilderTag(
 		if (!post) throw new Error('Post unavailable')
 
 		if (action === 'add') {
-			const existing = await tx.query.tag.findFirst({
-				where: and(eq(tag.id, tagId), isNull(tag.deletedAt)),
-			})
-			if (!existing || existing.id !== tagId) throw new Error('Unknown tag')
+			await requireTag(tx, tagId)
 			await tx
 				.insert(contentResourceTagTable)
 				.values({ contentResourceId: postId, tagId })
@@ -242,6 +247,7 @@ export async function addTagToPost(postId: string, tagId: string) {
 	if (usesCourseBuilderPosts())
 		return changeCourseBuilderTag(postId, tagId, 'add')
 	const { resource } = await requireCanManageResource(postId)
+	await requireTag(db, tagId)
 	await db.insert(contentResourceTagTable).values({
 		contentResourceId: postId,
 		tagId,

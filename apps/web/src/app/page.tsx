@@ -6,7 +6,8 @@ import { Container } from "@egghead/ui/container";
 import { cn } from "@egghead/ui/utils";
 
 import { getHomeContent, type HomeContentItem, type HomeStats } from "../content/home";
-import { SHARE_PICTURE } from "../content/share-picture";
+import { sitePage, StructuredData } from "../content/page-head";
+import { sharePicture } from "../content/share-picture";
 
 const TITLE = "egghead.io - Learn Web Development from Expert Developers";
 
@@ -15,7 +16,7 @@ const PREVIEW = {
   title: TITLE,
   description:
     "Master modern web development with expert-led courses and tutorials on React, TypeScript, Next.js, and AI-powered development tools.",
-  images: [SHARE_PICTURE],
+  images: [sharePicture("/", "Learn web development from expert developers")],
 };
 
 export const metadata: Metadata = {
@@ -208,7 +209,7 @@ function Hero({
   stats: HomeStats;
 }) {
   return (
-    <section className="grid items-center gap-10 md:grid-cols-[1.5fr_1fr]">
+    <section className="grid grid-cols-1 items-center gap-10 md:grid-cols-[1.5fr_1fr]">
       <div className="space-y-6">
         {latestCourse ? (
           <Link
@@ -322,6 +323,7 @@ export default async function Home() {
 
   return (
     <Container as="main" size="wide">
+      <StructuredData page={sitePage(TITLE, PREVIEW.description, "/")} />
       <Hero latestCourse={content.courses[0]} stats={content.stats} />
       <SearchForm />
       <BrowseLinks />

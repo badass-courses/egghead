@@ -60,6 +60,10 @@ vi.mock("../../src/content/course-lesson-list", () => ({
   CourseCurriculum: () => null,
   courseDurationLabel: () => null,
 }));
+vi.mock("../../src/content/page-head", async (original) => ({
+  ...(await original<typeof import("../../src/content/page-head")>()),
+  StructuredData: () => null,
+}));
 vi.mock("../../src/content/markdown-content", () => ({ MarkdownContent: () => null }));
 vi.mock("@egghead/ui/container", () => ({
   Container: ({ children }: { children: React.ReactNode }) => children,
@@ -82,6 +86,7 @@ function syntheticLesson(id: string): LessonForPage {
     description: "",
     instructors: [],
     body: null,
+    codeLinks: { github: null, playground: null },
     duration: null,
     freeForever: true,
     isProContent: false,
@@ -96,6 +101,7 @@ function syntheticLesson(id: string): LessonForPage {
     hasTranscript: false,
     hasSrt: false,
     state: "published",
+    retired: false,
     visibilityState: null,
     unlisted: false,
     hasVideo: true,
@@ -129,6 +135,7 @@ function talkPage(videoHlsUrl: string) {
       slug: "synthetic-talk",
       description: "",
       body: null,
+      codeLinks: { github: null, playground: null },
       people: [],
       canonicalPath: "/synthetic-talk",
       unlisted: false,

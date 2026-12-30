@@ -3956,6 +3956,7 @@ const MARKERS = [
   // A press of the form names its own, and one whose email went has two.
   ["signup-form-send", sha("held:one-press")],
   ["signup-form-send", sha("sent:one-press")],
+  ["hold-lift-send", "sent"],
 ] as const;
 const plantMarkers = (f: Awaited<ReturnType<typeof setup>>, identityHmac: string) =>
   sequence(MARKERS, async ([purpose, token]) => {
