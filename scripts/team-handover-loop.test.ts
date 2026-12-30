@@ -6,6 +6,7 @@ import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
 import { lenientStatusRule } from "../apps/web/src/subscriptions/ownership/access-rule";
 import {
   suggestedOwnershipPolicy,
@@ -21,6 +22,7 @@ import {
 import {
   acquireRunLock,
   fileRunStore,
+  handbackAsked,
   HANDBACK_RETRY_LIMIT,
   parseRunRecord,
   movedNothing,
@@ -31,6 +33,7 @@ import {
   STRIPE_REQUEST_TIMEOUT_SECONDS,
   WRITE_BACKOFF_SECONDS,
   type AdoptOutcome,
+  type PeopleSinceMove,
   type PreviewResult,
   type ReleaseFacts,
   type ReleaseOutcome,
@@ -73,6 +76,7 @@ type WriteMode =
   /** Times out unapplied, then lands at the next facts read. */
   | "late";
 type Adoption = { readonly members: number };
+const NOBODY_SINCE: PeopleSinceMove = { added: 0, takenOff: 0, sha256: "a".repeat(64) };
 type Store = Pick<RunnerPorts<Adoption>, "load" | "save">;
 
 const memoryStore = () => {
@@ -131,6 +135,10 @@ function scenario(
     release?: (call: number) => ReleaseOutcome | "throws";
     /** The release read-back (default all true). */
     releaseFacts?: ReleaseFacts;
+    /** What a planned handback hears before it asks, by call (default: go ahead). */
+    beforeHandback?: (call: number) => readonly string[] | null;
+    /** Who came and went since the move, as read after the release. */
+    peopleAfter?: () => PeopleSinceMove | null | "throws";
     /** The restoration-set read throws. */
     restoreFails?: boolean;
     /** The restoration-set read finds no adopted row. */
@@ -152,6 +160,7 @@ function scenario(
   let reads = 0;
   let adopts = 0;
   let releases = 0;
+  let asks = 0;
   let adoptedStamp: number | null = null;
   const restoreSeen: (RestorationSet | null)[] = [];
   let late: WriteEffect | null = null;
@@ -307,6 +316,16 @@ function scenario(
       const scripted = setup.release?.(call);
       if (scripted === "throws") throw new Error("db down");
       return scripted ?? { status: call === 0 ? "released" : "already-released" };
+    },
+    beforeHandback: async () => {
+      log.push("before-handback");
+      const holds = setup.beforeHandback?.(asks++) ?? null;
+      return holds === null ? { ok: true, people: NOBODY_SINCE } : { ok: false, holds };
+    },
+    peopleSinceMove: async () => {
+      const people = setup.peopleAfter ? setup.peopleAfter() : NOBODY_SINCE;
+      if (people === "throws") throw new Error("db down");
+      return people;
     },
     restorationSet: async () => {
       log.push("restore");
@@ -1219,6 +1238,85 @@ const ALL_RELEASED = {
   importedGrantsReopened: true,
   memberFlagsRestored: true,
 } as const;
+
+await test("a planned handback asks before each request, and stays where it is on a hold", async () => {
+  // It waits for Stripe to settle first, so it asks again: by then it's too late to go.
+  const s = scenario({ beforeHandback: (call) => (call === 1 ? ["renewal-notices-now"] : null) });
+  assert.deepEqual(await s.run(), ADOPTED);
+  const writes = s.writes.length;
+  assert.deepEqual(await s.handBack(), {
+    kind: "held-before-marker",
+    stage: "request",
+    reasons: ["renewal-notices-now"],
+  });
+  assert.equal(s.writes.length, writes, "nothing was asked at Stripe");
+  assert.equal(owners(s.marker()), "rails>cb");
+  assert.equal(s.releases(), 0);
+  // Nothing moved, so another batch can go without the desk.
+  assert.equal((await s.handBack("batch-3")).kind, "released");
+});
+
+await test("the tool's own return after a failed step is never asked whether it may go", async () => {
+  const s = scenario({
+    adopt: () => ({ status: "held", holds: ["seats_over_capacity"] }),
+    beforeHandback: () => ["renewal-notices-now"],
+  });
+  assert.equal((await s.run()).kind, "handed-back");
+  assert.ok(!s.log.includes("before-handback"));
+});
+
+await test("a planned handback cut off before its send can still wait, and never after it", async () => {
+  const cut = async (at: (run: RunRecord) => boolean) => {
+    const s = scenario({
+      crashAfter: (run) => run.purpose === "planned-handback" && at(run),
+    });
+    assert.deepEqual(await s.run(), ADOPTED);
+    await assert.rejects(s.handBack());
+    return { s, run: s.saved.at(-1) ?? assert.fail() };
+  };
+  const waiting = await cut((run) => run.handbackTries === 1);
+  assert.equal(waiting.run.step, "handing-back");
+  assert.equal(handbackAsked(waiting.run), false);
+  const requested = await cut((run) => run.ownership.state === "handback_pending");
+  assert.equal(requested.run.step, "handback-sending");
+  assert.equal(handbackAsked(requested.run), false);
+  const past = [
+    (run: RunRecord) => run.writeSent,
+    (run: RunRecord) => run.writeLeft,
+    (run: RunRecord) => run.step === "releasing",
+  ];
+  await mapInOrder(past, async (at) => {
+    const { s, run } = await cut(at);
+    assert.equal(handbackAsked(run), true);
+    const asked = s.log.filter((entry) => entry === "before-handback").length;
+    assert.equal((await s.handBack()).kind, "released");
+    assert.equal(s.log.filter((entry) => entry === "before-handback").length, asked);
+  });
+});
+
+await test("people who came or went after the marker was out never stop a handback, and are said out loud", async () => {
+  const other = { added: 1, takenOff: 0, sha256: "b".repeat(64) };
+  const answers = [
+    [() => other, { added: 1, takenOff: 0, check: "changed" }],
+    // As many as before, and somebody else.
+    [
+      () => ({ ...NOBODY_SINCE, sha256: "b".repeat(64) }),
+      { added: 0, takenOff: 0, check: "changed" },
+    ],
+    [() => null, { added: 0, takenOff: 0, check: "unread" }],
+    [() => "throws" as const, { added: 0, takenOff: 0, check: "unread" }],
+  ] as const;
+  await mapInOrder(answers, async ([peopleAfter, people]) => {
+    const s = scenario({ peopleAfter });
+    assert.deepEqual(await s.run(), ADOPTED);
+    const outcome = await s.handBack();
+    assert.ok(outcome.kind === "released", text(outcome));
+    assert.deepEqual(outcome.people, people);
+    assert.deepEqual(s.alerts, [
+      `handover-people-changed-meanwhile {"customerId":"cus_loop_test","check":"${people.check}","added":${people.added},"takenOff":0}`,
+    ]);
+  });
+});
 
 await test("S5 loop chunk 4: a planned handback flips back, releases at flipAt and reads it back", async () => {
   const s = scenario();

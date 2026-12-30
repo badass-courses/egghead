@@ -145,6 +145,13 @@ export type RunnerPorts<A> = {
   readonly release: (
     readOwnership: () => Promise<{ owner: "rails" | "cb"; stripeCustomerId: string }>,
   ) => Promise<ReleaseOutcome>;
+  /**
+   * A planned handback, right before it asks for its flip: why it has to stay where it is,
+   * or who has come and gone here since the move. Never asked once a marker went out.
+   */
+  readonly beforeHandback: () => Promise<BeforeHandback>;
+  /** The same people, read again once the team is released; null when it can't. */
+  readonly peopleSinceMove: () => Promise<PeopleSinceMove | null>;
   /** What a release must restore, read before it; null unless the row is adopted (r4 B2). */
   readonly restorationSet: () => Promise<RestorationSet | null>;
   /** The separate read-back after a release, against the set read before it. */
@@ -161,6 +168,25 @@ export type ReleaseOutcome =
   | { readonly status: "released" | "already-released" }
   | { readonly status: "held"; readonly holds: readonly string[] }
   | { readonly status: "not-adopted" | "not-owner" };
+/** Who has come to the team here since its move, and who has gone; the hash says who. */
+export type PeopleSinceMove = {
+  readonly added: number;
+  readonly takenOff: number;
+  readonly sha256: string;
+};
+export type BeforeHandback =
+  | { readonly ok: true; readonly people: PeopleSinceMove }
+  | { readonly ok: false; readonly holds: readonly string[] };
+/**
+ * Whom a released team lost and got back, counted after the release. `changed`: they aren't
+ * the ones counted before the marker went out. `unread`: nobody could say.
+ */
+export const PEOPLE_CHECKS = ["as-asked", "changed", "unread"] as const;
+export type PeopleReleased = {
+  readonly added: number;
+  readonly takenOff: number;
+  readonly check: (typeof PEOPLE_CHECKS)[number];
+};
 /** A release's restoration set: ids only, so it is value-free on the record (r4 B2). */
 export type RestorationSet = {
   readonly grantIds: readonly string[];
@@ -239,6 +265,7 @@ export type RunOutcome =
       readonly generation: number;
       readonly flipAt: number;
       readonly facts: ReleaseFacts;
+      readonly people: PeopleReleased;
     }
   | {
       readonly kind: "needs-operator";
@@ -345,6 +372,10 @@ export type RunRecord = {
    * a rebuilt receipt reads the release back against it. Fresh per batch.
    */
   readonly restore?: RestorationSet | undefined;
+  /** Who had come and gone here when this batch's handback was asked for. */
+  readonly people?: PeopleSinceMove | undefined;
+  /** The sha256 of the reviewed team list this batch was picked from. */
+  readonly teamsSha256?: string | undefined;
 };
 
 const timelineSchema = z.array(
@@ -455,6 +486,13 @@ const outcomeSchema: z.ZodType<RunOutcome> = z.discriminatedUnion("kind", [
             memberFlagsRestored: z.boolean(),
           })
           .strict(),
+        people: z
+          .object({
+            added: z.number().int().nonnegative(),
+            takenOff: z.number().int().nonnegative(),
+            check: z.enum(PEOPLE_CHECKS),
+          })
+          .strict(),
       })
       .strict(),
   ),
@@ -498,6 +536,18 @@ const runRecordSchema: z.ZodType<RunRecord> = z
         membershipIds: z.array(z.string().regex(/^[A-Za-z0-9_-]{1,191}$/)).max(1000),
       })
       .strict()
+      .optional(),
+    people: z
+      .object({
+        added: z.number().int().nonnegative(),
+        takenOff: z.number().int().nonnegative(),
+        sha256: z.string().regex(/^[0-9a-f]{64}$/),
+      })
+      .strict()
+      .optional(),
+    teamsSha256: z
+      .string()
+      .regex(/^[0-9a-f]{64}$/)
       .optional(),
     history: z.array(
       z
@@ -1340,6 +1390,19 @@ async function handBack<A>(ctx: Ctx<A>, run: RunRecord, factsTries = 0): Promise
     await ctx.ports.sleepUntil(ctx.ports.now() + HANDBACK_RETRY_SECONDS);
     return handBack(ctx, backing, factsTries + 1);
   }
+  // Nothing has been asked at Stripe yet, so a planned one can still stay where it is.
+  // The tool's own return can't: its marker is out, and the team has to go back.
+  let { people } = run;
+  if (run.purpose === "planned-handback") {
+    const before = await ctx.ports.beforeHandback();
+    if (!before.ok)
+      return finish(ctx, backing, {
+        kind: "held-before-marker",
+        stage: "request",
+        reasons: before.holds,
+      });
+    ({ people } = before);
+  }
   const requested = await apply(
     ctx,
     backing,
@@ -1355,6 +1418,7 @@ async function handBack<A>(ctx: Ctx<A>, run: RunRecord, factsTries = 0): Promise
       writeSent: false,
       writeLeft: false,
       sendSavedAt: null,
+      people,
     }),
   );
   if (requested.result.outcome !== "rejected") return sendHandback(ctx, requested.run);
@@ -1479,6 +1543,7 @@ async function releaseAtFlip<A>(ctx: Ctx<A>, run: RunRecord): Promise<Step> {
       customerId: run.customerId,
       mismatches: releaseMismatches(facts).join(","),
     });
+  const people = await peopleReleased(ctx, releasing);
   return finish(ctx, releasing, {
     kind: proven ? "released" : "release-mismatch",
     generation: releasing.ownership.generation,
@@ -1488,7 +1553,36 @@ async function releaseAtFlip<A>(ctx: Ctx<A>, run: RunRecord): Promise<Step> {
       importedGrantsReopened: facts.importedGrantsReopened,
       memberFlagsRestored: facts.memberFlagsRestored,
     },
+    people,
   });
+}
+
+/**
+ * Whether the people the release undid are the ones counted before the marker went out.
+ * Once it was out nothing stops the handback, so a change since then is said out loud.
+ */
+async function peopleReleased<A>(ctx: Ctx<A>, run: RunRecord): Promise<PeopleReleased> {
+  const now = await ctx.ports.peopleSinceMove().catch(seedUnreadable);
+  const { added, takenOff } = now ?? run.people ?? { added: 0, takenOff: 0 };
+  const same = now !== null && now.sha256 === run.people?.sha256;
+  const check = now === null ? "unread" : same ? "as-asked" : "changed";
+  if (check !== "as-asked")
+    ctx.ports.alert("handover-people-changed-meanwhile", {
+      customerId: run.customerId,
+      check,
+      added,
+      takenOff,
+    });
+  return { added, takenOff, check };
+}
+
+/**
+ * This planned handback may have asked Stripe already: a send was saved, or it's past one.
+ * Until then it can still wait; from then on it always goes on, as a team between two
+ * owners is worse than any reason to wait.
+ */
+export function handbackAsked(run: RunRecord): boolean {
+  return run.writeSent || run.writeLeft || run.sendSavedAt !== null || run.step === "releasing";
 }
 
 /**
@@ -1695,6 +1789,8 @@ type RunInput = {
   readonly deskCleared?: boolean;
   /** The caller carried on without re-judging the renewal (r3 B1); saved on the entry. */
   readonly renewalJudgedAtStart?: boolean;
+  /** The reviewed team list's sha256, saved with the batch for its receipt. */
+  readonly teamsSha256?: string | undefined;
 };
 
 /**
@@ -1749,6 +1845,7 @@ async function runCustomer<A>(
     handbackTries: 0,
     outcome: null,
     history: [],
+    ...(input.teamsSha256 === undefined ? {} : { teamsSha256: input.teamsSha256 }),
   };
   const stop = (reason: string, codes: readonly string[] = []): RunOutcome => {
     ports.alert("handover-runner-stopped", { customerId, reason });

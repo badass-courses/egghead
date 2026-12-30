@@ -83,6 +83,7 @@ const runInput = (overrides: Partial<RunReceiptInput> = {}): RunReceiptInput => 
   batchId: "batch-1",
   writtenAt: NOW,
   accessReadSide: "cb",
+  teamsSha256: "c".repeat(64),
   organizationId: "org_1",
   railsSourceId: "9001",
   before: { state: "rails_owned", generation: 0 },
@@ -114,6 +115,7 @@ const handback = (overrides: Partial<HandedBackPlannedReceipt> = {}): HandedBack
   rowReleased: true,
   importedGrantsReopened: true,
   memberFlagsRestored: true,
+  people: { added: 0, takenOff: 0 },
   ...overrides,
 });
 const renewal = (overrides: Partial<RenewalConfirmedReceipt> = {}): RenewalConfirmedReceipt => ({
@@ -186,6 +188,7 @@ await test("canary 0: owner-only, no discount, no schedule, not billing in fligh
     ],
     [],
     NOW,
+    true,
   );
   assert.deepEqual(
     ranked.eligible.map((f) => f.customerId),
@@ -202,11 +205,19 @@ await test("canary 0: a team of two only if no team on the list has just its own
     ownerOnly: false,
   });
   const ids = (list: readonly CanaryFacts[], receipts: readonly HandoverReceipt[] = []) =>
-    rankCandidates(ZERO, list, receipts, NOW).eligible.map((f) => f.customerId);
+    rankCandidates(ZERO, list, receipts, NOW, true).eligible.map((f) => f.customerId);
   assert.deepEqual(ids([two]), ["cus_two"]);
-  assert.equal(rankCandidates(ZERO, [two], [], NOW).twoAllowed, true);
+  assert.equal(rankCandidates(ZERO, [two], [], NOW, true).twoAllowed, true);
   // One person's plan isn't a team, so it doesn't count.
-  for (const seats of [1, null]) assert.deepEqual(ids([two, facts({ seats })]), ["cus_two"]);
+  assert.deepEqual(ids([two, facts({ seats: 1 })]), ["cus_two"]);
+  // Nobody knows whether this one is a team, or what's in the ones that weren't read.
+  assert.deepEqual(ids([two, facts({ seats: null })]), []);
+  const partly = rankCandidates(ZERO, [two], [], NOW, false);
+  assert.deepEqual([partly.eligible, partly.twoAllowed], [[], false]);
+  assert.deepEqual(partly.ineligible, [{ customerId: "cus_two", reasons: ["not-owner-only"] }]);
+  assert.equal(pick(ZERO, [two], [], NOW, false).ok, false);
+  // A team with only its owner is right whatever else is on the list.
+  assert.equal(rankCandidates(ZERO, [facts()], [], NOW, false).eligible.length, 1);
   // A team with only its owner goes first, and is waited for if it can't go now.
   assert.deepEqual(ids([two, facts()]), ["cus_a"]);
   assert.deepEqual(ids([two, facts({ guards: ["renewal_window"] })]), []);
@@ -221,7 +232,7 @@ await test("canary 0: a team of two only if no team on the list has just its own
     { ownerIsMember: false },
     { membersMapped: false },
   ])
-    assert.deepEqual(rankCandidates(ZERO, [{ ...two, ...other }], [], NOW).ineligible, [
+    assert.deepEqual(rankCandidates(ZERO, [{ ...two, ...other }], [], NOW, true).ineligible, [
       { customerId: "cus_two", reasons: ["not-owner-only-or-two"] },
     ]);
   assert.deepEqual(
@@ -230,16 +241,18 @@ await test("canary 0: a team of two only if no team on the list has just its own
   );
   // The other asks never say so.
   for (const ask of [ONE, NEXT])
-    assert.equal(rankCandidates(ask, [two], [], NOW).twoAllowed, false);
+    assert.equal(rankCandidates(ask, [two], [], NOW, true).twoAllowed, false);
   // Its second handover is its own, whoever else is on the list by then.
   const again = [
     run({ customerId: "cus_two", subscriptionId: "sub_2" }),
     handback({ customerId: "cus_two", subscriptionId: "sub_2" }),
   ];
-  const second = pick(ZERO, [facts(), two], again, NOW);
-  assert.ok(second.ok);
-  assert.equal(second.facts.customerId, "cus_two");
-  assert.equal(pick(ZERO, [{ ...two, people: 3 }], again, NOW).ok, false);
+  for (const allRead of [true, false]) {
+    const second = pick(ZERO, [facts(), two], again, NOW, allRead);
+    assert.ok(second.ok);
+    assert.equal(second.facts.customerId, "cus_two");
+  }
+  assert.equal(pick(ZERO, [{ ...two, people: 3 }], again, NOW, true).ok, false);
 });
 
 await test("a one-seat plan, or one whose seats Stripe doesn't say, is never picked", () => {
@@ -291,6 +304,7 @@ await test("canary 1: 2 or 3 mapped members, a portal price, last invoice paid, 
     ],
     [],
     NOW,
+    true,
   );
   assert.deepEqual(
     ranked.eligible.map((f) => f.customerId),
@@ -309,6 +323,7 @@ await test("--next needs only clear guards and holds; customers with a receipt a
     [facts(), facts({ customerId: "cus_b", subscriptionId: "sub_b" })],
     [run({ outcome: { kind: "held-before-marker", stage: "preview", reasons: ["x"] } })],
     NOW,
+    true,
   );
   assert.deepEqual(
     ranked.eligible.map((f) => f.customerId),
@@ -397,7 +412,7 @@ await test("pick: the first eligible, the pinned canary 0, or a named refusal", 
     facts({ customerId: "cus_b", subscriptionId: "sub_b" }),
     facts({ customerId: "cus_a", subscriptionId: "sub_a" }),
   ];
-  const first = pick(ZERO, two, [], NOW);
+  const first = pick(ZERO, two, [], NOW, true);
   assert.ok(first.ok);
   assert.equal(first.facts.customerId, "cus_a");
   const pinned = pick(
@@ -408,6 +423,7 @@ await test("pick: the first eligible, the pinned canary 0, or a named refusal", 
       handback({ customerId: "cus_b", subscriptionId: "sub_b" }),
     ],
     NOW,
+    true,
   );
   assert.ok(pinned.ok);
   assert.equal(pinned.facts.customerId, "cus_b", "canary 0's second handover is the same customer");
@@ -419,12 +435,13 @@ await test("pick: the first eligible, the pinned canary 0, or a named refusal", 
       handback({ customerId: "cus_b", subscriptionId: "sub_b" }),
     ],
     NOW,
+    true,
   );
   assert.deepEqual(blocked, { ok: false, refusal: "pinned-not-eligible", ranked: null });
-  const none = pick(ZERO, [facts({ ownerOnly: false })], [], NOW);
+  const none = pick(ZERO, [facts({ ownerOnly: false })], [], NOW, true);
   assert.equal(none.ok, false);
   assert.ok(!none.ok && none.refusal === "none-eligible");
-  assert.deepEqual(pick(ONE, two, [], NOW), {
+  assert.deepEqual(pick(ONE, two, [], NOW, true), {
     ok: false,
     refusal: "canary-0-adoption-missing",
     ranked: null,
@@ -656,7 +673,7 @@ await test("a nothing-moved stop leaves a customer out until the desk clears it;
   });
   const candidates = [facts(), facts({ customerId: "cus_b", subscriptionId: "sub_b" })];
   const listed = (receipts: HandoverReceipt[]) =>
-    rankCandidates(NEXT, candidates, receipts, NOW).eligible.map((f) => f.customerId);
+    rankCandidates(NEXT, candidates, receipts, NOW, true).eligible.map((f) => f.customerId);
   const clear = (overrides: Partial<Parameters<typeof buildDeskClearedReceipt>[0]> = {}) =>
     buildDeskClearedReceipt({
       customerId: "cus_a",

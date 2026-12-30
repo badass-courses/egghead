@@ -418,11 +418,29 @@ export type ReleaseHold =
   | "membership_malformed";
 
 /**
+ * Who has come to the team here since the move, and who has gone. The old site knows of
+ * neither, so a handback undoes both.
+ */
+export function peopleSinceAdoption(
+  record: Pick<HandoverRecord, "clearedMemberships">,
+  state: Pick<SubscriptionState, "assignments">,
+): { readonly added: readonly string[]; readonly takenOff: readonly string[] } {
+  const roster = new Set(state.assignments.map((assignment) => assignment.userId));
+  // Everybody on the team at the adoption: their seat comes back with the release,
+  // also for somebody an operator had added, who never had a grant of their own.
+  const adopted = new Set(record.clearedMemberships.map((membership) => membership.userId));
+  return {
+    added: [...roster].filter((userId) => !adopted.has(userId)).toSorted(byName),
+    takenOff: [...adopted].filter((userId) => !roster.has(userId)).toSorted(byName),
+  };
+}
+
+/**
  * The inverse, for a handback (R8). It restores exactly what adoption recorded:
  * every closed imported grant and every cleared member flag, whatever CourseBuilder
- * changed since, with Stripe's fresh period end. Roster changes made in
- * CourseBuilder are reported for Support to copy into Rails by hand (ADR-0001
- * open question 1); the inverse never invents a Rails grant.
+ * changed since, with Stripe's fresh period end. It never holds on roster changes made
+ * in CourseBuilder: by now Rails owns the customer again. The runner asks about them
+ * before the marker goes out. The inverse never invents a Rails grant.
  */
 export function planHandoverRelease(input: {
   readonly record: HandoverRecord;
@@ -508,10 +526,7 @@ export function planHandoverRelease(input: {
   if (holds.size > 0 || input.currentPeriodEnd === null)
     return { status: "held", holds: [...holds].toSorted(byName) };
 
-  const roster = new Set(input.state.assignments.map((assignment) => assignment.userId));
-  // Everybody on the team at the adoption: their seat comes back with the release,
-  // also for somebody an operator had added, who never had a grant of their own.
-  const adopted = new Set(membershipUser.values());
+  const people = peopleSinceAdoption(record, input.state);
   return {
     status: "planned",
     reopenGrantIds: [...grantIds].toSorted(byName),
@@ -519,8 +534,8 @@ export function planHandoverRelease(input: {
     closeGrantIds: input.courseBuilderGrants.map((grant) => grant.id).toSorted(byName),
     expiresAt: new Date(input.currentPeriodEnd * 1000),
     /** Added in CourseBuilder after the adoption: nothing recorded to restore. */
-    addedInCourseBuilder: [...roster].filter((userId) => !adopted.has(userId)).length,
+    addedInCourseBuilder: people.added.length,
     /** Removed in CourseBuilder after the adoption: their seat comes back anyway. */
-    removedInCourseBuilder: [...adopted].filter((userId) => !roster.has(userId)).length,
+    removedInCourseBuilder: people.takenOff.length,
   };
 }

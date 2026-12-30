@@ -35,8 +35,10 @@ reviewed:**
 to 200 Stripe subscriptions, each once, and nothing else. Any other content refuses with
 `teams-unreadable`.
 
-- It prints how many teams the list has and the file's sha256. Compare both with the
-  review.
+- `--list` prints how many teams the list has and the file's sha256. The review is of that
+  file, so it notes that sha256.
+- **A real run needs it: `--teams-sha256 <the one from the review>`.** If the file isn't the
+  reviewed one any more, the run refuses with `teams-not-reviewed`. The receipt keeps it.
 - A team that isn't in the map of old plans is named: `not in the map subscription=…`.
 - A plan with fewer than two paid seats is never taken (`fewer-than-two-seats`). That's
   one person's plan, and it stays where it is.
@@ -86,12 +88,17 @@ and `--list` says why: `listed-without-account-here`. To go on:
 **Not while the renewal notices go out.** They go out at 00:10 Chicago time, and each side
 asks once who has the plan. So nothing may change from 00:00 to 00:30.
 
-- A new run refuses with `renewal-notices-now` from 23:30 to 00:30 Chicago time. It takes
-  effect 15 minutes after it asks, and may first wait 10 minutes for Stripe.
-- A run that meets that time anyway stops before it writes the marker. Nothing has moved.
-  It leaves a desk case, and a new run can start after 00:30.
-- A handback that you start waits the same way. One that's under way, or that the tool
-  starts itself after a failed step, goes on: a team between two owners is worse.
+- **A new move refuses with `renewal-notices-now` from 23:15 to 00:30 Chicago time.** It takes
+  effect 15 minutes after it asks. If it can't be finished then, the tool gives the team
+  back, and that has to be done before the notices, too.
+- A move that's held up on its way stops from 23:30 on, before it writes the marker. Nothing
+  has moved. It leaves a desk case. **That team first needs `--desk-clear`,** or the next run
+  skips it: `--next` takes another team, and `--canary 0` finds none. A new run can start
+  after 00:30.
+- A handback that you start waits from 23:30 to 00:30. So does one that was cut off before it
+  asked Stripe for anything: run the same command again after 00:30.
+- **Once the marker may have gone out, every run goes on, at any time.** So does a return that
+  the tool starts itself after a failed step. A team between two owners is worse.
 - `--list` and `--confirm-renewal` work at any time.
 
 **On a day the old site sends notices, first see that its run has finished.** It asks who has
@@ -142,6 +149,9 @@ The tool checks this order in its receipts and refuses anything else.
 2. `--canary 0`: a team with nobody on it but its owner. **If the list has none, a team of
    two:** the owner and one more. The list then says so in its first line. A team with only
    its owner that can't go right now still counts. Wait for it, or take it off the list.
+   If a team on the list isn't in the map, or can't be read, or Stripe doesn't say how many
+   seats it has, nobody knows whether it is one. Then a team of two can't go first either:
+   `not every team on the list was read`.
 3. `--handback <customer>` for that team, then `--canary 0` again.
 4. `--canary 1`: a team of two or three. Wait for its renewal, then
    `--confirm-renewal <customer>`.
@@ -152,6 +162,8 @@ pnpm team:handover -- --canary 0 --teams "$PRIVATE/teams.json" --list \
   --batch look-1 --access-read-side cb \
   --access-delta-receipt "$PRIVATE/import.json" --alert-drain-proven "$PRIVATE/alerts.json"
 ```
+
+A real run is the same command with `--teams-sha256` in place of `--list`.
 
 `--batch` is a new name for each run. The same name goes on with a run that was cut off.
 
@@ -172,8 +184,25 @@ was.
 the move closed, also for people who were added or taken off before it. It refuses if one
 of those rows has changed since.
 
+**It undoes every change the team has made here since the move.** The old site knows of none
+of them. Somebody who came since loses their access, and somebody who was taken off gets it
+back. So if there is one, the handback refuses with `people-changed-since-move` before it
+asks Stripe for anything, and prints the numbers: `added=1 taken-off=0`. To go on:
+
+1. Tell the desk who they are. The team page has the people on it now.
+2. Run it again with exactly those numbers: `--people-added 1 --people-taken-off 0`. If they
+   have changed by then, it refuses again.
+3. Once the team is back, make the same changes with `pnpm old-team:member`.
+
+`people-since-move-unreadable` means that the team can't be read here. Look at its row first.
+
+**If somebody comes or goes in the 15 minutes after the marker went out,** the handback goes on
+all the same. It then opens a desk case with `people-changed-meanwhile`, though the exit is 0:
+the team is back. Look at who that was, and do step 3 for them, too.
+
 After the old site has stopped, a team that is given back is where it is today: its
 renewals and payments go on, and it has no team page.
 
 After a desk case, somebody at the desk looks first. Then
-`--desk-clear <customer> --cleared-by <desk>` lets that team go again.
+`--desk-clear <customer> --cleared-by <desk>` lets that team go again. A case with
+`people-changed-meanwhile` alone needs none: nothing is waiting on it.

@@ -62,6 +62,7 @@ const {
   readBackHandover,
   readBackRelease,
   readConnectionUser,
+  readPeopleSinceMove,
   readRestorationSet,
   readRoster,
   countWithoutAccount,
@@ -1930,6 +1931,11 @@ function loopOnStore(team: Team, holdersByRead: (read: number) => number) {
         ? { status: "held", holds: result.holds }
         : { status: result.status };
     },
+    beforeHandback: async () => {
+      const people = await readPeopleSinceMove(team.stripeSubscriptionId);
+      return people ? { ok: true, people } : { ok: false, holds: ["unreadable"] };
+    },
+    peopleSinceMove: () => readPeopleSinceMove(team.stripeSubscriptionId),
     restorationSet: async () => {
       restore = await readRestorationSet(team.stripeSubscriptionId);
       return restore;
@@ -2113,7 +2119,13 @@ const byHand = (state: "added" | "removed") => ({
 async function addedHere(team: Team, name: string, railsId: string | null) {
   const userId = `${team.owner}-${name}`;
   await pool.query("INSERT INTO egghead_User (id, email, fields) VALUES ?", [
-    [[userId, `${userId}@example.test`, JSON.stringify({ legacyRailsUserId: railsId })]],
+    [
+      [
+        userId,
+        `${userId}@example.test`,
+        JSON.stringify(railsId === null ? {} : { legacyRailsUserId: railsId }),
+      ],
+    ],
   ]);
   await pool.query(
     "INSERT INTO egghead_OrganizationMembership (id, organizationId, invitedById, userId, fields) VALUES ?",
@@ -2209,6 +2221,77 @@ await test("a team an operator changed here moves over as it is here, reads back
   ]);
   // And it can go over again.
   assert.equal((await adopt(team)).status, "adopted");
+});
+
+/** As the team page does it, on a team we own. */
+const onTeamPage = (team: Team, userId: string) => ({
+  subscriptionId: handoverRowIds(team.stripeSubscriptionId, team.customerId).subscription,
+  ownerId: team.owner,
+  userId,
+});
+const peopleSince = async (team: Team) => {
+  const people = await readPeopleSinceMove(team.stripeSubscriptionId);
+  return people && [people.added, people.takenOff];
+};
+
+await test("a handback brings back somebody an operator added and the team took off since, and says so first", async () => {
+  const team = await importedTeam({ members: ["owner", "a"] });
+  const added = await addedHere(team, "new", null);
+  assert.equal(await peopleSince(team), null, "never moved");
+  assert.equal((await adopt(team)).status, "adopted");
+  assert.deepEqual(await peopleSince(team), [0, 0]);
+  const taken = await store.removeSeat(onTeamPage(team, added));
+  assert.equal(taken.status, "removed");
+  assert.equal(await hasAccess(added), false);
+  // What the runner reads before it asks for anything.
+  const asked = await readPeopleSinceMove(team.stripeSubscriptionId);
+  assert.deepEqual([asked?.added, asked?.takenOff], [0, 1]);
+  const released = await release(team);
+  assert.ok(released.status === "released");
+  assert.deepEqual([released.addedInCourseBuilder, released.removedInCourseBuilder], [0, 1]);
+  assert.equal(await hasAccess(added), true, "back on it, with their old seat");
+  // And after it, when it's compared: the same people.
+  assert.deepEqual(await readPeopleSinceMove(team.stripeSubscriptionId), asked);
+});
+
+await test("a handback takes off somebody an operator took off and the team brought back since, and says so first", async () => {
+  const team = await importedTeam({ members: ["owner", "a", "b"] });
+  const [, , gone] = team.members;
+  assert.ok(gone);
+  await takenOffHere(team, gone);
+  assert.equal((await adopt(team)).status, "adopted");
+  assert.equal(await hasAccess(gone), false);
+  assert.equal((await store.assignSeat(onTeamPage(team, gone))).status, "assigned");
+  assert.equal(await hasAccess(gone), true);
+  const asked = await readPeopleSinceMove(team.stripeSubscriptionId);
+  assert.deepEqual([asked?.added, asked?.takenOff], [1, 0]);
+  const released = await release(team);
+  assert.ok(released.status === "released");
+  assert.deepEqual([released.addedInCourseBuilder, released.removedInCourseBuilder], [1, 0]);
+  assert.equal(await hasAccess(gone), false, "off it again");
+  assert.deepEqual(await readPeopleSinceMove(team.stripeSubscriptionId), asked);
+});
+
+await test("people since a move: as many as before but others, a full circle, and a row nobody can read", async () => {
+  const team = await importedTeam({ members: ["owner", "a", "b"] });
+  const [, one, two] = team.members;
+  assert.ok(one && two);
+  assert.equal((await adopt(team)).status, "adopted");
+  const seat = async (change: "assignSeat" | "removeSeat", userId: string) =>
+    store[change](onTeamPage(team, userId));
+  await seat("removeSeat", one);
+  const first = await readPeopleSinceMove(team.stripeSubscriptionId);
+  await seat("assignSeat", one);
+  assert.deepEqual(await peopleSince(team), [0, 0], "back again: nobody came or went");
+  await seat("removeSeat", two);
+  const second = await readPeopleSinceMove(team.stripeSubscriptionId);
+  assert.deepEqual([first?.takenOff, second?.takenOff], [1, 1]);
+  assert.notEqual(first?.sha256, second?.sha256);
+  await pool.query(
+    "UPDATE egghead_Subscription SET fields = JSON_SET(fields, '$.membershipState', 'x') WHERE id = ?",
+    [handoverRowIds(team.stripeSubscriptionId, team.customerId).subscription],
+  );
+  assert.equal(await peopleSince(team), null);
 });
 
 await test("a team changed here still needs a seat for everybody, and Rails' list for everybody else", async () => {

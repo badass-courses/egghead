@@ -16,6 +16,7 @@
 // `readBackRelease` is the same for a planned handback's release (chunk 4): the
 // record decodes as `released`, every imported grant adoption closed is live
 // again, and every member flag adoption cleared is set again. Booleans only.
+import { createHash } from "node:crypto";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import { getEggheadDatabase } from "../db/adapter";
@@ -31,6 +32,7 @@ import {
   IMPORTED_SUBSCRIPTION_SOURCE,
   comparedWithRails,
   handoverRoster,
+  peopleSinceAdoption,
   railsUserIdOf,
   type RosterFacts,
 } from "./handover-adoption";
@@ -376,6 +378,38 @@ export function readRestorationSet(
     return {
       grantIds: record.data.closedGrants.map((grant) => grant.id),
       membershipIds: record.data.clearedMemberships.map((membership) => membership.id),
+    };
+  });
+}
+
+/**
+ * How many people have come to a moved team here since the move, and how many have gone.
+ * The sha256 tells whether they are still the same ones. A release leaves the roster as it
+ * was, so this reads the same after it. Null unless the row is there and can be read.
+ */
+export function readPeopleSinceMove(
+  stripeSubscriptionId: string,
+  ports: Pick<ReadBackPorts, "db"> = defaultPorts(),
+): Promise<{
+  readonly added: number;
+  readonly takenOff: number;
+  readonly sha256: string;
+} | null> {
+  return readOnly(ports.db, async (db) => {
+    const row = await handoverRow(db, stripeSubscriptionId);
+    if (!row) return null;
+    const fields = z.record(z.string(), z.unknown()).safeParse(row.fields ?? {});
+    if (!fields.success) return null;
+    const record = handoverRecordSchema.safeParse(fields.data["handover"]);
+    const state = subscriptionStateSchema.safeParse(fields.data["membershipState"]);
+    if (!record.success || !state.success) return null;
+    const { added, takenOff } = peopleSinceAdoption(record.data, state.data);
+    return {
+      added: added.length,
+      takenOff: takenOff.length,
+      sha256: createHash("sha256")
+        .update(JSON.stringify([added, takenOff]))
+        .digest("hex"),
     };
   });
 }

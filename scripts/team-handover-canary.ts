@@ -76,12 +76,14 @@ const ownerAndOne = (facts: CanaryFacts) =>
 
 /**
  * Canary 0 is a team with only its owner on it. If the reviewed list has none, it may be a
- * team of two. One that can't go right now still counts: it's waited for, or taken off the list.
+ * team of two. One that can't go right now still counts: it's waited for, or taken off the
+ * list. So does one that nobody could read, or whose seats Stripe doesn't say.
  */
-const mayBeTwo = (ask: CanaryAsk, listed: readonly CanaryFacts[]) =>
+const mayBeTwo = (ask: CanaryAsk, listed: readonly CanaryFacts[], allRead: boolean) =>
   ask.kind === "canary" &&
   ask.index === 0 &&
-  !listed.some((facts) => facts.ownerOnly && facts.seats !== null && facts.seats >= FEWEST_SEATS);
+  allRead &&
+  !listed.some((facts) => facts.ownerOnly && (facts.seats === null || facts.seats >= FEWEST_SEATS));
 
 /** Why a customer is not eligible for an ask; empty means eligible. */
 export function ineligibleReasons(
@@ -210,10 +212,12 @@ export function rankCandidates(
   candidates: readonly CanaryFacts[],
   receipts: readonly HandoverReceipt[],
   now: number,
+  /** Every team on the list was in the map and read: only then can it say what isn't on it. */
+  allRead: boolean,
 ): Ranked {
   const seen = leftOut(receipts);
   const fresh = candidates.filter((facts) => !seen.has(facts.customerId));
-  const twoAllowed = mayBeTwo(ask, candidates);
+  const twoAllowed = mayBeTwo(ask, candidates, allRead);
   const judged = fresh.map((facts) => ({
     facts,
     reasons: ineligibleReasons(ask, facts, now, twoAllowed),
@@ -344,6 +348,7 @@ export function pick(
   candidates: readonly CanaryFacts[],
   receipts: readonly HandoverReceipt[],
   now: number,
+  allRead: boolean,
 ):
   | { readonly ok: true; readonly facts: CanaryFacts; readonly ranked: Ranked | null }
   | {
@@ -361,7 +366,7 @@ export function pick(
       return { ok: false, refusal: "pinned-not-eligible", ranked: null };
     return { ok: true, facts, ranked: null };
   }
-  const ranked = rankCandidates(ask, candidates, receipts, now);
+  const ranked = rankCandidates(ask, candidates, receipts, now, allRead);
   const [first] = ranked.eligible;
   return first
     ? { ok: true, facts: first, ranked }

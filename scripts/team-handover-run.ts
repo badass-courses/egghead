@@ -28,6 +28,7 @@ import {
   countWithoutAccount,
   readAdoptedPeriodEnd,
   readConnectionUser,
+  readPeopleSinceMove,
   readRoster,
   readBackHandover,
   readBackRelease,
@@ -155,6 +156,7 @@ async function main() {
     readBack: (stripeSubscriptionId) => readBackHandover(stripeSubscriptionId),
     readBackRelease: (stripeSubscriptionId, expected) =>
       readBackRelease(stripeSubscriptionId, expected),
+    peopleSinceMove: (stripeSubscriptionId) => readPeopleSinceMove(stripeSubscriptionId),
     restorationSet: (stripeSubscriptionId) => readRestorationSet(stripeSubscriptionId),
     mapRowsFor: (stripeSubscriptionIds) => countMapRows(stripeSubscriptionIds),
     renewal: {
