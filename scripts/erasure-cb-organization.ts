@@ -2,7 +2,7 @@
 //
 // The import never marks one as personal, so the pass used to hold everyone who
 // belongs to one. Two shapes are safe to handle, and only with the import's own
-// marks on both rows:
+// marks on both rows, or on the membership those of `pnpm old-team:member`:
 //
 //   - "alone": the person is its only member and nothing is owned or still open
 //     on it. Their membership goes, and its name is cleared.
@@ -11,6 +11,7 @@
 //     organization and everyone else stay.
 //
 // Anything else holds the person, as before.
+import { OLD_TEAM_MEMBER_SOURCE } from "../apps/web/src/access/old-team-mark";
 import { date } from "./erasure-cb-date";
 import type { Row, Snapshot } from "./erasure-cb-model";
 import { jsonObject } from "./erasure-cb-preaxiom";
@@ -51,7 +52,6 @@ export function importedOrganizations(input: {
     // No end, or one we can't read, is open.
     (date(grant["expiresAt"]) ?? Infinity) > asOf;
   const settled = new Map<string, "alone" | "shared">();
-  if (railsUserId === null) return settled;
   for (const organization of rows("Organization").filter(isImportedOrganization)) {
     const organizationId = organization["id"];
     const accountId = jsonObject(organization["fields"])?.["legacyRailsAccountId"];
@@ -64,9 +64,17 @@ export function importedOrganizations(input: {
     const membership = own.at(0);
     if (!membership) continue;
     const marks = jsonObject(membership["fields"]);
+    const named = marks?.["legacyRailsUserId"];
+    // Whoever we put on the team ourselves may never have had an account in Rails.
+    const isTheirs =
+      marks?.["source"] === OLD_TEAM_MEMBER_SOURCE
+        ? (named ?? railsUserId) === railsUserId
+        : railsUserId !== null &&
+          MEMBERSHIP_SOURCES.has(marks?.["source"]) &&
+          named === railsUserId;
     if (
-      !MEMBERSHIP_SOURCES.has(marks?.["source"]) ||
-      marks?.["legacyRailsUserId"] !== railsUserId ||
+      !marks ||
+      !isTheirs ||
       marks["legacyRailsAccountId"] !== accountId ||
       (membership["personalOrganizationUserId"] ?? null) !== null
     )

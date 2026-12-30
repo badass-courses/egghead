@@ -35,6 +35,8 @@ export type CarryRefusal =
   | "identity_unresolved"
   /** An address of theirs is on the block list, or was erased here. */
   | "erased_or_suppressed"
+  /** `pnpm old-team:member` changed them, so the import leaves them alone. */
+  | "changed_by_hand"
   /** Something else gives them access after this plan. */
   | "has_other_access"
   /** They would not have the grant after this plan. */
@@ -137,6 +139,7 @@ export function checkCarried(input: {
   readonly userIds: ReadonlySet<string>;
   readonly orphanIds: ReadonlySet<string>;
   readonly blockedIds: ReadonlySet<string>;
+  readonly changedByHandIds: ReadonlySet<string>;
   /** Every `pro` holder, and whether they signed in within the window. */
   readonly signedInLately: ReadonlyMap<string, boolean>;
   readonly plansOf: (railsUserId: string) => CarryPlans;
@@ -147,6 +150,7 @@ export function checkCarried(input: {
     if (input.orphanIds.has(id)) return [carryProblem(id, "deleted_in_rails")];
     if (!input.userIds.has(id)) return [carryProblem(id, "not_in_export")];
     if (input.blockedIds.has(id)) return [carryProblem(id, "erased_or_suppressed")];
+    if (input.changedByHandIds.has(id)) return [carryProblem(id, "changed_by_hand")];
     const lately = input.signedInLately.get(id);
     if (lately === undefined) return [carryProblem(id, "not_pro_in_rails")];
     const { running, notTheirs } = input.plansOf(id);
