@@ -1,12 +1,12 @@
 import { NextResponse } from "next/server";
 import { getUserAbilityForRequest } from "@/server/ability-for-request";
-import { getAllEggheadTagsCached, localTagParity } from "@/lib/tags-query";
+import { getTopics } from "@/lib/tags-query";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type, Authorization",
-  "Cache-Control": "public, s-maxage=60, stale-while-revalidate=300",
+  "Cache-Control": "no-store",
 };
 
 export async function OPTIONS() {
@@ -19,12 +19,8 @@ export async function GET(request: Request) {
     if (!user)
       return NextResponse.json(
         { error: "Unauthorized" },
-        { status: 401, headers: { ...corsHeaders, "Cache-Control": "no-store" } },
+        { status: 401, headers: corsHeaders },
       );
   }
-  const tags = await getAllEggheadTagsCached();
-  // Every local request must verify the current topics against the frozen list.
-  return NextResponse.json(tags, {
-    headers: localTagParity() ? { ...corsHeaders, "Cache-Control": "no-store" } : corsHeaders,
-  });
+  return NextResponse.json(await getTopics(), { headers: corsHeaders });
 }

@@ -24,10 +24,14 @@ Each isolated test file first denies a fetch, a Next redirect, both Postgres
 helpers, the pool constructor and a socket. The counters must match exactly
 before the worker clears them and starts the measured run. After that, even a
 caught attempt fails the run. Only the declared local MySQL endpoints are
-allowed. A signed checkout runs alongside each case. Cases prefixed
-`rollback:` run their own full payment matrix, including the separately
-configured portal setup route. Leave the legacy writer away from CB-only
-records during rollback.
+allowed. The settings are the ones Production has, from `modes.ts`: change them
+there together. Two of the suites, `builder-create-index` and
+`builder-publication`, add a second search collection and use the first form of
+`/api/posts`, from before `BUILDER_HEADLESS_PUBLISHING`.
+
+A signed checkout runs alongside each case. Cases prefixed `rollback:` run their
+own full payment matrix, including the separately configured portal setup route.
+Leave the legacy writer away from CB-only records during rollback.
 
 The tests use synthetic identities, simulated delivery, Stripe and Typesense,
 and in-process route handlers. Replaying saved Inngest steps proves local
