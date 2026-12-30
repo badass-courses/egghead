@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { and, count, gt, inArray } from "drizzle-orm";
 import type { MySql2Database } from "drizzle-orm/mysql2";
-import { customerIoSources } from "../apps/web/src/coursebuilder/customer-io";
+import { customerIoSources, reportSources } from "../apps/web/src/coursebuilder/customer-io";
 import { marketingOptOut as stops } from "../apps/web/src/db/marketing-opt-out";
 import { erasureSuppression as blocks } from "../apps/web/src/db/erasure-suppression";
 import { users } from "../apps/web/src/db/schema";
@@ -18,6 +18,7 @@ import {
   UnknownMarketingIdentity,
   type ComparisonSnapshot,
 } from "../apps/web/src/marketing/opt-out";
+import { source as mailPage } from "../apps/web/src/marketing/page-choices";
 import { paidPrivatePath, writeBridgePrivate } from "./access-bridge-private";
 import { sequence } from "./erasure-cb-sequence";
 import {
@@ -101,7 +102,14 @@ export async function compareFile(
   const open = new Set<string>();
   const click = new Map<string, number>();
   const differences: object[] = [];
-  const known = new Set<string>([...sources, "site", "operator-link", ...customerIoSources.live]);
+  const known = new Set<string>([
+    ...sources,
+    "site",
+    "operator-link",
+    mailPage,
+    reportSources.link,
+    ...customerIoSources.live,
+  ]);
   let total = 0;
   const readStops = async (after = ""): Promise<void> => {
     const page = await db

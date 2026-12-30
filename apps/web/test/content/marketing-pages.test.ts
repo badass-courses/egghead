@@ -28,6 +28,7 @@ function send(name: string, value: string, from = origin) {
 }
 beforeEach(() => {
   vi.stubEnv("EGGHEAD_MARKETING_PAGES", "true");
+  vi.stubEnv("EGGHEAD_MARKETING_CONFIRM", "true");
   vi.stubEnv("EGGHEAD_RUNTIME", "local");
   vi.stubEnv("NEXT_PUBLIC_APP_URL", origin);
   api.session.mockResolvedValue(null);
@@ -145,6 +146,69 @@ it("refuses other origins, read-only hosts and the off switch before reading a s
   expect((await stop(send("cio_id", contact))).status).toBe(404);
   expect((await yes(send("proof", proof))).status).toBe(404);
   expect(api.session).not.toHaveBeenCalled();
+  expect(api.database).not.toHaveBeenCalled();
+});
+async function wayBack() {
+  api.session.mockResolvedValue({ id: "member" });
+  const [receipt, offer, post] = await Promise.all([
+    stop(send("cio_id", contact)),
+    openConfirmation(new Request(origin + "/confirmed")),
+    yes(send("proof", proof)),
+  ]);
+  return {
+    status: [receipt.status, offer.status, post.status],
+    receipt: await receipt.text(),
+    offer: await offer.text(),
+    post: await post.text(),
+  };
+}
+const support = '<a href="mailto:support@egghead.io">support@egghead.io</a>';
+
+it("with both settings the receipt, /confirmed and the POST lead back to our mail", async () => {
+  const seen = await wayBack();
+  expect(seen.status).toEqual([200, 200, 200]);
+  expect(seen.receipt).toContain('action="/api/marketing/confirm"');
+  expect(seen.receipt).toContain("get our emails again");
+  expect(seen.offer).toContain("Yes, send me those emails");
+  expect(seen.post).toContain("You’ll get our emails again.");
+  expect(api.confirm).toHaveBeenCalledExactlyOnceWith({}, proof, "member");
+});
+it.each([undefined, "", "1", "TRUE", " true", "false"])(
+  "with only the pages people can unsubscribe and nothing leads back (%s)",
+  async (setting) => {
+    vi.stubEnv("EGGHEAD_MARKETING_CONFIRM", setting);
+    const seen = await wayBack();
+    expect(seen.status).toEqual([200, 200, 403]);
+    expect(api.unsubscribe).toHaveBeenCalledExactlyOnceWith({}, contact, "member");
+    expect(seen.receipt).toContain("You’ve been unsubscribed");
+    expect(seen.receipt).toContain(`If this was a mistake, please email ${support}.`);
+    for (const page of [seen.offer, seen.post]) {
+      expect(page).toContain("We couldn’t turn your emails back on here.");
+      expect(page).toContain(`Please email ${support} from the address you want them at.`);
+    }
+    for (const page of [seen.receipt, seen.offer, seen.post])
+      expect(page).not.toMatch(/<form|<button|proof|marketing\/confirm|sign in<|emails again/);
+    // Nothing was read or written for either of them.
+    expect(api.offerConfirmation).not.toHaveBeenCalled();
+    expect(api.confirm).not.toHaveBeenCalled();
+    expect(api.session).toHaveBeenCalledOnce();
+    expect(api.database).toHaveBeenCalledOnce();
+  },
+);
+it.each(["true", undefined])(
+  "without the pages the second setting opens nothing (%s)",
+  async (setting) => {
+    vi.stubEnv("EGGHEAD_MARKETING_PAGES", undefined);
+    vi.stubEnv("EGGHEAD_MARKETING_CONFIRM", setting);
+    const seen = await wayBack();
+    expect(seen).toEqual({ status: [404, 404, 404], receipt: "", offer: "", post: "" });
+    expect(api.session).not.toHaveBeenCalled();
+    expect(api.database).not.toHaveBeenCalled();
+  },
+);
+it("a read-only host opens nothing even with both settings", async () => {
+  vi.stubEnv("EGGHEAD_RUNTIME", "beta");
+  expect((await wayBack()).status).toEqual([404, 404, 404]);
   expect(api.database).not.toHaveBeenCalled();
 });
 it("a failed save offers the same operation again without showing success or logging the exception", async () => {

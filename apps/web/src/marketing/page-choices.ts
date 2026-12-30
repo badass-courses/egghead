@@ -24,7 +24,7 @@ type Owner = { id: string; email: string; address: string; blocked: boolean };
 type SavedChoice = { view: "saved"; signedIn: boolean; proof?: string };
 export type Choice = SavedChoice | { view: "ask" | "support"; proof?: string };
 const support: Choice = { view: "support" };
-const source = "mail-page";
+export const source = "mail-page";
 
 async function withList<T>(
   db: Database,
