@@ -89,7 +89,7 @@ it.each([
 it("answers an unknown slug with a 404 after two queries, and keeps that for minutes", async () => {
   expect(await thrown("nothing-here")).toBe(NOT_FOUND);
   expect(io.execute).toHaveBeenCalledTimes(2);
-  expect(io.life.mock.calls).toEqual([["minutes"], ["minutes"]]);
+  expect(io.life.mock.calls).toEqual([["minutes"], [{ stale: 60, revalidate: 60, expire: 300 }]]);
   // The tags are shared. One per slug would let a bot add as many as it likes.
   expect(new Set(io.tag.mock.calls.flat())).toEqual(
     new Set(["egghead-content", "egghead-public-content"]),

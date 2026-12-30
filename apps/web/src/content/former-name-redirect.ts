@@ -16,11 +16,19 @@ async function currentAddress(kind: RenamedKind, slug: string) {
   return path ? { path, temporary: isStandIn(path) } : null;
 }
 
-/** For a page that found nothing: leaves for the current page when this is a former name. */
-export async function redirectFormerName(kind: RenamedKind, slug: string) {
+/**
+ * For a page that found nothing: leaves for the current page when this is a former
+ * name. A talk's page asks for a lesson's name, so the answer can be the page itself.
+ */
+export async function redirectFormerName(
+  kind: RenamedKind,
+  slug: string,
+  page = `/${kind}s/${slug}`,
+) {
   const found = await currentAddress(kind, slug);
-  if (found?.temporary) redirect(found.path);
-  if (found) permanentRedirect(found.path);
+  if (!found || found.path === page.toLowerCase()) return;
+  if (found.temporary) redirect(found.path);
+  permanentRedirect(found.path);
 }
 
 /**

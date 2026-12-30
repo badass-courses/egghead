@@ -147,6 +147,14 @@ it("a name in use today wins over a former one", async () => {
   expect(await thrown("talks", lessonName)).toBe("a page");
 });
 
+it("a talk that is gone doesn't lead to itself", async () => {
+  io.list.mockResolvedValue("/talks/a-talk");
+  expect(await thrown("talks", "a-talk")).toBe(NOT_FOUND);
+  expect(await thrown("talks", "A-Talk")).toBe(NOT_FOUND);
+  expect(await thrown("talks", "older-talk")).toBe(goes("/talks/a-talk"));
+  expect(await thrown("lessons", "a-talk")).toBe(goes("/talks/a-talk"));
+});
+
 it("a talk, article or podcast with the name today wins over the lesson that had it", async () => {
   io.other.mockResolvedValue("/in-use");
   expect(await thrown("lessons", lessonName)).toBe(goes("/in-use"));

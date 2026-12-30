@@ -28,8 +28,8 @@ async function findOldAddress(address: string) {
     // Never the error's text, which names the database's inside.
     console.warn("[egghead-content] warning=old-address-unread");
   }
-  // No row, or no list: asked again after a minute.
-  cacheLife("minutes");
+  // No row, or no list: asked again after a minute, and gone after five.
+  cacheLife({ stale: 60, revalidate: 60, expire: 300 });
   return null;
 }
 
@@ -43,6 +43,7 @@ async function targetInList(address: string) {
     const target: unknown = rows[0]?.["target"];
     return isOldAddressTarget(target) ? target : null;
   } finally {
-    await connection.end();
+    // What was found is good, even when closing fails.
+    await connection.end().catch(() => {});
   }
 }

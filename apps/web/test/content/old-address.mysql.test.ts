@@ -17,9 +17,22 @@ import mysql, { type RowDataPacket } from "mysql2/promise";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { readRows, run } from "../../../../scripts/old-addresses";
+import type * as ImportDb from "../../src/progress/import-db";
 import { oldAddressTarget } from "../../src/content/old-address";
 
 vi.mock("next/cache", () => ({ cacheLife: vi.fn(), cacheTag: vi.fn() }));
+const opened = vi.hoisted(() => ({ look: vi.fn() }));
+vi.mock("../../src/progress/import-db", async (original) => {
+  const real = await original<typeof ImportDb>();
+  return {
+    ...real,
+    openUtcConnection: async (...args: Parameters<typeof real.openUtcConnection>) => {
+      const connection = await real.openUtcConnection(...args);
+      opened.look(connection);
+      return connection;
+    },
+  };
+});
 
 const testUrl = process.env["LISTING_MYSQL_TEST_URL"];
 const migration = new URL("../../src/content/migrations/0001-old-address.sql", import.meta.url);
@@ -45,9 +58,14 @@ async function table() {
 const planOf = async (...files: string[]) => (await run(files)).planSha256;
 const apply = (plan: string, ...files: string[]) =>
   run([...files, "--apply", "--expect-plan", plan, "--confirm-database", database]);
+/** Dry run, then the same with everything it asks for. */
+async function load(...files: string[]) {
+  const { planSha256, remove } = await run(files);
+  return apply(planSha256, ...files, "--expect-remove", String(remove));
+}
 
 const names = { "/courses/old-course": "/new-course", "/lessons/old-lesson": "/new-lesson~abc12" };
-const links = { "/s/abc12": "/new-course/new-lesson", "/s/zz": "/q/react" };
+const links = { "/s/abc12": "/new-course/new-lesson", "/s/zz123": "/q/react" };
 
 describe("a file with one wrong line", () => {
   const good = "/lessons/a\t/new-a\n";
@@ -64,6 +82,11 @@ describe("a file with one wrong line", () => {
     ["The same old address twice: file 1, line 1 and file 2, line 1", [good, good]],
     ["Leads to another old address: file 2, line 1", [good, "/s/abc12\t/lessons/a\n"]],
     ["Leads to another old address: file 1, line 1", ["/lessons/a\t/lessons/a\n"]],
+    ["Leads to another old address: file 1, line 1", ["/lessons/a\t/talks/a\n"]],
+    [
+      "Leads to another old address: file 1, line 1",
+      ["/lessons/a\t/talks/b\n/lessons/b\t/talks/a\n"],
+    ],
     ["File 1 ends in the middle of a line", [good + "/lessons/b\t/new"]],
   ])("is refused as a whole: %s", (message, files) => {
     expect(() => readRows(files)).toThrow(new Error(message));
@@ -111,7 +134,7 @@ describe.skipIf(!testUrl)("with a database", () => {
 
     it("makes the table hold what the files say, and the saved file undoes it", async () => {
       const first = [file("names.tsv", names), file("links.tsv", links)];
-      const before = await apply(await planOf(...first), ...first);
+      const before = await load(...first);
       expect(await table()).toEqual({ ...names, ...links });
 
       const next = file("next.tsv", {
@@ -120,7 +143,7 @@ describe.skipIf(!testUrl)("with a database", () => {
         "/s/abc12": "/new-course/new-lesson",
       });
       expect(await run([next])).toMatchObject({ inTable: 4, add: 1, change: 1, remove: 2 });
-      const done = await apply(await planOf(next), next);
+      const done = await load(next);
       expect(await table()).toEqual({
         "/courses/old-course": "/newer-course",
         "/lessons/other": "/",
@@ -129,9 +152,9 @@ describe.skipIf(!testUrl)("with a database", () => {
 
       if (!("saved" in done) || !("saved" in before)) throw new Error("no saved file");
       expect(statSync(done.saved).mode & 0o777).toBe(0o600);
-      await apply(await planOf(done.saved), done.saved);
+      await load(done.saved);
       expect(await table()).toEqual({ ...names, ...links });
-      await apply(await planOf(before.saved), before.saved);
+      await load(before.saved);
       expect(await table()).toEqual({});
 
       // Once more after the undo: the same plan, and the file it saved is still there.
@@ -147,14 +170,14 @@ describe.skipIf(!testUrl)("with a database", () => {
 
     it("writes and removes more rows than fit in one statement", async () => {
       const many = Object.fromEntries(
-        Array.from({ length: 1201 }, (_, n) => [`/s/${n}`, `/lesson-${n}`]),
+        Array.from({ length: 1201 }, (_, n) => [`/s/a${1000 + n}`, `/lesson-${n}`]),
       );
       const source = file("many.tsv", many);
       await apply(await planOf(source), source);
       expect(await table()).toEqual(many);
       const none = file("none.tsv", {});
       expect(await run([none])).toMatchObject({ remove: 1201 });
-      await apply(await planOf(none), none);
+      await load(none);
       expect(await table()).toEqual({});
     });
 
@@ -164,7 +187,7 @@ describe.skipIf(!testUrl)("with a database", () => {
       await db.query("INSERT INTO egghead_OldAddress VALUES ('/s/other', '/other')");
       await expect(apply(plan, source)).rejects.toThrow("changed since that plan");
       await db.query("DELETE FROM egghead_OldAddress");
-      writeFileSync(source, text({ ...names, "/s/new": "/new" }));
+      writeFileSync(source, text({ ...names, "/s/newer": "/new" }));
       await expect(apply(plan, source)).rejects.toThrow("changed since that plan");
       expect(await table()).toEqual({});
     });
@@ -182,7 +205,7 @@ describe.skipIf(!testUrl)("with a database", () => {
       const plan = await planOf(source);
       chmodSync(folder, 0o500);
       try {
-        await expect(apply(plan, source)).rejects.toThrow();
+        await expect(apply(plan, source)).rejects.toMatchObject({ code: "EACCES" });
       } finally {
         chmodSync(folder, 0o700);
       }
@@ -199,8 +222,59 @@ describe.skipIf(!testUrl)("with a database", () => {
       ).rejects.toThrow("the database you confirmed");
       vi.stubEnv("EGGHEAD_RUNTIME", "production");
       vi.stubEnv("DATABASE_URL", "mysql://name:secret@aws.connect.psdb.cloud/egghead");
-      await expect(apply(plan, source)).rejects.toThrow();
+      await expect(apply(plan, source)).rejects.toThrow("Writing isn't approved");
       expect(await table()).toEqual({});
+    });
+
+    it("wants the number of rows that go away", async () => {
+      const both = [file("names.tsv", names), file("links.tsv", links)];
+      await load(...both);
+      const forgot = file("names.tsv", names);
+      const plan = await planOf(forgot);
+      await expect(apply(plan, forgot)).rejects.toThrow("This removes 2 rows. Is a file missing?");
+      await expect(apply(plan, forgot, "--expect-remove", "3")).rejects.toThrow("removes 2 rows");
+      expect(await table()).toEqual({ ...names, ...links });
+      await apply(plan, forgot, "--expect-remove", "2");
+      expect(await table()).toEqual(names);
+    });
+
+    it("has another plan for another server or user", async () => {
+      const source = file("names.tsv", names);
+      const plan = await planOf(source);
+      const other = new URL(testUrl ?? "");
+      other.hostname = other.hostname === "127.0.0.1" ? "localhost" : "127.0.0.1";
+      vi.stubEnv("DATABASE_URL", other.href);
+      await expect(apply(plan, source)).rejects.toThrow("changed since that plan");
+      expect(await table()).toEqual({});
+    });
+
+    it("names the saved file when it stops in the middle", async () => {
+      await load(file("names.tsv", names));
+      const next = file("next.tsv", { ...names, ...links, "/s/last1": "/x" });
+      const plan = await planOf(next);
+      await db.query("ALTER TABLE egghead_OldAddress ADD CHECK (target <> '/x')");
+      const stopped = await apply(plan, next).catch((error: unknown) => error);
+      const saved = `${next}.before-${plan.slice(0, 12)}.tsv`;
+      expect(String(stopped)).toContain(
+        `Failed (ER_CHECK_CONSTRAINT_VIOLATED). Part of it may be written. What the table held before is in ${saved}`,
+      );
+      expect(readFileSync(saved, "utf8")).toBe(text(names));
+    });
+
+    it("names the saved file when the connection breaks", async () => {
+      const source = file("names.tsv", names);
+      const plan = await planOf(source);
+      opened.look.mockImplementationOnce((connection: mysql.Connection) => {
+        const query = connection.query.bind(connection);
+        vi.spyOn(connection, "query").mockImplementation((...args: Parameters<typeof query>) => {
+          if (JSON.stringify(args).includes("INSERT INTO")) connection.destroy();
+          return query(...args);
+        });
+        vi.spyOn(connection, "end").mockRejectedValue(new Error("closed already"));
+      });
+      await expect(apply(plan, source)).rejects.toThrow(
+        `What the table held before is in ${source}.before-`,
+      );
     });
   });
 

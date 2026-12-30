@@ -3,6 +3,7 @@
 // pnpm old-addresses FILE [FILE...] --apply --expect-plan <sha256> --confirm-database <db>
 //   First writes what the table holds to a new file next to the first FILE, then makes
 //   the table hold exactly what the files say. To undo, load that new file the same way.
+//   When rows go away, it also wants their number: --expect-remove <n>
 //
 // One row per line, no header: old address, tab, path on this site.
 import { createHash } from "node:crypto";
@@ -56,8 +57,9 @@ export function readRows(files: readonly string[]): Rows {
       rows.set(source, target);
     }
   }
+  // A talk's page looks for its old name among the lessons.
   for (const [source, target] of rows)
-    if (rows.has(target))
+    if (rows.has(target.replace(/^\/talks\//, "/lessons/")))
       throw new OldAddressError(`Leads to another old address: ${place.get(source)}`);
   return rows;
 }
@@ -80,6 +82,12 @@ async function save(path: string, text: string) {
   }
 }
 
+/** Another error's text can quote a row or the address of the database. Its code can't. */
+function reason(error: unknown) {
+  if (error instanceof OldAddressError) return error.message;
+  return `Failed (${error instanceof Error && "code" in error ? String(error.code) : "no code"})`;
+}
+
 function options(args: string[]) {
   const { values, positionals } = parseArgs({
     args,
@@ -88,6 +96,7 @@ function options(args: string[]) {
       apply: { type: "boolean", default: false },
       "expect-plan": { type: "string" },
       "confirm-database": { type: "string" },
+      "expect-remove": { type: "string" },
     },
   });
   if (positionals.length === 0) throw new OldAddressError("Name at least one file");
@@ -130,7 +139,11 @@ export async function run(args: string[]) {
     const nowText = toText(now);
     const wantedText = toText(wanted);
     // The hash covers the table as it is, so a plan ends when somebody else changes a row.
-    const plan = sha256(JSON.stringify([runtime, database, sha256(nowText), sha256(wantedText)]));
+    // It covers the server, too: two databases can have the same name and both be empty.
+    const { host, username } = new URL(url);
+    const plan = sha256(
+      JSON.stringify([runtime, host, username, database, sha256(nowText), sha256(wantedText)]),
+    );
     const report = {
       database,
       inTable: now.size,
@@ -145,27 +158,37 @@ export async function run(args: string[]) {
     if (!opts.apply) return { mode: "dry-run", ...report };
     if (plan !== opts["expect-plan"])
       throw new OldAddressError("The files or the table changed since that plan. Nothing written");
+    if ((opts["expect-remove"] ?? "0") !== String(remove.length))
+      throw new OldAddressError(
+        `This removes ${remove.length} rows. Is a file missing? If not, add --expect-remove ${remove.length}. Nothing written`,
+      );
 
     const saved = `${opts.files[0]}.before-${plan.slice(0, 12)}.tsv`;
     await save(saved, nowText);
 
-    // Each statement stands alone. After a stop in the middle, a new dry run shows the rest.
-    await sequence(inParts(put), async (part) => {
-      await db.query(
-        "INSERT INTO egghead_OldAddress (source, target) VALUES ? ON DUPLICATE KEY UPDATE target = VALUES(target)",
-        [part],
-      );
-    });
-    await sequence(inParts(remove), async (part) => {
-      await db.query("DELETE FROM egghead_OldAddress WHERE source IN (?)", [part]);
-    });
-    if (toText(await readTable(db)) !== wantedText)
+    try {
+      // Each statement stands alone. After a stop in the middle, a new dry run shows the rest.
+      await sequence(inParts(put), async (part) => {
+        await db.query(
+          "INSERT INTO egghead_OldAddress (source, target) VALUES ? ON DUPLICATE KEY UPDATE target = VALUES(target)",
+          [part],
+        );
+      });
+      await sequence(inParts(remove), async (part) => {
+        await db.query("DELETE FROM egghead_OldAddress WHERE source IN (?)", [part]);
+      });
+      if (toText(await readTable(db)) !== wantedText)
+        throw new OldAddressError("The table doesn't hold what the files say");
+    } catch (error) {
       throw new OldAddressError(
-        `The table doesn't hold what the files say. What it held is in ${saved}`,
+        `${reason(error)}. Part of it may be written. What the table held before is in ${saved}`,
+        { cause: error },
       );
+    }
     return { mode: "applied", saved, ...report };
   } finally {
-    await db.end();
+    // A connection that broke can't be closed. That mustn't hide why it stopped.
+    await db.end().catch(() => {});
   }
 }
 
@@ -173,13 +196,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   try {
     console.log(JSON.stringify(await run(process.argv.slice(2)), null, 2));
   } catch (error) {
-    // Another error's text can quote a row or the address of the database. Its code can't.
-    const code = error instanceof Error && "code" in error ? String(error.code) : "no code";
-    console.error(
-      error instanceof OldAddressError
-        ? error.message
-        : `Failed (${code}). Do a new dry run before a retry.`,
-    );
+    console.error(`${reason(error)}. Do a new dry run before a retry.`);
     process.exitCode = 1;
   }
 }

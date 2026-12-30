@@ -16,6 +16,7 @@ import { isOldAddress, isOldAddressTarget, isStandIn } from "../../src/routing/o
 beforeEach(() => {
   io.open.mockResolvedValue({ execute: io.execute, end: io.end });
   io.execute.mockResolvedValue([[]]);
+  io.end.mockResolvedValue(undefined);
 });
 afterEach(() => {
   vi.resetAllMocks();
@@ -78,23 +79,35 @@ describe("the rules for a row", () => {
     expect(isOldAddressTarget(target)).toBe(true);
     expect(new URL(target, "https://egghead.io").href).toBe(`https://egghead.io${target}`);
   });
-  it.each(["/lessons/a-name", "/courses/a-name-1a2b", "/podcasts/a_name~1", "/s/1002j27"])(
-    "take %s as an old address",
-    (address) => {
-      expect(isOldAddress(address)).toBe(true);
-    },
-  );
-  it.each(["/lessons/", "/lessons", "/s/", "/s/a/b", "/s/a-b", "/lessons/a/b", "/Lessons/a"])(
-    "refuse %s as an old address",
-    (address) => {
-      expect(isOldAddress(address)).toBe(false);
-    },
-  );
+  it.each([
+    "/lessons/a-name",
+    "/courses/a-name-1a2b",
+    "/podcasts/a_name~1",
+    "/s/1002j27",
+    "/s/abc12",
+  ])("take %s as an old address", (address) => {
+    expect(isOldAddress(address)).toBe(true);
+  });
+  it.each([
+    "/lessons/",
+    "/lessons",
+    "/s/",
+    "/s/a/b",
+    "/s/a-b12",
+    "/s/abcd",
+    "/s/abcd1234",
+    "/lessons/a/b",
+    "/Lessons/a",
+  ])("refuse %s as an old address", (address) => {
+    expect(isOldAddress(address)).toBe(false);
+  });
   it("know what only stands in for a page", () => {
     expect(["/", "/q", "/q/react"].every(isStandIn)).toBe(true);
     expect(["/quick-start", "/a-course", "/blog/q"].some(isStandIn)).toBe(false);
   });
 });
+
+const missLives = { stale: 60, revalidate: 60, expire: 300 };
 
 describe("the list", () => {
   it("answers with the path in the row and closes its connection", async () => {
@@ -107,25 +120,25 @@ describe("the list", () => {
     expect(io.end).toHaveBeenCalledOnce();
   });
 
-  it("keeps a miss for minutes only", async () => {
+  it("keeps a miss for five minutes at the most", async () => {
     expect(await oldAddressTarget("/lessons/a-name")).toBeNull();
-    expect(io.cacheLife.mock.calls).toEqual([["minutes"]]);
+    expect(io.cacheLife.mock.calls).toEqual([[missLives]]);
   });
 
   it.each(elsewhere)("never answers with %j, even from a row", async (target) => {
     holds(target);
     expect(await oldAddressTarget("/lessons/a-name")).toBeNull();
-    expect(io.cacheLife.mock.calls).toEqual([["minutes"]]);
+    expect(io.cacheLife.mock.calls).toEqual([[missLives]]);
   });
 
   it("isn't asked for something that can't be in it", async () => {
     expect(await oldAddressTarget("/lessons/ein name")).toBeNull();
-    expect(await oldAddressTarget("/s/" + "a".repeat(33))).toBeNull();
+    expect(await oldAddressTarget("/s/" + "a".repeat(8))).toBeNull();
     expect(await oldAddressTarget("/lessons/" + "a".repeat(161))).toBeNull();
     expect(io.open).not.toHaveBeenCalled();
   });
 
-  it.each(["open", "execute", "end"] as const)(
+  it.each(["open", "execute"] as const)(
     "gives no answer and no error when %s fails",
     async (step) => {
       const warn = vi.spyOn(console, "warn").mockReturnValue();
@@ -133,9 +146,16 @@ describe("the list", () => {
       io[step].mockRejectedValue(new Error("mysql://name:secret@db.example.test"));
       expect(await oldAddressTarget("/lessons/a-name")).toBeNull();
       expect(warn.mock.calls).toEqual([["[egghead-content] warning=old-address-unread"]]);
-      expect(io.cacheLife.mock.calls).toEqual([["minutes"]]);
+      expect(io.cacheLife.mock.calls).toEqual([[missLives]]);
     },
   );
+
+  it("keeps what it found when closing fails", async () => {
+    holds("/a-page");
+    io.end.mockRejectedValue(new Error("closed already"));
+    expect(await oldAddressTarget("/lessons/a-name")).toBe("/a-page");
+    expect(io.cacheLife.mock.calls).toEqual([["hours"]]);
+  });
 });
 
 async function open(code: string) {
