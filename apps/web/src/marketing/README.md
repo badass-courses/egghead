@@ -149,7 +149,8 @@ IDs too. The site has no independent directory of them.
 somebody else's. The refusal they were saved for and the profile point to
 different people, or nobody has claimed the profile. `unprovenSavedChoices`
 counts the profiles. Link each to its proven owner as below. That settles it,
-whoever the owner is.
+also when the owner is another member. An owner without an account here can't
+be linked, and a wrong link can't be taken back: page Piston before you link.
 A widely shared ID can stop erasure with `MARKETING_PROFILE_READ_LIMIT`.
 Check the linked events and profile history with the list owner before retrying.
 

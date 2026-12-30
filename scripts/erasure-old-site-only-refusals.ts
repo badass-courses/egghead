@@ -145,11 +145,15 @@ export async function readRefusals(
   };
   await follow(await read("kind = 'address' AND identifier = ?", [address]));
   const all = [...found.values()];
-  /** One person has one profile in each of our lists. */
+  // Mail to this address was stopped for every profile that had it. So a choice saved for
+  // the address's own refusal is theirs like that refusal, however many profiles there are.
+  const byAddress = new Set(all.filter((row) => row.kind === "address").map((row) => row.id));
+  const linked = [...choices.values()].filter((choice) => !byAddress.has(choice.refusalId));
+  /** Otherwise one person has one profile in each of our lists. */
   const profilesOf = (kind: string) =>
     new Set([
       ...all.filter((row) => row.kind === kind).map((row) => row.identifier),
-      ...(kind === "cio" ? choices.keys() : []),
+      ...(kind === "cio" ? linked.map((choice) => choice.cioId) : []),
     ]).size;
   return {
     ids: all.map((row) => row.id).toSorted(),

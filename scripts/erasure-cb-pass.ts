@@ -722,9 +722,8 @@ export async function runCli(
   const railsFile = railsBytes
     ? railsEvidenceSchema.parse(openPlan(railsBytes, key, "rails-evidence"))
     : null;
-  // Every run that decides about people. The other two only read a finished plan, or take
-  // the file as proof of the key.
-  if (railsFile && !args["readback-only"] && !recordKey) assertEverythingAsked(railsFile.facts);
+  // Every run that decides about people. Recording the key only takes the file as its proof.
+  if (railsFile && !recordKey) assertEverythingAsked(railsFile.facts);
   if (pinned && railsFile?.erasureAuthoritySha256 !== pinned.erasureAuthoritySha256)
     refuse("ERASURE_AUTHORITY_CHANGED");
   if (railsFile) {

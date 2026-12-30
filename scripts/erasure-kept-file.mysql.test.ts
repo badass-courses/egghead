@@ -2,6 +2,7 @@
 // and the command for people who never had an account here. On MySQL, with made-up
 // people. After each deletion the daily check of the sealed index has to stay quiet.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { chmod, readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { test } from "node:test";
@@ -14,7 +15,7 @@ import { legacyIdentityHmac, legacyIdentityKey } from "../apps/web/src/signup/le
 import { identityTokenIdentifiers } from "../apps/web/src/signup/native-signup-identifiers";
 import { errorCode } from "./erasure-cb-evidence";
 import { runKeptFile } from "./erasure-cb-kept-file";
-import { openKeptFile } from "./erasure-cb-kept-file-model";
+import { openKeptFile, sealKeptFile } from "./erasure-cb-kept-file-model";
 import { sha } from "./erasure-cb-model";
 import {
   canonicalNativeRequests,
@@ -546,6 +547,36 @@ void test("an address that is only somebody's contact: the evidence says nobody,
       list: null,
       mode: null,
     });
+  }));
+
+void test("a kept file with a deletion from before the last questions gives no evidence for that person", () =>
+  inWorld(async (w, f) => {
+    const deletedFact = railsAccount("101", {
+      erasureAt: "2026-05-01T00:00:00.000Z",
+      preAxiomReadComplete: true,
+    });
+    const deletion = { hmac: await hash(HERE), evidence: deletedFact };
+    const file = await keep(w, f, [person("102", OLD_ONLY)], [deletion]);
+    const now = openKeptFile(await readFile(file.path), key);
+    const older = now.deletions.map(
+      ({ hmac, evidence: { loginAtAddress: _asked, ...evidence } }) => ({
+        hmac,
+        evidence,
+      }),
+    );
+    const at = path.join(f.dir, `kept-${files++}`);
+    const bytes = sealKeptFile({ ...now, deletions: older }, key);
+    await writeFile(at, bytes, { mode: 0o600 });
+    const pin = createHash("sha256").update(bytes).digest("hex");
+    const evidenceFor = async (address: string) => {
+      const hmacs = [await hash(address)];
+      const candidates = await save(f, `${JSON.stringify({ version: 2, hmacs })}\n`);
+      const out = path.join(f.dir, `evidence-${files++}`);
+      const argv = ["--kept", at, "--kept-sha", pin, "--candidates", candidates.path];
+      return command(w, ["--evidence", ...argv, "--out", out]);
+    };
+    await assert.rejects(evidenceFor(HERE), { code: "RAILS_EVIDENCE_OUTDATED" });
+    assert.equal(z.object({ known: z.number() }).parse(await evidenceFor(OLD_ONLY)).known, 1);
   }));
 
 void test("the wrong index key can't make deleted people look present", () =>
@@ -1480,10 +1511,18 @@ void test("the choices saved before their mail was stopped go with the refusals,
     const holds = async () =>
       z.object({ holds: z.array(z.string()) }).parse(await (await again())([])).holds;
     const shared = ["OLD_SITE_REFUSAL_SHARED"];
-    // A second profile at the same refusal: one of the two can be somebody else's.
-    await saved("profile-3", "own-1");
+    // A second profile at the same contact: one of the two can be somebody else's.
+    await saved("profile-3", "own-2");
     assert.deepEqual(await holds(), shared);
     await unsaved("profile-3");
+    // Two more had this address when its mail was stopped. The address is theirs alone.
+    await saved("profile-4", "own-1");
+    await saved("profile-5", "own-1");
+    // Unless the list knows one of them as somebody else's.
+    await refused("link-0", "d", "cio", "profile-5");
+    await refused("link-9", "d", "user", "a-member");
+    assert.deepEqual(await holds(), shared);
+    await w.db.query("DELETE FROM egghead_MarketingOptOut WHERE id IN ('link-0','link-9')");
     // The list says that the profile is a member's.
     await refused("link-1", "c", "cio", "profile-1");
     await refused("link-2", "c", "user", "a-member");
@@ -1504,7 +1543,7 @@ void test("the choices saved before their mail was stopped go with the refusals,
       savedChoices: z.number(),
     });
     const planned = ready.parse(await run([]));
-    assert.deepEqual([planned.refusals, planned.savedChoices], [3, 1]);
+    assert.deepEqual([planned.refusals, planned.savedChoices], [3, 3]);
     const apply = () => run(["--apply", "--expect-plan", planned.planSha256]);
     // Gone since the plan, then gone or changed under the lock.
     await unsaved("profile-1");

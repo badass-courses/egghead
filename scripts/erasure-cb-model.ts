@@ -361,6 +361,8 @@ export const marketingListFits = (columns: readonly Column[], hasKey: boolean) =
   const has = (name: string) => columns.some((column) => column.table === `egghead_${name}`);
   return has("MarketingOptOut") === hasKey && (hasKey || !has("MarketingSavedChoice"));
 };
+/** A refusal that somebody got by signing up at its address. It proves no ownership. */
+const copied = (row: Row) => row["kind"] === "user" && row["originalId"] !== null;
 const marketingProfileKey = (row: Row) => JSON.stringify([row["kind"], row["identifier"]]);
 
 /** Only direct member rows establish profile ownership. Copies neither
@@ -843,9 +845,12 @@ export async function buildPlan(input: {
       // refusal they were saved for and the profile say whose they are. Either is enough,
       // unless the other one is somebody else's or nobody knows whose.
       const own = new Set(selected.get(marketing));
-      // A mailbox can have been several members'. Its refusal alone doesn't say which.
+      // A mailbox can have been several members'. Its refusal alone doesn't say which, and
+      // neither does the copy that somebody got by signing up with it.
       const sure = (row: Row) =>
-        own.has(row) && (row["kind"] !== "address" || !otherMembers.has(row["eventKey"]));
+        own.has(row) &&
+        ((row["kind"] !== "address" && !copied(row)) || !otherMembers.has(row["eventKey"]));
+      const maybe = (row: Row) => own.has(row) || (copied(row) && events.has(row["eventKey"]));
       const unclear: string[] = [];
       selected.set(
         savedChoices,
@@ -859,7 +864,7 @@ export async function buildPlan(input: {
               stop["id"] === row["refusalId"] ||
               (stop["kind"] === "cio" && stop["identifier"] === row["cioId"]),
           );
-          if (!checked && !about.some((stop) => own.has(stop))) return false;
+          if (!checked && !about.some(maybe)) return false;
           if (!checked && about.every(sure)) return true;
           unclear.push(z.string().parse(row["cioId"]));
           return false;

@@ -8037,6 +8037,24 @@ void test("a saved choice that may be somebody else's holds the person until an 
         ],
         "box",
       ],
+      [
+        "my copy of a mailbox's refusal, after another member had it",
+        [
+          ["box", "box", "address", address],
+          ["direct", "box", "user", "other"],
+          ["copy", "box", "user", "target", "test", "box"],
+        ],
+        "copy",
+      ],
+      [
+        "somebody's copy of the refusal of a mailbox I had",
+        [
+          ["old-box", "box", "address", "b".repeat(64)],
+          ["direct", "box", "user", "target"],
+          ["copy", "box", "user", "other", "test", "old-box"],
+        ],
+        "copy",
+      ],
     ];
     const dry = async (name: string, expected: number) => {
       const out = path.join(f.dir, `${name}.json`);
