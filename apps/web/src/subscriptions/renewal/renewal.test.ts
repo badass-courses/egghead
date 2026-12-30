@@ -584,6 +584,18 @@ describe("subscription-renewal tombstone exception", () => {
         "20",
         "blocked",
       ],
+      [
+        "erased again before a lift that is ahead of our clock",
+        [lift({ liftedAt: ahead, railsReturnedAt: ahead, reErasedAt: new Date(400_000) })],
+        "20",
+        "blocked",
+      ],
+      [
+        "erased long before a return that is ahead of our clock",
+        [lift({ railsReturnedAt: ahead, reErasedAt: new Date(50_000) })],
+        "20",
+        "no answer",
+      ],
       ["a second row that blocks", [lateLift, tombstone({})], "20", "blocked"],
       ["a first row that blocks", [tombstone({}), lateLift], "20", "blocked"],
       ["a second row that's open", [lateLift, lift()], "20", "no answer"],

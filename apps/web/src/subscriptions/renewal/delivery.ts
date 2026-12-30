@@ -68,6 +68,8 @@ function rowAnswer(
   if (liftedAt === null) return "blocked";
   // Erased again since the lift. This comes before any question about clocks.
   if (row.reErasedAt !== null && row.reErasedAt.getTime() >= liftedAt.getTime()) return "blocked";
+  // Erased at some time, with a lift ahead of our clock: which came last can't be proved.
+  if (row.reErasedAt !== null && liftedAt.getTime() > now) return "blocked";
   const lift = {
     liftedAt: liftedAt.toISOString(),
     railsReturnedAt: row.railsReturnedAt?.toISOString() ?? null,
