@@ -883,6 +883,16 @@ await test("run: a handback undoes who came or went here, so it needs their exac
   assert.ok(!w.printed.some((line) => line.startsWith("desk case")));
   await assertValueFree(w);
 
+  // One who came is enough to ask, and so is one who went.
+  await mapInOrder([since(1, 0), since(0, 1)], async (one) => {
+    const v = await world({ people: [ALPHA], peopleSince: () => one });
+    assert.equal(await runRunner(v.args(), v.deps), EXIT.moved);
+    const ask = v.args({ ask: handback(), batchId: "batch-2" });
+    assert.equal(await runRunner(ask, v.deps), EXIT.refused);
+    assert.equal(v.printed.at(-1), refused);
+    assert.deepEqual(v.writes, ["cus_alpha:1"]);
+  });
+
   // Naming people when nobody came or went is no better, and unreadable is no "nobody".
   const others = [
     [() => since(0, 0), refused],
