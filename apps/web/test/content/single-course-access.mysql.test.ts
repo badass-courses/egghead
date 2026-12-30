@@ -8,6 +8,7 @@ import mysql from "mysql2/promise";
 import { isValidElement, type ReactNode } from "react";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { entitlementGrantsAccess } from "../../src/access/evaluate";
 import CoursePage from "../../src/app/[slug]/[entry]/page";
 import EmbedPage from "../../src/app/lessons/[slug]/embed/page";
 import { getLessonById, type LessonForPage } from "../../src/content/lesson";
@@ -48,6 +49,7 @@ const playlists = {
   "part-left": 106,
   other: 107,
   gone: 108,
+  "taken-out": 109,
 } as const;
 type Course = keyof typeof playlists;
 const isCourse = (name: string): name is Course => Object.hasOwn(playlists, name);
@@ -62,6 +64,7 @@ const people = [
   { id: "part-left" },
   { id: "other" },
   { id: "gone" },
+  { id: "taken-out" },
   { id: "india", course: "second", country: "IN" },
   {
     id: "two-countries",
@@ -124,8 +127,10 @@ describe.skipIf(!testUrl)("a paid lesson for somebody with a single course", () 
       course("part-left"),
       course("other"),
       course("gone"),
+      course("taken-out"),
       ["part", "section", {}],
       ["old-part", "section", {}],
+      ["kept-part", "section", {}],
       lessonRow("shared"),
       lessonRow("only-second"),
       lessonRow("elsewhere"),
@@ -148,6 +153,9 @@ describe.skipIf(!testUrl)("a paid lesson for somebody with a single course", () 
           ["left", "shared", 6, new Date()],
           ["part-left", "old-part", 7, new Date()],
           ["old-part", "shared", 0, null],
+          // The section still stands in this course, without the lesson.
+          ["taken-out", "kept-part", 9, null],
+          ["kept-part", "shared", 0, new Date()],
           // The course itself is deleted.
           ["gone", "shared", 8, null],
           ["part", "only-second", 1, null],
@@ -251,9 +259,10 @@ describe.skipIf(!testUrl)("a paid lesson for somebody with a single course", () 
         // Not on any list, but its buyers have it.
         quiet: true,
         draft: false,
-        // The lesson was taken out of these two.
+        // The lesson was taken out of these three.
         left: false,
         "part-left": false,
+        "taken-out": false,
         other: false,
         gone: false,
         "two-countries": false,
@@ -299,9 +308,25 @@ describe.skipIf(!testUrl)("a paid lesson for somebody with a single course", () 
   it("stays shut for a course that let the lesson go, even if it stood first there", async () => {
     const letGo = await getLessonById("let-go");
     if (!letGo) throw new Error("Missing lesson");
-    expect(letGo.parentCourseId).toBe("left");
+    expect(letGo.parentCourseId).toBe("second");
     expect(await plays("left", letGo)).toBe(false);
     expect(await plays("second", letGo)).toBe(true);
+  });
+
+  it("takes no number at all for a course", () => {
+    const row = {
+      entitlementType: "egghead_playlist_access",
+      sellableId: "0",
+      sellableType: "Playlist",
+    };
+    expect(entitlementGrantsAccess(row, { legacyRailsPlaylistId: 0 })).toBe(false);
+    expect(entitlementGrantsAccess(row, { otherPlaylistIds: [0] })).toBe(false);
+    expect(entitlementGrantsAccess(row, { legacyRailsPlaylistId: null })).toBe(false);
+    const bought = { ...row, sellableId: "7" };
+    expect(entitlementGrantsAccess(bought, { legacyRailsPlaylistId: "7" })).toBe(true);
+    expect(
+      entitlementGrantsAccess(bought, { legacyRailsPlaylistId: 0, otherPlaylistIds: [7] }),
+    ).toBe(true);
   });
 
   it("opens no lesson that is in none of their courses", async () => {

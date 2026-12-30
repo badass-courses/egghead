@@ -15,9 +15,11 @@ import { REPLACED_LESSONS } from "../../src/routing/replaced-lessons";
 
 it("lists a lesson under its newer name only", async () => {
   const names = [...REPLACED_LESSONS].flatMap(([older, newer]) => [older, newer.slice(1)]);
-  // The lessons outside a course are the only ones asked for this way.
+  // None of them has a course.
   execute.mockImplementation(async (sql: string) =>
-    sql.includes("WHERE NOT EXISTS") ? [names.map((path) => ({ path, updatedAt: null }))] : [[]],
+    sql.includes("ORDER BY lesson.updatedAt")
+      ? [names.map((slug) => ({ id: slug, slug, updatedAt: null }))]
+      : [[]],
   );
   const urls = (await getEggheadSitemapEntriesUncached()).map(({ url }) => url);
   for (const [older, newer] of REPLACED_LESSONS) {

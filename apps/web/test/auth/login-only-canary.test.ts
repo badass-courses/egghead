@@ -20,6 +20,8 @@ const fixture = vi.hoisted(() => ({
   // identifier, so each is kept under the table's own (identifier, token) key.
   marks: new Map<string, { identifier: string; token: string; expires: Date }>(),
   failMarks: false,
+  /** In use right now. */
+  connections: 0,
   sessions: new Map<string, Record<string, unknown>>(),
   suppressed: new Set<string>(),
   sql: new Array<{
@@ -246,6 +248,7 @@ vi.mock("mysql2/promise", () => ({
         end: async () => {},
         pool: { on: () => {} },
         getConnection: async () => {
+          fixture.connections += 1;
           await dbLatency();
           const saved = new Map(fixture.tokens);
           return {
@@ -257,7 +260,10 @@ vi.mock("mysql2/promise", () => ({
               fixture.tokens.clear();
               for (const [key, value] of saved) fixture.tokens.set(key, value);
             },
-            release: () => {},
+            release: () => {
+              fixture.connections -= 1;
+            },
+            destroy: () => {},
           };
         },
       };
@@ -273,8 +279,11 @@ const LINK_MATERIAL = "synthetic-private-token-material";
 const sent: string[] = [];
 const logs: unknown[][] = [];
 let providerFails = false;
-/** Postmark's hold on an address: what it answers to a send, and to a lift. */
-let hold: { asked: string[]; held: boolean; lift: "Deleted" | "Failed" | "none" } | undefined;
+/** Postmark's hold on an address: what it answers to a send, and to a lift. After a lift it
+ * still refuses `more` sends, as the real one does for a while. */
+let hold:
+  | { asked: string[]; held: boolean; lift: "Deleted" | "Failed" | "none"; more?: number }
+  | undefined;
 
 beforeEach(async () => {
   vi.resetModules();
@@ -354,7 +363,9 @@ beforeEach(async () => {
     }
     if (url !== "https://api.postmarkapp.com/email") throw new Error("Unexpected network");
     hold?.asked.push("send");
-    if (hold?.held)
+    const refuses = hold !== undefined && (hold.held || (hold.more ?? 0) > 0);
+    if (hold && !hold.held && hold.more) hold.more -= 1;
+    if (refuses)
       return Response.json(
         { ErrorCode: 406, Message: `Found inactive addresses: ${MEMBER}.` },
         { status: 422 },
@@ -404,6 +415,29 @@ function median(values: number[]) {
 }
 async function flushAfter() {
   await Promise.all(fixture.afterTasks.splice(0).map((task) => task()));
+}
+/** The same, with the waits after a lift on a made-up clock. It stands still while there is
+ * work to do, however slow the machine is, and then goes straight to the end of the wait. */
+async function flushAfterLift() {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+  try {
+    let done = false;
+    const work = flushAfter().finally(() => {
+      done = true;
+    });
+    const pass = async (): Promise<void> => {
+      await new Promise((resolve) => setImmediate(resolve));
+      if (done) return;
+      // A connection in use has a timer too: its time limit.
+      if (fixture.connections === 0 && vi.getTimerCount() > 0)
+        await vi.advanceTimersToNextTimerAsync();
+      return pass();
+    };
+    await pass();
+    await work;
+  } finally {
+    vi.useRealTimers();
+  }
 }
 async function request(
   path: string,
@@ -1406,6 +1440,8 @@ it.each([-5000, 5000])(
     assertPrivateLogs();
   },
 );
+const wentAfterLift = (waited: number) =>
+  `[email] A requested email went after Postmark lifted its hold cause=held-lifted waited=${waited}`;
 const HELD_LINE = [
   "[auth] Login-only email delivery failed cause=held alert=signin-email-not-sent",
 ];
@@ -1416,8 +1452,20 @@ for (const entry of ["public", "own form"] as const) {
         ? (await signIn(email, false)).headers.get("location")
         : await ownForm(email, false);
     expect(logs).toEqual([]);
-    await flushAfter();
+    await flushAfterLift();
     return answer;
+  };
+
+  const liftMark = () => {
+    const mark = [...fixture.marks.values()].find(({ identifier }) =>
+      identifier.startsWith("hold-lift-send:"),
+    );
+    if (!mark) throw new Error("No mark");
+    return mark;
+  };
+  const minutesPass = (minutes: number) => {
+    const mark = liftMark();
+    mark.expires = new Date(mark.expires.getTime() - minutes * 60_000);
   };
 
   /** The day's lift is taken, and how many of the few links. */
@@ -1432,14 +1480,32 @@ for (const entry of ["public", "own form"] as const) {
   it(`${entry}: a member whose address Postmark holds gets a link that works, and it counts once`, async () => {
     const usual = await ask(UNKNOWN);
     logs.length = 0;
-    hold = { asked: [], held: true, lift: "Deleted" };
+    hold = { asked: [], held: true, lift: "Deleted", more: 2 };
     expect(await ask()).toEqual(usual);
-    expect(hold.asked).toEqual(["send", "lift", "send"]);
+    expect(hold.asked).toEqual(["send", "lift", "send", "send", "send"]);
     expect(sent).toHaveLength(1);
     expect(marks()).toEqual({ lift: true, links: 1 });
+    expect(logs).toEqual([[wentAfterLift(3)]]);
+    assertPrivateLogs();
+    await request(capturedLink());
+    expect(await (await request("session")).json()).toMatchObject({ user: { id: "existing" } });
+  });
+
+  it(`${entry}: a second press while the first one waits for Postmark gets a link that works too`, async () => {
+    hold = { asked: [], held: true, lift: "Deleted", more: 100 };
+    await ask();
+    expect(sent).toHaveLength(0);
     expect(logs).toEqual([
-      ["[email] A requested email went after Postmark lifted its hold cause=held-lifted"],
+      ["[auth] Login-only email delivery failed cause=held-lifted alert=signin-email-not-sent"],
     ]);
+    logs.length = 0;
+    minutesPass(1);
+    hold = { asked: [], held: false, lift: "Deleted", more: 3 };
+    await ask();
+    expect(hold.asked).toEqual(["send", "send", "send", "send"]);
+    expect(sent).toHaveLength(1);
+    expect(marks()).toEqual({ lift: true, links: 1 });
+    expect(logs).toEqual([[wentAfterLift(7)]]);
     assertPrivateLogs();
     await request(capturedLink());
     expect(await (await request("session")).json()).toMatchObject({ user: { id: "existing" } });
@@ -1455,6 +1521,7 @@ for (const entry of ["public", "own form"] as const) {
       return hold.asked;
     };
     expect(await again()).toEqual(["send", "lift", "send"]);
+    minutesPass(3);
     await mapInOrder(["second", "third", "fourth"], async () => {
       expect(await again()).toEqual(["send"]);
       expect(logs).toEqual([HELD_LINE]);
@@ -1462,10 +1529,7 @@ for (const entry of ["public", "own form"] as const) {
       expect(marks()).toEqual({ lift: true, links: 1 });
     });
     expect(sent).toHaveLength(1);
-    const lift = [...fixture.marks.values()].find(({ identifier }) =>
-      identifier.startsWith("hold-lift-send:"),
-    );
-    if (!lift) throw new Error("No mark");
+    const lift = liftMark();
     const hours = (lift.expires.getTime() - Date.now()) / 3_600_000;
     expect(hours).toBeGreaterThan(23.9);
     expect(hours).toBeLessThan(24.1);
@@ -1488,6 +1552,7 @@ for (const entry of ["public", "own form"] as const) {
     hold.lift = "Failed";
     expect(await ask()).toEqual(usual);
     expect(logs).toEqual([HELD_LINE]);
+    minutesPass(3);
     logs.length = 0;
     expect(await ask()).toEqual(usual);
     expect(logs).toEqual([HELD_LINE]);
@@ -4026,7 +4091,7 @@ it.each([
         now: () => new Date(),
       }),
     );
-    await flushAfter();
+    await flushAfterLift();
     expect(outcome).toBe("accepted");
     expect(hold.asked).toEqual(asked);
     const lines = logs
@@ -4034,7 +4099,7 @@ it.each([
       .filter((line) => !line.includes("invite-held"));
     expect(lines).toEqual(
       asked.length === 3
-        ? ["[email] A requested email went after Postmark lifted its hold cause=held-lifted"]
+        ? [wentAfterLift(0)]
         : [
             `[email] An email somebody asked for failed cause=${route.kind === "rails" ? "refused" : "held"}`,
             "[team] Invitee sign-in email failed alert=team-invite-email-failed",

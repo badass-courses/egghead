@@ -426,7 +426,7 @@ export async function CourseLessonPageStatic({
   factsComponent: ReactNode;
   player: ReactNode;
   progressComponent: ReactNode;
-  lesson: LessonForPage;
+  lesson: LessonForPage & { originalPath?: string };
 }) {
   "use cache";
 

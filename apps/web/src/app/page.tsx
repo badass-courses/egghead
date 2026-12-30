@@ -209,7 +209,7 @@ function Hero({
   stats: HomeStats;
 }) {
   return (
-    <section className="grid items-center gap-10 md:grid-cols-[1.5fr_1fr]">
+    <section className="grid grid-cols-1 items-center gap-10 md:grid-cols-[1.5fr_1fr]">
       <div className="space-y-6">
         {latestCourse ? (
           <Link

@@ -25,10 +25,14 @@ export function publishedResourceSql(alias: string) {
   `;
 }
 
+export function unlistedSql(alias: string) {
+  return `LOWER(COALESCE(${jsonString(alias, "visibility")}, 'public')) = 'unlisted'`;
+}
+
 /** An unlisted page opens for whoever has its address, and no list leads to it. */
 export function notUnlistedSql(alias: string) {
   return `
-    AND LOWER(COALESCE(${jsonString(alias, "visibility")}, 'public')) != 'unlisted'
+    AND NOT (${unlistedSql(alias)})
   `;
 }
 

@@ -36,7 +36,13 @@ it.each([
     { body: '<mux-player title="a > b" playback-id="private"></mux-player>\n\nA safe paragraph.' },
     "A safe paragraph.",
   ],
-  [{ summary: "Use `playbackId=private` for the video.", body: "Visible copy." }, "Visible copy."],
+  [
+    {
+      summary: "Use `playbackId=private` for the video.",
+      body: "Or `playback_id=private`.\n\nVisible copy.",
+    },
+    "Visible copy.",
+  ],
   [
     { description: "## Intro\n\nA full sentence about TypeScript." },
     "A full sentence about TypeScript.",
@@ -251,3 +257,49 @@ it.each([
     expect(output).not.toContain(JSON.stringify("https://egghead.io" + parent.canonicalPath));
   },
 );
+
+it("names the home course's page to search engines, and shows the course the visitor is in", () => {
+  const open = { title: "This course", canonicalPath: "/this-course" };
+  const inTwo = {
+    title: "One lesson",
+    description: "What it teaches.",
+    canonicalPath: "/this-course/one-lesson",
+    duration: null,
+    instructors: [],
+    state: "published",
+    courseLinked: true,
+    isProContent: true,
+    freeForever: false,
+  };
+  const seen = (originalPath?: string) => {
+    const page = lessonHead({ ...inTwo, originalPath }, open);
+    const { alternates, openGraph } = pageMetadata(page);
+    const html = renderToStaticMarkup(<StructuredData page={page} />);
+    const { "@graph": nodes } = z
+      .object({ "@graph": z.array(z.looseObject({ "@type": z.string() })) })
+      .parse(JSON.parse(html.slice(html.indexOf("{"), html.lastIndexOf("}") + 1)));
+    const crumbs = z
+      .object({ itemListElement: z.array(z.object({ item: z.string() })) })
+      .parse(nodes.find((node) => node["@type"] === "BreadcrumbList"));
+    return {
+      canonical: alternates?.canonical,
+      shared: openGraph?.url,
+      page: nodes.at(-1)?.["url"],
+      crumbs: crumbs.itemListElement.map(({ item }) => item),
+      picture: JSON.stringify(openGraph?.images),
+      partOf: nodes.at(-1)?.["isPartOf"],
+    };
+  };
+  const here = "https://egghead.io/this-course/one-lesson";
+  const home = "https://egghead.io/home-course/one-lesson";
+  const crumbs = ["https://egghead.io/", "https://egghead.io/this-course", here];
+  const second = seen("/home-course/one-lesson");
+  expect(second).toMatchObject({ canonical: home, shared: home, page: home, crumbs });
+  expect(second.picture).toContain("https://egghead.io/api/share/home-course/one-lesson");
+  // Which course the original is part of, only the original says.
+  expect(second.partOf).toBeUndefined();
+  for (const original of [seen(), seen("/this-course/one-lesson")]) {
+    expect(original).toMatchObject({ canonical: here, shared: here, page: here, crumbs });
+    expect(original.partOf).toMatchObject({ name: "This course", url: crumbs[1] });
+  }
+});

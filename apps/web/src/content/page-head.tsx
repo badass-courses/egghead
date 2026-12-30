@@ -23,14 +23,17 @@ function hidePicture(page: Link) {
     page.visibilityState?.trim().toLowerCase() === "unlisted"
   );
 }
-type Copy = Link & { description: string; headDescription?: string };
-type Head = Link & {
-  kind: string;
-  hidePicture?: boolean;
-  description: string;
-  parent?: Link | undefined;
-  details?: Record<string, unknown>;
-};
+/** The page search engines should name, when this one shows the same lesson in another course. */
+type Original = { originalPath?: string | undefined };
+type Copy = Link & Original & { description: string; headDescription?: string };
+type Head = Link &
+  Original & {
+    kind: string;
+    hidePicture?: boolean;
+    description: string;
+    parent?: Link | undefined;
+    details?: Record<string, unknown>;
+  };
 
 export function sitePage(title: string, description: string, canonicalPath: string): Head {
   return { kind: "Page", title, description, canonicalPath };
@@ -45,6 +48,7 @@ function content(kind: string, source: Copy, collection?: Link): Head {
     kind,
     title: source.title,
     canonicalPath: source.canonicalPath,
+    originalPath: source.originalPath,
     parent: parent ? { title: parent.title, canonicalPath: parent.canonicalPath } : undefined,
     hidePicture: hidePicture(source) || hideParent,
     unlisted: source.unlisted,
@@ -60,6 +64,7 @@ function authors(people: { name: string }[]) {
 function link(page: Link) {
   return { name: page.title, url: origin + page.canonicalPath };
 }
+const originalPath = (page: Head) => page.originalPath ?? page.canonicalPath;
 
 export function courseHead(
   course: Copy &
@@ -91,6 +96,8 @@ export function lessonHead(
 ): Head {
   const seconds = lesson.duration;
   const page = content("lesson", lesson, course);
+  // The original page says which course it is part of. Only that page may say so.
+  const isOriginal = originalPath(page) === page.canonicalPath;
   return {
     ...page,
     details: {
@@ -99,7 +106,9 @@ export function lessonHead(
       ...(seconds && seconds > 0 && Number.isFinite(seconds)
         ? { timeRequired: `PT${Math.ceil(seconds)}S` }
         : {}),
-      ...(page.parent ? { isPartOf: { "@type": "Course", ...link(page.parent) } } : {}),
+      ...(page.parent && isOriginal
+        ? { isPartOf: { "@type": "Course", ...link(page.parent) } }
+        : {}),
       ...authors(lesson.instructors),
     },
   };
@@ -134,11 +143,11 @@ export function publicHead(
 
 export function pageMetadata(page: Head): Metadata {
   const { title, description, parent } = page;
-  const url = origin + page.canonicalPath;
+  const url = origin + originalPath(page);
   const preview = {
     title,
     description,
-    images: [page.hidePicture ? SHARE_PICTURE : sharePicture(page.canonicalPath, title)],
+    images: [page.hidePicture ? SHARE_PICTURE : sharePicture(originalPath(page), title)],
   };
   return {
     title: [title, parent?.title, "egghead"].filter(Boolean).join(" | "),
@@ -175,7 +184,13 @@ export function StructuredData({ page }: { page: Head }) {
           item: url,
         })),
       },
-      { "@type": "WebPage", ...link(page), description: page.description, ...page.details },
+      {
+        "@type": "WebPage",
+        ...link(page),
+        url: origin + originalPath(page),
+        description: page.description,
+        ...page.details,
+      },
     ],
   };
   return (
