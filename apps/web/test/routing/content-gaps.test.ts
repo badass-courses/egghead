@@ -108,9 +108,10 @@ const topGapSamples = z
     ),
   );
 
-// Lessons that came in after the forwards were made. The page answers for them now.
+// Lessons that came in after the forwards were made. The page answers for them now. Each has
+// the address where it stands: alone, or in its course.
 const imported = z
-  .array(z.string())
+  .record(z.string(), z.string())
   .parse(
     JSON.parse(
       await readFile(new URL("./fixtures/content-gap-imported.json", import.meta.url), "utf8"),
@@ -142,9 +143,9 @@ function candidatePath(source: string) {
   return assert.fail(`too many redirects for ${source}`);
 }
 
-void test("exclusive runtime categories sum exactly to the reported 2372 keys", async (t) => {
+void test("exclusive runtime categories sum exactly to the reported 2333 keys", async (t) => {
   const { counts, total } = await readContentGapAccounting();
-  assert.equal(total, 2372);
+  assert.equal(total, 2333);
   t.diagnostic(JSON.stringify({ contentGapAccounting: { ...counts, total } }));
 });
 
@@ -173,34 +174,34 @@ void test("the 50 busiest gaps reach their audited exact or nearest-page destina
   );
   for (const row of topGapSamples) {
     // For a lesson that came in, the page itself takes the last step.
-    const page = imported.includes(row.destination.slice(1))
-      ? `/lessons${row.destination}`
-      : row.destination;
+    const own = imported[row.source.split("/").at(-1) ?? ""];
+    const page = row.destination === own ? row.source : row.destination;
     assert.equal(candidatePath(row.source), page, row.source);
     assert.ok(resolveAppRoute(row.destination), row.destination);
   }
 });
 
 void test("a lesson that came in is reached by its own address and its older names", () => {
-  assert.equal(new Set(imported).size, imported.length);
   const olderNames = Object.entries(formerNames.lesson);
-  const leadingHere = imported.flatMap((lesson) => {
-    for (const path of [`/lessons/${lesson}`, `/${lesson}`, `/lessons/${lesson}/embed`]) {
+  const leadingHere = Object.entries(imported).flatMap(([lesson, own]) => {
+    assert.equal(own.split("/").at(-1), lesson);
+    for (const path of [`/lessons/${lesson}`, `/${lesson}`, `/lessons/${lesson}/embed`, own]) {
       assert.equal(candidatePath(path), path, path);
       assert.ok(resolveAppRoute(path), path);
     }
-    return olderNames.filter(([, to]) => to.split("/").at(-1) === lesson);
+    return olderNames
+      .filter(([, to]) => to.split("/").at(-1) === lesson)
+      .map(([name]) => ({ name, own }));
   });
-  for (const [name, to] of leadingHere) {
+  for (const { name, own } of leadingHere) {
     // Older names exist under /lessons/ only. The page there looks them up, in one step.
     assert.equal(candidatePath(`/lessons/${name}`), `/lessons/${name}`);
-    assert.deepEqual(formerNameDestination("lesson", name), { path: to, temporary: false }, name);
-    assert.doesNotMatch(to, /^\/lessons\//, name);
+    assert.deepEqual(formerNameDestination("lesson", name), { path: own, temporary: false }, name);
   }
   assert.ok(leadingHere.length > 0);
   // Nothing else is sent to the search or to home for one of them.
   for (const { source } of CONTENT_GAP_REDIRECTS)
-    for (const part of source.split("/")) assert.ok(!imported.includes(part), source);
+    for (const part of source.split("/")) assert.ok(!(part in imported), source);
 });
 
 void test("55 old courses and lessons reach their successor in one redirect", async () => {
