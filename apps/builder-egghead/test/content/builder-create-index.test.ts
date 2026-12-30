@@ -305,6 +305,8 @@ beforeEach(() => {
     "BUILDER_POST_CREATION_PAUSED",
     "BUILDER_INDEX_PAUSED",
     "BUILDER_TYPESENSE_STAGED_COLLECTION",
+    // The first form of /api/posts. test/switchb/whole-way.test.ts has the other one.
+    "BUILDER_HEADLESS_PUBLISHING",
   ])
     vi.stubEnv(key, undefined);
   if (process.env.SWITCHB_REHEARSAL) enableIndex();

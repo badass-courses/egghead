@@ -42,7 +42,7 @@ vi.mock("@/lib/posts/read", () => ({
   getLatestLessonsForUser: async () => [],
 }));
 vi.mock("@/db", () => ({ courseBuilderAdapter: {} }));
-vi.mock("@/lib/tags-query", () => ({ getEditorTags: async () => [] }));
+vi.mock("@/lib/tags-query", () => ({ getTags: async () => [] }));
 vi.mock("@/lib/users", () => ({ getCachedEggheadInstructors: async () => [] }));
 vi.mock("@/components/app/layout", () => ({ Layout: () => null }));
 vi.mock("@/app/(content)/posts/_components/edit-post-client", () => ({
