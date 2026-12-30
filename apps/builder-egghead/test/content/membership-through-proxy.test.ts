@@ -11,10 +11,6 @@ import {
 } from '@egghead/core/membership-request'
 
 vi.mock('@/server/access-policy', { spy: true })
-vi.mock('@/db/eggheadPostgres', () => {
-	throw new Error('Rails Postgres unavailable')
-})
-
 afterEach(() => {
 	vi.unstubAllEnvs()
 	vi.doUnmock('@/server/membership/provider')
@@ -151,7 +147,6 @@ it.each([MEMBER_PATH, SETUP_PATH] as const)(
 	'serves signed %s through the real handler with staff paused and auth unavailable',
 	async (path) => {
 		vi.stubEnv('EGGHEAD_BUILDER_STAFF_PAUSED', 'true')
-		vi.stubEnv('EGGHEAD_BUILDER_NATIVE_STAFF_LOGIN', 'true')
 		const loadAuth = vi.fn(() => { throw new Error('Editor auth unavailable') })
 		vi.doMock('@/server/auth', loadAuth)
 		const setup = path === SETUP_PATH

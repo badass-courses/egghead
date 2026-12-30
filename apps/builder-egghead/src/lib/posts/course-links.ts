@@ -3,19 +3,16 @@ import 'server-only'
 import type { db } from '@/db'
 import { contentResourceResource } from '@/db/schema'
 import { and, eq } from 'drizzle-orm'
-import { usesCourseBuilderPosts } from '../posts-new-query'
-import { requireStagedIndex } from './write-internal'
+import { requireIndexOpen } from './write-internal'
 
 export type CourseTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0]
 
 export class StructurePaused extends Error {}
 
-export function courseBuilderStructure() {
+export function requireCourseWrites() {
 	if (process.env.BUILDER_STRUCTURE_PAUSED === 'true')
 		throw new StructurePaused('Structure writes paused')
-	const local = usesCourseBuilderPosts()
-	if (local) requireStagedIndex()
-	return local
+	requireIndexOpen()
 }
 
 // The course writer checks both ends before changing a link.

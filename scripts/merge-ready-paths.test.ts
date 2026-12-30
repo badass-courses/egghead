@@ -88,24 +88,17 @@ void test("it reads every suite the workflows run, not an empty list", () => {
   ])
     assert.ok(db.includes(expected), expected);
   assert.deepEqual(workflowFiles(".github/workflows/builder-schema.yml"), [
-    "apps/builder-egghead/test/auth/account-token-refresh.test.ts",
     "apps/builder-egghead/test/auth/device-token-lifecycle.test.ts",
     "apps/builder-egghead/test/auth/staff-sign-in.mysql.test.ts",
     "apps/builder-egghead/test/auth/staff-sign-in.test.ts",
     "apps/builder-egghead/test/content/builder-create-index.test.ts",
     "apps/builder-egghead/test/content/builder-job-registry.test.ts",
-    "apps/builder-egghead/test/content/builder-profiles-tags.test.ts",
     "apps/builder-egghead/test/content/builder-publication.test.ts",
-    "apps/builder-egghead/test/content/hidden-tags.mysql.test.ts",
-    "apps/builder-egghead/test/content/invite-identity.mysql.test.ts",
-    "apps/builder-egghead/test/content/invite-rails-identity.test.ts",
     "apps/builder-egghead/test/content/old-index.mysql.test.ts",
     "apps/builder-egghead/test/content/post-version-race.mysql.test.ts",
     "apps/builder-egghead/test/content/refresh-web.mysql.test.ts",
     "apps/builder-egghead/test/content/search-check.mysql.test.ts",
     "apps/builder-egghead/test/content/site-access.mysql.test.ts",
-    // A schema file the loader script gets as an argument.
-    "apps/builder-egghead/test/fixtures/live-schema.sql",
     "apps/builder-egghead/test/schema/live-schema.test.ts",
     // From the include list of its own config, in single quotes.
     "apps/builder-egghead/test/switchb/machine-routes.test.ts",
@@ -119,7 +112,6 @@ void test("it reads every suite the workflows run, not an empty list", () => {
     "apps/builder-egghead/vitest.workshops.config.ts",
     // `vitest run <file>` from a root package.json script.
     "packages/workshop-catalog/integration/mysql.test.ts",
-    "scripts/mysql-schema-load.ts",
   ]);
 });
 
@@ -546,15 +538,6 @@ void test("anything but the three plain forms comes back unread, one form per li
 });
 
 void test("an UNREAD_GUARDS entry's settings are held to the runs like any read guard", () => {
-  const entry = UNREAD_GUARDS.find(({ file }) => file.endsWith("invite-identity.mysql.test.ts"));
-  assert.ok(entry);
-  const readFile = (file: string) => (file === entry.file ? entry.guard : "");
-  const quiet = (env: Record<string, string>) =>
-    quietSkips([{ file: entry.file, env, via: [] }], readFile).length;
-  assert.equal(quiet({ INVITE_MYSQL_TEST_URL: "x" }), 0);
-  assert.equal(quiet({ DATABASE_URL: "x" }), 0);
-  // The setting renamed in the workflow.
-  assert.equal(quiet({ INVITE_MYSQL_URL: "x" }), 1);
   const both = UNREAD_GUARDS.find(({ file }) => file.endsWith("progress/import.test.ts"));
   assert.ok(both);
   const bothRead = (file: string) => (file === both.file ? both.guard : "");

@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
 import { Socket } from 'node:net'
 import { afterAll, beforeEach, expect, vi } from 'vitest'
-import { pauses, switches } from './modes'
+import { pauses, retiredSettings } from './modes'
 
 // Counters survive caught exceptions, retries, resetModules and resetAllMocks.
-// Install before importing Builder, including its module-level pool constructor.
+// Install before importing Builder.
 const guard = vi.hoisted(() => {
 	for (const key of [
 		'EGGHEAD_CLIENT_ID',
@@ -31,16 +31,12 @@ vi.mock('pg', () => {
 	}
 	return { Pool, Client: Pool, default: { Pool, Client: Pool } }
 })
-vi.mock('@/db/eggheadPostgres', () => ({
-	eggheadPgQuery: async () => guard.deny('pg'),
-	getEggheadPostgresClient: async () => guard.deny('pg'),
-}))
 
-for (const key of switches) process.env[key] = 'true'
+for (const key of retiredSettings) delete process.env[key]
 for (const key of pauses) delete process.env[key]
 delete process.env.BUILDER_TYPESENSE_STAGED_COLLECTION
 
-const allowed = [process.env.STAFF_MYSQL_TEST_URL, process.env.INVITE_MYSQL_TEST_URL].flatMap(
+const allowed = [process.env.STAFF_MYSQL_TEST_URL].flatMap(
 	(value) => (value ? [new URL(value)] : []),
 )
 const originalConnect = Socket.prototype.connect
@@ -95,18 +91,15 @@ Headers.prototype.set = function (name, value) {
 
 // Controls run in each isolated worker before the first application import.
 const pg = await import('pg')
-const legacy = await import('@/db/eggheadPostgres')
 await assert.rejects(fetch('https://app.egghead.io/api/v1/tags'), /denied http/)
 const { NextResponse } = await import('next/server')
 assert.throws(
 	() => NextResponse.redirect('https://app.egghead.io/oauth/authorize'),
 	/denied redirect/,
 )
-await assert.rejects(legacy.eggheadPgQuery('SELECT 1'), /denied pg/)
-await assert.rejects(legacy.getEggheadPostgresClient(), /denied pg/)
 assert.throws(() => new pg.Pool(), /denied pg/)
 assert.throws(() => new Socket().connect(5432), /denied socket/)
-assert.deepEqual(guard.attempts, { http: 1, redirect: 1, pg: 3, socket: 1 })
+assert.deepEqual(guard.attempts, { http: 1, redirect: 1, pg: 1, socket: 1 })
 const zero = { http: 0, redirect: 0, pg: 0, socket: 0 }
 Object.assign(guard.attempts, zero)
 

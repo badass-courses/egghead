@@ -4,25 +4,20 @@ import { isDeepStrictEqual } from 'node:util'
 import { EGGHEAD_TYPESENSE_COLLECTION_SCHEMA } from '@egghead/core/typesense-schema'
 import { db } from '@/db'
 import {
-	contentContributions,
 	contentResource,
 	contentResourceResource,
 } from '@/db/schema'
 import { and, eq, isNull } from 'drizzle-orm'
-import * as z from 'zod'
 import {
 	instructorMatchKey,
 	normalizeInstructorDisplayName,
 } from '@egghead/core/instructor-encoding'
-import { getEggheadResource, getEggheadUserProfile } from '@/lib/egghead'
-import { Post, PostAction } from '@/lib/posts'
-import { activeCredits, teacherCredits } from '@/lib/posts/credits'
-import { getCoursesForPost } from '@/lib/posts/read'
+import type { Post } from '@/lib/posts'
+import { teacherCredits } from '@/lib/posts/credits'
 import { eachInTurn } from '@/lib/utils/each-in-turn'
 
 import { createTypesenseClient, getTypesenseCollectionName } from './client'
 import {
-	entriesFilter,
 	kindOf,
 	oldEntry,
 	type Placed,
@@ -30,286 +25,23 @@ import {
 	writeOldEntry,
 } from './old-entries'
 import {
-	isCopiedCourse,
 	parentCourses,
 	publicResource,
 	searchContexts,
 	searchRows,
 } from './search-rows'
-import {
-	TypesenseInstructorSchema,
-	SearchPostFields,
-	TypesensePostSchema,
-	type TypesensePost,
-} from './types'
+import { SearchPostFields } from './types'
 
-/**
- * Upsert a post to TypeSense or delete it if not indexable
- * @param post - The post to index
- * @param action - The action being performed (publish, save, etc.)
- */
-export async function upsertPostToTypeSense(post: Post, action: PostAction) {
-	if (usesCourseBuilderIndex()) {
-		// Its lessons too when the course itself didn't get in everywhere.
-		await eachInTurn([
-			() => refreshPostInTypeSense(post.id),
-			...(post.fields.postType === 'course'
-				? [() => refreshCourseChildren(post.id)]
-				: []),
-		])
-		return
-	}
-	requireIndexOpen()
-	const client = createTypesenseClient()
-	const collectionName = getTypesenseCollectionName()
-
-	const shouldIndex =
-		post.fields.state === 'published' &&
-		post.fields.visibility === 'public' &&
-		!isCopiedCourse(post)
-
-	if (!shouldIndex) {
-		await removePostFromTypeSense(post)
-	} else {
-		// eggheadResource is either a lesson or a playlist
-		const eggheadResource = await getEggheadResource(post)
-		const primaryTagDbRow = post?.tags?.find(
-			(tagRow) => post?.fields?.primaryTagId === tagRow.tagId,
-		)
-		const postGuid = post.id.split('_').pop()
-		// typesense expects playlist for courses
-		const postType =
-			post.fields.postType === 'course' ? 'playlist' : post.fields.postType
-
-		const courses = await getCoursesForPost(post.id)
-
-		const resourceId = eggheadResource ? String(eggheadResource.id) : postGuid
-		const teacher = await teacherOf(post, resourceId)
-
-		const resource = TypesensePostSchema.safeParse({
-			id: resourceId,
-			externalId: postGuid,
-			title: post.fields.title,
-			slug: post.fields.slug,
-			summary: post.fields.description,
-			description: post.fields.body,
-			name: post.fields.title,
-			path: `/${post.fields.slug}`,
-			type: postType,
-			// Search says "Free" by this one. `getPost` answers what applies on
-			// egghead.io. As before on the old site, articles don't have it.
-			...(eggheadResource && { access_state: post.fields.access }),
-			image: post.fields.image || post.tags?.[0]?.tag?.fields?.image_url || '',
-			_tags: post.tags?.map(({ tag }) => tag.fields?.name),
-			...(primaryTagDbRow && {
-				primary_tag: primaryTagDbRow.tag,
-				...(primaryTagDbRow.tag.fields?.image_url && {
-					primary_tag_image_url: primaryTagDbRow.tag.fields.image_url,
-				}),
-			}),
-			...(eggheadResource?.published_at && {
-				published_at_timestamp: eggheadResource.published_at
-					? new Date(eggheadResource.published_at).getTime()
-					: null,
-			}),
-			...(post.fields.postType === 'article' &&
-				post?.createdAt && {
-					published_at_timestamp: new Date(post?.createdAt).getTime(),
-				}),
-			belongs_to_resource:
-				courses.length > 0 ? courses[0]?.eggheadPlaylistId : null,
-			belongs_to_resource_title:
-				courses.length > 0 ? courses[0]?.courseTitle : '',
-			belongs_to_resource_slug:
-				courses.length > 0 ? courses[0]?.courseSlug : '',
-			...(courses.length > 0 && {
-				resources: courses.map((course) => ({
-					id: course.courseId,
-					title: course.courseTitle,
-					slug: course.courseSlug,
-					eggheadPlaylistId: course.eggheadPlaylistId,
-				})),
-			}),
-		})
-
-		if (!resource.success) {
-			console.error(resource.error)
-			throw new Error('Failed to parse lesson post for TypesensePostSchema')
-		}
-
-		try {
-			// Check if collection exists first
-			try {
-				await client.collections(collectionName).retrieve()
-			} catch (collectionError) {
-				if (isMissing(collectionError)) {
-					console.error(
-						`Typesense collection '${collectionName}' not found. Skipping index operation.`,
-					)
-					return // Exit early if collection doesn't exist
-				}
-				// For other errors, proceed and let the main operation try
-			}
-
-			await client
-				.collections(collectionName)
-				.documents()
-				.upsert({
-					...resource.data,
-					...teacher,
-					...(action === 'publish' && {
-						published_at_timestamp: post.updatedAt?.getTime() ?? Date.now(),
-					}),
-					updated_at_timestamp: post.updatedAt?.getTime() ?? Date.now(),
-				})
-			// Only now, so that the post is never missing from search.
-			await removeEntries(post, resourceId)
-		} catch (error) {
-			console.error('Error upserting post to Typesense index:', error)
-
-			// Check specific error codes
-			if (
-				isMissing(error) ||
-				(error instanceof Error && error.message.includes('404'))
-			) {
-				console.error(
-					'404 Not Found error. This may indicate the Typesense collection does not exist or is misconfigured.',
-				)
-			}
-
-			// Still continue execution rather than failing the whole process
-		}
-	}
+// Re-read the stored state in case another save has already changed it.
+export async function upsertPostToTypeSense(post: Post) {
+	// Its lessons too when the course itself didn't get in everywhere.
+	await eachInTurn([
+		() => refreshPostInTypeSense(post.id),
+		...(post.fields.postType === 'course'
+			? [() => refreshCourseChildren(post.id)]
+			: []),
+	])
 }
-
-/** What an entry says about its teacher, as it is: the import wrote more than we do. */
-const EntryTeacher = z.object({
-	id: z.string(),
-	instructor_name: z.string().nullish(),
-	instructor: z.unknown().optional(),
-})
-
-/** Undefined when the post isn't in search. Fails when that can't be read. */
-async function teacherInSearch(post: Post, id?: string) {
-	const { hits = [] } = await createTypesenseClient()
-		.collections(getTypesenseCollectionName())
-		.documents()
-		.search({ q: '*', filter_by: entriesFilter(post) })
-	const entries = hits.map(({ document }) => EntryTeacher.parse(document))
-	const entry =
-		entries.find((found) => found.id === id && found.instructor_name) ??
-		entries.find((found) => found.instructor_name) ??
-		entries[0]
-	return (
-		entry && {
-			instructor_name: entry.instructor_name,
-			instructor: entry.instructor,
-		}
-	)
-}
-
-async function railsTeacher(userId: string) {
-	const user = await getEggheadUserProfile(userId)
-	return {
-		instructor_name: user.instructor?.full_name ?? undefined,
-		instructor: TypesenseInstructorSchema.parse({
-			id: user.id,
-			name: user.full_name,
-			first_name: user.instructor?.first_name,
-			last_name: user.instructor?.last_name,
-			url: user.instructor?.website,
-			avatar_url: user.instructor?.avatar_url,
-		}),
-	}
-}
-
-/**
- * The teacher to write into search. Whoever is recorded as such, else the one who
- * is there already. The post's owner is only the last resort: an import made many
- * posts, and it didn't teach them.
- */
-async function teacherOf(post: Post, entryId?: string) {
-	const recorded = teacherCredits(
-		await db.query.contentContributions.findMany({
-			where: and(eq(contentContributions.contentId, post.id), activeCredits()),
-			with: {
-				contributionType: { columns: { slug: true } },
-				user: { columns: { name: true } },
-			},
-		}),
-		post.createdById,
-	)
-	const known = await teacherInSearch(post, entryId)
-	const inSearch = known?.instructor_name && instructorMatchKey(known.instructor_name)
-	const isInSearch = (credit: (typeof recorded)[number]) =>
-		Boolean(credit.user?.name && instructorMatchKey(credit.user.name) === inSearch)
-
-	const [first] = recorded
-	if (!first) return known ?? railsTeacher(post.createdById)
-	// Several, and none of them owns the post: the order of the ids says nothing
-	// about who leads it. Search may know.
-	const teacher =
-		first.userId === post.createdById
-			? first
-			: (recorded.find(isInSearch) ?? first)
-	try {
-		const found = await railsTeacher(teacher.userId)
-		if (found.instructor_name) return found
-	} catch (error) {
-		console.error(`Teacher of post ${post.id} not read from egghead.io`, error)
-	}
-	// Never someone else than the record says. The site shows this name too.
-	if (known && isInSearch(teacher)) return known
-	const name =
-		teacher.user?.name && normalizeInstructorDisplayName(teacher.user.name)
-	if (name) return { instructor_name: name, instructor: { name } }
-	if (!known) throw new Error(`Post ${post.id} has a teacher without a name`)
-	console.error(
-		`Post ${post.id}: the recorded teacher ${teacher.userId} has no name, search keeps ${known.instructor_name ? `"${known.instructor_name}"` : 'naming nobody'}`,
-	)
-	return known
-}
-
-/** Takes a post's entries out, but not `kept`. An index that is down is no reason to fail. */
-async function removeEntries(post: Post, kept?: string) {
-	const filter_by = entriesFilter(post, kept)
-	if (!filter_by) return
-	try {
-		await createTypesenseClient()
-			.collections(getTypesenseCollectionName())
-			.documents()
-			.delete({ filter_by })
-	} catch (error) {
-		console.error('Error deleting post from Typesense index:', error)
-	}
-}
-
-/** Takes a post out of search, also when its row is gone. */
-export async function removePostFromTypeSense(post: Post) {
-	if (usesCourseBuilderIndex()) return refreshPostInTypeSense(post.id, post)
-	requireIndexOpen()
-	await removeEntries(post)
-}
-
-export async function updatePostInTypeSense(
-	id: string,
-	attributes: Partial<TypesensePost>,
-) {
-	if (usesCourseBuilderIndex()) {
-		// The old playlist action only knows the numeric lesson ID. Never
-		// patch that key. Refresh the linked children from the stored edges.
-		const parentId = attributes.resources?.[0]?.id
-		if (!parentId) throw new Error('Missing CourseBuilder parent ID')
-		return refreshCourseChildren(parentId)
-	}
-	requireIndexOpen()
-	const client = createTypesenseClient()
-	const name = process.env.TYPESENSE_COLLECTION_NAME
-	if (!name) throw new Error('Missing Typesense collection name')
-	return client.collections(name).documents(id).update(attributes)
-}
-
-const usesCourseBuilderIndex = () => process.env.BUILDER_CB_INDEX === 'true'
 
 function requireIndexOpen() {
 	if (process.env.BUILDER_INDEX_PAUSED === 'true')
@@ -608,7 +340,6 @@ const refreshes = new Map<string, Promise<void>>()
 
 /** Serialize reads and writes per CB ID in this worker, including deletes. */
 export async function refreshPostInTypeSense(id: string, gone?: PostRow) {
-	if (!usesCourseBuilderIndex()) return
 	const previous = refreshes.get(id) ?? Promise.resolve()
 	// A failed refresh still reports to its caller without blocking a replay.
 	const run = () => refreshIndexes(id, gone)
@@ -633,7 +364,6 @@ async function childrenOf(parentId: string) {
 
 /** After course or section edits, rebuild canonical lesson paths by CB ID. */
 export async function refreshCourseChildren(parentId: string) {
-	if (!usesCourseBuilderIndex()) return
 	try {
 		requireIndexOpen()
 		const edges = await childrenOf(parentId)

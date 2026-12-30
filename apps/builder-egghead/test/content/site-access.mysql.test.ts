@@ -12,8 +12,7 @@ import { lessonRequiresAccess } from "../../../web/src/content/lesson-access";
 
 /**
  * Who can watch a lesson: what the builder shows and saves, next to what
- * egghead.io's own reader makes of the same rows. The mode is the one that also
- * writes to Rails.
+ * egghead.io's own reader makes of the same rows.
  */
 
 // Opt in with SITE_ACCESS_MYSQL_TEST_URL pointing at an empty local *_test schema.
@@ -34,7 +33,6 @@ let pool: Pool;
 const mocks = vi.hoisted(() => ({
   session: vi.fn(),
   device: vi.fn(),
-  rails: vi.fn(),
   /** Runs once, right before a save writes our row. */
   meanwhile: vi.fn(),
   afterRead: vi.fn(),
@@ -64,8 +62,6 @@ vi.mock("@/lib/utils/logger", () => ({ logger: {} }));
 vi.mock("@/server/auth", () => ({ getServerAuthSession: mocks.session }));
 vi.mock("@/server/ability-for-request", () => ({ getUserAbilityForRequest: mocks.device }));
 vi.mock("@/inngest/inngest.server", () => ({ inngest: { send: vi.fn() } }));
-vi.mock("@/db/eggheadPostgres", () => ({ eggheadPgQuery: mocks.rails }));
-vi.mock("@/lib/egghead/auth", () => ({ getEggheadUserProfile: async () => ({ id: 7 }) }));
 vi.mock("@/lib/posts/refresh-web", () => ({ refreshWeb: vi.fn(), pagesBeforeDelete: vi.fn() }));
 vi.mock("@/lib/typesense/post", () => ({
   upsertPostToTypeSense: vi.fn(),
@@ -222,8 +218,7 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
     access?: PostAccess,
   ) {
     const { writePostUpdateToDatabase } = await import("@/lib/posts/write-internal");
-    const { usesCourseBuilderPosts } = await import("@/lib/posts-new-query");
-    const currentPost = await getPost(input.id, { initializeVersion: !usesCourseBuilderPosts() });
+    const currentPost = await getPost(input.id, { initializeVersion: false });
     if (!currentPost) throw new Error("Missing post");
     const { ClientPostUpdateSchema, sentAccess } = await import("@/lib/posts/client-update");
     const postUpdate = ClientPostUpdateSchema.parse(input);
@@ -284,20 +279,6 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
     const { access: _shown, ...fields } = post.fields;
     return updatePost({ id, fields: { ...fields, ...changes } });
   };
-  /** The mode without Rails. */
-  const newMode = () => {
-    vi.stubEnv("BUILDER_CB_POSTS", "true");
-    vi.stubEnv("BUILDER_CB_INDEX", "true");
-    vi.stubEnv("BUILDER_TYPESENSE_STAGED_COLLECTION", "staged_test");
-  };
-  /** What the saves told Rails about access: null leaves it as it is. */
-  const railsAccess = () =>
-    mocks.rails.mock.calls.flatMap(([sql, values]) => {
-      // Not the one that points a lesson at its new version.
-      if (!/UPDATE (lessons|playlists) SET\s+state/.test(sql)) return [];
-      return [values[sql.includes("UPDATE lessons") ? 9 : 7]];
-    });
-
   beforeAll(async () => {
     vi.stubEnv("NEXT_PUBLIC_APP_NAME", "egghead");
     vi.stubEnv("SKIP_ENV_VALIDATION", "true");
@@ -345,9 +326,7 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
 
   beforeEach(() => {
     vi.clearAllMocks();
-    for (const name of ["BUILDER_CB_POSTS", "BUILDER_CB_INDEX", "BUILDER_TYPESENSE_STAGED_COLLECTION"])
-      vi.stubEnv(name, undefined);
-    mocks.rails.mockResolvedValue({ rows: [{ id: 1 }] });
+    vi.stubEnv("BUILDER_TYPESENSE_STAGED_COLLECTION", "staged_test");
     mocks.meanwhile.mockReset();
     mocks.afterRead.mockReset();
     mocks.afterVersionInsert.mockReset();
@@ -357,7 +336,7 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
       roles: [{ id: "role", name: "contributor", active: true, description: null }],
     };
     mocks.session.mockResolvedValue({ session: { user }, ability: getAbility({ user }) });
-    mocks.device.mockResolvedValue({ user, ability: getAbility({ user }) });
+    mocks.device.mockResolvedValue({ user, tokenId: "device", ability: getAbility({ user }) });
   });
 
   it("shows what egghead.io does, for every mark in every place", async () => {
@@ -378,48 +357,43 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
     ["with the access that was shown", true],
   ])("a save of the text or the title %s changes nothing about it", async (_, sent) => {
     const changed: object[] = [];
-    for (const { type, place, marks } of cases) {
+    for (const { type, place, marks } of cases.filter((row) => row.type === "post")) {
       const id = await lesson(MARKS[marks] ?? {}, place, type);
       // A twin has the old address, so only the text there. Otherwise each has its own title:
       // the address is made from it, and its random end alone can come up twice.
       const title = PLACES[place]?.twins ? {} : { title: `Another title ${id}` };
       const [before, was] = [await stored(id), await site(id)];
-      mocks.rails.mockClear();
       await save(id, { body: "new", ...title, ...(sent && { access: was }) });
       const after = await stored(id);
       expect(after["body"]).toBe("new");
       const kept = Object.keys(chosen(was)).every((mark) => after[mark] === before[mark]);
-      const [now, rails] = [await site(id), railsAccess()];
+      const now = await site(id);
       // Search gets the post with what applies on the page.
       expect(vi.mocked(upsertPostToTypeSense).mock.lastCall?.[0]).toMatchObject({
         id,
         fields: { access: now },
       });
-      if (!kept || now !== was || rails.length !== 1 || rails[0] !== null)
-        changed.push({ type, place, marks, was, now, after, rails });
+      if (!kept || now !== was) changed.push({ type, place, marks, was, now, after });
     }
     expect(changed).toEqual([]);
   }, 180_000);
 
-  it("a choice counts on egghead.io and in Rails, there and back", async () => {
+  it("a choice counts on egghead.io and in search, there and back", async () => {
     const wrong: object[] = [];
-    for (const { type, place, marks } of cases) {
+    for (const { type, place, marks } of cases.filter((row) => row.type === "post")) {
       const id = await lesson(MARKS[marks] ?? {}, place, type);
       const was = await site(id);
       const other = was === "pro" ? "free" : "pro";
       for (const access of [other, was] as const) {
-        mocks.rails.mockClear();
         const saved = await save(id, { access });
         expect(vi.mocked(upsertPostToTypeSense).mock.lastCall?.[0]).toBe(saved);
         const result = [saved.fields.access, await shown(id), await site(id)];
-        const rails = railsAccess();
         const after = await stored(id);
         if (
           result.some((now) => now !== access) ||
-          rails.join() !== String(access === "pro") ||
           Object.entries(chosen(access)).some(([mark, value]) => after[mark] !== value)
         )
-          wrong.push({ type, place, marks, access, result, rails, after });
+          wrong.push({ type, place, marks, access, result, after });
       }
     }
     expect(wrong).toEqual([]);
@@ -434,22 +408,17 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
   it("a choice counts although it applied already, for when the course changes", async () => {
     const id = await lesson({});
     expect(await shown(id)).toBe("free");
-    mocks.rails.mockClear();
     await updatePost({ id, fields: { title: "A lesson" } }, "save", "free");
     expect(await stored(id)).toMatchObject(chosen("free"));
-    expect(railsAccess()).toEqual([false]);
     await link("live-course", id);
     expect([await shown(id), await site(id)]).toEqual(["free", "free"]);
   });
 
   it("publishing a draft leaves it as the reader showed it", async () => {
     const id = await lesson({ state: "draft", access: "pro" });
-    mocks.rails.mockClear();
     const fields = { title: "A lesson", state: "published" } as const;
     expect((await updatePost({ id, fields }, "publish")).fields.access).toBe("pro");
     expect(await site(id)).toBe("pro");
-    // Rails has it from when the lesson was made.
-    expect(railsAccess()).toEqual([null]);
   });
 
   const waitForRowLock = () =>
@@ -488,6 +457,10 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
         body: "theirs",
         summary: "theirs",
         title: "Another title",
+        visibilityState: "public",
+        firstPublishedAt: expect.any(String),
+        published_at: expect.any(String),
+        publishedAt: expect.any(String),
         slug,
       });
     } finally {
@@ -507,15 +480,13 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
     await save(id, { body: "new", access: "free" });
     expect(await stored(id)).toMatchObject({ body: "new", access: "pro", isProContent: true });
     expect(await site(id)).toBe("pro");
-    // The save of the text went to Rails first, and left the access alone there too.
-    expect(railsAccess()).toEqual([null, true]);
   });
 
   it("keeps a withdrawal made while a save of the title was running", async () => {
     const id = await lesson({ access: "free" });
     const withdrawn = { state: "draft", visibility: "private" } as const;
     mocks.meanwhile.mockImplementationOnce(async () => {
-      await save(id, withdrawn);
+      await updatePost({ id, fields: { title: id, ...withdrawn } }, "unpublish");
     });
     await updatePost({ id, fields: { title: "Another title" } });
     expect(await stored(id)).toMatchObject({ ...withdrawn, title: "Another title" });
@@ -523,27 +494,35 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
     const told = vi.mocked(upsertPostToTypeSense).mock.calls.map(([post]) => post.fields);
     expect(told).toHaveLength(2);
     expect(told[1]).toMatchObject({ ...withdrawn, title: "Another title" });
-    // It told Rails before the withdrawal did, so that is what Rails has.
-    const rails = mocks.rails.mock.calls.filter(([sql]) => /UPDATE lessons SET\s+state/.test(sql));
-    expect(rails.map(([, [state, , visibility]]) => [state, visibility])).toEqual([
-      ["published", "indexed"],
-      ["approved", "hidden"],
-    ]);
   });
 
   describe("publication during a save", () => {
-    beforeEach(newMode);
 
     const listed = async () => (await getCourseBySlug("live-course"))?.lessons.map(({ id }) => id);
+    const ready = new Set<string>();
     const device = async (id: string, action = "save", lastKnownState?: string) => {
       const { PUT } = await import("@/app/api/posts/route");
+      let version: string | undefined;
+      if (action === "publish") {
+        if (!ready.has(id)) {
+          await insert(id + "-video", "videoResource", { state: "ready", muxPlaybackId: "ready" });
+          await link(id, id + "-video");
+          ready.add(id);
+        }
+        const { postVersion } = await import("@/lib/posts");
+        const post = await getPost(id, { initializeVersion: false });
+        if (!post) throw new Error("Missing test post");
+        version = postVersion(post);
+        lastKnownState ??= post.fields.state;
+      }
       return PUT(
         new NextRequest("https://builder.test/api/posts?action=" + action, {
           method: "PUT",
           body: JSON.stringify({
             id,
             lastKnownState,
-            fields: { title: id, body: "edited", state: "published" },
+            version,
+            fields: { title: id, body: "edited" },
           }),
         }),
       );
@@ -569,7 +548,6 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
       });
       expect(await listed()).not.toContain(id);
       expect(vi.mocked(upsertPostToTypeSense).mock.lastCall?.[0].fields.state).toBe(state);
-      expect(mocks.rails).not.toHaveBeenCalled();
     });
 
     it("makes an archive wait once the save has read the row", async () => {
@@ -771,8 +749,8 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
       const id = await unversionedLesson();
       mocks.afterVersionInsert.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("insert failed"));
       const response = await device(id, "archive");
-      expect(response.status).toBe(500);
-      expect(await response.json()).toEqual({ error: "Failed to update post" });
+      expect(response.status).toBe(503);
+      expect(await response.json()).toMatchObject({ code: "StoreUnavailable" });
       expect(await stored(id)).toMatchObject({ state: "published", body: "old" });
       expect(await versions(id)).toEqual([]);
       expect(refreshPostInTypeSense).not.toHaveBeenCalled();
@@ -782,7 +760,7 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
       const id = await unversionedLesson();
       const before = await stored(id);
       mocks.afterVersionInsert.mockRejectedValueOnce(new Error("version write failed"));
-      expect((await device(id, "archive")).status).toBe(500);
+      expect((await device(id, "archive")).status).toBe(503);
       expect(await stored(id)).toEqual(before);
       expect(await versions(id)).toEqual([]);
       expect(upsertPostToTypeSense).not.toHaveBeenCalled();
@@ -827,7 +805,7 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
       const id = await unversionedLesson();
       const error = new Error("Deadlock found (errno 1213) (sqlstate 40001)");
       mocks.afterVersionInsert.mockRejectedValueOnce(error).mockRejectedValueOnce(error);
-      expect((await device(id)).status).toBe(500);
+      expect((await device(id)).status).toBe(503);
       expect(mocks.afterVersionInsert).toHaveBeenCalledTimes(2);
       expect(await stored(id)).toMatchObject({ body: "old" });
       expect(await versions(id)).toEqual([]);
@@ -915,17 +893,9 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
       expect(await stored(id)).toMatchObject({ body: "edited", state: "published" });
     });
 
-    it("ignores the new option with CourseBuilder posts off", async () => {
-      vi.stubEnv("BUILDER_CB_POSTS", "false");
-      const id = await lesson({ state: "draft" });
-      expect((await device(id, "publish", "unknown")).status).toBe(200);
-      expect(await stored(id)).toMatchObject({ state: "published", body: "edited" });
-      expect(mocks.rails).toHaveBeenCalled();
-    });
-
     const incomplete = {
       code: "post_saved_update_incomplete",
-      error: "Your changes were saved, but finishing the update failed.",
+      error: expect.stringContaining("The post was saved"),
     };
 
     it("reports the saved archive even if both search attempts fail", async () => {
@@ -934,7 +904,7 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
       vi.mocked(refreshPostInTypeSense).mockRejectedValueOnce(new Error("still offline"));
       const response = await device(id, "archive");
       expect(response.status).toBe(500);
-      expect(await response.json()).toEqual(incomplete);
+      expect(await response.json()).toMatchObject({ ...incomplete, id });
       expect(await stored(id)).toMatchObject({ body: "edited", state: "archived" });
       expect(refreshPostInTypeSense).toHaveBeenCalledWith(id);
     });
@@ -949,7 +919,7 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
       );
       const response = await device(id);
       expect(response.status).toBe(500);
-      expect(await response.json()).toEqual(incomplete);
+      expect(await response.json()).toMatchObject({ ...incomplete, id });
       expect(await stored(id)).toMatchObject({ body: "edited" });
       expect(refreshPostInTypeSense).toHaveBeenCalledWith(id);
     });
@@ -959,11 +929,11 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
       const id = await lesson({});
       mocks.afterCommit.mockImplementationOnce(() => deletePost(id));
       const response = await device(id);
-      expect(response.status).toBe(409);
+      expect(response.status).toBe(500);
       expect(await response.json()).toMatchObject({
-        code: "post_state_conflict",
+        code: "post_saved_update_incomplete",
         currentState: "deleted",
-        error: "Your changes were saved. The post was then deleted.",
+        error: expect.stringContaining("The post has been deleted since"),
       });
       expect(await stored(id)).toMatchObject({ state: "deleted", body: "edited" });
       expect(upsertPostToTypeSense).not.toHaveBeenCalled();
@@ -986,38 +956,7 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
     });
   });
 
-  it("without Rails: a save leaves the access alone, and a choice counts", async () => {
-    newMode();
-    const wrong: object[] = [];
-    // This mode only saves rows of type post.
-    for (const { type, place, marks } of cases.filter((one) => one.type === "post")) {
-      const id = await lesson(MARKS[marks] ?? {}, place, type);
-      const [before, was] = [await stored(id), await site(id)];
-      await save(id, { body: "new", access: was });
-      const after = await stored(id);
-      expect(after["body"]).toBe("new");
-      const kept = Object.keys(chosen(was)).every((mark) => after[mark] === before[mark]);
-      const other = was === "pro" ? "free" : "pro";
-      const now = await site(id);
-      await save(id, { access: other });
-      const [then, all] = [await site(id), await stored(id)];
-      if (
-        !kept ||
-        now !== was ||
-        then !== other ||
-        Object.entries(chosen(other)).some(([mark, value]) => all[mark] !== value)
-      )
-        wrong.push({ type, place, marks, was, now, then, after, all });
-    }
-    expect(wrong).toEqual([]);
-    expect(mocks.rails).not.toHaveBeenCalled();
-  }, 180_000);
-
-  it.each([
-    ["with Rails", () => {}],
-    ["without Rails", newMode],
-  ])("%s, a typo corrected while the course is withdrawn doesn't make it free", async (_, mode) => {
-    mode();
+  it("a correction while the course is withdrawn doesn't make its lesson free", async () => {
     const course = `withdrawn-${++made}`;
     await insert(course, "post", { postType: "course", access: "pro", state: "draft" });
     const id = await lesson({});
@@ -1032,9 +971,8 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
   });
 
   it.each(["on its own", "in a course"])(
-    "without Rails, a new lesson published %s is for members until its author opens it",
+    "a new lesson published %s is for members until its author opens it",
     async (place) => {
-      newMode();
       const id = await lesson({ state: "draft", ...chosen("pro") }, place);
       const fields = { title: "A lesson" };
       const published = await updatePost({ id, fields }, "publish");
@@ -1092,8 +1030,8 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
   it("a course without a kind of its own stays a course", async () => {
     await insert("imported-course", "course", { eggheadPlaylistId: 99, accessState: "pro" });
     expect((await getPost("imported-course"))?.fields.postType).toBe("course");
-    await save("imported-course", { body: "new" });
-    expect(await stored("imported-course")).toMatchObject({ postType: "course", body: "new" });
+    await expect(save("imported-course", { body: "new" })).rejects.toThrow("Post unavailable");
+    expect(await stored("imported-course")).not.toHaveProperty("body");
     expect((await getCourseBySlug("imported-course"))?.access).toBe("pro");
   });
 
@@ -1118,20 +1056,16 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
       const page = async () => (await getCourseBySlug(id))?.access;
       const [before, was] = [await stored(id), await page()];
       if ((await shown(id)) !== was) wrong.push({ marks, was, shown: await shown(id) });
-      mocks.rails.mockClear();
       await save(id, { body: "new", ...(sent && { access: was }) });
       const after = await stored(id);
       if (
-        railsAccess().length !== 1 ||
-        railsAccess()[0] !== null ||
         ["access", "accessState", "freeForever"].some((mark) => after[mark] !== before[mark])
       )
         wrong.push({ marks, after });
       const other = was === "pro" ? "free" : "pro";
-      mocks.rails.mockClear();
       await save(id, { access: other });
-      if ((await page()) !== other || (await shown(id)) !== other || railsAccess().join() !== other)
-        wrong.push({ marks, other, page: await page(), rails: railsAccess() });
+      if ((await page()) !== other || (await shown(id)) !== other)
+        wrong.push({ marks, other, page: await page() });
     }
     expect(wrong).toEqual([]);
   }, 60_000);

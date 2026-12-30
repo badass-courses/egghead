@@ -31,10 +31,3 @@ export const EggheadTagSchema = z.object({
 })
 
 export type EggheadTag = z.infer<typeof EggheadTagSchema>
-
-// The editor lists every tag type. New ones and `/api/tags` are topics only.
-export const EditorTagSchema = EggheadTagSchema.extend({ type: z.string() })
-export type EditorTag = z.infer<typeof EditorTagSchema>
-
-// Export as Tag for component compatibility
-export type Tag = EggheadTag

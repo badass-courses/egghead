@@ -13,10 +13,11 @@ import {
   contentResourceVersion,
   tag,
 } from "../../src/db/schema";
-import { generateContentHash, PostSchema, PostUpdateSchema } from "../../src/lib/posts";
+import { generateContentHash, PostUpdateSchema, type PostAction } from "../../src/lib/posts";
+import { ClientPostUpdateSchema, sentAccess } from "../../src/lib/posts/client-update";
 import { getAllPostsForUser, getPost } from "../../src/lib/posts/read";
 import { writePostInstructor } from "../../src/lib/posts/write-instructor";
-import { deletePostFromDatabase } from "../../src/lib/posts/write-internal";
+import { deletePostFromDatabase, writePostUpdateToDatabase } from "../../src/lib/posts/write-internal";
 import { fakeOldIndex } from "./fake-old-index";
 import { TELLS_EGGHEAD } from "./post-writers";
 import { courseAccessFromFields } from "../../../web/src/content/course-access";
@@ -37,10 +38,8 @@ const mocks = vi.hoisted(() => ({
   remove: vi.fn(),
   transaction: vi.fn(),
   refreshWeb: vi.fn(),
-  pagesBeforeDelete: vi.fn(),
 }));
 vi.mock("@/lib/posts/refresh-web", () => ({
-  pagesBeforeDelete: mocks.pagesBeforeDelete,
   refreshWeb: mocks.refreshWeb,
 }));
 vi.mock("server-only", () => ({}));
@@ -53,47 +52,13 @@ vi.mock("@/lib/utils/logger", () => ({ logger: {} }));
 vi.mock("@/server/auth", () => ({ getServerAuthSession: mocks.session }));
 vi.mock("@/server/ability-for-request", () => ({ getUserAbilityForRequest: mocks.device }));
 vi.mock("@/inngest/inngest.server", () => ({ inngest: { send: mocks.blocked } }));
-const legacy = vi.hoisted(() => ({
-  eggheadPgQuery: vi.fn(),
-  getEggheadToken: vi.fn(),
-  updateEggheadPlaylist: vi.fn(),
-  endEggheadLesson: vi.fn(),
-  setLessonPublishedAt: vi.fn(),
-  syncEggheadResourceInstructor: vi.fn(),
-  writeLegacyTaggingsToEgghead: vi.fn(),
-  determineEggheadAccess: vi.fn(),
-  determineEggheadLessonState: vi.fn(),
-  determineEggheadVisibilityState: vi.fn(),
-  updateEggheadLesson: vi.fn(),
-  createEggheadLessonVersion: vi.fn(),
-  getEggheadUserProfile: vi.fn<() => Promise<{ id: number; instructor?: { full_name: string } }>>(
-    mocks.blocked,
-  ),
-  getEggheadResource: vi.fn(),
-}));
-vi.hoisted(() => {
-  if (!process.env.SWITCHB_REHEARSAL)
-    vi.doMock("@/db/eggheadPostgres", () => ({
-      eggheadPgQuery: legacy.eggheadPgQuery,
-      getEggheadPostgresClient: mocks.blocked,
-    }));
-});
-vi.mock("@/lib/egghead", () => ({
-  ...legacy,
-  endEggheadPlaylist: mocks.blocked,
-  setPlaylistPublishedAt: mocks.blocked,
-  clearLessonPublishedAt: mocks.blocked,
-  clearPlaylistPublishedAt: mocks.blocked,
-  buildTracklistReorderQuery: () => ({ sql: "", params: [] }),
-}));
 vi.mock("@coursebuilder/video-processing/mux", () => ({ getMuxAsset: mocks.blocked }));
 vi.mock("@/lib/typesense/client", () => ({
   getTypesenseCollectionName: () => "lessons",
   createTypesenseClient: () => ({
     collections: (name: string) => {
       expect(["lessons", "staged_test"]).toContain(name);
-      // In the new mode, both are kept.
-      if (name === "lessons" && process.env.BUILDER_CB_INDEX === "true") return old.collection;
+      if (name === "lessons") return old.collection;
       return {
         retrieve: async () => ({ ...EGGHEAD_TYPESENSE_COLLECTION_SCHEMA, name }),
         documents: (id?: string) => ({
@@ -118,7 +83,7 @@ vi.mock("drizzle-orm", async (original) => ({
   and:
     (...parts: Predicate[]) =>
     (row: Row) =>
-      parts.every((part) => part(row)),
+      parts.every((part) => !part || part(row)),
   or:
     (...parts: Predicate[]) =>
     (row: Row) =>
@@ -227,6 +192,7 @@ function database() {
       users: {
         findFirst: () => ({
           id: "next",
+          name: "Next Author",
           roles: [
             {
               active: true,
@@ -309,18 +275,11 @@ function seedSectionAndTags() {
       fields: { id: 1, name: id, label: null, description: null, slug: id },
     });
 }
-/** The mode that writes to Rails too. Rails takes everything. */
-function useRails() {
-  vi.stubEnv("BUILDER_CB_POSTS", undefined);
-  for (const call of Object.values(legacy)) call.mockReset();
-  legacy.getEggheadUserProfile.mockResolvedValue({ id: 77 });
-  vi.stubGlobal("fetch", async () => Response.json({}));
-}
 function signIn(id = "writer", role = "contributor") {
   const user = { id, roles: [{ id: "role", name: role, active: true, description: null }] };
   const ability = getAbility({ user });
   mocks.session.mockResolvedValue({ session: { user }, ability });
-  mocks.device.mockResolvedValue({ user, ability });
+  mocks.device.mockResolvedValue({ user, ability, tokenId: "device" });
 }
 const put = (action: string, body: object) =>
   PUT(
@@ -331,18 +290,25 @@ const put = (action: string, body: object) =>
   );
 const api = (action: string, data: Row = {}) =>
   put(action, { id: "lesson", fields: { title: "lesson", ...data } });
-async function answerOf(answering: Promise<Response>) {
-  // Next answers with a 500 too when a route throws.
-  const response = await answering.catch(() => new Response(null, { status: 500 }));
-  if (!response.ok) throw new Error(`${response.status} ${await response.text()}`);
-  return response.json();
+
+// Exercise the writer directly for storage, version and search tests. The device
+// route also requires a playable video and a fresh version to publish a lesson.
+async function updatePost(input: object, action: PostAction = "save") {
+  const postUpdate = ClientPostUpdateSchema.parse(input);
+  const currentPost = await getPost(postUpdate.id, { initializeVersion: false });
+  if (!currentPost) throw new Error("Missing test post");
+  return writePostUpdateToDatabase({
+    currentPost,
+    postUpdate,
+    action,
+    updatedById: "writer",
+    chosenAccess: sentAccess(currentPost, postUpdate),
+  });
 }
-const updatePost = async (post: object, action = "save") =>
-  PostSchema.parse(await answerOf(put(action, post)));
-const deletePost = (id: string) =>
-  answerOf(
-    DELETE(new NextRequest("https://builder.test/api/posts?id=" + id, { method: "DELETE" })),
-  );
+const deletePost = (id: string) => deletePostFromDatabase(id);
+const remove = (id: string) =>
+  DELETE(new NextRequest("https://builder.test/api/posts?id=" + id, { method: "DELETE" }));
+
 const edit = (id = "lesson", extra: Row = {}) =>
   PostUpdateSchema.parse({
     id,
@@ -370,14 +336,9 @@ const requiresAccess = (courseLinked: boolean) =>
 
 beforeEach(() => {
   vi.clearAllMocks();
-  for (const call of Object.values(legacy)) call.mockImplementation(mocks.blocked);
   vi.spyOn(console, "error").mockImplementation(() => {});
   if (!process.env.SWITCHB_REHEARSAL) vi.stubGlobal("fetch", mocks.blocked);
-  vi.stubEnv("BUILDER_CB_POSTS", "true");
-  vi.stubEnv("BUILDER_CB_INDEX", "true");
   vi.stubEnv("BUILDER_TYPESENSE_STAGED_COLLECTION", "staged_test");
-  // The first form of /api/posts. test/switchb/whole-way.test.ts has the other one.
-  vi.stubEnv("BUILDER_HEADLESS_PUBLISHING", undefined);
   for (const key of ["BUILDER_INDEX_PAUSED", "BUILDER_PUBLISHING_PAUSED", "BUILDER_STRUCTURE_PAUSED"])
     vi.stubEnv(key, undefined);
   signIn();
@@ -413,7 +374,7 @@ afterEach(() => {
 });
 
 
-describe("CourseBuilder publication through /api/posts", () => {
+describe("CourseBuilder publication and device edits", () => {
   it("initializes once, versions changes, and reuses the pointer on unchanged and reverted saves", async () => {
     seed("video", "lesson", {}, "videoResource");
     link("lesson", "video");
@@ -435,7 +396,47 @@ describe("CourseBuilder publication through /api/posts", () => {
     expect((await getPost("lesson"))?.resources?.[0]?.resourceId).toBe("video");
   });
 
-  it("publishes by API, preserves the time on device save, hides, unpublishes and archives by CB ID", async () => {
+  it.each([
+    { eggheadLessonId: 999 },
+    { eggheadPlaylistId: 123 },
+    { slug: "another-address" },
+    { primaryTagId: "other" },
+    { state: "published" },
+    { publishedAt: 1 },
+    { title: "   " },
+  ])("refuses a device edit with invalid or stored-only fields %j", async (extra) => {
+    const before = structuredClone(fields("lesson"));
+    expect((await api("save", extra)).status).toBe(400);
+    expect(fields("lesson")).toEqual(before);
+    expect(versions()).toEqual([]);
+    expect(mocks.refreshWeb).not.toHaveBeenCalled();
+  });
+
+  it("saves only supplied fields and keeps the original address after trimming the title", async () => {
+    Object.assign(fields("lesson"), {
+      title: "My lesson ",
+      slug: "its-first-address",
+      summary: "Kept",
+    });
+    const edit = {
+      title: "My lesson ",
+      description: "New description",
+      body: "New text",
+      github: "https://github.com/x/y",
+      access: "free",
+    };
+    expect((await api("save", edit)).status).toBe(200);
+    expect(fields("lesson")).toMatchObject({
+      ...edit,
+      title: "My lesson",
+      slug: "its-first-address",
+      summary: "Kept",
+      eggheadLessonId: 10,
+      state: "draft",
+    });
+  });
+
+  it("publishes, preserves the time on device save, hides, unpublishes and archives by CB ID", async () => {
     link("course", "lesson");
     await updatePost(edit(), "publish");
     const publishedAt = fields("lesson").publishedAt;
@@ -456,7 +457,8 @@ describe("CourseBuilder publication through /api/posts", () => {
           state: "deleted",
         })
       ).status,
-    ).toBe(200);
+    ).toBe(400);
+    expect((await api("save", { title: "New Title" })).status).toBe(200);
     expect(fields("lesson")).toMatchObject({
       // Published, and the ending isn't its id, so the address stays.
       slug: "lesson~abc",
@@ -476,7 +478,7 @@ describe("CourseBuilder publication through /api/posts", () => {
     expect(mocks.remove).toHaveBeenCalledWith("lesson");
     expect(documents.has("lesson")).toBe(false);
     expect(fields("lesson")).toMatchObject({ state: "draft", publishedAt: null });
-    expect((await api("publish", { visibility: "public" })).status).toBe(200);
+    await updatePost(edit("lesson", { visibility: "public" }), "publish");
     expect(documents.has("lesson")).toBe(true);
     expect((await api("archive")).status).toBe(200);
     expect(fields("lesson")).toMatchObject({ state: "archived", publishedAt: null });
@@ -498,7 +500,7 @@ describe("CourseBuilder publication through /api/posts", () => {
         published_at: null,
       });
       expect(documents.has("lesson")).toBe(false);
-      expect((await api("save", { firstPublishedAt: "2026-01-01" })).status).toBe(200);
+      expect((await api("save", { firstPublishedAt: "2026-01-01" })).status).toBe(400);
       expect(documents.has("lesson")).toBe(false);
       await updatePost(edit(), "publish");
       expect(fields("lesson")).toMatchObject({ publishedAt: original, published_at: original });
@@ -518,14 +520,11 @@ describe("CourseBuilder publication through /api/posts", () => {
     await updatePost(edit(), "publish");
     signIn("other");
     expect((await api("create")).status).toBe(400);
-    expect((await api("publish")).status).toBe(401);
-    await expect(deletePost("lesson")).rejects.toThrow("Unauthorized");
-    const request = () =>
-      new NextRequest("https://builder.test/api/posts?id=lesson", { method: "DELETE" });
-    expect((await DELETE(request())).status).toBe(401);
+    expect((await api("save")).status).toBe(404);
+    expect((await remove("lesson")).status).toBe(404);
     expect(documents.has("lesson")).toBe(true);
     signIn();
-    expect((await DELETE(request())).status).toBe(200);
+    expect((await remove("lesson")).status).toBe(200);
     expect(resource("lesson")?.deletedAt).toBeInstanceOf(Date);
     expect(documents.has("lesson")).toBe(false);
     expect(links()).toHaveLength(1);
@@ -636,7 +635,7 @@ describe("CourseBuilder publication through /api/posts", () => {
     delete fields("course").access;
     Object.assign(fields("course"), markers);
     expect(courseAccessFromFields(fields("course"))).toBe(expected);
-    // The editor sends back what it was shown.
+    // The caller sends back what it was shown.
     const access = (await getPost("course"))?.fields.access;
     expect(access).toBe(expected);
     const { visibility } = fields("course");
@@ -656,7 +655,7 @@ describe("CourseBuilder publication through /api/posts", () => {
     expect(courseAccessFromFields(fields("course"))).toBe("free");
     await updatePost(edit("course", { access: "pro" }));
     expect(courseAccessFromFields(fields("course"))).toBe("pro");
-    expect((await api("publish")).status).toBe(200);
+    await updatePost(edit(), "publish");
     expect(requiresAccess(true)).toBe(true);
     expect(documents.get("lesson")).toMatchObject({
       isProContent: true,
@@ -670,10 +669,7 @@ describe("CourseBuilder publication through /api/posts", () => {
     expect(resource("lesson")).toBeDefined();
   });
 
-  // Live runs the old mode, which writes to Rails as well.
-  describe.each(["new", "old"])("tells egghead.io, in the %s mode,", (mode) => {
-    const old = mode === "old";
-    const page = { id: "lesson", slug: "lesson~abc" };
+  describe("refreshing egghead.io", () => {
     beforeEach(() => {
       seedSectionAndTags();
       rows(contentResourceTag).push({
@@ -683,29 +679,28 @@ describe("CourseBuilder publication through /api/posts", () => {
         position: 0,
       });
       mocks.refreshWeb.mockReset();
-      if (old) useRails();
-      // Only while the row is there, and before Rails hears of it.
-      mocks.pagesBeforeDelete.mockImplementation(async (id: string) =>
-        resource(id) && !legacy.endEggheadLesson.mock.calls.length ? [page] : [],
-      );
     });
     const savers: Record<(typeof TELLS_EGGHEAD)[number], () => Promise<unknown>> = {
       writePostUpdateToDatabase: () => updatePost(edit("lesson", { title: "Renamed" }), "publish"),
-      updatePostTags: async () => {
+      replaceCourseBuilderTags: async () => {
         // The route answers a failed write with a 500.
         if ((await bulk(rows(tag).slice(1, 2))).status !== 200) throw new Error("write failed");
       },
       writePostInstructor: async () => {
         signIn("staff", "admin");
-        await writePostInstructor("lesson", "next");
+        await writePostInstructor("lesson", "next", {
+          userId: "staff",
+          tokenId: "device",
+          actorLabel: "test",
+        });
       },
-      deletePostFromDatabase: () => deletePost("lesson"),
+      deleteCourseBuilderResource: () => deletePost("lesson"),
     };
     const lesson = [["lesson"]];
     const told: Record<string, unknown[]> = {
       // The address follows the title, so the old one goes along.
       writePostUpdateToDatabase: [["lesson"], ["lesson~abc"]],
-      deletePostFromDatabase: old ? [["lesson"], ["lesson~abc"], [page]] : lesson,
+      deleteCourseBuilderResource: lesson,
     };
 
     const stored = () => JSON.stringify(tables.map(rows));
@@ -724,140 +719,9 @@ describe("CourseBuilder publication through /api/posts", () => {
 
     it.each(TELLS_EGGHEAD)("nothing when the write fails: %s", async (name) => {
       failWrites = true;
-      const entered = name === "writePostUpdateToDatabase" || name === "deletePostFromDatabase";
-      const reason = entered ? "500 " : "write failed";
-      await expect(savers[name]()).rejects.toThrow(reason);
+      await expect(savers[name]()).rejects.toThrow("write failed");
       expect(mocks.refreshWeb).not.toHaveBeenCalled();
     });
-  });
-
-  it("tells egghead.io about a save although Rails failed after it", async () => {
-    seedSectionAndTags();
-    useRails();
-    link("course", "lesson");
-    /** The save, and the call to Rails that fails in it. */
-    const failsLate = async (save: () => Promise<unknown>, rails: { mock: { calls: unknown[] } }) => {
-      mocks.refreshWeb.mockReset();
-      const before = rails.mock.calls.length;
-      await save().catch(() => {});
-      expect(rails.mock.calls.length, save.toString()).toBeGreaterThan(before);
-      expect(mocks.refreshWeb, save.toString()).toHaveBeenCalledTimes(1);
-    };
-    const down = new Error("Rails is down");
-    legacy.createEggheadLessonVersion.mockRejectedValue(down);
-    await failsLate(
-      () => updatePost(edit("lesson", { title: "Renamed" })),
-      legacy.createEggheadLessonVersion,
-    );
-    expect(fields("lesson").title).toBe("Renamed");
-    const tags = legacy.writeLegacyTaggingsToEgghead.mockRejectedValue(down);
-    await failsLate(() => bulk(rows(tag).slice(0, 1)), tags);
-  });
-
-  describe("changing the instructor with Rails", () => {
-    const credit = {
-      ...defaults,
-      id: "credit",
-      userId: "writer",
-      contentId: "lesson",
-      contributionTypeId: "author",
-      active: true,
-    };
-    const state = () => [resource("lesson")?.createdById, rows(contentContributions)[0]?.userId];
-    beforeEach(() => {
-      useRails();
-      signIn("staff", "admin");
-      fields("lesson").state = "published";
-      rows(contentContributions).push({ ...credit });
-    });
-
-    it.each(["post", "lesson"])("moves the record of a %s along, and search follows", async (type) => {
-      Object.assign(resource("lesson") ?? {}, { type });
-      // The new index takes only posts. The old one has its own tests.
-      await writePostInstructor("lesson", "next");
-      expect(state()).toEqual(["next", "next"]);
-      expect(legacy.syncEggheadResourceInstructor.mock.calls).toEqual([["lesson", "next"]]);
-      if (type === "post") expect(documents.get("lesson")?.instructorNames).toEqual(["next"]);
-      else expect(documents.size).toBe(0);
-    });
-
-    it("puts the new person into the old index, not a coauthor", async () => {
-      // First by id. Only the post as it is after the change says who leads it.
-      rows(contentContributions).push({ ...credit, id: "a", userId: "coauthor" });
-      vi.stubEnv("BUILDER_CB_INDEX", undefined);
-      documents.set("10", { id: "10", type: "lesson", instructor_name: "Old Teacher" });
-      legacy.getEggheadResource.mockResolvedValue({ id: 10 });
-      legacy.getEggheadUserProfile.mockImplementation(async (id?: string) => ({
-        id: 7,
-        instructor: { full_name: `Teacher ${id}` },
-      }));
-      await writePostInstructor("lesson", "next");
-      expect(documents.get("10")?.instructor_name).toBe("Teacher next");
-    });
-
-    const logged = () => vi.mocked(console.error).mock.lastCall?.[0];
-
-    it("changes nothing here when Rails refuses, and doesn't say more than that", async () => {
-      legacy.syncEggheadResourceInstructor.mockRejectedValue(new Error("Rails is down"));
-      await expect(writePostInstructor("lesson", "next")).rejects.toThrow("Rails is down");
-      expect(state()).toEqual(["writer", "writer"]);
-      expect(logged()).toBe(
-        "Instructor next for post lesson: nothing changed here, egghead.io may have",
-      );
-      expect(mocks.refreshWeb).not.toHaveBeenCalled();
-      expect(documents.size).toBe(0);
-    });
-
-    it("doesn't ask Rails when it couldn't go on itself", async () => {
-      rows(contentContributions).push({
-        ...credit,
-        id: "other",
-        userId: "other",
-        contributionTypeId: "instructor",
-      });
-      await expect(writePostInstructor("lesson", "next")).rejects.toThrow("several teachers");
-      rows(contentContributions).pop();
-      authorType = undefined;
-      await expect(writePostInstructor("lesson", "next")).rejects.toThrow("contribution type");
-      expect(legacy.syncEggheadResourceInstructor).not.toHaveBeenCalled();
-      expect(state()).toEqual(["writer", "writer"]);
-    });
-
-    it("says so when the post is gone after the change", async () => {
-      mocks.refreshWeb.mockImplementation(() => {
-        Object.assign(resource("lesson") ?? {}, { deletedAt: new Date() });
-      });
-      await writePostInstructor("lesson", "next");
-      expect(logged()).toBe("Post lesson has a new instructor, but not in search");
-    });
-
-    it("changes both or neither, and says what Rails has by then", async () => {
-      failUpdate = contentResource;
-      await expect(writePostInstructor("lesson", "next")).rejects.toThrow("write failed");
-      expect(state()).toEqual(["writer", "writer"]);
-      expect(legacy.syncEggheadResourceInstructor).toHaveBeenCalledTimes(1);
-      expect(logged()).toBe(
-        "Post lesson: egghead.io was asked to name next as the instructor (it ignores courses). The change failed here, so our row, record and search should still name the one before.",
-      );
-      expect(mocks.refreshWeb).not.toHaveBeenCalled();
-    });
-
-    it("stays changed when search is down", async () => {
-      mocks.upsert.mockRejectedValue(new Error("index offline"));
-      await writePostInstructor("lesson", "next");
-      expect(state()).toEqual(["next", "next"]);
-      expect(mocks.refreshWeb.mock.calls).toEqual([[["lesson"]]]);
-    });
-  });
-
-  it("tells egghead.io nothing when Rails refuses before the save", async () => {
-    useRails();
-    legacy.updateEggheadLesson.mockRejectedValue(new Error("Rails is down"));
-    legacy.endEggheadLesson.mockRejectedValue(new Error("Rails is down"));
-    await expect(updatePost(edit("lesson", { title: "Renamed" }))).rejects.toThrow("500 ");
-    await expect(deletePost("lesson")).rejects.toThrow("500 ");
-    expect(fields("lesson").title).toBe("lesson");
-    expect(mocks.refreshWeb).not.toHaveBeenCalled();
   });
 
   it("tells egghead.io about a save although search failed, and nothing about a refused one", async () => {
@@ -869,8 +733,11 @@ describe("CourseBuilder publication through /api/posts", () => {
     expect(mocks.refreshWeb).toHaveBeenCalledTimes(1);
     mocks.refreshWeb.mockReset();
     signIn("other");
-    await expect(updatePost(edit())).rejects.toThrow("Unauthorized");
-    await expect(deletePost("lesson")).rejects.toThrow("Unauthorized");
+    expect((await api("save")).status).toBe(404);
+    expect((await remove("lesson")).status).toBe(404);
+    const before = structuredClone(rows(contentResourceTag));
+    expect((await bulk([])).status).toBe(401);
+    expect(rows(contentResourceTag)).toEqual(before);
     expect(mocks.refreshWeb).not.toHaveBeenCalled();
   });
 
@@ -903,26 +770,6 @@ describe("CourseBuilder publication through /api/posts", () => {
     expect(documents.get("lesson")).toMatchObject({ _tags: [], primaryTagId: null });
   });
 
-  it("logs a staged index failure without failing the committed legacy lesson save", async () => {
-    vi.stubEnv("BUILDER_CB_POSTS", "false");
-    Object.assign(fields("lesson"), { state: "published" });
-    legacy.determineEggheadLessonState.mockResolvedValueOnce("published");
-    legacy.determineEggheadVisibilityState.mockResolvedValueOnce("public");
-    legacy.determineEggheadAccess.mockResolvedValueOnce(true);
-    legacy.updateEggheadLesson.mockResolvedValueOnce(undefined);
-    legacy.createEggheadLessonVersion.mockResolvedValueOnce(undefined);
-    legacy.getEggheadUserProfile.mockResolvedValueOnce({ id: 77 });
-    const failure = new Error("index offline");
-    mocks.upsert.mockRejectedValueOnce(failure);
-    const saved = await updatePost(edit("lesson", { title: "Legacy edit", state: "published" }));
-    expect(legacy.updateEggheadLesson).toHaveBeenCalledWith(
-      expect.objectContaining({ eggheadLessonId: 10, title: "Legacy edit" }),
-    );
-    expect(saved.fields.title).toBe("Legacy edit");
-    expect(fields("lesson").title).toBe("Legacy edit");
-    expect(console.error).toHaveBeenCalledWith("Error in upsertPostToTypeSense", failure);
-  });
-
   it("reports staged save, device and removal failures even after the CB write commits", async () => {
     mocks.upsert.mockRejectedValueOnce(new Error("index offline"));
     await expect(updatePost(edit(), "publish")).rejects.toThrow(
@@ -936,40 +783,50 @@ describe("CourseBuilder publication through /api/posts", () => {
     expect(await result.json()).toMatchObject({ code: "post_saved_update_incomplete" });
     expect(documents.has("lesson")).toBe(false);
     mocks.remove.mockRejectedValueOnce(new Error("index offline"));
-    await expect(deletePost("lesson")).rejects.toThrow("500 ");
+    expect((await remove("lesson")).status).toBe(500);
     expect(resource("lesson")?.deletedAt).toBeInstanceOf(Date);
+  });
+
+  it("uses the same post list and permissions for HEAD as GET without an id or slug", async () => {
+    // Next routes HEAD to GET and drops the body when it sends the response.
+    const list = (method: "GET" | "HEAD") =>
+      GET(new NextRequest("https://builder.test/api/posts", { method }));
+    const get = await list("GET");
+    const head = await list("HEAD");
+    expect(get.status).toBe(200);
+    expect(head.status).toBe(get.status);
+    expect(head.headers.get("content-type")).toBe(get.headers.get("content-type"));
+    signIn("reader", "learner");
+    expect((await list("GET")).status).toBe(401);
+    expect((await list("HEAD")).status).toBe(401);
   });
 
   it("pauses publication and structure independently and still allows device reads", async () => {
     await getPost("lesson");
     const before = structuredClone(fields("lesson"));
     vi.stubEnv("BUILDER_PUBLISHING_PAUSED", "true");
-    await expect(updatePost(edit(), "publish")).rejects.toThrow("500 ");
-    await expect(deletePost("lesson")).rejects.toThrow("500 ");
-    expect((await api("publish")).status).toBe(500);
+    await expect(updatePost(edit(), "publish")).rejects.toThrow("Publishing paused");
+    await expect(deletePost("lesson")).rejects.toThrow("Publishing paused");
+    expect((await api("save")).status).toBe(503);
     expect((await bulk([])).status).toBe(500);
     expect(fields("lesson")).toEqual(before);
     vi.stubEnv("BUILDER_PUBLISHING_PAUSED", "false");
     vi.stubEnv("BUILDER_STRUCTURE_PAUSED", "true");
     await updatePost(edit(), "publish");
-    expect((await GET(new NextRequest("https://builder.test/api/posts?slug=lesson"))).status).toBe(200);
+    expect((await GET(new NextRequest("https://builder.test/api/posts?id=lesson"))).status).toBe(200);
   });
 
-  it("refuses a missing or paused staged index before writing", async () => {
+  it("refuses a paused index before writing", async () => {
     const before = structuredClone(fields("lesson"));
-    vi.stubEnv("BUILDER_CB_INDEX", undefined);
-    await expect(updatePost(edit())).rejects.toThrow("500 ");
-    vi.stubEnv("BUILDER_CB_INDEX", "true");
     vi.stubEnv("BUILDER_INDEX_PAUSED", "true");
-    await expect(updatePost(edit())).rejects.toThrow("500 ");
+    await expect(updatePost(edit())).rejects.toThrow("Post indexing paused");
     expect(fields("lesson")).toEqual(before);
     expect(links()).toHaveLength(0);
   });
 });
 
-describe.each(["the old mode", "the new mode"])("the address of a lesson's code, in %s,", (mode) => {
+describe("the address of a lesson's code", () => {
   it("stays through every save, and is in each version", async () => {
-    if (mode === "the old mode") useRails();
     const codeUrl = "https://codesandbox.io/s/example";
     fields("lesson").body = "First";
     // A client sends back a copy read before the address came in.
@@ -983,7 +840,8 @@ describe.each(["the old mode", "the new mode"])("the address of a lesson's code,
       expect(fields("lesson")).toMatchObject({ body, codeUrl });
     }
     // Nobody can point it elsewhere with a save.
-    await api("save", { body: "Fourth", codeUrl: "https://elsewhere.example.test" });
+    expect((await api("save", { body: "Fourth", codeUrl: "https://elsewhere.example.test" })).status).toBe(400);
+    expect((await api("save", { body: "Fourth" })).status).toBe(200);
     expect(fields("lesson")).toMatchObject({ body: "Fourth", codeUrl });
     expect(versions().slice(-3).map((version) => version.fields)).toEqual(
       ["Second", "Third", "Fourth"].map((body) => expect.objectContaining({ body, codeUrl })),

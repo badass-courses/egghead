@@ -206,7 +206,7 @@ async function teacherElsewhere(userId: string, name: string, entriesOf: Entries
 
 /**
  * The teacher to write. Whoever is recorded as such, else the one who is there
- * already, else the post's owner. The same order as in the mode with Rails.
+ * already, else the post's owner.
  */
 async function teacherOf(post: Post, entries: Known[], entriesOf: EntriesOf) {
 	const known = entries.find((entry) => entry.instructor_name) ?? entries[0]
@@ -241,8 +241,7 @@ export type Context = {
 
 /**
  * A post as an entry of the index the old site left, which egghead.io searches.
- * Everything comes from our own records or from the entry that is there. The other
- * mode asks Rails for the same.
+ * Everything comes from our own records or the existing search entry.
  */
 export async function oldEntry(
 	post: Post,

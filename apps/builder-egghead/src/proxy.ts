@@ -23,7 +23,7 @@ export async function proxy(req: NextRequest, context = {}) {
 	}
 
 	// The handlers verify the signed body. Apply the anonymous policy before
-	// loading editor auth and its Rails dependencies, even for server actions.
+	// loading staff authentication, even for server actions.
 	if (req.method === 'POST' && (pathname === MEMBER_PATH || pathname === SETUP_PATH)) {
 		return applyAccess(req)
 	}

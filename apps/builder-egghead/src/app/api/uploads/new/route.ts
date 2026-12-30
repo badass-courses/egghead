@@ -6,7 +6,6 @@ import {
 	findContentRow,
 } from '@/server/require-content-update'
 import { createHash } from 'node:crypto'
-import { headlessPublishingEnabled } from '@/lib/content/headless'
 import { findStoredVideo, newUploadedVideoId } from '@/server/video-parent-access'
 import { z } from 'zod'
 
@@ -21,9 +20,6 @@ const UploadBodySchema = z.object({
 	metadata: z.object({
 		parentResourceId: z.string(),
 	}),
-})
-
-const PublishingUpload = UploadBodySchema.extend({
 	idempotencyKey: z.string().min(1).max(200).optional(),
 })
 
@@ -51,9 +47,7 @@ export const POST = async (request: NextRequest) => {
 		const body = await request.json()
 
 		// Validate the request body
-		const validatedBody: z.infer<typeof PublishingUpload> = headlessPublishingEnabled()
-			? PublishingUpload.parse(body)
-			: UploadBodySchema.parse(body)
+		const validatedBody = UploadBodySchema.parse(body)
 
 		// `create Content` says only that the caller is an editor. The video is
 		// attached to the parent they name, so they must be able to update that

@@ -1,10 +1,5 @@
-/**
- * sec-20261201-001 stopgap. CB main compares `egghead_User.email` under an
- * accent-insensitive collation, and the egghead provider links accounts by
- * email. An accented or IDN (punycode `xn--`) twin of a staff address would
- * therefore link into that staff member's row. Refuse such addresses at
- * sign-in until linking moves to the Rails user id. No staff address uses them.
- */
+// The database compares email addresses without accents. Staff sign-in
+// accepts only unambiguous ASCII addresses (sec-20261201-001).
 const PRINTABLE_ASCII = /^[\x21-\x7e]+$/
 
 export function isSafeSignInEmail(email: unknown): boolean {

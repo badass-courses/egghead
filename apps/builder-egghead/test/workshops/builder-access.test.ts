@@ -3,10 +3,6 @@ import { readdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
-import {
-  acceptanceProblem,
-  profileCreationProblem,
-} from "../../src/lib/invites/invite-rules";
 import { verifyMuxSignature } from "../../src/lib/mux-webhook-signature";
 import { decideAccess } from "../../src/server/access-policy";
 import { selfFetchHeaders } from "../../src/server/self-fetch";
@@ -39,12 +35,11 @@ describe("builder access gate (sec-20261121-008)", () => {
     }
   });
 
-  it("keeps sign-in, invites and self-authenticating machine callers open", () => {
+  it("keeps sign-in and self-authenticating machine callers open", () => {
     for (const path of [
       "/login",
       "/check-your-email",
       "/api/auth/callback/egghead",
-      "/invites/abc123",
       "/oauth/token",
       "/api/inngest",
       "/api/mux/webhook",
@@ -117,13 +112,13 @@ describe("builder access gate (sec-20261121-008)", () => {
     }
   });
 
-  it("accepts non-editor invite posts only at the dedicated JSON handler", () => {
+  it("rejects all non-editor posts to former invitation paths", () => {
     for (const requester of [anon, learner]) {
       const who = { ...requester, post: true };
-      for (const path of ["/invites/abc", "/invites/abc/onboarding", "/login", "/privacy", "/unsubscribed"]) {
+      for (const path of ["/invites/abc", "/invites/respond", "/invites/abc/onboarding", "/login", "/privacy", "/unsubscribed"]) {
         expect(decideAccess(path, who)).toBe("deny");
       }
-      for (const path of ["/invites/respond", "/api/auth/signin", "/api/auth/signin/nodemailer", "/api/auth/callback/egghead", "/api/inngest", "/oauth/token", "/api/egghead/membership", "/api/egghead/membership-setup"]) {
+      for (const path of ["/api/auth/signin", "/api/auth/signin/staff", "/api/auth/callback/staff", "/api/inngest", "/oauth/token", "/api/egghead/membership", "/api/egghead/membership-setup"]) {
         expect(decideAccess(path, who)).toBe("allow");
       }
     }
@@ -151,69 +146,6 @@ describe("builder access gate (sec-20261121-008)", () => {
   it("needs a session for device activation", () => {
     expect(decideAccess("/activate", anon)).toBe("login");
     expect(decideAccess("/activate", learner)).toBe("allow");
-  });
-});
-
-describe("instructor invite chain (sec-20261121-007)", () => {
-  const now = new Date("2026-11-21T00:00:00Z");
-  const fresh = {
-    inviteState: "INITIATED" as const,
-    inviteEmail: "Invited@Example.com",
-    expiresAt: new Date("2026-11-25T00:00:00Z"),
-  };
-
-  it("accepts only the invited email, once, before expiry", () => {
-    expect(acceptanceProblem(fresh, "invited@example.com ", now)).toBeNull();
-    expect(
-      acceptanceProblem(fresh, "attacker@example.com", now),
-    ).not.toBeNull();
-    expect(
-      acceptanceProblem(
-        { ...fresh, inviteState: "VERIFIED" },
-        "invited@example.com",
-        now,
-      ),
-    ).not.toBeNull();
-    expect(
-      acceptanceProblem(
-        { ...fresh, expiresAt: new Date("2026-11-20T00:00:00Z") },
-        "invited@example.com",
-        now,
-      ),
-    ).not.toBeNull();
-    expect(acceptanceProblem(null, "invited@example.com", now)).not.toBeNull();
-  });
-
-  it("creates a profile only from a verified invite accepted by the invited email", () => {
-    const verified = {
-      ...fresh,
-      inviteState: "VERIFIED" as const,
-      acceptedEmail: "invited@example.com",
-    };
-    expect(
-      profileCreationProblem(verified, "invited@example.com", now),
-    ).toBeNull();
-    expect(
-      profileCreationProblem(fresh, "invited@example.com", now),
-    ).not.toBeNull();
-    expect(
-      profileCreationProblem(
-        { ...verified, acceptedEmail: "attacker@example.com" },
-        "invited@example.com",
-        now,
-      ),
-    ).not.toBeNull();
-    expect(
-      profileCreationProblem(verified, "attacker@example.com", now),
-    ).not.toBeNull();
-  });
-
-  it("makes invite ids unguessable", () => {
-    const created = read("src/inngest/functions/instructor-invite-created.ts");
-    const length = Number(
-      created.match(/customAlphabet\([^,]+,\s*(\d+)\)/)?.[1],
-    );
-    expect(length).toBeGreaterThanOrEqual(20);
   });
 });
 
@@ -283,10 +215,7 @@ describe("server self-fetch under Vercel protection", () => {
     });
   });
 
-  it("only the login CSRF fetch and the cron Inngest refresh use it", () => {
-    expect(read("src/app/(user)/login/actions.ts")).toMatch(
-      /\.\.\.selfFetchHeaders\(env\.COURSEBUILDER_URL\)/,
-    );
+  it("the cron Inngest refresh uses it", () => {
     expect(read("src/app/api/cron/route.ts")).toMatch(
       /headers: selfFetchHeaders\(/,
     );

@@ -27,7 +27,7 @@ const bookmarks = [
 	'/events', '/events/new', '/admin/events', '/admin/events/c/edit',
 	'/admin', '/admin/tags', '/admin/instructors', '/admin/instructors/invite',
 	'/profile/d', '/profile/account/d', '/invites/e', '/invites/e/onboarding',
-	'/invites/e/onboarding/completed',
+	'/invites/e/onboarding/completed', '/invites/respond',
 ]
 
 it('gives every editor bookmark the same plain Support page without reading a session', async () => {
@@ -49,17 +49,25 @@ it('gives every editor bookmark the same plain Support page without reading a se
 	expect(viewer.sessions).toBe(0)
 })
 
+it('keeps the tag writer and retires the tag list and invitation handler', () => {
+	const files = readdirSync('src/app', { recursive: true, encoding: 'utf8' })
+		.map((path) => path.replace(/\([^)]+\)\//g, ''))
+	expect(files).toContain('api/tags/[postId]/route.ts')
+	expect(files).not.toContain('api/tags/route.ts')
+	expect(files).not.toContain('invites/respond/route.ts')
+})
+
 it('leaves each service handler to its own route', async () => {
 	viewer.signedIn = true
 	for (const path of [
 		'/api/auth/session', '/api/trpc/deviceVerification.verify',
 		'/oauth/.well-known/openid-configuration', '/oauth/device/code', '/oauth/register',
 		'/oauth/token', '/oauth/revoke', '/oauth/userinfo', '/api/content-mcp', '/api/posts',
-		'/api/tags', '/api/tags/post', '/api/uploads/new', '/api/uploads/signed-url',
+		'/api/tags/post', '/api/uploads/new', '/api/uploads/signed-url',
 		'/api/videos/video', '/api/og', '/api/og/example', '/api/mux', '/api/mux/captions',
 		'/api/mux/webhook', '/api/uploadthing', '/api/coursebuilder/webhook/deepgram',
 		'/api/inngest', '/api/cron', '/api/workshop-mcp', '/api/egghead/membership',
-		'/api/egghead/membership-setup', '/invites/respond',
+		'/api/egghead/membership-setup',
 	]) {
 		expect((await request(path))?.headers.get('x-middleware-next'), path).toBe('1')
 	}

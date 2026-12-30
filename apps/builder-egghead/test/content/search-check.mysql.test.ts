@@ -48,7 +48,6 @@ vi.mock("next/cache", () => ({ unstable_cache: (read: unknown) => read }));
 vi.mock("@/lib/utils/logger", () => ({ logger: {} }));
 vi.mock("@/server/auth", () => ({ getServerAuthSession: vi.fn() }));
 vi.mock("@/inngest/inngest.server", () => ({ inngest: { send: vi.fn() } }));
-vi.mock("@/lib/egghead", () => ({ getEggheadResource: vi.fn(), getEggheadUserProfile: vi.fn() }));
 // The builder's own save, with the tool's connection and the same index.
 vi.mock("@/db", async () => ({
   ...(await import("../../scripts/search-check/db")),
@@ -282,8 +281,6 @@ describe.skipIf(!mysqlUrl)("search:check", { timeout: 60_000 }, () => {
     await pool?.end();
   });
   beforeEach(async () => {
-    vi.stubEnv("BUILDER_CB_INDEX", "true");
-    vi.stubEnv("BUILDER_CB_POSTS", "true");
     folder = mkdtempSync(join(tmpdir(), "search-check-"));
     fake = realUrl ? undefined : await fakeTypesenseServer("content_test");
     index = fake ?? (await realIndex(realUrl ?? ""));
@@ -891,12 +888,10 @@ describe.skipIf(!mysqlUrl)("search:check", { timeout: 60_000 }, () => {
 
   describe("a copy of a course", () => {
     const slug = "effective-runtime-type-checks-with-zod-49b531d9";
-    it.each(["true", undefined])("stays out when it's saved, new mode: %s", async (mode) => {
+    it("stays out when it's saved", async () => {
       await page("post_copy", "post", { postType: "course", eggheadPlaylistId: 40 }, slug);
       await index.put(oldEntry("40", slug, { type: "playlist" }));
-      vi.stubEnv("BUILDER_CB_INDEX", mode);
-      vi.stubEnv("BUILDER_CB_POSTS", mode);
-      await upsertPostToTypeSense(await savedPost("post_copy"), "publish");
+      await upsertPostToTypeSense(await savedPost("post_copy"));
       expect(await idsNow()).toEqual([]);
     });
 

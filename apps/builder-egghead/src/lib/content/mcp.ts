@@ -1,11 +1,9 @@
-import { headlessPublishingEnabled } from "./headless";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { decodeCreation } from "./create-input";
 import { Effect, Layer, Schema } from "effect";
 import { Approval, CapabilityFailure } from "@egghead/core/capability";
 import {
-  contentCapabilities,
   publishingCapabilities,
   ContentActor,
   ContentStore,
@@ -20,10 +18,7 @@ import {
 export function buildContentMcpServer(
   services: Layer.Layer<ContentActor | ContentStore, ContentFailure>,
 ) {
-  const headless = headlessPublishingEnabled();
-  const capabilities: readonly ContentCapability[] = headless
-    ? publishingCapabilities
-    : contentCapabilities;
+  const capabilities: readonly ContentCapability[] = publishingCapabilities;
   const server = new Server(
     { name: "egghead-content", version: "0.1.0" },
     { capabilities: { tools: {} } },
@@ -68,7 +63,6 @@ export function buildContentMcpServer(
     if ("left" in result) {
       let failure = result.left;
       if (
-        headless &&
         failure.code === "InvalidInput" &&
         (params.name === "create_post" || params.name === "create_draft")
       ) {

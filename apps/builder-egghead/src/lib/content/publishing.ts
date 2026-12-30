@@ -49,7 +49,6 @@ import { LessonVideoRequired, videoStatus } from "@/lib/posts/post-video";
 import { canAttachVideo } from "@/server/video-parent-access";
 import { publishWarnings } from "@/lib/posts/publish-checklist";
 import { readCourse, writeCourseOrder } from "./course";
-import { headlessPublishingEnabled } from "./headless";
 import type { PublishingStore } from "./store";
 
 const missing = () => new ContentFailure({ code: "NotFound", message: "Post not found" });
@@ -238,9 +237,6 @@ async function readSavedPost(ability: AppAbility, id: string) {
   }
 }
 
-function requireLocal() {
-  if (!headlessPublishingEnabled()) throw conflict("Headless publishing is disabled");
-}
 async function checkVideo(ability: AppAbility, id: string | undefined) {
   if (id && !(await canAttachVideo(ability, id, { requireLive: true })))
     throw new ContentFailure({ code: "Unauthorized", message: "You cannot attach this video" });
@@ -251,7 +247,6 @@ export async function createDevicePost(
   input: typeof createPostContract.input.Type,
   audit: ContentAudit,
 ) {
-  requireLocal();
   if (ability.cannot("create", "Content"))
     throw new ContentFailure({ code: "Unauthorized", message: "Cannot create Content" });
   // The primary key decides concurrent attempts. Leave room for the prefix in a page refresh.
@@ -315,7 +310,6 @@ async function withWarnings<T extends object>(
 }
 
 export async function deleteDevicePost(ability: AppAbility, id: string, audit: ContentAudit) {
-  requireLocal();
   const { post, row } = await load(ability, { id }, "delete");
   return withWarnings(ability, "delete", post.fields.postType === "course", async (reportAccess) => {
     await deletePostFromDatabase(post.id, {
@@ -338,7 +332,6 @@ type Change = {
   version?: string;
 };
 export async function changeDevicePost(ability: AppAbility, input: Change, audit: ContentAudit) {
-  requireLocal();
   const { post } = await load(ability, { id: input.id }, "manage");
   if (input.action === "publish" && (!input.lastKnownState || !input.version))
     throw conflict("Read the post and supply lastKnownState and version before publishing.");
@@ -388,22 +381,18 @@ export function publishingStore(ability: AppAbility): PublishingStore {
     publishing: {
       getCourse: (id) =>
         run("read", () => {
-          requireLocal();
           return readCourse(ability, id);
         }),
       setCourseLessons: ({ id, lastKnown, order }, audit) =>
         run("order", () => {
-          requireLocal();
           return writeCourseOrder(ability, { id, lastKnown, order }, audit);
         }),
       deleteEmptySection: ({ id, lastKnown, sectionId }, audit) =>
         run("order", () => {
-          requireLocal();
           return writeCourseOrder(ability, { id, lastKnown, sectionId }, audit);
         }),
       listTags: () =>
         run("read", async () => {
-          requireLocal();
           const rows = await db.query.tag.findMany({
             where: isNull(tagTable.deletedAt),
             orderBy: asc(tagTable.id),
@@ -423,7 +412,6 @@ export function publishingStore(ability: AppAbility): PublishingStore {
         run("restart", () => restartTranscript(ability, videoResourceId, audit.userId, audit)),
       setAuthor: ({ id, userId }, audit) =>
         run("save", async () => {
-          requireLocal();
           try {
             await writePostInstructor(id, userId, audit);
           } catch (error) {
@@ -437,7 +425,6 @@ export function publishingStore(ability: AppAbility): PublishingStore {
         }),
       setTags: (post, { tagIds, primaryTagId }, audit) =>
         run("save", async () => {
-          requireLocal();
           if (new Set(tagIds).size !== tagIds.length) throw conflict("Give each tag once.");
           if (primaryTagId === null ? tagIds.length : !tagIds.includes(primaryTagId))
             throw conflict("Choose a primary tag from the list.");
