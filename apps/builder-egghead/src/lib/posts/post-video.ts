@@ -48,13 +48,12 @@ export async function requireLessonVideo(
 	}
 }
 
-/** Keep the other resources and return the replaced ids for the editor's notifications. */
+/** Replace just the video link while holding the post lock. */
 export async function replacePostVideo(tx: Transaction, postId: string, videoResourceId: string) {
 	const current = await tx.query.contentResourceResource.findMany({
 		where: eq(contentResourceResource.resourceOfId, postId),
 		with: { resource: { columns: { type: true } } },
 	})
-	const removed = []
 	for (const link of current) {
 		if (link.resource?.type !== 'videoResource') continue
 		await tx
@@ -65,10 +64,8 @@ export async function replacePostVideo(tx: Transaction, postId: string, videoRes
 					eq(contentResourceResource.resourceId, link.resourceId),
 				),
 			)
-		removed.push(link.resourceId)
 	}
 	await tx
 		.insert(contentResourceResource)
 		.values({ resourceOfId: postId, resourceId: videoResourceId })
-	return removed
 }

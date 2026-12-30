@@ -4,7 +4,7 @@ import mysql, { type Pool, type PoolConnection } from "mysql2/promise";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { getAbility } from "../../src/ability";
-import type { Post } from "../../src/lib/posts";
+import type { Post, PostAccess, PostAction } from "../../src/lib/posts";
 import { refreshPostInTypeSense, upsertPostToTypeSense } from "../../src/lib/typesense/post";
 import { getCourseBySlug } from "../../../web/src/content/course";
 import { getLessonBySlug } from "../../../web/src/content/lesson";
@@ -216,7 +216,25 @@ const cases = (["post", "lesson"] as const).flatMap((type) =>
 
 describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", () => {
   let getPost: typeof import("@/lib/posts/read").getPost;
-  let updatePost: typeof import("@/lib/posts/write").updatePost;
+  async function updatePost(
+    input: { id: string; fields: Partial<Post["fields"]> },
+    action: PostAction = "save",
+    access?: PostAccess,
+  ) {
+    const { writePostUpdateToDatabase } = await import("@/lib/posts/write-internal");
+    const { usesCourseBuilderPosts } = await import("@/lib/posts-new-query");
+    const currentPost = await getPost(input.id, { initializeVersion: !usesCourseBuilderPosts() });
+    if (!currentPost) throw new Error("Missing post");
+    const { ClientPostUpdateSchema, sentAccess } = await import("@/lib/posts/client-update");
+    const postUpdate = ClientPostUpdateSchema.parse(input);
+    return writePostUpdateToDatabase({
+      currentPost,
+      postUpdate,
+      action,
+      updatedById: "owner",
+      chosenAccess: access ?? sentAccess(currentPost, postUpdate),
+    });
+  }
 
   const insert = (id: string, type: string, fields: Fields, deleted = false) =>
     pool.query(
@@ -259,7 +277,7 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
     return lessonRequiresAccess(page) ? "pro" : "free";
   };
   const shown = async (id: string) => (await getPost(id))?.fields.access;
-  /** Everything of the form but the access, as the editor's page sends it. */
+  /** A partial update leaves access alone unless supplied. */
   const save = async (id: string, changes: Partial<Post["fields"]> = {}) => {
     const post = await getPost(id);
     if (!post) throw new Error("no post");
@@ -305,7 +323,6 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
       await pool.query(statement);
     }
     ({ getPost } = await import("@/lib/posts/read"));
-    ({ updatePost } = await import("@/lib/posts/write"));
 
     const course = { postType: "course", access: "pro" };
     await insert("live-course", "post", course);
@@ -425,7 +442,7 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
     expect([await shown(id), await site(id)]).toEqual(["free", "free"]);
   });
 
-  it("publishing a draft leaves it as the form showed it", async () => {
+  it("publishing a draft leaves it as the reader showed it", async () => {
     const id = await lesson({ state: "draft", access: "pro" });
     mocks.rails.mockClear();
     const fields = { title: "A lesson", state: "published" } as const;
@@ -853,7 +870,7 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
       expect(upsertPostToTypeSense).not.toHaveBeenCalled();
     });
 
-    it.each(["editor", "writer"])("leaves no version after a refused %s publish", async (caller) => {
+    it.each(["prefetched", "writer"])("leaves no version after a refused %s publish", async (caller) => {
       const { writePostUpdateToDatabase } = await import("@/lib/posts/write-internal");
       const id = await unversionedLesson({ state: "draft" });
       mocks.meanwhile.mockImplementationOnce(() =>
@@ -863,7 +880,7 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
         ),
       );
       const postUpdate = { id, fields: { title: id, body: "edited" } };
-      const publishing = caller === "editor"
+      const publishing = caller === "prefetched"
         ? updatePost(postUpdate, "publish")
         : writePostUpdateToDatabase({ postUpdate, action: "publish", updatedById: "owner" });
       await expect(publishing).rejects.toMatchObject({ currentState: "archived" });
@@ -890,18 +907,12 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
       expect((await device(id, "publish", "archived")).status).toBe(200);
     });
 
-    it("still saves and publishes an uncontested edit through the editor action", async () => {
-      const { savePost } = await import("@/app/(content)/posts/[slug]/edit/actions");
+    it("saves and publishes an uncontested edit through the API", async () => {
       const id = await lesson({ state: "draft" });
-      const post = await getPost(id);
-      if (!post) throw new Error("no post");
-      const edit = { id, fields: { ...post.fields, body: "edited" } };
-      expect(await savePost(edit, "save")).toMatchObject({
-        post: { fields: { body: "edited", state: "draft" } },
-      });
-      expect(await savePost(edit, "publish")).toMatchObject({
-        post: { fields: { body: "edited", state: "published" } },
-      });
+      expect((await device(id)).status).toBe(200);
+      expect(await stored(id)).toMatchObject({ body: "edited", state: "draft" });
+      expect((await device(id, "publish", "draft")).status).toBe(200);
+      expect(await stored(id)).toMatchObject({ body: "edited", state: "published" });
     });
 
     it("ignores the new option with CourseBuilder posts off", async () => {
@@ -944,7 +955,7 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
     });
 
     it("reports a delete after the edit committed", async () => {
-      const { deletePost } = await import("@/lib/posts/write");
+      const { deletePostFromDatabase: deletePost } = await import("@/lib/posts/write-internal");
       const id = await lesson({});
       mocks.afterCommit.mockImplementationOnce(() => deletePost(id));
       const response = await device(id);
@@ -959,7 +970,7 @@ describe.skipIf(!mysqlUrl)("who can watch, in the builder and on egghead.io", ()
     });
 
     it("tells the device when the post was deleted and leaves the text alone", async () => {
-      const { deletePost } = await import("@/lib/posts/write");
+      const { deletePostFromDatabase: deletePost } = await import("@/lib/posts/write-internal");
       const id = await lesson({}, "in a course");
       mocks.meanwhile.mockImplementationOnce(() => deletePost(id));
       const response = await device(id);

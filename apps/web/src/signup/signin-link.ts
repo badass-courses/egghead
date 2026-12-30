@@ -20,6 +20,11 @@ export function signInLinksAvailable() {
   return isAuthEnabled() && isLoginOnlyCanary();
 }
 
+/** Exactly "1" brings old free accounts back at sign-in (old-account.ts). Anything else is
+ * off: no email, and links already sent stop working. Accounts that came back stay. */
+export const oldAccountsBack = () =>
+  process.env["EGGHEAD_OLD_ACCOUNTS_BACK"] === "1" && signInLinksAvailable();
+
 /** A sign-in link is good for one click within this window. */
 export const SIGNIN_LINK_TTL_MS = 24 * 60 * 60 * 1000;
 

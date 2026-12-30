@@ -2,10 +2,9 @@ import 'server-only'
 
 import type { AppAbility } from '@/ability'
 import { db } from '@/db'
-import { contentResource, contentResourceResource } from '@/db/schema'
-import { getServerAuthSession } from '@/server/auth'
+import { contentResource } from '@/db/schema'
 import { subject } from '@casl/ability'
-import { and, eq, sql } from 'drizzle-orm'
+import { eq } from 'drizzle-orm'
 
 import {
 	ContentResourceSchema,
@@ -54,58 +53,4 @@ export function canUpdateContentRow(
 	row: ContentResource,
 ) {
 	return ability.can('update', subject('Content', { ...row }))
-}
-
-/**
- * Guard for writes to one stored content row (sec-20261214-041): the caller
- * must be signed in and allowed to update that row. Throws before any write.
- * A missing row is refused the same way, so callers can't probe ids.
- */
-export async function requireCanUpdateContent(resourceId: string) {
-	const { session, ability } = await getServerAuthSession()
-	const userId = session?.user?.id
-
-	if (!userId) {
-		throw new Error('Unauthorized')
-	}
-
-	const resource = await findContentRow(resourceId)
-
-	if (!resource || !canUpdateContentRow(ability, resource)) {
-		throw new Error('Unauthorized')
-	}
-
-	return { session, ability, userId, resource }
-}
-
-/**
- * True when this ability may update every event that sends this email as a
- * reminder. One email row can be attached to several events, so rewriting it
- * changes what each of those events' purchasers receive; the editor of each
- * one must be allowed to change it (sec-20261214-041 r1). An event row that
- * exists but doesn't parse can't be checked and refuses. A link to an event
- * that no longer exists reaches no purchasers and is ignored.
- */
-export async function canUpdateEveryEventUsingEmail(
-	ability: AppAbility,
-	emailId: string,
-) {
-	const links = await db.query.contentResourceResource.findMany({
-		where: and(
-			eq(contentResourceResource.resourceId, emailId),
-			eq(
-				sql`JSON_EXTRACT (${contentResourceResource.metadata}, "$.type")`,
-				'event-reminder',
-			),
-		),
-	})
-
-	for (const eventId of new Set(links.map((link) => link.resourceOfId))) {
-		const stored = await loadContentRow(eventId)
-		if (stored.status === 'missing') continue
-		if (stored.status === 'unparseable') return false
-		if (!canUpdateContentRow(ability, stored.row)) return false
-	}
-
-	return true
 }

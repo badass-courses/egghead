@@ -16,6 +16,7 @@ import {
   isEmailDeliveryEnabled,
   refuseSyntheticLoginOnlyDelivery,
   sendThroughPostmark,
+  type OutboundEmail,
 } from "./email-delivery";
 import { EmailUnansweredError } from "./email-failure";
 import { SELF_SIGN_IN_ALLOWANCE_MS, type SelfServiceAllowance } from "./erasure-self-service";
@@ -28,6 +29,23 @@ type PostmarkEmailProviderOptions = { apiKey: string | undefined; from: string }
 type VerificationAuthorization =
   | { kind: "strict" }
   | { kind: "self_service"; allowance: SelfServiceAllowance; secret: string };
+
+/** The email with a sign-in link, for every link that signs somebody in. */
+export async function signInEmail(input: {
+  readonly to: string;
+  readonly from: string;
+  readonly url: string;
+}): Promise<OutboundEmail> {
+  const email = PostPurchaseLoginEmail({
+    email: input.to,
+    host: new URL(input.url).host,
+    previewText: EGGHEAD_SIGN_IN_SUBJECT,
+    siteName: "egghead",
+    url: input.url,
+  });
+  const [html, text] = await Promise.all([render(email), render(email, { plainText: true })]);
+  return { from: input.from, to: input.to, subject: EGGHEAD_SIGN_IN_SUBJECT, text, html };
+}
 
 async function hasSignInIdentity(
   identifier: string,
@@ -81,18 +99,7 @@ export function createPostmarkEmailProvider(
       !(await hasSignInIdentity(identifier, betaAuth, deferred))
     )
       return;
-    const { host } = new URL(url);
-    const email = PostPurchaseLoginEmail({
-      email: identifier,
-      host,
-      previewText: EGGHEAD_SIGN_IN_SUBJECT,
-      siteName: "egghead",
-      url,
-    });
-    const [htmlBody, textBody] = await Promise.all([
-      render(email),
-      render(email, { plainText: true }),
-    ]);
+    const email = await signInEmail({ to: identifier, from, url });
     // Rendering/token issuance is not permission to deliver later. Re-read the
     // applicable ledger immediately before the external transport.
     if (await check(identifier)) return;
@@ -105,10 +112,7 @@ export function createPostmarkEmailProvider(
     await refuseSyntheticLoginOnlyDelivery(identifier);
     // Self-service may have no block list in `check`, so it never lifts Postmark's hold.
     const liftHold = authorization.kind === "strict" ? deferred?.liftHold : undefined;
-    await sendThroughPostmark(
-      { from, to: identifier, subject: EGGHEAD_SIGN_IN_SUBJECT, text: textBody, html: htmlBody },
-      { apiKey, isSuppressed: check, liftHold },
-    );
+    await sendThroughPostmark(email, { apiKey, isSuppressed: check, liftHold });
   }
   async function sendSignInEmail(identifier: string, url: string) {
     return deliverWithStorage(identifier, url);

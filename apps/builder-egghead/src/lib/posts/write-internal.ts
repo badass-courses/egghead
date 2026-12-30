@@ -1,6 +1,6 @@
 import 'server-only'
 
-import { revalidatePath, revalidateTag } from 'next/cache'
+import { revalidateTag } from 'next/cache'
 import { courseBuilderAdapter, db } from '@/db'
 import {
 	contentContributions,
@@ -20,6 +20,8 @@ import {
 	postVersion,
 	PostUpdate,
 	updatePostSlug,
+	firstPublication,
+	wasPublic,
 } from '@/lib/posts'
 import { guid } from '@coursebuilder/utils/guid'
 import { and, eq, inArray, isNull } from 'drizzle-orm'
@@ -81,12 +83,10 @@ export function requireStagedIndex() {
 		throw new Error('Post indexing paused')
 }
 
-export function invalidatePosts(ids: Iterable<string>, slugs: string[] = []) {
+export function invalidatePosts(ids: Iterable<string>) {
 	revalidateTag('posts', 'max')
 	revalidateTag('egghead-content', 'max')
 	for (const id of ids) revalidateTag(id, 'max')
-	revalidatePath('/posts', 'layout')
-	for (const slug of new Set(slugs)) revalidatePath(`/${slug}`)
 }
 
 export class UnknownTag extends Error {
@@ -270,12 +270,15 @@ export async function writePostUpdateToDatabase(input: {
 	const patch = sentFields(sent)
 	// A partial edit leaves a concurrent title and its address together.
 	const keepTitle = input.device && !input.device.titleSupplied
-	if (keepTitle) delete patch.title
+	if (keepTitle) {
+		delete patch.title
+		delete patch.slug
+	}
 	const changes = await savePostFields(
 		currentPost.id,
 		{
 			...patch,
-			...(!keepTitle && { slug: postSlug }),
+			...(!local && { slug: postSlug }),
 			...(chosenAccess && accessMarks(chosenAccess)),
 		},
 		local
@@ -285,8 +288,8 @@ export async function writePostUpdateToDatabase(input: {
 					videoResourceId: input.device?.videoResourceId,
 					publishing: action === 'publish',
 					checkCourseAccess: !!input.device?.reportAccess,
-					publicationFields: (row) =>
-						publicationFields(
+					publicationFields: (row) => {
+						const publication = publicationFields(
 							row,
 							currentPost,
 							sent.visibility,
@@ -294,14 +297,19 @@ export async function writePostUpdateToDatabase(input: {
 							lastKnownState,
 							input.device?.draftOnly,
 							input.device?.version,
-						),
+						)
+						if (keepTitle) return publication
+						// From the locked row: it may have been published since we read it.
+						const slug = updatePostSlug(row, sent.title, { ...patch, ...publication })
+						return { ...publication, slug }
+					},
 				}
 			: undefined,
 	)
 
 	if (changes) input.device?.reportAccess?.(changes)
 	if (local)
-		return finishCourseBuilderUpdate(currentPost, postSlug, action, !!input.device)
+		return finishCourseBuilderUpdate(currentPost, action, !!input.device)
 
 	refreshWeb([currentPost.id], [currentPost.fields.slug])
 	const updatedPost = await getPost(currentPost.id)
@@ -352,13 +360,12 @@ export class PostUpdateIncomplete extends Error {
 
 async function finishCourseBuilderUpdate(
 	current: Post,
-	slug: string,
 	action: PostAction,
 	device: boolean,
 ) {
 	const { id } = current
 	try {
-		invalidatePosts([id], [current.fields.slug, slug])
+		invalidatePosts([id])
 		refreshWeb([id], [current.fields.slug])
 		const post = await getPost(id, { initializeVersion: false })
 		if (!post) {
@@ -578,11 +585,11 @@ function publicationFields(
 	}[action]
 	// Public timestamps disappear on archive or unpublish. Keep the first
 	// publication on the stored row so a later publish retains its feed date.
+	// Some older posts are out without a date. The feeds take the day the
+	// row was made for those, so a correction must not date them today.
 	const firstPublishedAt =
-		stored.firstPublishedAt ??
-		(stored.state === 'published'
-			? (stored.publishedAt ?? stored.published_at)
-			: null) ??
+		firstPublication(stored) ??
+		(wasPublic(stored) ? row.createdAt?.toISOString() : null) ??
 		(state === 'published' ? new Date().toISOString() : null)
 	const publishedAt = state === 'published' ? firstPublishedAt : null
 	return {
@@ -621,7 +628,6 @@ export async function deletePostFromDatabase(
 		await deleteCourseBuilderResource(
 			id,
 			'post',
-			post.fields.slug,
 			device && { ...device, ownerId: post.createdById },
 		)
 		return true
@@ -666,7 +672,6 @@ type DeviceDelete = {
 export async function deleteCourseBuilderResource(
 	id: string,
 	type: 'post' | 'section',
-	slug?: string,
 	device?: DeviceDelete & { ownerId: string },
 ) {
 	requireStagedIndex()
@@ -710,7 +715,7 @@ export async function deleteCourseBuilderResource(
 	})
 	if (changes) device?.reportAccess?.(changes)
 	try {
-		invalidatePosts([id], slug ? [slug] : [])
+		invalidatePosts([id])
 		refreshWeb([id])
 		let courses: Awaited<ReturnType<typeof linkedCourses>> = new Map()
 		await eachInTurn([

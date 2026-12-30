@@ -19,7 +19,7 @@ const mocks = vi.hoisted(() => ({
   getContentResource: vi.fn(),
   createContentResource: vi.fn(),
   addResourceToResource: vi.fn(),
-  updateFields: vi.fn(),
+  save: vi.fn(),
   send: vi.fn(),
   fetch: vi.fn(),
   session: vi.fn(),
@@ -35,12 +35,15 @@ vi.mock("server-only", () => ({}));
 vi.mock("next/headers", emptyRequestScope);
 vi.mock("next/headers.js", emptyRequestScope);
 vi.mock("@/env.mjs", () => ({ env: mocks.env }));
+vi.mock("@/coursebuilder/save-transcription", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../src/coursebuilder/save-transcription")>()),
+  saveTranscription: mocks.save,
+}));
 vi.mock("@/db", () => ({
   courseBuilderAdapter: {
     getContentResource: mocks.getContentResource,
     createContentResource: mocks.createContentResource,
     addResourceToResource: mocks.addResourceToResource,
-    updateContentResourceFields: mocks.updateFields,
   },
   db: {},
 }));
@@ -89,7 +92,7 @@ const expectNoWrite = () => {
   expect(mocks.getContentResource).not.toHaveBeenCalled();
   expect(mocks.createContentResource).not.toHaveBeenCalled();
   expect(mocks.addResourceToResource).not.toHaveBeenCalled();
-  expect(mocks.updateFields).not.toHaveBeenCalled();
+  expect(mocks.save).not.toHaveBeenCalled();
   expect(mocks.send).not.toHaveBeenCalled();
 };
 
@@ -155,12 +158,12 @@ describe("transcription callbacks must be signed (sec-20261214-049)", () => {
   it("writes the transcript for a valid signed callback and fires the ready events", async () => {
     const response = await callback(signed("video_1"));
     expect(response.status).toBe(200);
-    expect(mocks.updateFields).toHaveBeenCalledWith(
-      expect.objectContaining({ id: "video_1", fields: expect.objectContaining({ srt: expect.any(String) }) }),
-    );
-    expect(mocks.createContentResource).toHaveBeenCalledWith(
-      expect.objectContaining({ id: "raw-transcript-video_1", createdById: "uploader" }),
-    );
+    expect(mocks.save).toHaveBeenCalledWith("video_1", results, {
+      transcript: expect.stringContaining("Hi"),
+      srt: expect.stringContaining("Hi"),
+      wordLevelSrt: expect.stringContaining("Hi"),
+    });
+    expect(mocks.save.mock.invocationCallOrder[0]).toBeLessThan(mocks.send.mock.invocationCallOrder[0]!);
     expect(mocks.send).toHaveBeenCalledWith(expect.objectContaining({ data: { videoResourceId: "video_1" } }));
   });
 });
@@ -182,7 +185,7 @@ describe("the provider issues signed callback URLs that the route accepts", () =
       }),
     );
     expect(response.status).toBe(200);
-    expect(mocks.updateFields).toHaveBeenCalledTimes(1);
+    expect(mocks.save).toHaveBeenCalledTimes(1);
   });
 
   it("refuses to order a transcript with no secret, rather than issue an unsigned callback", async () => {
@@ -327,6 +330,6 @@ describe("the builder answers only the CourseBuilder route it uses", () => {
   it("answers the callback", async () => {
     const response = await POST(request("POST", CALLBACK));
     expect(response.status).toBe(200);
-    expect(mocks.updateFields).toHaveBeenCalledTimes(1);
+    expect(mocks.save).toHaveBeenCalledTimes(1);
   });
 });

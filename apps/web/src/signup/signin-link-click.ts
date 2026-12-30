@@ -8,7 +8,12 @@ import { admitLoginOnlyRequest } from "../coursebuilder/login-only-response-floo
 import { GET as authGet } from "../server/auth";
 import { ConsumedSignupLink, mintLoginOnlyTokenForConsumedLink } from "../server/login-only-token";
 import { signInHop } from "./signin-hop";
-import { parseSignInLinkSecret, signInLinkNext, signInLinksAvailable } from "./signin-link";
+import {
+  oldAccountsBack,
+  parseSignInLinkSecret,
+  signInLinkNext,
+  signInLinksAvailable,
+} from "./signin-link";
 import { runtimeSignInOrigin } from "./signin-origin";
 
 export const SIGNIN_LINK_FAILURE = "[signup] Sign-in link failed alert=signin-link-failed";
@@ -28,6 +33,18 @@ function verificationFailed(origin: string) {
   return noStore(Response.redirect(new URL("/login?error=Verification", origin), 303));
 }
 
+/** Burn the link first, whatever becomes of it. */
+async function openSignInLink(value: unknown, now: Date) {
+  const secret = parseSignInLinkSecret(value);
+  const consumed = secret ? await ConsumedSignupLink.consume(secret, now) : null;
+  return consumed ? mintLoginOnlyTokenForConsumedLink(consumed, now) : null;
+}
+
+async function openOldAccountLink(value: unknown, now: Date) {
+  const { openOldAccount } = await import("./old-account");
+  return openOldAccount(value, now);
+}
+
 /**
  * POST /signin/link/continue: the button on a native-signup sign-in link.
  *
@@ -41,6 +58,9 @@ function verificationFailed(origin: string) {
  * every other mode goes to the ordinary sign-in page and a cross-site POST is
  * refused. The signup flag is not consulted: a paid buyer's welcome link keeps
  * working while new signups are paused.
+ *
+ * A link that brings an old free account back has the same page and button. Its account is
+ * made first, and only then is the link used up (old-account.ts).
  */
 export async function handleSignInLinkPost(
   request: NextRequest,
@@ -65,12 +85,11 @@ export async function handleSignInLinkPost(
     // body ends the request and the finally frees the slot.
     const form = await (await readLoginOnlyRequest(request)).formData();
     return await withLoginOnlyRequestPhase(async () => {
-      const secret = parseSignInLinkSecret(form.get("t"));
-      if (!secret) return verificationFailed(origin);
       const now = new Date();
-      const consumed = await ConsumedSignupLink.consume(secret, now);
-      if (!consumed) return verificationFailed(origin);
-      const minted = await mintLoginOnlyTokenForConsumedLink(consumed, now);
+      const minted =
+        oldAccountsBack() && form.has("a")
+          ? await openOldAccountLink(form.get("a"), now)
+          : await openSignInLink(form.get("t"), now);
       if (!minted) return verificationFailed(origin);
       const callback = new URL("/api/auth/callback/postmark", origin);
       const next = form.getAll("next");

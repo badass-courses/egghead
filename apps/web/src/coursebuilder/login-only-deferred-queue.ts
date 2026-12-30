@@ -23,6 +23,7 @@ type Waiting = {
 };
 let active = 0;
 let dropped = 0;
+let spare: "free" | "taken" = "free";
 const waiting: Waiting[] = [];
 const places = new AsyncLocalStorage<{
   readonly leave: () => void;
@@ -84,6 +85,25 @@ function start(job: Waiting) {
         return job.reject(error);
       },
     );
+}
+
+/** Work that nobody was told about, in one place of its own beside the members' two, so
+ * however long it takes, no member's email waits for it. It starts only while none of those
+ * runs or waits, and never waits itself: otherwise it doesn't run, and the answer is false.
+ */
+export async function runSpareLoginOnlyDeferredWork(
+  run: () => Promise<void>,
+  latestStartAt: number,
+): Promise<boolean> {
+  // Nothing waits while no place is taken.
+  if (spare === "taken" || active > 0 || performance.now() >= latestStartAt) return false;
+  spare = "taken";
+  try {
+    await run();
+    return true;
+  } finally {
+    spare = "free";
+  }
 }
 
 /** latestStartAt is derived from this request's application-entry time minus

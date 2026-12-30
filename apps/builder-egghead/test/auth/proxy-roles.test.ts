@@ -8,7 +8,7 @@ import { proxy } from "../../src/proxy";
 
 type SessionUser = { id: string; role?: string; roles: { name: string }[] };
 const visit = async (user: SessionUser) => {
-  const request = Object.assign(new NextRequest("https://builder.test/posts/some-lesson/edit"), {
+  const request = Object.assign(new NextRequest("https://builder.test/"), {
     auth: { user },
   });
   const response = await Promise.resolve(Reflect.apply(proxy, undefined, [request, {}]));

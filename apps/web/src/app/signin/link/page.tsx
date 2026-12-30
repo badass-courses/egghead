@@ -2,7 +2,13 @@ import { PendingAction } from "../../loading-states";
 import Link from "next/link";
 import { Suspense } from "react";
 import { Container } from "@egghead/ui/container";
-import { parseSignInLinkSecret, signInLinkNext } from "../../../signup/signin-link";
+import {
+  oldAccountsBack,
+  parseSignInLinkSecret,
+  signInLinkNext,
+} from "../../../signup/signin-link";
+import { LinkBehindHash } from "./link-behind-hash";
+import { SignInButton } from "./sign-in-button";
 
 export const metadata = {
   title: "Sign in | egghead",
@@ -17,18 +23,9 @@ type Props = { searchParams: Promise<Record<string, string | string[] | undefine
 async function SignInLinkAction({ searchParams }: Props) {
   const query = await searchParams;
   const secret = parseSignInLinkSecret(query["t"]);
-  return secret ? (
-    <form action="/signin/link/continue" method="post">
-      <input name="t" type="hidden" value={secret} />
-      <input name="next" type="hidden" value={signInLinkNext(query["next"])} />
-      <button
-        className="w-full rounded-md bg-foreground px-4 py-3 font-bold text-background"
-        type="submit"
-      >
-        Sign in
-      </button>
-    </form>
-  ) : (
+  const next = signInLinkNext(query["next"]);
+  if (secret) return <SignInButton name="t" next={next} value={secret} />;
+  const over = (
     <>
       <p className="font-semibold text-muted-foreground">
         This link has expired or was already used.
@@ -38,6 +35,8 @@ async function SignInLinkAction({ searchParams }: Props) {
       </Link>
     </>
   );
+  // A link that brings an old account back has its code behind the `#`.
+  return oldAccountsBack() ? <LinkBehindHash next={next} over={over} /> : over;
 }
 
 /**
@@ -52,6 +51,10 @@ export default function SignInLinkPage({ searchParams }: Props) {
         <Suspense fallback={<PendingAction label="Checking your sign-in link" />}>
           <SignInLinkAction searchParams={searchParams} />
         </Suspense>
+        {/* Without scripts the button never replaces the line above. */}
+        <noscript>
+          <p>Turn on JavaScript in your browser to sign in with this link.</p>
+        </noscript>
       </section>
     </Container>
   );

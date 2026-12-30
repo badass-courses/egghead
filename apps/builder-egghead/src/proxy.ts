@@ -1,6 +1,6 @@
 import { MEMBER_PATH, SETUP_PATH } from '@egghead/core/membership-request'
 import { NextResponse, type NextRequest } from 'next/server'
-import { decideAccess } from '@/server/access-policy'
+import { decideAccess, isEditorBookmark } from '@/server/access-policy'
 
 /**
  * Closes the builder's pages and API routes to anyone without a contributor or
@@ -9,6 +9,19 @@ import { decideAccess } from '@/server/access-policy'
  */
 export async function proxy(req: NextRequest, context = {}) {
 	const { pathname } = req.nextUrl
+	// Old bookmarks need neither sign-in nor a content lookup. The response
+	// is identical even when the bookmark never pointed to a real post.
+	if (req.method === 'GET' && !req.headers.has('next-action') && isEditorBookmark(pathname)) {
+		return new NextResponse(
+			'<!doctype html><html lang="en"><head><meta charset="utf-8">' +
+			'<meta name="viewport" content="width=device-width,initial-scale=1">' +
+			'<title>Publishing on egghead</title></head><body><main><p>' +
+			'Publishing now goes through <a href="mailto:support@egghead.io">support@egghead.io</a>.' +
+			'</p></main></body></html>',
+			{ headers: { 'Content-Type': 'text/html; charset=utf-8', 'X-Robots-Tag': 'noindex' } },
+		)
+	}
+
 	// The handlers verify the signed body. Apply the anonymous policy before
 	// loading editor auth and its Rails dependencies, even for server actions.
 	if (req.method === 'POST' && (pathname === MEMBER_PATH || pathname === SETUP_PATH)) {

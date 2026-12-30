@@ -1,7 +1,7 @@
 import 'server-only'
 
 import { revalidateTag } from 'next/cache'
-import { courseBuilderAdapter, db } from '@/db'
+import { db } from '@/db'
 import { contentResource, contentResourceResource } from '@/db/schema'
 import type { AppAbility } from '@/ability'
 import { subject } from '@casl/ability'
@@ -11,14 +11,8 @@ import { ContentFailure } from '@egghead/core/contracts/content'
 import { headlessPublishingEnabled } from './content/headless'
 import { recordPostWrite } from './posts/post-audit'
 import { inngest } from '@/inngest/inngest.server'
-import { getServerAuthSession } from '@/server/auth'
-import {
-	canEditVideoThroughPosts,
-	findStoredParentPosts,
-	findStoredVideo,
-} from '@/server/video-parent-access'
-import { and, eq, isNull, sql } from 'drizzle-orm'
-import { z } from 'zod'
+import { canEditVideoThroughPosts } from '@/server/video-parent-access'
+import { and, eq, isNull } from 'drizzle-orm'
 
 import { VIDEO_RESOURCE_CREATED_EVENT, VIDEO_SRT_READY_EVENT } from '@coursebuilder/core/events/video'
 import { VIDEO_TRANSCRIPT_READY_EVENT } from '@coursebuilder/core/events/video'
@@ -29,34 +23,6 @@ import {
 } from '@coursebuilder/core/providers/deepgram'
 
 import { DeepgramResponseSchema, type DeepgramResults } from './transcript-deepgram-response'
-
-/**
- * Server-only. The transcript editor's action lives in ./transcript-actions,
- * so getTranscript and the writer get no Next action id.
- */
-
-export async function getTranscript(videoResourceId?: string | null) {
-	if (!videoResourceId) {
-		return null
-	}
-	const query = sql`
-    SELECT
-      JSON_EXTRACT (${contentResource.fields}, "$.transcript") AS transcript
-    FROM
-      ${contentResource}
-    WHERE
-      type = 'videoResource'
-      AND id = ${videoResourceId};
- `
-	return db
-		.execute(query)
-		.then((result) => {
-			return (result.rows[0] as { transcript: string | null })?.transcript
-		})
-		.catch((error) => {
-			return error
-		})
-}
 
 type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0]
 type Row = typeof contentResource.$inferSelect
@@ -235,14 +201,6 @@ const invalidTranscript = () => new ContentFailure({
 	message: 'Start with get_transcript with timestamps. Supply nonempty punctuated_word and sentence text, with ordered times within the video.',
 })
 
-export async function updateTranscriptForCaller(rawId: unknown, rawResponse: unknown) {
-	const id = z.string().min(1).safeParse(rawId)
-	if (!id.success) throw new Error('Invalid transcript update')
-	const { session, ability } = await getServerAuthSession()
-	if (!session?.user) throw new Error('Unauthorized')
-	await saveTranscript(ability, id.data, rawResponse)
-}
-
 function renderTranscript(results: DeepgramResults) {
 	return {
 		srt: srtFromTranscriptResult(results),
@@ -251,59 +209,40 @@ function renderTranscript(results: DeepgramResults) {
 	}
 }
 
-/** The editor and the device use the same words for the transcript and both caption formats. */
+/** Use the same words for the transcript and both caption formats. */
 export async function saveTranscript(
 	ability: AppAbility,
 	requestedId: string,
 	input: unknown,
-	edit?: Edit,
+	edit: Edit,
 ) {
 	const parsed = DeepgramResponseSchema.safeParse(input)
-	if (!parsed.success) {
-		if (edit) throw invalidTranscript()
-		throw new Error('Invalid transcript update')
-	}
+	if (!parsed.success) throw invalidTranscript()
 	const { deepgramResults } = parsed.data
-	async function save() {
-		if (edit || headlessPublishingEnabled()) {
-			return db.transaction(async (tx) => {
-				const { video, posts, raw, current, deepgramResults: stored } = await currentTranscript(tx, ability, requestedId)
-				if (edit && current.version !== edit.version)
-					throw new ContentFailure({ code: 'Conflict', message: 'Transcript changed. Read get_transcript again.' })
-				checkText(deepgramResults)
-				checkTimes(deepgramResults, stored, video.fields?.duration)
-				if (!captionsMatchPage(deepgramResults) && captionsMatchPage(stored))
-					throw new ContentFailure({
-						code: 'InvalidTranscript',
-						message: 'The captions and page text disagree. Correct punctuated_word in words and sentence text in paragraphs before saving.',
-					})
-				const fields = renderTranscript(deepgramResults)
-				if (!fields.transcript.trim() || !fields.srt.trim() || !fields.wordLevelSrt.trim()) throw invalidTranscript()
-				await storeFields(tx, raw, { deepgramResults })
-				await storeFields(tx, video, fields)
-				await auditPosts(tx, posts, edit?.audit)
-				return { videoResourceId: video.id, ...fields }
+	const { videoResourceId, transcript, srt, wordLevelSrt } = await db.transaction(async (tx) => {
+		const { video, posts, raw, current, deepgramResults: stored } = await currentTranscript(tx, ability, requestedId)
+		if (current.version !== edit.version)
+			throw new ContentFailure({ code: 'Conflict', message: 'Transcript changed. Read get_transcript again.' })
+		checkText(deepgramResults)
+		checkTimes(deepgramResults, stored, video.fields?.duration)
+		if (!captionsMatchPage(deepgramResults) && captionsMatchPage(stored))
+			throw new ContentFailure({
+				code: 'InvalidTranscript',
+				message: 'The captions and page text disagree. Correct punctuated_word in words and sentence text in paragraphs before saving.',
 			})
-		}
-		const video = await findStoredVideo(requestedId)
-		if (!video) throw new Error('Video resource not found.')
-		if (!canEditVideoThroughPosts(ability, await findStoredParentPosts(video.id)))
-			throw new Error('Unauthorized')
 		const fields = renderTranscript(deepgramResults)
-		await courseBuilderAdapter.updateContentResourceFields({
-			id: `raw-transcript-${video.id}`, fields: { deepgramResults },
-		})
-		await courseBuilderAdapter.updateContentResourceFields({ id: video.id, fields })
+		if (!fields.transcript.trim() || !fields.srt.trim() || !fields.wordLevelSrt.trim()) throw invalidTranscript()
+		await storeFields(tx, raw, { deepgramResults })
+		await storeFields(tx, video, fields)
+		await auditPosts(tx, posts, edit.audit)
 		return { videoResourceId: video.id, ...fields }
-	}
-	const { videoResourceId, transcript, srt, wordLevelSrt } = await save()
+	})
 	try {
 		await inngest.send({ name: VIDEO_TRANSCRIPT_READY_EVENT, data: { videoResourceId } })
 		if (srt && wordLevelSrt)
 			await inngest.send({ name: VIDEO_SRT_READY_EVENT, data: { videoResourceId } })
 		revalidateTag('posts', 'max')
-	} catch (error) {
-		if (!edit) throw error
+	} catch {
 		throw new ContentFailure({
 			code: 'TranscriptSavedIncomplete', id: videoResourceId,
 			message: 'Transcript saved. Read it again and resubmit with the new version to refresh captions.',
