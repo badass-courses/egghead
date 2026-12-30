@@ -24,6 +24,8 @@ afterEach(() => {
 const holds = (target: unknown) => io.execute.mockResolvedValue([[{ target }]]);
 
 const elsewhere = [
+  "//example",
+  "//example/page",
   "//example.test",
   "//example.test/page",
   "/\\example.test",
