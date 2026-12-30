@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { after, beforeEach, test } from "node:test";
+import { after, beforeEach, test, type TestContext } from "node:test";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { drizzle } from "drizzle-orm/mysql2";
 import { ne } from "drizzle-orm";
@@ -46,6 +46,7 @@ await pool.query(
   "CREATE TABLE egghead_ErasureSuppression (hmac CHAR(64) PRIMARY KEY, liftedAt DATETIME)",
 );
 beforeEach(async () => {
+  process.env["CUSTOMERIO_APP_API_KEY"] = "synthetic-reader";
   process.env["EGGHEAD_MARKETING_CIO_REPORTS"] = "true";
   process.env["EGGHEAD_MARKETING_OPT_OUT"] = "true";
   process.env["EGGHEAD_MARKETING_HMAC_KEY"] = key;
@@ -62,11 +63,11 @@ function report(
 ) {
   return parseReport(Buffer.from(JSON.stringify({ event_id, data: fields, timestamp, metric })));
 }
-async function clicked() {
+async function clicked(kind: "user" | "contact" | "cio" = "contact", identifier = contact) {
   await db.insert(stops).values({
     id: "original",
-    kind: "contact",
-    identifier: contact,
+    kind,
+    identifier,
     refusedAt: new Date(0),
     endedAt: click,
     endReason: "click",
@@ -112,10 +113,8 @@ void test("an older direct unsubscribe for a known recipient counts even if it a
   assert.equal(await saveReport(db, report({ ...data, recipient: email }, now - 86400)), "saved");
   assert.equal((await rows()).filter((r) => !r.endedAt).length, 3);
 });
-void test("only an earlier echo without a recipient can be ignored after a click", async () => {
+void test("a late direct refusal still counts for an unfamiliar or malformed recipient", async () => {
   await clicked();
-  assert.equal(await saveReport(db, report(data, now - 6)), "older");
-  assert.equal((await rows()).length, 1);
   await mapInOrder(["unknown@example.invalid", "malformed"], async (recipient) => {
     const event = report({ recipient, customer_id: contact }, now - 6, recipient);
     assert.equal(await saveReport(db, event), "saved");
@@ -140,7 +139,6 @@ for (const complete of [false, true]) {
   void test(
     "global unsubscribe with empty choices when every identity is covered: " + String(complete),
     async (t) => {
-      process.env["CUSTOMERIO_APP_API_KEY"] = "synthetic-reader";
       t.mock.method(globalThis, "fetch", async () =>
         Response.json({
           customer: {
@@ -176,47 +174,144 @@ void test("a case mismatch on lookup stays separate even though contacts are sto
   assert.equal(new Set(saved.map((row) => row.eventKey)).size, 3);
 });
 
-for (const offset of [0, 1]) {
-  void test("an echo " + offset + " seconds after a click needs a delayed read", async () => {
-    await clicked();
-    assert.equal(await saveReport(db, report(data, now - 5 + offset)), "recheck");
-    assert.equal((await rows()).length, 1);
-  });
+function customer(id: string, cio_id: string, address: string, unsubscribed: boolean) {
+  return {
+    id,
+    identifiers: { id, cio_id, email: address },
+    attributes: { cio_id, email: address, unsubscribed: String(unsubscribed) },
+    unsubscribed,
+  };
 }
-void test("a late echo still checks a click near its timestamp, while a later refusal counts", async () => {
-  await clicked();
-  await db
-    .update(stops)
-    .set({ endedAt: new Date((now - 3600) * 1000) })
-    .where(ne(stops.kind, "key"));
-  assert.equal(await saveReport(db, report(data, now - 3001)), "recheck");
-  assert.equal(await saveReport(db, report(data, now - 2999)), "saved");
+
+async function lookup(
+  t: TestContext,
+  event: ReturnType<typeof report>,
+  ...answers: ReturnType<typeof customer>[]
+) {
+  t.mock.method(globalThis, "fetch", async () => {
+    const next = answers.shift();
+    assert.ok(next, "unexpected lookup");
+    return Response.json({ customer: next });
+  });
+  const read = await readPreference(event);
+  assert.equal(read.status, "refused");
+  assert.equal(answers.length, 0);
+  return read.report;
+}
+
+for (const timestamp of [now - 86400, now, now + 86400, null, "bad"]) {
+  void test(
+    "a contact-only echo finds the member's pending restart regardless of time " +
+      String(timestamp),
+    async (t) => {
+      await clicked("user", "member");
+      const event = await lookup(
+        t,
+        report({ customer_id: contact }, timestamp),
+        customer(contact, "provider", email, true),
+      );
+      assert.equal(await saveReport(db, event), "recheck");
+      assert.equal((await rows()).length, 1);
+    },
+  );
+}
+
+void test("a profile read for an open contact still records the new address", async (t) => {
+  await saveReport(
+    db,
+    report({ customer_id: contact }, now, "old", "cio_subscription_preferences_changed"),
+  );
+  const event = await lookup(
+    t,
+    report({ customer_id: contact, email_address: email }),
+    customer(contact, "provider", email, true),
+  );
+  assert.equal(await saveReport(db, event), "saved");
+  assert.deepEqual(
+    (await rows()).filter((row) => row.eventKey === event.key).map((row) => row.identifier),
+    [hash, "provider", contact],
+  );
 });
-for (const timestamp of [1, now + 86400, null, "not-a-time", true]) {
-  void test("an echo without a reliable time counts (" + String(timestamp) + ")", async () => {
-    await clicked();
-    assert.equal(await saveReport(db, report(data, timestamp)), "saved");
-  });
+
+const otherAddress = "other@example.invalid";
+const otherHash = await suppressionHmac(otherAddress, key);
+for (const firstPending of [true, false]) {
+  void test(
+    "only the other profile's own refusal is saved while a restart waits, first pending " +
+      String(firstPending),
+    async (t) => {
+      await clicked(firstPending ? "contact" : "cio", firstPending ? contact : "other");
+      const event = await lookup(
+        t,
+        report({ customer_id: contact, cio_id: "other" }),
+        customer(contact, "provider", email, !firstPending),
+        customer("another", "other", otherAddress, firstPending),
+      );
+      assert.equal(await saveReport(db, event), "conflict-recheck");
+      const saved = await rows();
+      const open = saved.filter((row) => !row.endedAt);
+      assert.deepEqual(
+        open.map((row) => row.identifier),
+        firstPending ? [otherHash, "other", "another"] : [hash, "provider", contact],
+      );
+      assert.equal(new Set(open.map((row) => row.eventKey)).size, 3);
+      assert.ok(
+        open.every((row) => row.source === "customerio-conflict" && row.eventKey !== event.key),
+      );
+      assert.equal(await saveReport(db, event), "conflict-recheck");
+      assert.deepEqual(await rows(), saved);
+    },
+  );
 }
-for (const [kind, identifier] of [
-  ["user", "member"],
-  ["contact", contact],
-  ["address", hash],
-  ["cio", "provider"],
-] as const) {
-  void test("an already covered " + kind + " needs no second refusal for an echo", async () => {
-    await db.insert(stops).values({
-      id: "existing",
-      kind,
-      identifier,
-      source: "mail-page",
-      eventKey: "existing",
-      refusedAt: new Date(),
-    });
-    assert.equal(await saveReport(db, report()), "covered");
-    assert.equal((await rows()).length, 1);
-  });
-}
+void test("the pending profile's old flag cannot refuse for a profile that allows mail", async (t) => {
+  await clicked();
+  const event = await lookup(
+    t,
+    report({ customer_id: contact, cio_id: "other" }),
+    customer(contact, "provider", email, true),
+    customer("another", "other", otherAddress, false),
+  );
+  assert.equal(await saveReport(db, event), "conflict-recheck");
+  assert.deepEqual(
+    (await rows()).map((row) => row.id),
+    ["original"],
+  );
+});
+void test("a confirmed restart allows the remaining refusal without repeating the other profile", async (t) => {
+  await clicked();
+  const event = await lookup(
+    t,
+    report({ customer_id: contact, cio_id: "other" }),
+    customer(contact, "provider", email, true),
+    customer("another", "other", otherAddress, true),
+  );
+  assert.equal(await saveReport(db, event), "conflict-recheck");
+  const partial = (await rows()).filter((row) => !row.endedAt);
+  assert.deepEqual(
+    partial.map((row) => row.identifier),
+    [otherHash, "other", "another"],
+  );
+  const confirmed = { confirmedRestartKey: "earlier" };
+  assert.equal(await saveReport(db, event, undefined, confirmed), "conflict");
+  const finished = await rows();
+  assert.equal(finished.length, 7);
+  assert.ok(partial.every((row) => finished.some((saved) => saved.id === row.id)));
+  assert.equal(new Set(finished.filter((row) => !row.endedAt).map((row) => row.eventKey)).size, 6);
+  assert.equal(await saveReport(db, event, undefined, confirmed), "conflict");
+  assert.deepEqual(await rows(), finished);
+});
+void test("without a click a conflict still saves each identifier separately", async (t) => {
+  const event = await lookup(
+    t,
+    report({ customer_id: contact, cio_id: "other" }),
+    customer(contact, "provider", email, false),
+    customer("another", "other", otherAddress, true),
+  );
+  assert.equal(await saveReport(db, event), "conflict");
+  const saved = await rows();
+  assert.equal(saved.length, 6);
+  assert.equal(new Set(saved.map((row) => row.eventKey)).size, 6);
+});
 void test("an unconfirmed click still waits after ten minutes and only its own confirmation counts", async () => {
   await clicked();
   const event = report(data, now - 86400, "preference", "cio_subscription_preferences_changed");
@@ -262,7 +357,10 @@ void test("a failed address write rolls back the whole conflict and a retry can 
 void test("an incomplete click record cannot override a refusal", async () => {
   await clicked();
   await db.update(stops).set({ endingKey: null }).where(ne(stops.kind, "key"));
-  assert.equal(await saveReport(db, report(data, now - 1)), "saved");
+  assert.equal(
+    await saveReport(db, report(data, now - 1, "notice", "cio_subscription_preferences_changed")),
+    "saved",
+  );
 });
 void test("a proven conflicting link does not let a covered ID hide the other address", async () => {
   await db.insert(stops).values([

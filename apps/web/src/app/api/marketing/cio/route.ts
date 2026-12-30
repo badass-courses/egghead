@@ -61,22 +61,16 @@ async function receive(request: Request, signal: AbortSignal) {
     return reply(200);
   }
   signal.throwIfAborted();
-  const outcome =
-    report.kind === "preferences"
-      ? "preferences"
-      : await saveReport(getEggheadDatabase(), report, signal);
-  if (outcome === "conflict" || outcome === "blocked") reportAlert(outcome, report);
-  if (outcome === "preferences" || outcome === "recheck") {
+  if (report.kind === "preferences" || !report.direct) {
     const result = await inngest.send({
       name: "egghead/marketing.preferences",
       id: report.key,
-      data: {
-        payload: sealPreference(report),
-        reference: report.reference,
-        delayed: outcome === "recheck",
-      },
+      data: { payload: sealPreference(report), reference: report.reference },
     });
     if (!result.ids.length) throw new Error("Preference check unavailable");
+  } else {
+    const outcome = await saveReport(getEggheadDatabase(), report, signal);
+    if (outcome === "conflict" || outcome === "blocked") reportAlert(outcome, report);
   }
   return reply(200);
 }

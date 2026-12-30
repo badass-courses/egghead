@@ -6,7 +6,7 @@ export const reportsEnabled = () =>
 
 export type MarketingReportEvents = {
   "egghead/marketing.preferences": {
-    data: { payload: string; reference: string; delayed: boolean };
+    data: { payload: string; reference: string };
   };
 };
 

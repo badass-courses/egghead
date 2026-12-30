@@ -21,7 +21,7 @@ export const marketingPreferenceCheck = inngest.createFunction(
   { event: "egghead/marketing.preferences" },
   async ({ event, step }) => {
     const read = () => checkPreference(event.data.payload);
-    const result = event.data.delayed ? "recheck" : await step.run("Read email preference", read);
+    const result = await step.run("Read email preference", read);
     if (result !== "recheck") return result;
     // A restart may still be in flight. Only a fresh read can settle it.
     await step.sleep("Wait for the restart", "10m");

@@ -39,6 +39,10 @@ export async function checkPreference(payload: string) {
       return "unchanged";
     }
     const result = await saveReport(getEggheadDatabase(), current.report);
+    if (result === "conflict-recheck") {
+      reportAlert("conflict", report);
+      return "recheck";
+    }
     if (result === "conflict" || result === "blocked") reportAlert(result, report);
     return result;
   } catch {

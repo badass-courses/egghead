@@ -33,7 +33,15 @@ const customer = z.object({
   id: z.string().nullish(),
   cio_id: z.string().nullish(),
   email: z.string().nullish(),
+  identifiers: z
+    .object({
+      id: z.string().nullish(),
+      cio_id: z.string().nullish(),
+      email: z.string().nullish(),
+    })
+    .optional(),
   attributes: z.object({
+    cio_id: z.string().nullish(),
     unsubscribed: flag.nullish(),
     email: z.string().nullish(),
     cio_subscription_preferences: z.unknown().optional(),
@@ -42,7 +50,15 @@ const customer = z.object({
 const results = z.object({ results: z.array(z.object({ cio_id: z.string() })) });
 const preferences = z.object({
   channels: z.object({ email: flag.optional() }).optional(),
-  topics: z.object({ topic_5: flag.optional(), topic_6: flag.optional() }).optional(),
+  topics: z
+    .object({
+      topic_5: flag.optional(),
+      topic_6: flag.optional(),
+      topic_7: flag.optional(),
+      topic_8: flag.optional(),
+      topic_9: flag.optional(),
+    })
+    .optional(),
 });
 
 async function readCustomer(path: string): Promise<unknown> {
@@ -67,7 +83,16 @@ async function profile(id: string, providerId: boolean): Promise<z.infer<typeof 
   );
   if (result === null) return null;
   const found = z.object({ customer }).parse(result).customer;
-  return { ...found, cio_id: found.cio_id ?? (providerId ? id : undefined) };
+  return {
+    ...found,
+    id: reportId(found.identifiers?.id, found.id, providerId ? "" : id),
+    cio_id: reportId(
+      found.identifiers?.cio_id,
+      found.attributes.cio_id,
+      found.cio_id,
+      providerId ? id : "",
+    ),
+  };
 }
 
 async function byEmail([email, ...others]: string[]): Promise<z.infer<typeof customer> | null> {
@@ -94,9 +119,28 @@ function choice(found: z.infer<typeof customer>) {
   const count = [topics?.topic_5, topics?.topic_6].filter(
     (value) => value === false || value === "false",
   ).length;
-  if (count === 2) return "off";
-  return count === 1 ? "partial" : "unchanged";
+  const otherTopicOn = [topics?.topic_7, topics?.topic_8, topics?.topic_9].some(
+    (value) => value === true || value === "true",
+  );
+  if (count === 2 && !otherTopicOn) return "off";
+  return count ? "partial" : "unchanged";
 }
+
+function profileChoice(found: z.infer<typeof customer>) {
+  return {
+    contact: reportId(found.id),
+    profile: reportId(found.cio_id),
+    addresses: [
+      ...new Set(
+        [found.identifiers?.email, found.attributes.email, found.email]
+          .map(reportAddress)
+          .filter(Boolean),
+      ),
+    ],
+    choice: choice(found),
+  };
+}
+export type ProfileChoice = ReturnType<typeof profileChoice>;
 
 /** Read the named profile too if the contact lookup doesn't confirm it. */
 export async function readPreference(report: Report) {
@@ -113,25 +157,23 @@ export async function readPreference(report: Report) {
     if (!fallback) return { status: "missing" } as const;
     matches.push(fallback);
   }
+  const checks = matches.map(profileChoice);
   const contacts = [
-    ...new Set([report.contact, ...matches.map((found) => reportId(found.id))].filter(Boolean)),
+    ...new Set([report.contact, ...checks.map((check) => check.contact)].filter(Boolean)),
   ];
   const profiles = [
-    ...new Set([report.profile, ...matches.map((found) => reportId(found.cio_id))].filter(Boolean)),
+    ...new Set([report.profile, ...checks.map((check) => check.profile)].filter(Boolean)),
   ];
   const addresses = [
-    ...report.addresses,
-    ...matches.flatMap((found) =>
-      [reportAddress(found.email), reportAddress(found.attributes.email)].filter(Boolean),
-    ),
+    ...new Set([...report.addresses, ...checks.flatMap((check) => check.addresses)]),
   ];
-  const choices = new Set(matches.map(choice));
   const conflict =
     contacts.length > 1 ||
     profiles.length > 1 ||
     new Set(addresses.map(normalizeSuppressionEmail)).size > 1;
-  if (!choices.has("off")) {
-    if (choices.has("partial")) console.info("marketing_report count=1 single_topic_off");
+  if (checks.some((check) => check.choice === "partial"))
+    console.info("marketing_report count=1 partial_topics");
+  if (!checks.some((check) => check.choice === "off")) {
     return { status: "unchanged", conflict } as const;
   }
   return {
@@ -139,6 +181,7 @@ export async function readPreference(report: Report) {
     report: {
       ...report,
       kind: "preferences",
+      checks,
       contacts,
       profiles,
       addresses,
