@@ -35,7 +35,7 @@ const [podcast = ""] = Object.keys(names.podcast);
 const params = Promise.resolve({ slug: lesson });
 const pages = [
   { page: "lessons", open: () => LessonPage({ params }), lookups: 2, found: "NEXT_REDIRECT" },
-  { page: "embed", open: () => EmbedPage({ params }), lookups: 2, found: "NEXT_HTTP_ERROR" },
+  { page: "embed", open: () => EmbedPage({ params }), lookups: 3, found: "NEXT_HTTP_ERROR" },
   { page: "talks", open: () => TalkPage({ params }), lookups: 1, found: "NEXT_REDIRECT" },
   {
     page: "courses",

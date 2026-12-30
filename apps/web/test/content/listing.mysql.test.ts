@@ -14,6 +14,7 @@ import { topSearchInstructors } from "../../src/content/instructors";
 import { getLessonById, getLessonBySlug } from "../../src/content/lesson";
 import { getLessonPlayback } from "../../src/content/lesson-playback";
 import { otherContentPath } from "../../src/content/old-lesson-address";
+import { renamedPost } from "../../src/content/renamed-post";
 import { getPublicContentBySlug } from "../../src/content/public-resource";
 import { PublicContentPage } from "../../src/content/public-resource-page";
 import { publishedResourceSql } from "../../src/content/publication";
@@ -68,6 +69,15 @@ const named = (slug: string, type: string, fields: object) => [
   type,
   "x",
   JSON.stringify({ slug, title: slug, ...fields }),
+];
+/** What `renamedPost` answers for a post at this address. */
+const pageAt = (path: string) => ({ slug: path.slice(path.lastIndexOf("/") + 1), path });
+/** A post with the id and the ending that belong together, as the builder makes them. */
+const retitled = (ending: string, fields: object, type = "post") => [
+  `post_${ending}`,
+  type,
+  "x",
+  JSON.stringify({ slug: `new-words~${ending}`, title: "New words", ...fields }),
 ];
 const picture = (who: string) => `https://avatars.githubusercontent.com/${who}.png`;
 
@@ -242,6 +252,94 @@ describe.skipIf(!testUrl)("archive plans and public listing parity", () => {
     if (page.kind !== "page") throw new Error("Expected an article page");
     expect(page.results.map((item) => item.id)).toEqual(["override", "post", "native"]);
     expect(page.pagination.total).toBe(3);
+  });
+
+  describe("a post with a new title", () => {
+    const lesson = { postType: "lesson", state: "published", visibility: "public" };
+    beforeEach(async () => {
+      await db.query("SAVEPOINT renamed");
+      await db.query(
+        "INSERT INTO egghead_ContentResource (id, type, createdById, fields) VALUES ?",
+        [
+          [
+            retitled("solo1", lesson),
+            retitled("incls", lesson),
+            retitled("class", { ...lesson, postType: "course" }),
+            retitled("artic", { ...lesson, postType: "article" }),
+            retitled("talks", { ...lesson, postType: "talk" }),
+            retitled("showx", {
+              ...lesson,
+              postType: "podcast",
+              contentResourceKind: "podcast-show",
+            }),
+            retitled("quiet", { ...lesson, visibility: "unlisted" }),
+            retitled("priva", { ...lesson, visibility: "private" }),
+            retitled("trash", { ...lesson, visibilityState: "trashed" }),
+            retitled("draft", { ...lesson, state: "draft" }),
+            retitled("archi", { ...lesson, state: "archived" }),
+            retitled("goner", lesson),
+            retitled("noslu", { ...lesson, slug: null }),
+            retitled("event", { ...lesson, postType: "event" }),
+            retitled("video", { state: "published" }, "videoResource"),
+          ],
+        ],
+      );
+      await db.query(
+        "INSERT INTO egghead_ContentResourceResource (resourceOfId, resourceId, position) VALUES ('post_class', 'post_incls', 0)",
+      );
+      await db.query(
+        "UPDATE egghead_ContentResource SET deletedAt = NOW() WHERE id = 'post_goner'",
+      );
+    });
+    afterEach(async () => {
+      await db.query("ROLLBACK TO SAVEPOINT renamed");
+    });
+
+    it.each([
+      ["solo1", "lesson", "/new-words~solo1"],
+      ["incls", "lesson", "/new-words~class/new-words~incls"],
+      ["class", "course", "/new-words~class"],
+      ["artic", "article", "/new-words~artic"],
+      ["talks", "talk", "/new-words~talks"],
+      ["showx", "podcast", "/new-words~showx"],
+    ] as const)("is found by the ending of its old address: %s, a %s", async (end, kind, path) => {
+      expect(await renamedPost(`old-words~${end}`)).toEqual(pageAt(path));
+      expect(await renamedPost(`old-words~${end}`, kind)).toEqual(pageAt(path));
+      expect(await renamedPost(`old-words~${end}`, "campaign")).toBeNull();
+      // Nothing but the id is searched, so the lookup reads one row.
+      const lookup = queries.findLast(({ params }) => params[0] === `post_${end}`);
+      expect(await plan(lookup?.sql ?? "", lookup?.params ?? [])).toMatch(
+        /Rows fetched before execution.*rows=1 loops=1/,
+      );
+    });
+
+    it.each(["quiet", "priva", "trash", "draft", "archi", "goner", "noslu", "event", "video"])(
+      "is not found when it isn't public, no more than a made-up one: %s",
+      async (ending) => {
+        expect(await renamedPost(`old-words~${ending}`)).toBeNull();
+        expect(await renamedPost("old-words~zzzzz")).toBeNull();
+      },
+    );
+
+    it("stands in the sitemap and the search index under its new address only", async () => {
+      const rename = (words: string) =>
+        db.query(
+          "UPDATE egghead_ContentResource SET fields = JSON_SET(fields, '$.slug', ?) WHERE id = 'post_solo1'",
+          [`${words}~solo1`],
+        );
+      const listed = async () => {
+        const documents = await loadSearchIndexDocuments();
+        return [
+          (await inSitemap()).filter((path) => path.endsWith("~solo1")),
+          documents.filter(({ id }) => id === "post_solo1").map(({ path }) => path),
+        ];
+      };
+      expect(await listed()).toEqual([["/new-words~solo1"], ["/new-words~solo1"]]);
+      await rename("newer-words");
+      expect(await listed()).toEqual([["/newer-words~solo1"], ["/newer-words~solo1"]]);
+      expect(await renamedPost("new-words~solo1")).toEqual(pageAt("/newer-words~solo1"));
+      expect(await renamedPost("old-words~solo1")).toEqual(pageAt("/newer-words~solo1"));
+    });
   });
 
   describe("what is unlisted", () => {
