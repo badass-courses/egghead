@@ -431,6 +431,26 @@ describe("isolated collection, not replayed emission", () => {
     });
     expect(JSON.stringify(output)).not.toContain("private");
   });
+  it("an owner nobody can read is an error a person sees, and the others go on", async () => {
+    const { input, deps, broken, send, states } = fixture();
+    broken.clear();
+    deps.retrieveCustomer = async (id) => ({
+      id,
+      metadata:
+        id === "cus_sub_synthetic_healthy" ? cbBornCustomerMetadata() : { egghead_owner: "cb" },
+    });
+    const output = await runRenewalBatch({ ...input, untilDay: "2026-02-01", day });
+    expect(output).toMatchObject({
+      status: "complete",
+      activationBlocked: true,
+      counts: { sent: 1, "owner-unreadable": 1 },
+      ownerMismatches: [],
+      alerts: [{ code: "renewal-owner-unreadable", level: "error", suffix: "ic_flaky" }],
+    });
+    expect(send).toHaveBeenCalledTimes(1);
+    // No row: repaired in time, the next runs can still send it.
+    expect([...states.keys()]).toEqual([expect.stringContaining("sub_synthetic_healthy:")]);
+  });
   it("owner mismatches count and list suffixes and block activation", async () => {
     const { input } = fixture();
     const output = await runRenewalBatch({ ...input, day, attempt: async () => "owner-mismatch" });

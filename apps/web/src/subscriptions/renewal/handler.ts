@@ -102,10 +102,13 @@ async function attemptRenewalChecked(
   if (!rawCustomer.success || rawCustomer.data.id !== actual.customerId || rawCustomer.data.deleted)
     return report("owner-mismatch");
   const { metadata } = rawCustomer.data;
-  // Rails asks the same marker in that day's run, and counts one it can't read as its own.
-  // Whoever has moved since then has had Rails' notice, or still gets ours.
-  if (ownPlansOnly && ownerAt(readOwnerMarker(metadata).timeline, renewalRunAt(day)) !== "cb")
-    return report("left-to-rails");
+  if (ownPlansOnly) {
+    const marker = readOwnerMarker(metadata);
+    // Rails counts it as its own and most likely wrote. It can be ours, so a person looks.
+    if (marker.source === "unrecognized") return report("owner-unreadable");
+    // Whoever has moved since that day's runs has had Rails' notice, or still gets ours.
+    if (ownerAt(marker.timeline, renewalRunAt(day)) !== "cb") return report("left-to-rails");
+  }
   if (metadata?.["site"] && !["egghead", "egghead.io"].includes(metadata["site"]))
     return report("owner-mismatch");
   const recipient = await deps.recipient(actual.subscriptionId, actual.customerId);

@@ -125,6 +125,7 @@ export async function runRenewalBatch(input: RenewalBatchInput & { day: string }
         [
           "failed",
           "owner-mismatch",
+          "owner-unreadable",
           "ambiguous",
           "stuck-claimed",
           "rejected",

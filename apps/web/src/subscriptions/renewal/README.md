@@ -69,14 +69,35 @@ Rails is silent on our days whether we send or not. So if one of our days comes 
 That goes for our last days too: on the until day and the day after it, our run still
 makes up for them. Rails never looks back, so nobody else would.
 
-**Plans we own stay ours after the until day.** Rails leaves them out on every day, so
-sending has to stay on, and `renewal-day-not-sent` comes every night if it's off. Whose plan
-it is, is read from the marker on its customer in Stripe, as Rails does it, for the minute
-that both sites' runs start, 00:10 Chicago time. A plan that moves to us a day later has had
-Rails' notice and doesn't get a second one from our catch-up. All other plans end as
-`left-to-rails` in the log and in the counts. A marker nobody can read counts as Rails' on
-both sides. **So don't let a plan move between midnight and 00:30 Chicago time:** if it
-changes while the runs go on, both could write, or neither.
+**Plans we own stay ours after the until day.** Rails doesn't know a plan that was bought
+here. It leaves out one that has moved to us only with `EGGHEAD_OWNERSHIP_ROUTING=1` on the
+worker that sends the notices. **Without that setting both sites write to those people.**
+Turn it on before the first plan moves that Rails bills. If it isn't on yet, turn it on in
+the same deploy that sets the until day there.
+
+So sending has to stay on here, and `renewal-day-not-sent` comes every night if it's off.
+We read whose plan it is from the marker on its customer in Stripe, as it was at 00:10
+Chicago time, when both runs start. A plan that moves to us a day later has had Rails'
+notice and doesn't get a second one from our catch-up. All other plans end as
+`left-to-rails` in the log and in the counts.
+
+**Don't let a plan move from midnight Chicago time until Rails' run for that day has
+finished.** Rails asks who has the plan at the moment it gets to it. If its job is late, that
+isn't 00:10. Then both sites could write, or neither. The run has finished when its log has
+`subscription.renewal_batch_started` and its job is no longer running, waiting or due for a
+retry in Sidekiq. Don't go by the number of lines after that one: a plan that has moved to us
+has none.
+
+**A marker nobody can read** is `alert=renewal-owner-unreadable`, and we don't send. Rails
+counts such a plan as its own and writes. Before you repair the marker, look at the plan's
+notice day. If it's today or one of the two days before, look in Rails' log whether it wrote
+to that plan. If it did, repair the marker only after our run two days after the notice day.
+Otherwise our catch-up writes a second time.
+
+**On each morning after the until day,** look in Rails' log for `renewal_owner_unavailable`.
+For such a plan Rails couldn't ask Stripe who has it. It sent nothing, only warned, and never
+looks back. If the plan is Rails', send that notice by hand (see "Rails' last run", case 2).
+If it's ours, we have sent it or the next runs do.
 
 **A new day counts only once both sides have been read back with the same value,** and
 before Rails' run at 00:10 Chicago time. A setting changes nothing until that side has
@@ -356,7 +377,10 @@ Rollback:
 To come back to us:
 
 1. Not before our run on the day after the until day has finished without errors. New
-   settings before that end the catch-up for our last days.
+   settings before that end the catch-up for our last days. **That also goes for our own
+   plans later on:** set the new first day only when today's run is through, and nothing from
+   today or the two days before has failed or is still open. Otherwise wait, or send those
+   notices by hand.
 2. Set a new first day that is still to come. Set it first, or change both settings in one
    deploy, on both sides. **Never remove the until day first.** With the old first day
    alone, the days that Rails has sent count as ours, and catch-up mails those members a
@@ -365,6 +389,9 @@ To come back to us:
 3. As long as the old until day still stands next to the new first day, that's a pair that
    makes no sense: Rails sends, we don't, and `alert=renewal-cutover-day-invalid` says so.
    Remove the until day on both sides and read both back before the new day comes.
+   **If that didn't happen in time, don't just remove it.** Rails has sent for its plans that
+   day and nobody for ours. In the same deploy, move the first day to the next coming day.
+   Then find our own plans from the missed day and send those notices by hand.
 4. Check before that day that sending is on.
 5. Never move the first day backward.
 

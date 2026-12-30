@@ -432,7 +432,9 @@ describe("durable attempt", () => {
       ["given back before it", movedBy(`rails@0;cb@100;rails@${run}`), "left-to-rails"],
       ["an old plan", {}, "left-to-rails"],
       ["no metadata at all", undefined, "left-to-rails"],
-      ["a marker nobody can read", { egghead_owner: "cb" }, "left-to-rails"],
+      ["an owner without a timeline", { egghead_owner: "cb" }, "owner-unreadable"],
+      ["a timeline nobody can read", movedBy("rails@0;cb@soon"), "owner-unreadable"],
+      ["an unreadable one of another site", { egghead_owner: "cb", site: "x" }, "owner-unreadable"],
       ["an old plan of another site", { site: "other" }, "left-to-rails"],
       ["ours, for another site", { ...cbBornCustomerMetadata(), site: "other" }, "owner-mismatch"],
     ])("%s", async (_case, metadata, status) => {
