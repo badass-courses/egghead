@@ -83,6 +83,20 @@ const keptPersonSchema = z.strictObject({
   ...factsShape,
 });
 export type KeptPerson = z.infer<typeof keptPersonSchema>;
+
+const newest = (times: readonly (string | null)[]) => {
+  const last = times.reduce((most, at) => Math.max(most, date(at) ?? -Infinity), -Infinity);
+  return Number.isFinite(last) ? new Date(last).toISOString() : null;
+};
+/** When the newest account in the export was made, and the newest purchase. */
+export function newestIn(people: readonly Pick<KeptPerson, "createdAt" | "purchases">[]) {
+  return {
+    newestAccountAt: newest(people.map((person) => person.createdAt)),
+    newestPurchaseAt: newest(
+      people.flatMap((person) => person.purchases.map((purchase) => purchase.createdAt)),
+    ),
+  };
+}
 type Deletion = z.infer<typeof railsEvidenceSchema>["facts"][number];
 const headerSchema = z.strictObject({
   format: z.literal(KEPT_FILE_FORMAT),

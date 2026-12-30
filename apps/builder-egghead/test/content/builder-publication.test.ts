@@ -24,7 +24,9 @@ import {
   updatePostInstructor,
 } from "../../src/lib/posts/write";
 import {
+  addEggheadLessonToPlaylist,
   addResourceToResource,
+  removeEggheadLessonFromPlaylist,
   removePostFromCoursePost,
   removeSection,
   updateResourcePosition,
@@ -416,6 +418,8 @@ beforeEach(() => {
   vi.stubEnv("BUILDER_CB_POSTS", "true");
   vi.stubEnv("BUILDER_CB_INDEX", "true");
   vi.stubEnv("BUILDER_TYPESENSE_STAGED_COLLECTION", "staged_test");
+  // The first form of /api/posts. test/switchb/whole-way.test.ts has the other one.
+  vi.stubEnv("BUILDER_HEADLESS_PUBLISHING", undefined);
   for (const key of ["BUILDER_INDEX_PAUSED", "BUILDER_PUBLISHING_PAUSED", "BUILDER_STRUCTURE_PAUSED"])
     vi.stubEnv(key, undefined);
   signIn();
@@ -448,6 +452,14 @@ afterEach(() => {
   vi.unstubAllEnvs();
   vi.restoreAllMocks();
   expect(mocks.blocked).not.toHaveBeenCalled();
+});
+
+it("leaves the old site's courses alone, also through its two helpers", async () => {
+  link("course", "lesson");
+  const item = { parentResourceId: "course", resourceId: "lesson" };
+  expect(await addEggheadLessonToPlaylist(item)).toBeNull();
+  expect(await removeEggheadLessonFromPlaylist(item)).toBeNull();
+  expect(legacy.getEggheadToken).not.toHaveBeenCalled();
 });
 
 describe.each([

@@ -39,7 +39,6 @@ export type FollowUpLane =
   | "commerce-cutover"
   | "saml-sso"
   | "downloads"
-  | "short-urls"
   | "static-pages"
   | "workshop-reference"
   | "integration-webhooks";
@@ -1122,15 +1121,7 @@ export const ROUTE_INVENTORY: readonly RouteInventoryRow[] = [
 
   // searchRoutes.
   nextRedirect("/search", "searchRoutes", "/search", redirect("search", "/q")),
-  nextRedirect(
-    "/s/:all*",
-    "searchRoutes",
-    "/s/abc12",
-    build(
-      "short-urls",
-      "Rails short URLs; needs the Rails short-link table exported as a redirect map.",
-    ),
-  ),
+  nextRedirect("/s/:all*", "searchRoutes", "/s/abc12", served("/s/[code]")),
 
   // legacyRoutes.
   nextRedirect(

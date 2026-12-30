@@ -1,7 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import type { AppRouter } from '@/trpc/api/root'
-import { EGGHEAD_TYPESENSE_COLLECTION_SCHEMA } from '@egghead/core/typesense-schema'
 import { createTRPCClient, httpBatchStreamLink } from '@trpc/client'
 import mysql, {
 	type Connection,
@@ -41,15 +40,19 @@ if (mysqlUrl) {
 
 const BUILDER = 'https://builder.egghead.io'
 let pool: Pool
-/** What egghead.io searches today. */
+/** What egghead.io searches: what a visitor could find. */
 const searched = fakeOldIndex()
+/** A post is there under the last part of its id. */
+const entryId = (id: string) => id.split('_').pop() ?? id
+const inSearch = (id: string) => searched.entries.get(entryId(id))
+const leaveInSearch = (id: string) =>
+	searched.entries.set(entryId(id), { id: entryId(id), type: 'lesson' })
 
 const wires = vi.hoisted(() => {
 	// Read while modules load, so before any of them is imported. The rehearsal has set
 	// the ones for payments, which a checkout beside this test uses.
 	for (const [name, value] of Object.entries({
 		NEXT_PUBLIC_APP_NAME: 'egghead',
-		BUILDER_HEADLESS_PUBLISHING: 'true',
 		NEXT_PUBLIC_URL: 'https://builder.egghead.io',
 		COURSEBUILDER_URL: 'https://builder.egghead.io',
 		NEXTAUTH_SECRET: 'synthetic-auth-secret',
@@ -67,8 +70,6 @@ const wires = vi.hoisted(() => {
 		job: vi.fn<(event: unknown) => Promise<unknown>>(),
 		/** What runs after an answer is out. */
 		later: new Array<Promise<unknown>>(),
-		/** The search collection: what a visitor could find. */
-		found: new Map<string, unknown>(),
 		searchOffline: false,
 		searchFailures: new Set<string>(),
 		contentOffline: false,
@@ -95,30 +96,31 @@ vi.mock('next/server', async (original) => ({
 }))
 vi.mock('@coursebuilder/ui', () => ({ Button: 'button' }))
 vi.mock('@/components/app/layout', () => ({ Layout: 'div' }))
+vi.mock('@/app/(content)/posts/_components/edit-post-client', () => ({ EditPostClient: 'form' }))
 vi.mock('@coursebuilder/utils/send-an-email', () => ({ sendAnEmail: wires.mail }))
 vi.mock('@/inngest/inngest.server', () => ({ inngest: { send: wires.job } }))
 vi.mock('@/lib/typesense/client', () => ({
 	getTypesenseCollectionName: () => 'lessons',
 	createTypesenseClient: () => ({
 		collections: (name: string) => {
-			if (name === 'lessons') {
-				if (wires.searchOffline) throw new Error('Search unavailable')
-				return searched.collection
+			// Production has no other one.
+			expect(name).toBe('lessons')
+			if (wires.searchOffline) throw new Error('Search unavailable')
+			const failing = (text: string) => {
+				if ([...wires.searchFailures].some((id) => text.includes(entryId(id))))
+					throw new Error('Search unavailable')
 			}
-			expect(name).toBe('staged_test')
+			const { upsert, search, remove } = searched
 			return {
-				retrieve: async () => ({ ...EGGHEAD_TYPESENSE_COLLECTION_SCHEMA, name }),
-				documents: (id?: string) => ({
-					upsert: async (document: { id: string }) => {
-						if (wires.searchOffline || wires.searchFailures.has(document.id))
-							throw new Error('Search unavailable')
-						wires.found.set(document.id, document)
+				documents: () => ({
+					search,
+					upsert: async (entry: Parameters<typeof upsert>[0]) => {
+						failing(entry.id)
+						await upsert(entry)
 					},
-					delete: async () => {
-						if (wires.searchOffline || (id && wires.searchFailures.has(id)))
-							throw new Error('Search unavailable')
-						if (id === undefined || !wires.found.delete(id))
-							throw Object.assign(new Error('Not found'), { httpStatus: 404 })
+					delete: async (query: Parameters<typeof remove>[0]) => {
+						failing(query.filter_by)
+						return remove(query)
 					},
 				}),
 			}
@@ -194,7 +196,6 @@ afterAll(async () => {
 beforeEach(() => {
 	wires.mail.mockReset().mockResolvedValue({ ErrorCode: 0 })
 	wires.job.mockReset().mockResolvedValue({ ids: [] })
-	wires.found.clear()
 	searched.entries.clear()
 	wires.later.length = 0
 	told.length = 0
@@ -225,6 +226,7 @@ const routes: [path: RegExp, load: () => Promise<Route>][] = [
 	[/^\/oauth\/token$/, () => import('@/app/oauth/token/route')],
 	[/^\/oauth\/revoke$/, () => import('@/app/oauth/revoke/route')],
 	[/^\/api\/posts$/, () => import('@/app/api/posts/route')],
+	[/^\/api\/tags$/, () => import('@/app/api/tags/route')],
 	[/^\/api\/uploads\/new$/, () => import('@/app/api/uploads/new/route')],
 	[/^\/api\/content-mcp$/, () => import('@/app/api/content-mcp/route')],
 ]
@@ -245,6 +247,7 @@ beforeAll(async () => {
 		...routes.map(([, load]) => load()),
 		import('@/proxy'),
 		import('@/app/(user)/activate/page'),
+		import('@/app/(content)/posts/[slug]/edit/page'),
 		import('@/lib/posts/read'),
 		import('@/lib/posts/write'),
 	])
@@ -524,7 +527,7 @@ it.skipIf(!mysqlUrl)(
 		const { contentMcpAudit, ...versionFields } = initial.post?.fields
 		expect(contentMcpAudit).toHaveLength(1)
 		expect(initial.versions[0]?.fields).toEqual(versionFields)
-		expect(wires.found.size).toBe(0)
+		expect(searched.entries.size).toBe(0)
 		expect(wires.later).toEqual([])
 		const create = {
 			idempotencyKey: 'one lesson',
@@ -624,7 +627,7 @@ it.skipIf(!mysqlUrl)(
 				expect.stringMatching(/SEO/),
 			]),
 		})
-		expect(wires.found.has(id)).toBe(true)
+		expect(inSearch(id)).toBeDefined()
 		const publishedPost = await mcp('get_post', { id })
 		expect(publishedPost).toMatchObject({
 			url: `https://egghead.io/${slug}`,
@@ -663,15 +666,41 @@ it.skipIf(!mysqlUrl)(
 		expect(await (await program('GET', `/api/posts?slug=${slug}`)).text()).not.toContain(
 			'contentMcpAudit',
 		)
-		await pool.query(
-			"INSERT INTO egghead_Tag (id,type,fields) VALUES ('one','topic',JSON_OBJECT('name','One')), ('two','topic',JSON_OBJECT('name','Two'))",
-		)
+		// Four tags of our own, one of them hidden. No list has that one, and none asks Rails.
+		await pool.query('INSERT INTO egghead_Tag (id,type,fields,deletedAt) VALUES ?', [
+			[
+				['one', 'topic', 'One', null],
+				['two', 'topic', 'Two', null],
+				['kind', 'category', 'Kind', null],
+				['hidden', 'topic', 'Hidden', '2026-01-02 00:00:00.000'],
+			].map(([tag, type, name, hiddenAt]) => [
+				tag,
+				type,
+				JSON.stringify({ name, label: name, slug: tag, description: null }),
+				hiddenAt,
+			]),
+		])
 		expect(await mcp('list_tags', {})).toEqual({
 			tags: [
+				{ id: 'kind', name: 'Kind' },
 				{ id: 'one', name: 'One' },
 				{ id: 'two', name: 'Two' },
 			],
 		})
+		const listed = await program('GET', '/api/tags')
+		expect(listed.status).toBe(200)
+		const Listed = z.array(z.object({ id: z.string() }))
+		expect(Listed.parse(await listed.json()).map((tag) => tag.id)).toEqual(['one', 'two'])
+		wires.headers = owner.headers()
+		const { default: EditPage } = await import('@/app/(content)/posts/[slug]/edit/page')
+		const editor = await EditPage({
+			params: Promise.resolve({ slug: id }),
+			searchParams: Promise.resolve({}),
+		})
+		const { tagLoader } = z
+			.object({ tagLoader: z.instanceof(Promise) })
+			.parse(editor.props.children.props.children.props)
+		expect(Listed.parse(await tagLoader).map((tag) => tag.id)).toEqual(['kind', 'one', 'two'])
 		const tagging = { id, tagIds: ['two', 'one'], primaryTagId: 'one' }
 		expect(await mcp('set_tags', tagging)).toMatchObject({
 			version: publishedPost.version,
@@ -680,7 +709,7 @@ it.skipIf(!mysqlUrl)(
 				{ id: 'one', name: 'One', primary: true },
 			],
 		})
-		expect(wires.found.get(id)).toMatchObject({ _tags: ['Two', 'One'], primaryTagId: 'one' })
+		expect(inSearch(id)).toMatchObject({ _tags: ['Two', 'One'], primary_tag: { id: 'one' } })
 		const tagged = await stored(id)
 		expect(tagged.post?.fields.contentMcpAudit).toHaveLength(8)
 		expect(await refusal('set_tags', { ...tagging, tagIds: ['one', 'missing'] })).toMatchObject({
@@ -694,12 +723,13 @@ it.skipIf(!mysqlUrl)(
 		expect(await mcp('set_tags', { id, tagIds: [], primaryTagId: null })).toMatchObject({
 			tags: [],
 		})
-		expect(wires.found.get(id)).toMatchObject({ _tags: [], primaryTagId: null })
+		expect(inSearch(id)).toMatchObject({ _tags: [] })
+		expect(inSearch(id)).not.toHaveProperty('primary_tag')
 		await mcp('set_tags', { id, tagIds: ['one'], primaryTagId: 'one' })
 		expect(await mcp('unpublish_post', { id })).toMatchObject({ fields: { state: 'draft' } })
-		expect(wires.found.has(id)).toBe(false)
+		expect(inSearch(id)).toBeUndefined()
 		expect(await mcp('archive_post', { id })).toMatchObject({ fields: { state: 'archived' } })
-		expect(wires.found.has(id)).toBe(false)
+		expect(inSearch(id)).toBeUndefined()
 		await Promise.all(wires.later)
 		expect(told).toEqual(Array.from({ length: 11 }, () => ({ ids: [id], slugs: [slug] })))
 		told.length = wires.later.length = 0
@@ -745,22 +775,9 @@ it.skipIf(!mysqlUrl)(
 				}),
 			),
 		)
-		expect([...wires.found]).toEqual([
-			[
-				draft.id,
-				expect.objectContaining({
-					id: draft.id,
-					type: 'lesson',
-					slug: draft.fields.slug,
-					instructorNames: [author.name],
-				}),
-			],
-		])
-		// And where egghead.io searches today, for members.
-		const own = z.string().parse(draft.id.split('_').pop())
 		expect([...searched.entries]).toEqual([
 			[
-				own,
+				entryId(draft.id),
 				expect.objectContaining({
 					type: 'lesson',
 					slug: draft.fields.slug,
@@ -871,10 +888,10 @@ it.skipIf(!mysqlUrl)(
 		})
 		wires.searchOffline = false
 		expect((await stored(apiLesson.id)).post?.fields.title).toBe('Updated lesson')
-		expect(wires.found.get(apiLesson.id)).not.toMatchObject({ title: 'Updated lesson' })
+		expect(inSearch(apiLesson.id)).not.toMatchObject({ title: 'Updated lesson' })
 		const savedVersions = (await stored(apiLesson.id)).versions
 		await mcp('update_post', { id: apiLesson.id })
-		expect(wires.found.get(apiLesson.id)).toMatchObject({ title: 'Updated lesson' })
+		expect(inSearch(apiLesson.id)).toMatchObject({ title: 'Updated lesson' })
 		expect((await stored(apiLesson.id)).versions).toEqual(savedVersions)
 
 		// A video that's still processing cannot stop a correction or taking a page down.
@@ -885,7 +902,7 @@ it.skipIf(!mysqlUrl)(
 		await mcp('update_post', { id: apiLesson.id, fields: { summary: 'Processing' } })
 		await mcp('update_post', { id: apiLesson.id })
 		for (const action of ['unpublish', 'archive']) {
-			wires.found.set(apiLesson.id, { id: apiLesson.id })
+			leaveInSearch(apiLesson.id)
 			wires.searchOffline = true
 			const response = await program('PUT', '/api/posts?action=' + action, { id: apiLesson.id })
 			expect(await response.json()).toMatchObject({
@@ -893,12 +910,12 @@ it.skipIf(!mysqlUrl)(
 				currentState: action === 'unpublish' ? 'draft' : 'archived',
 			})
 			wires.searchOffline = false
-			expect(wires.found.has(apiLesson.id)).toBe(true)
+			expect(inSearch(apiLesson.id)).toBeDefined()
 			await mcp('update_post', { id: apiLesson.id })
-			expect(wires.found.has(apiLesson.id)).toBe(false)
-			wires.found.set(apiLesson.id, { id: apiLesson.id })
+			expect(inSearch(apiLesson.id)).toBeUndefined()
+			leaveInSearch(apiLesson.id)
 			expect((await program('PUT', '/api/posts', { id: apiLesson.id })).status).toBe(200)
-			expect(wires.found.has(apiLesson.id)).toBe(false)
+			expect(inSearch(apiLesson.id)).toBeUndefined()
 		}
 		await pool.query(
 			"UPDATE egghead_ContentResource SET fields=JSON_SET(fields,'$.state','ready') WHERE id=?",
@@ -1218,11 +1235,11 @@ it.skipIf(!mysqlUrl)(
 		await Promise.all(wires.later)
 		expect(told.at(-1)).toMatchObject({ ids: expect.arrayContaining([another.id, lesson.id, id]) })
 		expect((await outline(another.id)).order).toEqual(added)
-		expect(wires.found.get(lesson.id)).toMatchObject({
-			courseLinked: true,
-			path: '/' + another.fields.slug + '/' + lesson.fields.slug,
+		expect(inSearch(lesson.id)).toMatchObject({
+			slug: lesson.fields.slug,
+			belongs_to_resource_slug: another.fields.slug,
 		})
-		expect(wires.found.has(another.id)).toBe(true)
+		expect(inSearch(another.id)).toBeDefined()
 		expect(await stored(lesson.id)).toEqual(originalLesson)
 		expect((await stored(another.id)).post?.fields.contentMcpAudit.at(-1)).toMatchObject({
 			userId: author.id,
@@ -1331,7 +1348,7 @@ it.skipIf(!mysqlUrl)(
 		// Two search updates fail. The last lesson must still get its new address.
 		wires.searchFailures.add(another.id)
 		wires.searchFailures.add(id)
-		wires.found.set(id, { id })
+		leaveInSearch(id)
 		const partial = await refusal('set_course_lessons', {
 			id: another.id,
 			lastKnown: reversed,
@@ -1339,9 +1356,9 @@ it.skipIf(!mysqlUrl)(
 		})
 		wires.searchFailures.clear()
 		expect((await outline(another.id)).order).toEqual([])
-		expect(wires.found.get(lesson.id)).toMatchObject({
-			courseLinked: false,
-			path: '/' + lesson.fields.slug,
+		expect(inSearch(lesson.id)).toMatchObject({
+			slug: lesson.fields.slug,
+			belongs_to_resource_slug: '',
 		})
 		expect(partial).toMatchObject({
 			code: 'SavedIncomplete',
@@ -1349,9 +1366,9 @@ it.skipIf(!mysqlUrl)(
 			failedIds: [id, another.id],
 			message: expect.stringContaining('update_post'),
 		})
-		expect(wires.found.has(id)).toBe(true)
+		expect(inSearch(id)).toBeDefined()
 		for (const failed of partial.failedIds) await mcp('update_post', { id: failed })
-		expect(wires.found.has(id)).toBe(false)
+		expect(inSearch(id)).toBeUndefined()
 		expect(await stored(lesson.id)).toEqual(originalLesson)
 		// All of them fail, so the reply has everything in the order it was tried: what
 		// left the course, what came, then the course and the one that stayed.
@@ -1732,7 +1749,7 @@ it.skipIf(!mysqlUrl)(
 		expect((await stored(late.id)).post?.deletedAt).toBeNull()
 
 		// A retried deletion finishes search cleanup without another change to the post.
-		wires.found.set(apiLesson.id, { id: apiLesson.id })
+		leaveInSearch(apiLesson.id)
 		wires.searchOffline = true
 		const remove = () => program('DELETE', '/api/posts?id=' + apiLesson.id)
 		const deleted = await remove()
@@ -1743,11 +1760,11 @@ it.skipIf(!mysqlUrl)(
 			currentState: 'deleted',
 			error: expect.stringContaining('DELETE'),
 		})
-		expect(wires.found.has(apiLesson.id)).toBe(true)
+		expect(inSearch(apiLesson.id)).toBeDefined()
 		wires.searchOffline = false
 		const beforeRetry = await stored(apiLesson.id)
 		expect((await remove()).status).toBe(200)
-		expect(wires.found.has(apiLesson.id)).toBe(false)
+		expect(inSearch(apiLesson.id)).toBeUndefined()
 		expect(await stored(apiLesson.id)).toEqual(beforeRetry)
 		expect(
 			await refusal('create_post', { ...create, idempotencyKey: 'device lesson' }),
@@ -1881,9 +1898,7 @@ it.skipIf(!mysqlUrl)(
 			userId: 'admin', tokenId: expect.any(String), actorLabel: 'switchb-proof',
 		})
 		await mcp('publish_post', { id: guest.id, lastKnownState: 'draft', version: guest.version }, admin)
-		expect(wires.found.get(guest.id)).toMatchObject({
-			instructorNames: [author.name, 'Second teacher'],
-		})
+		expect(inSearch(guest.id)).toMatchObject({ instructor_name: author.name })
 		const series = Post.parse(await mcp('create_post', {
 			title: 'A guest course', postType: 'course', idempotencyKey: 'series',
 		}, admin))
@@ -1891,7 +1906,7 @@ it.skipIf(!mysqlUrl)(
 		await pool.query("UPDATE egghead_ContentContribution SET contributionTypeId='teaches' WHERE contentId=?", [series.id])
 		await mcp('set_author', { ...assignment, id: series.id }, admin)
 		expect((await stored(series.id)).credited).toEqual([{ userId: author.id, contributionTypeId: 'teaches' }])
-		expect(wires.found.get(series.id)).toMatchObject({ instructorNames: [author.name] })
+		expect(inSearch(series.id)).toMatchObject({ instructor_name: author.name })
 		expect(await mcp('get_post', { id: guest.id })).toMatchObject({
 			createdById: author.id, fields: { state: 'published' },
 		})
@@ -2160,7 +2175,7 @@ it.skipIf(!mysqlUrl)(
 		expect(
 			await rows("SELECT id,fields FROM egghead_ContentResource WHERE type='post' ORDER BY id"),
 		).toEqual(snapshot)
-		expect(wires.found.size).toBe(1)
+		expect(searched.entries.size).toBe(1)
 		expect(wires.later).toHaveLength(refreshCount)
 		expect(
 			wires.job.mock.calls.map(([event]) => z.object({ name: z.string() }).parse(event).name),

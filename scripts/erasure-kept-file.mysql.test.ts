@@ -120,6 +120,8 @@ async function keep(
       deletedInRailsAndBack: z.number(),
       unknownToRails: z.number(),
       scrambledHere: z.number(),
+      newestAccountAt: z.string().nullable(),
+      newestPurchaseAt: z.string().nullable(),
     })
     .parse(
       await command(
@@ -604,6 +606,8 @@ void test("a deleted person is found wherever they stand in a large file", () =>
     ]);
     const file = await keep(w, f, people);
     assert.deepEqual([file.kept, file.droppedAsDeleted, file.unknownToRails], [5000, 1, 1]);
+    // From the export as it is, so that somebody can compare it with Rails.
+    assert.deepEqual([file.newestAccountAt, file.newestPurchaseAt], [people[0]?.createdAt, null]);
   }));
 
 /** One request for somebody only on the old site, their address, and a way to run it. */
@@ -658,6 +662,7 @@ async function oldSite(
     accountBoundToDeleted: z.boolean().optional(),
     refusalsLeft: z.number().optional(),
     otherAddressesUnowned: z.array(z.string()).optional(),
+    otherAddressesOfOthers: z.number().optional(),
   });
   const env = { ...w.env, EGGHEAD_ERASURE_OLD_SITE_ONLY_APPROVED: "true" };
   const dry = async (http = emptyHttp) =>
@@ -896,12 +901,14 @@ void test("another address of theirs is somebody else's login: only an account h
     const dry = async () => (await oldSite(w, f, file)).dry();
     const run = await oldSite(w, f, file);
     // Nobody's here at all.
-    assert.equal((await dry()).state, "ready");
+    const nobody = await dry();
+    assert.deepEqual([nobody.state, nobody.otherAddressesOfOthers], ["ready", 0]);
     // An account that names nobody from Rails, or somebody else than who had that login.
     await sequence([undefined, "777"], async (railsUserId) => {
       await w.person("here", contact, railsUserId);
-      const { holds, otherAddresses } = await dry();
+      const { holds, otherAddresses, otherAddressesOfOthers } = await dry();
       assert.deepEqual(holds, ["OLD_SITE_OTHER_ADDRESS_HERE"]);
+      assert.equal(otherAddressesOfOthers, 0);
       assert.ok(otherAddresses?.includes("egghead_User.email"));
       await w.db.query("DELETE FROM egghead_User");
     });
@@ -917,6 +924,8 @@ void test("another address of theirs is somebody else's login: only an account h
     assert.equal(planned.state, "ready");
     // That their login is that one's contact is said, and holds nobody.
     assert.equal(planned.alsoContactOf, 1);
+    // So is that the other address was left alone as that one's.
+    assert.equal(planned.otherAddressesOfOthers, 1);
     // Rows that only name that one's account are that one's, whoever they belong to.
     await w.person("invited", "invited@example.invalid");
     await w.db.query(
@@ -931,6 +940,7 @@ void test("another address of theirs is somebody else's login: only an account h
     const theirs = await dry();
     assert.deepEqual(theirs.holds, ["OLD_SITE_OTHER_ADDRESS_HERE"]);
     assert.deepEqual(theirs.otherAddresses, ["egghead_User.fields"]);
+    assert.equal(theirs.otherAddressesOfOthers, 1);
     await w.db.query("DELETE FROM egghead_Session");
     await w.db.query("DELETE FROM egghead_User WHERE id = 'invited'");
     // They had it here themselves, in an account that doesn't say so, and left it.

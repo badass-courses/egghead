@@ -33,6 +33,7 @@ export const customerDeletedEventSchema = z.object({
  * A CB-owned dunning, refund or dispute event (ADR-0001 §14 L4), routed at receipt
  * and shaped like a subscription event, so the billing function re-reads that
  * subscription and reconciles it under the same per-subscription concurrency key.
+ * A dispute whose money is withdrawn comes here for a plan Rails still bills as well.
  */
 export const BILLING_SIGNAL_EVENT = "egghead/stripe-billing-signal";
 

@@ -1096,7 +1096,7 @@ void test("a plan can't carry a kept account without its approval, files or case
 });
 
 export async function liftFixture() {
-  const key = "synthetic-returned-key";
+  const key = "synthetic-returned-key-0123456789";
   const hash = await suppressionHmac("payer@example.invalid", key);
   const subject = returnedFixture();
   subject.hmac = hash;

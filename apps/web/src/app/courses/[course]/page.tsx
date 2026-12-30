@@ -50,7 +50,7 @@ export default async function CourseLegacyRedirectPage({ params }: CoursePagePro
 
   if (course) permanentRedirect(course.canonicalPath);
 
-  redirectFormerName("course", slug);
+  await redirectFormerName("course", slug);
 
   notFound();
 }

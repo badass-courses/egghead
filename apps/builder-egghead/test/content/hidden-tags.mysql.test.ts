@@ -24,7 +24,6 @@ let pool: Pool;
 const statements: string[] = [];
 const mocks = vi.hoisted(() => ({
   session: vi.fn(),
-  pg: vi.fn(),
   taggings: vi.fn(),
   refreshWeb: vi.fn(),
 }));
@@ -40,7 +39,6 @@ vi.mock("@/inngest/inngest.server", () => ({ inngest: {} }));
 vi.mock("@/lib/pricing-query", () => ({}));
 vi.mock("@/lib/posts/refresh-web", () => ({ refreshWeb: mocks.refreshWeb }));
 vi.mock("@/lib/egghead", () => ({ writeLegacyTaggingsToEgghead: mocks.taggings }));
-vi.mock("@/db/eggheadPostgres", () => ({ eggheadPgQuery: mocks.pg }));
 // Keep PlanetScale Drizzle's queries, mapping and error text; change only the transport.
 vi.mock("@planetscale/database", () => {
   class Client {
@@ -105,7 +103,7 @@ const HIDDEN_AT = "2026-01-02 00:00:00.000";
 
 describe.skipIf(!mysqlUrl)("hidden tags in the editor, on MySQL", () => {
   let getTags: typeof import("@/lib/tags-query").getTags;
-  let getEditorTags: typeof import("@/lib/tags-query").getEditorTags;
+  let getTopics: typeof import("@/lib/tags-query").getTopics;
   let addTagToPost: typeof import("@/lib/posts/write").addTagToPost;
 
   beforeAll(async () => {
@@ -113,8 +111,6 @@ describe.skipIf(!mysqlUrl)("hidden tags in the editor, on MySQL", () => {
     vi.stubEnv("SKIP_ENV_VALIDATION", "true");
     for (const name of [
       "BUILDER_CB_POSTS",
-      "EGGHEAD_BUILDER_LOCAL_TAGS",
-      "EGGHEAD_BUILDER_CLASSIC_EDITOR_FROZEN",
       "EGGHEAD_BUILDER_TAG_WRITES_PAUSED",
     ])
       vi.stubEnv(name, undefined);
@@ -131,7 +127,7 @@ describe.skipIf(!mysqlUrl)("hidden tags in the editor, on MySQL", () => {
       await pool.query(statement.replace("egghead_", prefix + "_"));
       tables.push(`${prefix}_${name}`);
     }
-    ({ getTags, getEditorTags } = await import("@/lib/tags-query"));
+    ({ getTags, getTopics } = await import("@/lib/tags-query"));
     ({ addTagToPost } = await import("@/lib/posts/write"));
   });
   afterAll(async () => {
@@ -166,25 +162,17 @@ describe.skipIf(!mysqlUrl)("hidden tags in the editor, on MySQL", () => {
     expect((await getTags()).map((tag) => tag.id).toSorted()).toEqual(["tag_1", "tag_3"]);
   });
 
-  it("doesn't add a hidden tag again when Rails still lists it", async () => {
-    const listed = [
-      { id: 1, ...topic("name-tag_1") },
-      { id: 2, ...topic("renamed in Rails") },
-      { id: 4, ...topic("new in Rails") },
-    ];
-    vi.stubGlobal("fetch", async () => Response.json(listed));
-    mocks.pg.mockResolvedValue({ rows: [] });
-    const before = await rows(`SELECT * FROM ${prefix}_Tag WHERE id = 'tag_2'`);
-    for (const _load of ["first", "second"])
-      expect((await getEditorTags()).map((tag) => tag.id).toSorted()).toEqual([
-        "tag_1",
-        "tag_3",
-        "tag_4",
-      ]);
-    // Only the new one was written, once, and the hidden row is as it was.
-    expect(statements.filter((sql) => !sql.startsWith("select"))).toHaveLength(1);
-    expect(await rows(`SELECT * FROM ${prefix}_Tag WHERE id = 'tag_2'`)).toEqual(before);
-    expect(before[0]).toMatchObject({ deletedAt: HIDDEN_AT });
+  // MySQL happens to read these rows by id anyway, so only the statement can tell.
+  it("asks for both lists in a fixed order", async () => {
+    await getTags();
+    await getTopics();
+    expect(statements).toHaveLength(2);
+    for (const sql of statements) expect(sql).toMatch(/ order by .*`id` asc$/);
+  });
+
+  it("gives a program the topics but the hidden one", async () => {
+    expect((await getTopics()).map((tag) => tag.id)).toEqual(["tag_1"]);
+    expect(statements.filter((sql) => !sql.startsWith("select"))).toEqual([]);
   });
 
   it.each([

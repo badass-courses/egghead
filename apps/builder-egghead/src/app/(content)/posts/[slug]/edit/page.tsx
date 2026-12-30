@@ -6,7 +6,7 @@ import Spinner from '@/components/spinner'
 import { courseBuilderAdapter } from '@/db'
 import { postEditPath } from '@/lib/posts/edit-path'
 import { getLatestLessonsForUser, getPost } from '@/lib/posts/read'
-import { getEditorTags } from '@/lib/tags-query'
+import { getTags } from '@/lib/tags-query'
 import { getCachedEggheadInstructors } from '@/lib/users'
 import { getServerAuthSession } from '@/server/auth'
 import { subject } from '@casl/ability'
@@ -84,7 +84,7 @@ export default async function PostPage(props: {
 		? courseBuilderAdapter.getVideoResource(videoResource?.id)
 		: Promise.resolve(null)
 
-	const tagLoader = getEditorTags()
+	const tagLoader = getTags()
 	const instructorLoader = getCachedEggheadInstructors()
 
 	// Get existing resource IDs to exclude from latest lessons

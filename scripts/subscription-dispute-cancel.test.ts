@@ -28,7 +28,7 @@ import {
   SUBSCRIPTION_DELETED_EVENT,
 } from "../apps/web/src/subscriptions/webhook-contract";
 
-// Policy (Piston, 2026-12-18): on a CB-owned `charge.dispute.funds_withdrawn`, CB
+// Policy (Piston, 2026-12-18): on `charge.dispute.funds_withdrawn`, CB
 // cancels matching hard_cancel! (all live subscriptions on the customer). Web finds
 // the plans and builder ends them (apps/builder-egghead/test/content/dispute-cancel.test.ts).
 // Synthetic ids only.
@@ -42,7 +42,7 @@ const CUS = "cus_synthetic";
 const DISPUTE = "dp_synthetic";
 const EVENT = "evt_synthetic_dispute";
 const DISPUTE_NOT_ENDED =
-  "A plan wasn't ended after a dispute. Check the dispute in Stripe. If the money is still gone, follow the dispute steps in CHECKOUT.md for all the customer's egghead plans.";
+  "A plan wasn't ended after a dispute. First check in Stripe that the disputed payment was for egghead and that the money is still gone. Then follow the dispute steps in CHECKOUT.md for all the customer's egghead plans, except ones bought after the money was taken.";
 
 class FakeStripeError extends Error {
   readonly type = "StripeInvalidRequestError";
@@ -252,6 +252,7 @@ await test("1. CB-owned funds_withdrawn: one immediate cancel, one receipt, acce
         dispute_id: DISPUTE,
         stripe_subscription_id: SUB,
         stripe_customer_id: CUS,
+        owner: "cb",
         outcome: "cancelled",
       },
     ]);
@@ -927,23 +928,214 @@ await test("3. already canceled or missing: done without throwing, and the recei
   }
 });
 
-await test("4. a Rails-owned customer's dispute is skipped without a cancel", async () => {
-  const fake = fakeStripe({ [SUB]: live(), [SUB_2]: live() });
+const oldPlanWithdrawn = () => signalEvent("charge.dispute.funds_withdrawn", "rails");
+/** All five tries of the job, and what comes when they're used up: its one alarm. */
+async function exhausted(
+  event: ReturnType<typeof oldPlanWithdrawn>,
+  h: ReturnType<typeof harness>,
+  logs: ReturnType<typeof captureLogs>,
+) {
+  const [error] = await mapInOrder([1, 2, 3, 4, 5], () =>
+    handleSubscriptionBillingEvent(event, h.memoized, h.deps).then(
+      () => assert.fail("must throw for Inngest to retry"),
+      (thrown: unknown) => thrown,
+    ),
+  );
+  assert.deepEqual(
+    logs.all().filter((line) => line.includes("alert=")),
+    [],
+    "no alarm while it still tries",
+  );
+  alarmFor(error, event);
+  const alerts = logs.all().filter((line) => line.includes("alert="));
+  assert.equal(alerts.length, 1);
+  assert.match(alerts[0] ?? "", /alert=retries-exhausted/);
+  return alerts[0] ?? "";
+}
+await test("4. a customer Rails still bills: every live egghead plan ends, and no local row is touched", async () => {
+  const fake = fakeStripe({ [SUB]: live(), [SUB_2]: live(), [SUB_OTHER_SITE]: live("foreign") });
   const h = harness(fake);
   const logs = captureLogs();
   try {
-    const result = await handleSubscriptionBillingEvent(
-      signalEvent("charge.dispute.funds_withdrawn", "rails"),
-      h.memoized,
-      h.deps,
+    const result = await handleSubscriptionBillingEvent(oldPlanWithdrawn(), h.memoized, h.deps);
+    assert.deepEqual(result, { status: "old-plan-dispute", outcome: "cancelled" });
+    assert.deepEqual(
+      fake.cancels,
+      [SUB, SUB_2].map((id) => ({ id, disputeId: DISPUTE, customerId: CUS })),
     );
-    assert.deepEqual(result, { status: "not-owner", owner: "rails" });
-    assert.deepEqual(fake.cancels, []);
-    assert.deepEqual(h.steps, []);
+    // Nothing loads or reconciles a local subscription: there is none.
+    assert.deepEqual(h.steps, [
+      "plan dispute cancel",
+      `cancel disputed subscription ${SUB}`,
+      `cancel disputed subscription ${SUB_2}`,
+    ]);
+    assert.deepEqual(h.reconciled, []);
+    assert.deepEqual(
+      logs.json().map((line) => [line["event"], line["stripe_subscription_id"], line["owner"]]),
+      [
+        ["subscription.dispute_cancelled", SUB, "rails"],
+        ["subscription.dispute_cancelled", SUB_2, "rails"],
+      ],
+    );
+    assert.deepEqual(
+      logs.all().filter((line) => line.includes("alert=")),
+      [],
+    );
   } finally {
     logs.restore();
   }
 });
+
+await test("4a. Rails ended the plan first: it's over already, and nobody is alarmed", async () => {
+  const logs = captureLogs();
+  try {
+    const before = harness(fakeStripe({ [SUB]: gone() }));
+    assert.deepEqual(
+      await handleSubscriptionBillingEvent(oldPlanWithdrawn(), before.memoized, before.deps),
+      { status: "old-plan-dispute", outcome: "already-canceled" },
+    );
+    // Between our look and builder's cancel.
+    const race = fakeStripe({ [SUB]: live() }, { builder: async () => "already-canceled" });
+    const during = harness(race);
+    assert.deepEqual(
+      await handleSubscriptionBillingEvent(oldPlanWithdrawn(), during.memoized, during.deps),
+      { status: "old-plan-dispute", outcome: "already-canceled" },
+    );
+    assert.deepEqual([...before.reconciled, ...during.reconciled], []);
+    assert.deepEqual(
+      logs.all().filter((line) => line.includes("alert=")),
+      [],
+    );
+  } finally {
+    logs.restore();
+  }
+});
+
+await test("4b. a customer Rails still bills: money that came back and another site's plan end nothing", async () => {
+  const logs = captureLogs();
+  try {
+    const won = harness(fakeStripe({ [SUB]: live() }, { builder: async () => "money-returned" }));
+    assert.deepEqual(
+      await handleSubscriptionBillingEvent(oldPlanWithdrawn(), won.memoized, won.deps),
+      { status: "old-plan-dispute", outcome: "money-returned" },
+    );
+    const alerts = logs.all().filter((line) => line.includes("alert="));
+    assert.equal(alerts.length, 1);
+    assert.match(alerts[0] ?? "", /alert=dispute-money-returned/);
+    const fake = fakeStripe({ [SUB]: live("foreign"), [SUB_2]: live() });
+    const foreign = harness(fake);
+    assert.deepEqual(
+      await handleSubscriptionBillingEvent(oldPlanWithdrawn(), foreign.memoized, foreign.deps),
+      { status: "old-plan-dispute", outcome: "not-cancelled" },
+    );
+    assert.deepEqual(fake.cancels, []);
+    const alone = harness(fakeStripe({ [SUB]: live("foreign") }));
+    assert.deepEqual(
+      await handleSubscriptionBillingEvent(oldPlanWithdrawn(), alone.memoized, alone.deps),
+      { status: "old-plan-dispute", outcome: "not-cancelled" },
+    );
+    assert.deepEqual(
+      logs.all().filter((line) => line.includes("alert=")),
+      alerts,
+      "another site's dispute is nobody's alarm",
+    );
+    assert.deepEqual([...won.reconciled, ...foreign.reconciled, ...alone.reconciled], []);
+    assert.deepEqual(logs.json(), []);
+  } finally {
+    logs.restore();
+  }
+});
+
+// Off from the start, before the plans are read, and before one is ended.
+for (const [allowed, when] of ["at once", "before the look", "before the end"].entries()) {
+  void test(`4c. a customer Rails still bills: changes are off ${when}, and the alert says whose it is`, async () => {
+    const fake = fakeStripe({ [SUB]: live() });
+    let asked = 0;
+    const h = harness(fake, () => asked++ < allowed);
+    const logs = captureLogs();
+    try {
+      assert.deepEqual(
+        await handleSubscriptionBillingEvent(oldPlanWithdrawn(), h.memoized, h.deps),
+        { status: "skipped", reason: "writes-blocked" },
+      );
+      assert.deepEqual(fake.cancels, []);
+      const alerts = logs.all().filter((line) => line.includes("alert="));
+      assert.equal(alerts.length, 1);
+      assert.match(alerts[0] ?? "", /alert=dispute-cancel-writes-blocked .*"owner":"rails"/);
+    } finally {
+      logs.restore();
+    }
+  });
+}
+
+await test("4e. another site's plan that Stripe no longer has: the running egghead plan stays, and one alarm says what to check first", async () => {
+  // Builder reads the disputed payment, finds another site's, and refuses.
+  const fake = fakeStripe(
+    { [SUB_2]: live() },
+    {
+      builder: async () => {
+        throw new FixedMessageError("Membership payments are unavailable");
+      },
+    },
+  );
+  const h = harness(fake);
+  const logs = captureLogs();
+  try {
+    const alert = await exhausted(oldPlanWithdrawn(), h, logs);
+    assert.equal(fake.state.get(SUB_2)?.status, "active");
+    assert.match(alert, /First check in Stripe that the disputed payment was for egghead/);
+    // The disputed plan is gone, and that is all the log may say has ended.
+    assert.deepEqual(
+      logs.json().map((line) => [line["stripe_subscription_id"], line["outcome"]]),
+      [[SUB, "missing"]],
+    );
+  } finally {
+    logs.restore();
+  }
+});
+
+await test("4f. a customer Rails still bills: out of tries, exactly one alarm and nothing else", async () => {
+  const fake = fakeStripe(
+    { [SUB]: live() },
+    {
+      builder: async () => {
+        throw new FixedMessageError("Membership payments are unavailable");
+      },
+    },
+  );
+  const h = harness(fake);
+  const logs = captureLogs();
+  try {
+    await exhausted(oldPlanWithdrawn(), h, logs);
+    assert.equal(fake.state.get(SUB)?.status, "active");
+    assert.equal(fake.cancels.length, 5);
+    assert.deepEqual([h.reconciled, logs.receipts(), logs.json()], [[], [], []]);
+  } finally {
+    logs.restore();
+  }
+});
+
+for (const type of [
+  "charge.dispute.created",
+  "charge.dispute.closed",
+  "charge.refunded",
+  "invoice.payment_failed",
+]) {
+  void test(`4d. ${type} for a customer Rails still bills stays with Rails`, async () => {
+    const fake = fakeStripe({ [SUB]: live() });
+    const h = harness(fake);
+    const logs = captureLogs();
+    try {
+      assert.deepEqual(
+        await handleSubscriptionBillingEvent(signalEvent(type, "rails"), h.memoized, h.deps),
+        { status: "not-owner", owner: "rails" },
+      );
+      assert.deepEqual([fake.cancels, h.steps], [[], []]);
+    } finally {
+      logs.restore();
+    }
+  });
+}
 
 for (const type of [
   "charge.dispute.created",
@@ -1026,7 +1218,7 @@ await test("6b. the published signal carries the dispute id to the handler", asy
 });
 
 /** What Inngest hands to `onFailure`: the last error, after its round trip. */
-function alarmFor(error: unknown) {
+function alarmFor(error: unknown, event = withdrawn()) {
   alertOnRetriesExhausted({
     error: JSON.parse(
       JSON.stringify({
@@ -1034,7 +1226,7 @@ function alarmFor(error: unknown) {
         message: Reflect.get(Object(error), "message"),
       }),
     ),
-    event: { name: "inngest/function.failed", data: { event: withdrawn() } },
+    event: { name: "inngest/function.failed", data: { event } },
   });
 }
 const refusal = (answer: () => Promise<never>) => ({ builder: answer });
@@ -1170,6 +1362,7 @@ await test("7c. the money came back: one alert of its own, no retry, and the pla
           dispute_id: DISPUTE,
           stripe_subscription_id: SUB,
           stripe_customer_id: CUS,
+          owner: "cb",
           message: DISPUTE_MONEY_RETURNED,
         })}`,
       ],
