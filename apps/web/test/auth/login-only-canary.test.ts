@@ -19,6 +19,7 @@ import { z } from "zod";
 import { LOGIN_ONLY_RESPONSE_FLOOR_MS } from "../../src/coursebuilder/login-only-response-floor";
 import { mapInOrder } from "../../src/subscriptions/grants/in-order";
 import type { ConsumedSignupLink } from "../../src/server/login-only-token";
+import { sealedAddressIn } from "../../src/signup/sealed-address";
 import { parseRailsUserId } from "../../src/signup/legacy-identity-index";
 import type { SignupRoute } from "../../src/signup/signup-route";
 
@@ -130,7 +131,7 @@ vi.mock("mysql2/promise", () => ({
         values: readonly unknown[] = [],
       ) {
         const sql = typeof input === "string" ? input : input.sql;
-        const deferredPool = options.connectionLimit === 2;
+        const deferredPool = options.connectionLimit !== undefined;
         fixture.sql.push({ sql, values, reader, deferredPool });
         if (values[0] === "delayed-phase-probe") await fixture.foregroundReadGate;
         if (!deferredPool) await fixture.requestReadGate;
@@ -3844,9 +3845,12 @@ describe("an old free account that comes back", () => {
   const button = () => {
     const link = new URL(capturedLink());
     expect(link.pathname).toBe("/signin/link");
-    const form = new URLSearchParams(link.search);
-    expect([...form.keys()]).toEqual(["a", "next"]);
-    return form;
+    // What proves it is behind the `#`, so no request and no log of ours has it.
+    expect([...link.searchParams.keys()]).toEqual(["next"]);
+    return new URLSearchParams({
+      a: sealedAddressIn(link.hash) ?? "",
+      next: link.searchParams.get("next") ?? "",
+    });
   };
   const press = async (form = button()) =>
     (await clickSignInLink({ form })).headers.get("location");
@@ -3946,6 +3950,11 @@ describe("an old free account that comes back", () => {
     expect(await press(form)).toBe(FAILED);
     expect(fixture.sql).toEqual([]);
     expect([linkRows(), old.reads, fixture.users.size]).toEqual([rows, [], 1]);
+    // Off, a usual link goes by its own code, whatever else its form has.
+    await seedSignInLink();
+    expect(await press(new URLSearchParams({ t: LINK_SECRET, a: "odd", next: "/" }))).toBe(
+      `${BASE}/`,
+    );
     // On again, the same link works.
     vi.stubEnv("EGGHEAD_OLD_ACCOUNTS_BACK", "1");
     expect(await press(form)).toBe(`${BASE}/lessons/intro?a=1`);
@@ -4047,28 +4056,19 @@ describe("an old free account that comes back", () => {
 
   it("an email that certainly didn't go isn't counted, and one that may have gone is", async () => {
     oldAccounts();
-    hold = { asked: [], held: true, lift: "Failed" };
+    // Postmark holds an address that bounced. Anybody can type one, so nobody lifts that.
+    hold = { asked: [], held: true, lift: "Deleted" };
     await ask();
+    expect(hold.asked).toEqual(["send"]);
     expect(logs).toEqual([notSent("no_account"), came("failed")]);
-    expect(marks()).toEqual([`hold-lift-send:${await suppressionHmac(OLD, KEY)}`]);
+    expect([sent, marks()]).toEqual([[], []]);
     hold = undefined;
-    fixture.marks.clear();
     logs.length = 0;
     providerFails = true;
     await ask();
     expect(logs).toEqual([notSent("no_account"), came("failed")]);
     expect(marks()).toHaveLength(2);
     assertPrivateLogs();
-  });
-
-  it("an address Postmark holds gets its one lift, like a member's", async () => {
-    oldAccounts();
-    hold = { asked: [], held: true, lift: "Deleted" };
-    await ownForm(OLD, false);
-    await flushAfterLift();
-    expect(hold.asked).toEqual(["send", "lift", "send"]);
-    expect(sent).toHaveLength(1);
-    expect(logs.at(-1)).toEqual(came("sent"));
   });
 
   it("three a day for an address, whatever its +tag, and each goes to the address as typed", async () => {
@@ -4096,7 +4096,7 @@ describe("an old free account that comes back", () => {
     expect(sent).toHaveLength(4);
   });
 
-  it("goes only while no member's link is being sent, so it never takes the last place", async () => {
+  it("has a place of its own, and starts only while no member's link is being sent", async () => {
     const old = oldAccounts();
     const queue = await import("../../src/coursebuilder/login-only-deferred-queue");
     let release = fixture.onTokenInsert;
@@ -4109,7 +4109,7 @@ describe("an old free account that comes back", () => {
     expect([sent, marks(), old.reads]).toEqual([[], [], []]);
     release();
     await work;
-    // One is slow: a second one isn't started, and a member's link goes meanwhile.
+    // One is slow: a second one isn't started, and two members' links go meanwhile.
     logs.length = 0;
     let finish = fixture.onTokenInsert;
     const slow = new Promise<void>((resolve) => {
@@ -4121,16 +4121,30 @@ describe("an old free account that comes back", () => {
     };
     await ownForm(OLD, false);
     const first = flushAfter();
-    await vi.waitFor(() =>
-      expect(queue.getLoginOnlyDeferredWorkStats()).toMatchObject({ active: 1 }),
-    );
+    await vi.waitFor(() => expect(old.reads).toEqual([OLD, "payment"]));
     await ask();
     expect(logs.at(-1)).toEqual(came("busy"));
+    expect(old.reads).toHaveLength(2);
+    let done = fixture.onTokenInsert;
+    const both = new Promise<void>((resolve) => {
+      done = resolve;
+    });
+    const members = [1, 2].map(() => queue.runBoundedLoginOnlyDeferredWork(() => both));
+    expect(queue.getLoginOnlyDeferredWorkStats()).toEqual({ active: 2, queued: 0, dropped: 0 });
+    done();
+    await Promise.all(members);
     await ownForm(MEMBER);
     expect(sent).toHaveLength(1);
+    // It has a connection of its own too, only while this is on.
+    expect(fixture.pools.map((pool) => pool.connectionLimit)).toContain(3);
     finish();
     await first;
     expect(sent).toHaveLength(2);
+    // Its place is free again, but not for work that's too late.
+    expect(await queue.runSpareLoginOnlyDeferredWork(async () => {}, performance.now())).toBe(
+      false,
+    );
+    expect(await queue.runSpareLoginOnlyDeferredWork(async () => {}, Infinity)).toBe(true);
     expect(queue.getLoginOnlyDeferredWorkStats()).toEqual({ active: 0, queued: 0, dropped: 0 });
   });
 
@@ -4210,6 +4224,23 @@ describe("an old free account that comes back", () => {
     };
     await refused([alarm]);
     expect(await press(form)).toBe(`${BASE}/lessons/intro?a=1`);
+  });
+
+  it.each([1213, 1062])("tries again after another press wrote first (%i)", async (errno) => {
+    const old = oldAccounts();
+    await ask();
+    const { account } = old;
+    const lost = Object.assign(new Error(OLD), { errno });
+    old.account = async () => {
+      old.account = account;
+      throw lost;
+    };
+    logs.length = 0;
+    old.reads.length = 0;
+    expect(await press()).toBe(`${BASE}/lessons/intro?a=1`);
+    // Who is at the address is asked again, too.
+    expect(old.reads).toEqual([OLD, "payment", OLD, "payment"]);
+    expect(logs).toEqual([came("came_back")]);
   });
 
   it("an account made since the email is signed in, and none is counted as come back", async () => {

@@ -1,5 +1,6 @@
 import { contentReturnPath } from "@egghead/core/content-return";
 import CheckEmailPage from "../../src/app/pricing/check-email/page";
+import { LinkFrom } from "../../src/app/signin/link/link-behind-hash";
 import SignInLinkPage from "../../src/app/signin/link/page";
 import { continueNativeSignupCheckout } from "../../src/app/signup/checkout/actions";
 import SignupCheckoutPage from "../../src/app/signup/checkout/page";
@@ -1158,21 +1159,40 @@ it.each(unsafeCallbacks)("rejects unsafe callbacks at both sign-in entries %#", 
 });
 
 it("the sign-in link page has the same button for a link that brings an old account back", async () => {
+  vi.stubEnv("EGGHEAD_LOGIN_ONLY_CANARY", "1");
+  vi.stubEnv("EGGHEAD_AUTH_ENABLED", "true");
+  const sealed = "eyJ.x_y-z..Q";
+  const code = "a".repeat(43);
   const linkPage = (query: Record<string, string | string[]>) =>
     markup(<SignInLinkPage searchParams={Promise.resolve(query)} />);
-  const usual = await linkPage({ t: "a".repeat(43), next: "/lessons/intro" });
-  const old = await linkPage({ a: "eyJ.x_y-z..Q", next: "/lessons/intro" });
-  expect(usual).toContain('name="t"');
-  expect(old).toBe(
-    usual.replace(`name="t" value="${"a".repeat(43)}"`, 'name="a" value="eyJ.x_y-z..Q"'),
-  );
-  // Anything else says that the link is over, as an incomplete one does.
-  const over = await linkPage({});
-  expect(over).toContain("This link has expired or was already used.");
-  await mapInOrder(
-    ["", "me@example.test", '"><script>', "a".repeat(2001), ["one", "two"]],
-    async (a) => expect(await linkPage({ a })).toBe(over),
-  );
+  const usual = await linkPage({ t: code, next: "/lessons/intro" });
+  expect(usual).toContain(`name="t" value="${code}"`);
+  // Off, a page without a code is over, whatever is behind the `#`.
+  const over = "This link has expired or was already used.";
+  expect(await linkPage({ next: "/lessons/intro" })).toContain(over);
+  vi.stubEnv("EGGHEAD_OLD_ACCOUNTS_BACK", "1");
+  expect(await linkPage({ t: code, next: "/lessons/intro" })).toBe(usual);
+  // The server never sees that part, so it says what to do if no script runs, and offers no
+  // button that would do nothing.
+  const waiting = await linkPage({ next: "/lessons/intro" });
+  expect(waiting).toContain("turn on JavaScript in your browser");
+  expect(waiting).not.toMatch(/<button|<form/);
+  expect(waiting).not.toContain(over);
+  // Then the browser puts it into the same form.
+  const from = (hash: string) =>
+    renderToStaticMarkup(<LinkFrom hash={hash} next="/lessons/intro" over={over} />);
+  const button = from(`#a=${sealed}`);
+  expect(usual).toContain(button.replace(`name="a" value="${sealed}"`, `name="t" value="${code}"`));
+  for (const hash of [
+    "",
+    "#",
+    "#a=",
+    "#a=me@example.test",
+    '#a="><script>',
+    `#a=${"a".repeat(2001)}`,
+    `#t=${code}`,
+  ])
+    expect(from(hash)).toBe(over);
 });
 
 it.each(invalidReturns)(

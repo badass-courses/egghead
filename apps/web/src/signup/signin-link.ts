@@ -54,12 +54,6 @@ export function parseSignInLinkSecret(value: unknown): string | null {
   return typeof value === "string" && SECRET.test(value) ? value : null;
 }
 
-/** What a link that brings an old account back carries instead of a secret
- * (old-account.ts). Only the shape: opening it is what proves it. */
-export function parseSealedAddress(value: unknown): string | null {
-  return typeof value === "string" && /^[A-Za-z0-9._-]{1,2000}$/.test(value) ? value : null;
-}
-
 /**
  * Issue a single-use sign-in link for an existing CB user through the auth
  * facade's reviewed `createToken` statement: identifier

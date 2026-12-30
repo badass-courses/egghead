@@ -14,8 +14,10 @@ import { mintLoginOnlyTokenForOldAccount, oldAccountLinkWorks } from "../server/
 import { accountAtAddress, runtimeAccountDeps } from "../subscriptions/account-at-address";
 import { getMembershipDatabase, getMembershipSqlClient } from "../subscriptions/database";
 import { sendWindowIdentifier } from "./native-signup-identifiers";
+import { retryIdentityWrite } from "./native-signup-intent-store";
 import { hasHeldPayment, signupIdentityHmac } from "./native-signup-runtime";
-import { parseSealedAddress, SIGNIN_LINK_TTL_MS, signInLinkNext } from "./signin-link";
+import { parseSealedAddress } from "./sealed-address";
+import { SIGNIN_LINK_TTL_MS, signInLinkNext } from "./signin-link";
 import { runtimeSignInOrigin } from "./signin-origin";
 import { mysqlSignupRouteReaders, resolveMembershipIdentity } from "./signup-route";
 import { isAsciiEmail } from "./stored-email";
@@ -52,8 +54,8 @@ function report(outcome: OldAccountOutcome) {
   }
 }
 
-/** The link carries its address, because we store only a hash of it. It's sealed, so our
- * request log, which keeps whole links, never has the address. */
+/** The link carries its address, because we store only a hash of it. It's sealed, so
+ * neither the link nor a copy of it tells anybody the address. */
 const SEAL_SALT = "egghead-old-account-link";
 const sealedAddress = z.object({ email: z.string() });
 
@@ -98,6 +100,10 @@ async function sendLink(email: string, next: unknown): Promise<OldAccountOutcome
   const route = await identity(email);
   if (route?.kind !== "cb_link") return null;
   const client = getAuthMysqlPool("deferred-token");
+  // Compared as the column does: an address that differs from an account's only in capitals
+  // or accents can't have one of its own, so the button could only refuse it.
+  const [taken] = await client.execute(AUTH_QUERY_FINGERPRINTS.userByEmail, [email]);
+  if (z.array(z.unknown()).parse(taken).length > 0) return null;
   const limit = emailLimit(client);
   try {
     const now = new Date();
@@ -111,13 +117,14 @@ async function sendLink(email: string, next: unknown): Promise<OldAccountOutcome
       new Date(now.getTime() + SIGNIN_LINK_TTL_MS),
     ]);
     const url = new URL("/signin/link", await runtimeSignInOrigin());
-    url.searchParams.set("a", sealed);
     url.searchParams.set("next", signInLinkNext(next));
+    // Behind the `#`, which the browser keeps to itself: our request log keeps the rest.
+    url.hash = `a=${sealed}`;
     const from = getEnv("POSTMARK_FROM_EMAIL") ?? "egghead <no-reply@egghead.local>";
-    // Delivery reads the block list again, right before it sends.
+    // Delivery reads the block list again, right before it sends. Postmark keeps its hold on
+    // an address that bounced: anybody can type one here, so this is no reason to lift it.
     const { status } = await sendEmail(await signInEmail({ to: email, from, url: url.href }), {
       apiKey: getEnv("POSTMARK_API_KEY"),
-      liftHold: limit.liftHold,
     });
     if (status === "sent") return "sent";
     await limit.giveBack();
@@ -191,7 +198,8 @@ export async function openOldAccount(value: unknown, now: Date) {
   if (!sealed || !email) return null;
   const link = linkRow(await signupIdentityHmac(email), sealed);
   if (!(await oldAccountLinkWorks(link, now))) return null;
-  const account = await bringBack(email);
+  // When another press wrote first, this one tries again and finds the account that made.
+  const account = await retryIdentityWrite(() => bringBack(email));
   if (!account) return null;
   const minted = await mintLoginOnlyTokenForOldAccount(link, { id: account.id, email }, now);
   if (minted && account.made) report("came_back");

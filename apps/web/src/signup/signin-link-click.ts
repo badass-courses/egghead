@@ -41,7 +41,6 @@ async function openSignInLink(value: unknown, now: Date) {
 }
 
 async function openOldAccountLink(value: unknown, now: Date) {
-  if (!oldAccountsBack()) return null;
   const { openOldAccount } = await import("./old-account");
   return openOldAccount(value, now);
 }
@@ -87,9 +86,10 @@ export async function handleSignInLinkPost(
     const form = await (await readLoginOnlyRequest(request)).formData();
     return await withLoginOnlyRequestPhase(async () => {
       const now = new Date();
-      const minted = form.has("a")
-        ? await openOldAccountLink(form.get("a"), now)
-        : await openSignInLink(form.get("t"), now);
+      const minted =
+        oldAccountsBack() && form.has("a")
+          ? await openOldAccountLink(form.get("a"), now)
+          : await openSignInLink(form.get("t"), now);
       if (!minted) return verificationFailed(origin);
       const callback = new URL("/api/auth/callback/postmark", origin);
       const next = form.getAll("next");

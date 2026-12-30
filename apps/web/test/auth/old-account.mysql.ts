@@ -19,6 +19,7 @@ import {
   legacyIdentityKey,
   legacyIdentityKeyFingerprint,
 } from "../../src/signup/legacy-identity-hmac";
+import { sealedAddressIn } from "../../src/signup/sealed-address";
 import { identityTokenIdentifiers } from "../../src/signup/native-signup-identifiers";
 import { markerRow } from "../../src/marketing/marker";
 
@@ -208,12 +209,15 @@ async function ask(email = OLD) {
 async function press(link = links.at(-1)) {
   const { NextRequest } = await import("next/server");
   const { handleSignInLinkPost } = await import("../../src/signup/signin-link-click");
-  const { search } = new URL(z.string().parse(link).replaceAll("&amp;", "&"));
+  const { searchParams, hash } = new URL(z.string().parse(link));
   const answer = await handleSignInLinkPost(
     new NextRequest(`${BASE}/signin/link/continue?again=1`, {
       method: "POST",
       headers: { origin: BASE, "content-type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams(search),
+      body: new URLSearchParams({
+        a: sealedAddressIn(hash) ?? "",
+        next: searchParams.get("next") ?? "",
+      }),
     }),
   );
   return answer.headers.get("location");
@@ -235,7 +239,7 @@ describe("an old free account that comes back", () => {
     expect(inspect([stored, links])).not.toMatch(/came-back|%40|@example/);
     const [row] = await linkRows();
     expect(row?.["identifier"]).toBe(`old-account-link:${own}`);
-    const sealed = new URL(z.string().parse(links[0])).searchParams.get("a") ?? "";
+    const sealed = sealedAddressIn(new URL(z.string().parse(links[0])).hash) ?? "";
     expect(row?.["token"]).toBe(createHash("sha256").update(sealed).digest("hex"));
     // The deletion pass looks under exactly these names.
     expect(identityTokenIdentifiers(own)).toEqual(
@@ -287,6 +291,16 @@ describe("an old free account that comes back", () => {
     [
       "had an account that belongs to somebody here",
       () => member("other", "other@example.test", { legacyRailsUserId: String(RAILS_ID) }),
+      () => admin.query("DELETE FROM egghead_User"),
+    ],
+    [
+      "differs from an account's only in capitals",
+      () => member("capitals", OLD.toUpperCase()),
+      () => admin.query("DELETE FROM egghead_User"),
+    ],
+    [
+      "differs from an account's only in an accent",
+      () => member("accent", OLD.replace("a", "\u00e1")),
       () => admin.query("DELETE FROM egghead_User"),
     ],
     [
@@ -364,6 +378,8 @@ describe("an old free account that comes back", () => {
       expect(answers.filter((answer) => answer === REFUSED)).toHaveLength(2);
       expect((await users()).filter((user) => user["email"] === email)).toHaveLength(1);
       expect(await sessions()).toHaveLength(round);
+      // The slower ones are refused in the ordinary way, without an alarm.
+      expect(inspect(logs)).not.toContain("alert=");
       expect(await linkRows()).toEqual([]);
     });
   });
