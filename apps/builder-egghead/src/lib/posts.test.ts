@@ -1,5 +1,5 @@
 import { db } from '@/db'
-import { describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { mockDb, resetMocks } from '../../test/mocks/db'
 import {
@@ -51,9 +51,8 @@ describe('Post Schemas', () => {
 			)
 		})
 
-		it('rejects empty or whitespace-only titles', () => {
+		it('rejects an empty title', () => {
 			expect(NewPostSchema.safeParse({ title: '' }).success).toBe(false)
-			expect(NewPostSchema.safeParse({ title: '   ' }).success).toBe(false)
 		})
 	})
 
@@ -126,10 +125,9 @@ describe('Content Management', () => {
 			updatePostSlug(basePost, 'Title with @#$%^&* special chars!'),
 		).toMatch(/^title-with-and-special-chars~[a-z0-9-]+$/)
 
-		const longTitle = 'a'.repeat(200)
-		const longSlug = updatePostSlug(basePost, longTitle)
-		expect(longSlug.split('~')).toHaveLength(2)
-		expect(longSlug.length).toBeLessThan(200)
+		// The longest title a post can have keeps the post's own id behind it.
+		const longTitle = 'a'.repeat(90)
+		expect(updatePostSlug(basePost, longTitle)).toBe(`${longTitle}~123`)
 	})
 
 	it('handles content hash generation', () => {

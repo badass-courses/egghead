@@ -39,6 +39,9 @@ import { proOffer, proSeatCents } from "../../../subscriptions/public-offer";
 import { isNativeSignupEnabled } from "../../../signup/signup-route";
 import { continueNativeSignupCheckout } from "./actions";
 
+// Server Actions inherit their page duration, including after() work.
+export const maxDuration = 300;
+
 export const metadata = {
   title: "Continue to checkout | egghead",
   robots: { index: false, follow: false },

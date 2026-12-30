@@ -20,6 +20,7 @@ import {
   runCommands,
   simpleCommands,
   skipGuards,
+  testsNobodyRuns,
   uncovered,
   uncoveredPackages,
   UNREAD_GUARDS,
@@ -136,6 +137,45 @@ void test("merge-ready runs every step of `pnpm check`", () => {
     steps.filter((step) => !run.has(step)),
     [],
     "no workflow runs these: move each into check:quick, or give it a step in a workflow",
+  );
+});
+
+void test("every test file is run by `pnpm check` or a test workflow", () => {
+  assert.deepEqual(
+    testsNobodyRuns(),
+    [],
+    "nothing runs these: name each in a package.json script that `pnpm check` calls, or in a workflow",
+  );
+  // It finds one, wherever it is.
+  const made = [
+    "apps/web/test/auth/new.test.ts",
+    "apps/web/src/inngest/new.test.ts",
+    "scripts/new.test.ts",
+    "packages/ui/test/new.test.tsx",
+  ];
+  assert.deepEqual(testsNobodyRuns(made), made);
+  // And it reads what `pnpm check` runs, through a package's own script, a config's globs, a
+  // folder and a list of files.
+  const { scripts } = z
+    .object({ scripts: z.record(z.string(), z.string()) })
+    .parse(JSON.parse(readFileSync(path.join(ROOT, "package.json"), "utf8")));
+  const without = (step: string) => {
+    const check = scripts["check:quick"] ?? "";
+    assert.ok(check.includes(` && ${step}`), step);
+    return testsNobodyRuns(undefined, {
+      scripts: { ...scripts, "check:quick": check.replace(` && ${step}`, "") },
+    });
+  };
+  const builder = without("pnpm workshops:unit:test");
+  for (const file of [
+    "packages/core/test/content-refresh.test.ts",
+    "apps/builder-egghead/test/content/post-writers.test.ts",
+    "apps/web/test/workshops/sitemap-route.test.ts",
+  ])
+    assert.ok(builder.includes(file), file);
+  assert.ok(without("pnpm feeds:test").includes("apps/web/src/feeds/parity.test.ts"));
+  assert.ok(
+    without("pnpm routing:parity-contract").includes("apps/web/test/routing/rails-host.test.ts"),
   );
 });
 
