@@ -137,6 +137,8 @@ export function SiteNavWithAccount({ freeMode = false }: { freeMode?: boolean })
     });
     const stopOthers = onSignedOutInAnotherTab(() => {
       forget();
+      // A check that's dropped doesn't count. Somebody can be signed in again by now.
+      if (inFlight.current) lastStartedAt.current = null;
       dropCheck();
       setState(ANONYMOUS_NAV_ACCOUNT);
     });

@@ -676,6 +676,8 @@ it("a sign-out in another tab shows here at once, without asking", async () => {
   expect(request).toHaveBeenCalledOnce();
   // This tab passes nothing on, and its next check comes a minute after the last.
   expect(stored).toEqual([]);
+  window.dispatchEvent(new Event("focus"));
+  expect(request).toHaveBeenCalledOnce();
   later();
   expect(await settled(member)).toEqual(MEMBER);
 });
@@ -691,6 +693,24 @@ it("an answer from before the other tab's sign-out can't bring the name back", a
   await answered();
   expect(header()).toEqual(SIGNED_OUT);
   expect(request).toHaveBeenCalledTimes(2);
+});
+
+it("signed in again before the other tab's word arrives: the next focus shows the name", async () => {
+  await settled(member);
+  later();
+  request.mockReturnValueOnce(new Promise(() => {}));
+  window.dispatchEvent(new Event("focus"));
+  expect(request).toHaveBeenCalledTimes(2);
+  // The word comes late, and drops the check that knows better.
+  heard(KEY, "1");
+  expect(header()).toEqual(SIGNED_OUT);
+  request.mockResolvedValueOnce(member());
+  window.dispatchEvent(new Event("focus"));
+  await answered();
+  expect(header()).toEqual(MEMBER);
+  // That one counts, so the minute holds again.
+  window.dispatchEvent(new Event("focus"));
+  expect(request).toHaveBeenCalledTimes(3);
 });
 
 it("a sign-out in another tab ends this tab's own later check", async () => {
