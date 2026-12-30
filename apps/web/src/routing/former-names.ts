@@ -15,7 +15,8 @@ export type RenamedKind = keyof typeof formerNames;
 /**
  * Where a former name leads now. A lesson that isn't on this site yet is listed by
  * its current name. It goes where the content gaps send that, for the time being,
- * and to the lesson once its gap is closed.
+ * and to the lesson once its gap is closed. Look at the list then: the lesson's own
+ * address saves a redirect, and the test over every entry asks for it.
  */
 export function formerNameDestination(kind: RenamedKind, slug: string) {
   const path = formerNames[kind].get(slug.toLowerCase());

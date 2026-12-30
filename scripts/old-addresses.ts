@@ -173,9 +173,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   try {
     console.log(JSON.stringify(await run(process.argv.slice(2)), null, 2));
   } catch (error) {
-    // A driver's or the file system's own error can quote a row or the address of the database.
+    // Another error's text can quote a row or the address of the database. Its code can't.
+    const code = error instanceof Error && "code" in error ? String(error.code) : "no code";
     console.error(
-      error instanceof OldAddressError ? error.message : "Failed. Do a new dry run before a retry.",
+      error instanceof OldAddressError
+        ? error.message
+        : `Failed (${code}). Do a new dry run before a retry.`,
     );
     process.exitCode = 1;
   }
