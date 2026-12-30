@@ -39,6 +39,7 @@ import {
   NOTHING_MOVED_KINDS,
   pick,
   roleOf,
+  WITHOUT_ACCOUNT,
   type CanaryAsk,
   type CanaryFacts,
   type Ranked,
@@ -50,9 +51,12 @@ import {
   type FactsPorts,
 } from "./team-handover-facts";
 import {
+  handbackAsked,
   isDeskStop,
   runHandover,
   runPlannedHandback,
+  type BeforeHandback,
+  type PeopleSinceMove,
   type PreviewResult,
   type RunOutcome,
   type ReleaseFacts,
@@ -103,7 +107,15 @@ export type DeskAsk =
       /** The desk or agent clearing it: a name, never a person's details. */
       readonly clearedBy: (typeof DESK_NAMES)[number];
     }
-  | { readonly kind: "handback"; readonly customerId: string }
+  | {
+      readonly kind: "handback";
+      readonly customerId: string;
+      /**
+       * The sha256 of who has come and gone here since the move, as the refusal printed it.
+       * Without it, nobody may have.
+       */
+      readonly people?: string | undefined;
+    }
   /** Chunk 4c: confirm an adopted team's first renewal; read-only. */
   | { readonly kind: "confirm-renewal"; readonly customerId: string };
 export type RunnerAsk = CanaryAsk | DeskAsk;
@@ -118,11 +130,17 @@ export type RunnerArgs = {
   readonly alertDrainProven: string | undefined;
   /** Which app answers egghead.io access checks, stated by the operator. */
   readonly accessReadSide: "cb" | "rails";
+  /** The file that names the teams a canary or `--next` may pick; undefined for the others. */
+  readonly teams: string | undefined;
+  /** The sha256 of that file as it was reviewed; only `--list` goes without. */
+  readonly teamsSha256: string | undefined;
 };
 
 const USAGE =
-  "usage: HANDOVER_RUNNER_ROOT=<dir> team:handover (--canary 0|--canary 1|--next|--handback <cus>|--confirm-renewal <cus>|--desk-clear <cus> --cleared-by <desk>) --batch <id> --access-read-side cb|rails --access-delta-receipt <path> --alert-drain-proven <path> [--out <root>] [--state <root>/state] [--list]";
+  "usage: HANDOVER_RUNNER_ROOT=<dir> team:handover ((--canary 0|--canary 1|--next) --teams <path> (--teams-sha256 <reviewed>|--list)|--handback <cus> [--people-sha256 <printed>]|--confirm-renewal <cus>|--desk-clear <cus> --cleared-by <desk>) --batch <id> --access-read-side cb|rails --access-delta-receipt <path> --alert-drain-proven <path> [--out <root>] [--state <root>/state]";
 const CUSTOMER_ID = /^cus_[A-Za-z0-9_]+$/;
+
+const SHA256 = /^[0-9a-f]{64}$/;
 
 /**
  * The canonical folders from the root (HANDOVER_RUNNER_ROOT). `--out` and
@@ -166,6 +184,9 @@ export function parseRunnerArgs(
         handback: { type: "string" },
         "confirm-renewal": { type: "string" },
         "cleared-by": { type: "string" },
+        teams: { type: "string" },
+        "teams-sha256": { type: "string" },
+        "people-sha256": { type: "string" },
       },
       strict: true,
       allowPositionals: false,
@@ -190,6 +211,9 @@ export function parseRunnerArgs(
   const clearedBy = values["cleared-by"];
   if ((clear === undefined) !== (clearedBy === undefined))
     return { error: `--desk-clear and --cleared-by go together\n${USAGE}` };
+  const people = values["people-sha256"];
+  if (people !== undefined && (handback === undefined || !SHA256.test(people)))
+    return { error: `--people-sha256 goes with --handback, as that prints it\n${USAGE}` };
   let ask: RunnerAsk;
   if (clear !== undefined) {
     if (!CUSTOMER_ID.test(clear))
@@ -203,7 +227,7 @@ export function parseRunnerArgs(
     if (!CUSTOMER_ID.test(handback))
       return { error: `--handback takes a Stripe customer id\n${USAGE}` };
     if (values.list === true) return { error: `--list goes with --canary or --next\n${USAGE}` };
-    ask = { kind: "handback", customerId: handback };
+    ask = { kind: "handback", customerId: handback, people };
   } else if (renewal !== undefined) {
     if (!CUSTOMER_ID.test(renewal))
       return { error: `--confirm-renewal takes a Stripe customer id\n${USAGE}` };
@@ -213,6 +237,14 @@ export function parseRunnerArgs(
   else if (values.canary === "0") ask = { kind: "canary", index: 0 };
   else if (values.canary === "1") ask = { kind: "canary", index: 1 };
   else return { error: `--canary takes 0 or 1\n${USAGE}` };
+  const picks = ask.kind === "canary" || ask.kind === "next";
+  if (picks !== Boolean(values.teams))
+    return { error: `--teams goes with --canary and --next, and they need it\n${USAGE}` };
+  const reviewed = values["teams-sha256"];
+  if (reviewed === undefined ? picks && values.list !== true : !picks || !SHA256.test(reviewed))
+    return {
+      error: `--teams-sha256 is the reviewed list's, as --list prints it: --canary and --next need it\n${USAGE}`,
+    };
   const batchId = values.batch;
   // The code rule (item 5): a batch id rides in reasons and receipts as a code.
   if (!batchId || !/^[a-z0-9_:-]{1,80}$/.test(batchId))
@@ -230,8 +262,69 @@ export function parseRunnerArgs(
     accessDeltaReceipt: values["access-delta-receipt"],
     alertDrainProven: values["alert-drain-proven"],
     accessReadSide: side,
+    teams: values.teams,
+    teamsSha256: reviewed,
   };
 }
+
+// ---------------------------------------------------------------------------
+// The teams it may pick
+
+const teamListSchema = z.strictObject({
+  version: z.literal(1),
+  /** Stripe subscription ids, each reviewed by a person. */
+  teams: z
+    .array(z.string().regex(/^sub_[A-Za-z0-9_]+$/))
+    .min(1)
+    .max(200)
+    .refine((ids) => new Set(ids).size === ids.length),
+});
+export type TeamList = { readonly ids: readonly string[]; readonly sha256: string };
+
+/** Null for a file nobody can read as exactly that. */
+export function parseTeamList(text: string): TeamList | null {
+  try {
+    const { teams } = teamListSchema.parse(JSON.parse(text));
+    return { ids: teams, sha256: sha256(text) };
+  } catch {
+    return null;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// The half hour of the renewal notices
+
+const inChicago = new Intl.DateTimeFormat("en-US", {
+  timeZone: "America/Chicago",
+  hour: "numeric",
+  minute: "numeric",
+  hourCycle: "h23",
+});
+
+/**
+ * The renewal notices go out at 00:10 in Chicago. While they do, each plan's owner
+ * is read once, so nobody's owner may change from 00:00 to 00:30.
+ */
+export function duringNotices(at: number): boolean {
+  const parts = new Map(
+    inChicago.formatToParts(at * 1000).map((part) => [part.type, part.value] as const),
+  );
+  return Number(parts.get("hour")) === 0 && Number(parts.get("minute")) < 30;
+}
+const NOTICES = "renewal-notices-now";
+/**
+ * How far ahead of the notices each step stays, in leads (`flipLeadSeconds`). A flip takes
+ * effect one lead after it's asked for. If a move then can't be finished here, the tool gives
+ * the team back: that waits for Stripe to settle, which is the second lead, and takes one
+ * more. A handback is only released here once it has taken effect, so it has one to spare,
+ * too. Each also needs one on top to start, for its wait before it asks.
+ */
+const LEADS = { startMove: 4, sendMove: 3, startHandback: 3, askHandback: 2 } as const;
+/** Now, or within this many leads from now. */
+const meetsNotices = (deps: Pick<RunnerDeps, "now">, policy: OwnershipPolicy, leads: number) =>
+  Array.from({ length: leads + 1 }, (_, lead) => deps.now() + lead * policy.flipLeadSeconds).some(
+    duringNotices,
+  );
 
 // ---------------------------------------------------------------------------
 // Dependencies
@@ -245,6 +338,9 @@ export type StorePreview =
       readonly grantsWritten: number;
       readonly grantsClosed: number;
       readonly membershipsCleared: number;
+      /** On the team here and not on Rails' list, and the other way round. */
+      readonly addedHere: number;
+      readonly takenOffHere: number;
     }
   | { readonly status: "already-adopted"; readonly subscriptionId: string }
   | { readonly status: "held"; readonly holds: readonly string[] }
@@ -306,10 +402,15 @@ export type RunnerDeps = {
   readonly writesAllowed: () => { readonly membership: boolean; readonly team: boolean };
   readonly preconditions: (args: RunnerArgs) => Promise<Preconditions>;
   readonly sweep: () => Promise<{ readonly overCapacity: readonly string[] }>;
-  readonly candidates: () => Promise<{
+  /** The map's rows for these Stripe subscriptions, and no others. */
+  readonly candidates: (stripeSubscriptionIds: readonly string[]) => Promise<{
     readonly candidates: readonly Candidate[];
     readonly unreadable: number;
+    /** Asked for, and not in the map. */
+    readonly unmapped: readonly string[];
   }>;
+  /** The team list's text (`--teams`). */
+  readonly teamList: (path: string) => Promise<string>;
   readonly facts: FactsPorts;
   readonly writeMarker: (effect: WriteEffect) => Promise<WriteResponse>;
   readonly store: RunnerStore;
@@ -319,6 +420,8 @@ export type RunnerDeps = {
     stripeSubscriptionId: string,
     expected: RestorationSet | null,
   ) => Promise<ReleaseFacts>;
+  /** Who has come and gone here since the team's move; null when nobody can say. */
+  readonly peopleSinceMove: (stripeSubscriptionId: string) => Promise<PeopleSinceMove | null>;
   /** What a release must restore, read before it (chunk 3 r2 item 13); null unless adopted. */
   readonly restorationSet: (stripeSubscriptionId: string) => Promise<RestorationSet | null>;
   /** Map rows naming any of these Stripe subscriptions (chunk 3 r2 item 10). */
@@ -412,7 +515,8 @@ async function judge(
   if (own === null)
     return { unreadable: { customerId: candidate.customerId, reason: "map-rows-unreadable" } };
   const at = deps.now();
-  const { holds } = await previewFor(deps, gathered.adoption);
+  const { result, holds } = await previewFor(deps, gathered.adoption);
+  const changed = result?.status === "would-adopt" ? result : { addedHere: 0, takenOffHere: 0 };
   const { record } = createOwnershipRecord({
     customerId: candidate.customerId,
     marker: gathered.transition.liveMarker,
@@ -433,6 +537,8 @@ async function judge(
       holds,
       membersMapped: !holds.includes("roster_unmapped"),
       mapRows: Math.max(mapRows, own),
+      addedHere: changed.addedHere,
+      takenOffHere: changed.takenOffHere,
     },
   };
 }
@@ -450,6 +556,12 @@ async function judgeAll(
   return judgeAll(deps, policy, candidates, [...done, await judge(deps, policy, first, rows)]);
 }
 
+/** For whoever compares it with Rails: people an operator added or took off here. */
+const changedHere = ({ addedHere, takenOffHere }: CanaryFacts) =>
+  addedHere + takenOffHere === 0
+    ? ""
+    : ` people=changed-here added=${addedHere} taken-off=${takenOffHere}`;
+
 function printRanked(
   deps: RunnerDeps,
   ranked: Ranked | null,
@@ -461,12 +573,20 @@ function printRanked(
     deps.print(`  customer=${customerId} reason=${reason}`);
   if (unlisted > 0) deps.print(`candidates unreadable ${unlisted}`);
   if (!ranked) return;
+  if (ranked.twoAllowed)
+    deps.print("no team on the list has only its owner: a team of two may go first");
   deps.print(`eligible ${ranked.eligible.length}`);
   for (const [index, facts] of ranked.eligible.entries())
-    deps.print(`  ${index + 1}. customer=${facts.customerId} subscription=${facts.subscriptionId}`);
+    deps.print(
+      `  ${index + 1}. customer=${facts.customerId} subscription=${facts.subscriptionId}${changedHere(facts)}`,
+    );
   deps.print(`ineligible ${ranked.ineligible.length}`);
   for (const { customerId, reasons } of ranked.ineligible)
     deps.print(`  customer=${customerId} reasons=${reasons.join(",")}`);
+  if (ranked.ineligible.some(({ reasons }) => reasons.includes(WITHOUT_ACCOUNT)))
+    deps.print(
+      `${WITHOUT_ACCOUNT}: the old site lists somebody on that team who has no account here, most likely deleted here since. The team is held until their deletion is done in the old site's database, too. See docs/runbooks/team-handover.md`,
+    );
   if (ranked.alreadyRun.length > 0) deps.print(`already run ${ranked.alreadyRun.length}`);
 }
 
@@ -716,12 +836,41 @@ async function oneTeam(deps: RunnerDeps, facts: TeamFacts | null): Promise<reado
   ];
 }
 
+/**
+ * What a planned handback needs before it asks anything at Stripe: time before the notices,
+ * and the operator's word on everybody who came or went here since the move. The old site
+ * knows of none of them, so the handback undoes it. The word is for exactly these people:
+ * somebody else in their place is a new question, though the numbers are the same.
+ */
+async function beforeHandback(
+  deps: RunnerDeps,
+  policy: OwnershipPolicy,
+  candidate: Candidate,
+  named: string | undefined,
+  leads: number,
+): Promise<BeforeHandback> {
+  const people = await deps.peopleSinceMove(candidate.stripeSubscriptionId).catch(() => null);
+  const asNamed =
+    people !== null &&
+    (named === undefined ? people.added + people.takenOff === 0 : people.sha256 === named);
+  if (people !== null && !asNamed)
+    deps.print(
+      `people changed here since the move customer=${candidate.customerId} added=${people.added} taken-off=${people.takenOff} people-sha256=${people.sha256}: a handback undoes both. See docs/runbooks/team-handover.md`,
+    );
+  const late = meetsNotices(deps, policy, leads) ? [NOTICES] : [];
+  if (people === null) return { ok: false, holds: [...late, "people-since-move-unreadable"] };
+  if (!asNamed) return { ok: false, holds: [...late, "people-changed-since-move"] };
+  return late.length > 0 ? { ok: false, holds: late } : { ok: true, people };
+}
+
 /** The loop's ports for one customer, over the runner's dependencies. */
 function portsFor(
   deps: RunnerDeps,
+  policy: OwnershipPolicy,
   candidate: Candidate,
   runStore: Pick<RunnerPorts<AdoptionInput>, "load" | "save">,
   seen: Seen,
+  named?: string,
 ): RunnerPorts<AdoptionInput> {
   return {
     now: deps.now,
@@ -744,7 +893,12 @@ function portsFor(
       ]);
       const { result } = previewed;
       if (result?.status === "would-adopt") seen.organizationId = result.organizationId;
-      const holds = [...previewed.holds, ...shape];
+      // This also runs before each send, hours after the start if it had to wait.
+      const holds = [
+        ...previewed.holds,
+        ...shape,
+        ...(meetsNotices(deps, policy, LEADS.sendMove) ? [NOTICES] : []),
+      ];
       return holds.length === 0 ? { status: "would-adopt" } : { status: "held", holds };
     },
     adopt: async (adoption, readOwnership) => {
@@ -781,6 +935,8 @@ function portsFor(
         ? { status: "held", holds: [...result.holds] }
         : { status: result.status };
     },
+    beforeHandback: () => beforeHandback(deps, policy, candidate, named, LEADS.askHandback),
+    peopleSinceMove: () => deps.peopleSinceMove(candidate.stripeSubscriptionId),
     // The loop reads the set before the release and saves it on the record (r4 B2).
     restorationSet: () => deps.restorationSet(candidate.stripeSubscriptionId),
     readBackRelease: (expected) => deps.readBackRelease(candidate.stripeSubscriptionId, expected),
@@ -800,7 +956,7 @@ async function moveLocked(deps: RunnerDeps, args: RunnerArgs, ask: CanaryAsk, pi
   if (done !== null) return done;
   const startedAt = deps.now();
   const seen = nothingSeen();
-  const outcome: RunOutcome = await runHandover(portsFor(deps, candidate, runStore, seen), {
+  const outcome: RunOutcome = await runHandover(portsFor(deps, policy, candidate, runStore, seen), {
     customerId: candidate.customerId,
     subscriptionId: candidate.stripeSubscriptionId,
     batchId: args.batchId,
@@ -810,6 +966,7 @@ async function moveLocked(deps: RunnerDeps, args: RunnerArgs, ask: CanaryAsk, pi
     // Canary 0's second handover reruns a customer: a desk stop needs the desk's clear.
     deskCleared: before !== null && deskClearedFor(receipts, before),
     renewalJudgedAtStart: picked.renewalJudgedAtStart === true,
+    teamsSha256: args.teamsSha256,
   });
   if (movedNothing(outcome)) return refusedByLoop(deps, outcome);
   const after = await runStore.load();
@@ -825,6 +982,8 @@ async function moveLocked(deps: RunnerDeps, args: RunnerArgs, ask: CanaryAsk, pi
     buildRunReceipt({
       ...ids,
       accessReadSide: args.accessReadSide,
+      // The list this batch was picked from: a resume reads none (its command may name another).
+      teamsSha256: after?.teamsSha256 ?? null,
       organizationId: seen.organizationId,
       railsSourceId: candidate.railsSourceId,
       before: before && { state: before.ownership.state, generation: before.ownership.generation },
@@ -888,7 +1047,7 @@ async function plannedHandback(
     if (run.role !== adopted.role) return refuse(deps, ["batch-role-mismatch"]);
     if (run.step === "done") return receiptFallback(deps, args, run, receipts);
   } else if (batchUsed(args.batchId, records, all)) return refuseUsed(deps, args.batchId);
-  const { candidates } = await deps.candidates();
+  const { candidates } = await deps.candidates([adopted.subscriptionId]);
   const candidate = candidates.find(
     (entry) =>
       entry.customerId === ask.customerId && entry.stripeSubscriptionId === adopted.subscriptionId,
@@ -896,7 +1055,13 @@ async function plannedHandback(
   if (!candidate) return refuse(deps, ["customer-not-candidate"]);
   await alertManyRows(deps, candidate);
   return withLock(deps, ask.customerId, () =>
-    plannedLocked(deps, args, { policy, candidate, receipts, role: adopted.role }),
+    plannedLocked(deps, args, {
+      policy,
+      candidate,
+      receipts,
+      role: adopted.role,
+      named: ask.people,
+    }),
   );
 }
 
@@ -919,6 +1084,10 @@ async function alertManyRows(deps: RunnerDeps, candidate: Candidate) {
   deps.print(`handback map rows customer=${candidate.customerId} rows=${rows ?? "unreadable"}`);
 }
 
+/** Released, and nobody came or went after the marker was out. */
+const cleanlyReleased = (outcome: RunOutcome) =>
+  outcome.kind === "released" && outcome.people.check === "as-asked";
+
 async function plannedLocked(
   deps: RunnerDeps,
   args: RunnerArgs,
@@ -927,25 +1096,34 @@ async function plannedLocked(
     readonly candidate: Candidate;
     readonly receipts: readonly HandoverReceipt[];
     readonly role: CanaryRole;
+    readonly named: string | undefined;
   },
 ) {
-  const { candidate, role } = input;
+  const { candidate, role, named, policy } = input;
   const bad = badReceiptInputs(deps, args, candidate);
   if (bad !== null) return bad;
   const runStore = deps.runStore(candidate.customerId);
   const before = await runStore.load();
   const done = batchAlreadyRun(deps, args, before);
   if (done !== null) return done;
+  // A new one, or one cut off before it asked Stripe for anything, can still wait.
+  if (before === null || before.batchId !== args.batchId || !handbackAsked(before)) {
+    const early = await beforeHandback(deps, policy, candidate, named, LEADS.startHandback);
+    if (!early.ok) return refuse(deps, early.holds);
+  }
   const startedAt = deps.now();
-  const outcome = await runPlannedHandback(portsFor(deps, candidate, runStore, nothingSeen()), {
-    customerId: candidate.customerId,
-    subscriptionId: candidate.stripeSubscriptionId,
-    batchId: args.batchId,
-    role,
-    accessReadSide: args.accessReadSide,
-    policy: input.policy,
-    deskCleared: before !== null && deskClearedFor(input.receipts, before),
-  });
+  const outcome = await runPlannedHandback(
+    portsFor(deps, policy, candidate, runStore, nothingSeen(), named),
+    {
+      customerId: candidate.customerId,
+      subscriptionId: candidate.stripeSubscriptionId,
+      batchId: args.batchId,
+      role,
+      accessReadSide: args.accessReadSide,
+      policy,
+      deskCleared: before !== null && deskClearedFor(input.receipts, before),
+    },
+  );
   if (movedNothing(outcome)) return refusedByLoop(deps, outcome);
   const after = await runStore.load();
   const finishedAt = deps.now();
@@ -958,36 +1136,39 @@ async function plannedLocked(
   };
   // Anything short of a proven release is on a run receipt, which opens its desk
   // case, written first (chunk 3 r2 item 7): a crash before the planned receipt
-  // still leaves the desk its case.
-  const deskCase =
-    outcome.kind === "released"
-      ? null
-      : await writeReceipt(deps, args, ids, outcome.kind, () =>
-          buildRunReceipt({
-            ...ids,
-            accessReadSide: args.accessReadSide,
-            organizationId: null,
-            railsSourceId: candidate.railsSourceId,
-            before: before && {
-              state: before.ownership.state,
-              generation: before.ownership.generation,
-            },
-            after: after && {
-              state: after.ownership.state,
-              generation: after.ownership.generation,
-            },
-            generation: after?.ownership.generation ?? 0,
-            guards: [],
-            holds: [],
-            adoption: null,
-            readBack: null,
-            startedAt,
-            flipAt: outcome.kind === "release-mismatch" ? outcome.flipAt : null,
-            adoptedAt: null,
-            finishedAt,
-            outcome,
-          }),
-        );
+  // still leaves the desk its case. So is one whose people changed on the way.
+  const deskCase = cleanlyReleased(outcome)
+    ? null
+    : await writeReceipt(deps, args, ids, outcome.kind, () =>
+        buildRunReceipt({
+          ...ids,
+          accessReadSide: args.accessReadSide,
+          teamsSha256: null,
+          organizationId: null,
+          railsSourceId: candidate.railsSourceId,
+          before: before && {
+            state: before.ownership.state,
+            generation: before.ownership.generation,
+          },
+          after: after && {
+            state: after.ownership.state,
+            generation: after.ownership.generation,
+          },
+          generation: after?.ownership.generation ?? 0,
+          guards: [],
+          holds: [],
+          adoption: null,
+          readBack: null,
+          startedAt,
+          flipAt:
+            outcome.kind === "released" || outcome.kind === "release-mismatch"
+              ? outcome.flipAt
+              : null,
+          adoptedAt: null,
+          finishedAt,
+          outcome,
+        }),
+      );
   if (outcome.kind === "released" || outcome.kind === "release-mismatch")
     await writeReceipt(deps, args, ids, outcome.kind, () =>
       buildHandedBackPlannedReceipt({ ...ids, outcome }),
@@ -1119,7 +1300,7 @@ async function rebuildReceipts(
     );
   const planned = run.purpose === "planned-handback";
   const wanted = [
-    ...(!has("run") && !(planned && outcome.kind === "released") ? ["run" as const] : []),
+    ...(!has("run") && !(planned && cleanlyReleased(outcome)) ? ["run" as const] : []),
     ...(planned &&
     !has("handed-back-planned") &&
     (outcome.kind === "released" || outcome.kind === "release-mismatch")
@@ -1134,6 +1315,7 @@ async function rebuildReceipts(
         : buildRunReceipt({
             ...ids,
             accessReadSide: run.accessReadSide,
+            teamsSha256: run.teamsSha256 ?? null,
             organizationId: null,
             railsSourceId: null,
             before: null,
@@ -1281,11 +1463,19 @@ async function confirmRenewal(
   );
 }
 
-/** Nothing has run on the customer since adoption: the adopting batch, still CB-owned. */
+/**
+ * Nothing has moved the customer since adoption: the adopting batch, still CB-owned. A
+ * handback that stopped before it asked Stripe for anything moved nothing.
+ */
 function stillAdopted(record: RunRecord | null, adopted: RunReceipt): record is RunRecord {
+  const moved = record?.history.findLast(
+    ({ outcome }) =>
+      outcome !== "renewal-confirmed" && !NOTHING_MOVED_KINDS.some((kind) => kind === outcome),
+  );
   return (
     record !== null &&
-    record.batchId === adopted.batchId &&
+    record.step === "done" &&
+    moved?.batchId === adopted.batchId &&
     record.ownership.state === "cb_owned" &&
     record.ownership.generation === adopted.generation
   );
@@ -1581,7 +1771,8 @@ async function settleOwnBatch(
   if (run.purpose !== "handover") return refuse(deps, ["batch-purpose-mismatch"]);
   if (run.role !== roleOf(ask)) return refuse(deps, ["batch-role-mismatch"]);
   if (run.step === "done") return receiptFallback(deps, args, run, receipts);
-  const { candidates } = await deps.candidates();
+  // Its own team, whatever the list says by now: a changed list never strands a run.
+  const { candidates } = await deps.candidates([run.subscriptionId]);
   const candidate = candidates.find(
     (entry) =>
       entry.customerId === run.customerId && entry.stripeSubscriptionId === run.subscriptionId,
@@ -1776,6 +1967,12 @@ async function runChecked(args: RunnerArgs, deps: RunnerDeps) {
   }
 }
 
+async function teamList(deps: RunnerDeps, args: RunnerArgs) {
+  if (args.teams === undefined) return null;
+  const text = await deps.teamList(args.teams).catch(() => null);
+  return text === null ? null : parseTeamList(text);
+}
+
 async function runLocked(args: RunnerArgs, deps: RunnerDeps): Promise<number> {
   const { ask } = args;
   if (ask.kind === "desk-clear") return deskClear(deps, args, ask);
@@ -1811,12 +2008,24 @@ async function runLocked(args: RunnerArgs, deps: RunnerDeps): Promise<number> {
     return refuseUsed(deps, args.batchId);
   const unsettled = unsettledRuns(deps, records, receipts);
   if (unsettled.length > 0) return args.listOnly ? EXIT.notMoved : refuse(deps, unsettled);
-  const { candidates, unreadable: unreadableCount } = await deps.candidates();
+  const list = await teamList(deps, args);
+  if (list === null) return refuse(deps, ["teams-unreadable"]);
+  deps.print(`teams ${list.ids.length} sha256=${list.sha256}`);
+  // Only looking needs no review; a sha256 given there is compared all the same.
+  const unreviewed = args.listOnly && args.teamsSha256 === undefined;
+  if (!unreviewed && list.sha256 !== args.teamsSha256) return refuse(deps, ["teams-not-reviewed"]);
+  if (!args.listOnly && meetsNotices(deps, policy, LEADS.startMove)) return refuse(deps, [NOTICES]);
+  const found = await deps.candidates(list.ids);
+  const { candidates, unreadable: unreadableCount } = found;
+  for (const id of found.unmapped) deps.print(`  not in the map subscription=${id}`);
   const judged = await judgeAll(deps, policy, candidates);
   const readable = judged.flatMap((entry) => ("facts" in entry ? [entry.facts] : []));
   const unreadable = judged.flatMap((entry) => ("unreadable" in entry ? [entry.unreadable] : []));
-  const picked = pick(ask, readable, receipts, deps.now());
+  const allRead = found.unmapped.length + unreadableCount + unreadable.length === 0;
+  const picked = pick(ask, readable, receipts, deps.now(), allRead);
   printRanked(deps, picked.ranked, unreadable, unreadableCount);
+  if (!allRead && roleOf(ask) === "canary-0")
+    deps.print("not every team on the list was read: a team of two can't go first");
   if (!picked.ok) return args.listOnly ? EXIT.notMoved : refuse(deps, [picked.refusal]);
   deps.print(
     `picked customer=${picked.facts.customerId} subscription=${picked.facts.subscriptionId}`,

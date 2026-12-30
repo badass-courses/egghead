@@ -1,4 +1,4 @@
-// Team seats S5 runner entry: `pnpm team:handover -- --canary 0 ...`
+// Team seats S5 runner entry: `pnpm team:handover -- --canary 0 --teams <path> ...`
 // (s5-runner-scoping.svx). Wires the real Stripe, Rails, database and alert
 // path into `team-handover-runner.ts`. The only importer of the handover store
 // (scripts/subscription-boundaries.ts pins that).
@@ -25,9 +25,11 @@ import { reportSubscriptionAlert } from "../apps/web/src/subscriptions/alerts";
 import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
 import {
   countMapRows,
+  countWithoutAccount,
   readAdoptedPeriodEnd,
   readConnectionUser,
-  readRosterRailsIds,
+  readPeopleSinceMove,
+  readRoster,
   readBackHandover,
   readBackRelease,
   readRestorationSet,
@@ -106,14 +108,18 @@ async function main() {
       read: (file) => readFile(file, "utf8"),
     }),
     sweep: () => sweepOverCapacity(db),
-    candidates: async () => {
-      // Every reviewed map row is a Rails account (team) subscription.
-      const [rows] = mapRows.parse(
+    teamList: (file) => readFile(file, "utf8"),
+    candidates: async (stripeSubscriptionIds) => {
+      // The map also has one-person plans, so only the named ones are read.
+      const wanted = new Set(stripeSubscriptionIds);
+      const [every] = mapRows.parse(
         await db.execute(
           sql`SELECT stripeSubscriptionId, sourceId FROM GrantSubscriptionMap ORDER BY stripeSubscriptionId`,
         ),
       );
-      // One at a time: hundreds of teams, and Stripe's rate limit is shared.
+      const rows = every.filter((row) => wanted.has(row.stripeSubscriptionId));
+      const mapped = new Set(rows.map((row) => row.stripeSubscriptionId));
+      // One at a time: Stripe's rate limit is shared.
       const found = await mapInOrder(rows, async (row): Promise<Candidate | null> => {
         try {
           const parsed = customerOf.parse(await stripe.subscription(row.stripeSubscriptionId));
@@ -131,13 +137,18 @@ async function main() {
         }
       });
       const candidates = found.filter((entry): entry is Candidate => entry !== null);
-      return { candidates, unreadable: found.length - candidates.length };
+      return {
+        candidates,
+        unreadable: found.length - candidates.length,
+        unmapped: stripeSubscriptionIds.filter((id) => !mapped.has(id)),
+      };
     },
     facts: {
       stripe,
       rails: (stripeSubscriptionIds) =>
         readRailsFacts({ url: railsUrl, certificate: railsCa, stripeSubscriptionIds }),
-      rosterRailsIds: (railsSourceId) => readRosterRailsIds(railsSourceId),
+      roster: (railsSourceId) => readRoster(railsSourceId),
+      withoutAccount: (railsUserIds) => countWithoutAccount(railsUserIds),
       now,
     },
     writeMarker: (effect) => stripe.writeMarker(effect),
@@ -145,6 +156,7 @@ async function main() {
     readBack: (stripeSubscriptionId) => readBackHandover(stripeSubscriptionId),
     readBackRelease: (stripeSubscriptionId, expected) =>
       readBackRelease(stripeSubscriptionId, expected),
+    peopleSinceMove: (stripeSubscriptionId) => readPeopleSinceMove(stripeSubscriptionId),
     restorationSet: (stripeSubscriptionId) => readRestorationSet(stripeSubscriptionId),
     mapRowsFor: (stripeSubscriptionIds) => countMapRows(stripeSubscriptionIds),
     renewal: {

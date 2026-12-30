@@ -52,13 +52,14 @@ import {
 } from "./access";
 import { SubscriptionDataError } from "./alerts";
 import { mapInOrder } from "./grants/in-order";
+import { membershipFacts } from "./handover-membership";
 import {
   HANDOVER_ID_LIST_LIMIT,
   IMPORTED_SUBSCRIPTION_SOURCE,
   planHandoverAdoption,
   planHandoverRelease,
+  handoverRoster,
   railsUserIdOf,
-  rosterUserIds,
   type HandoverHold,
   type HandoverPlan,
   type HandoverRecord,
@@ -114,12 +115,6 @@ const releaseSchema = z.object({
 const recordSchema = handoverRecordSchema;
 const fieldsSchema = z.record(z.string(), z.unknown());
 const mapRows = z.tuple([z.array(z.object({ sourceId: z.string() })), z.unknown()]);
-const roles = z
-  .object({
-    hasAccountOwnerRole: z.boolean().optional(),
-    hasAccountMemberRole: z.boolean().optional(),
-  })
-  .passthrough();
 /** A team holds at most 100 seats; four times that is far past any real roster. */
 const READ_LIMIT = MAX_TEAM_SEATS * 4;
 
@@ -164,6 +159,9 @@ export type AdoptPreview =
       readonly railsSourceId: string;
       readonly organizationId: string;
       readonly seats: number;
+      /** On the team here and not on Rails' list, and the other way round. */
+      readonly addedHere: number;
+      readonly takenOffHere: number;
       readonly grantsWritten: number;
       readonly grantsClosed: number;
       readonly membershipsCleared: number;
@@ -314,8 +312,8 @@ function projectionRows(input: Projection) {
 
 /**
  * Lock every row the projection could write, before the clock is read (r2 N6).
- * Projection ids depend only on the user, and the roster is the imported
- * member-grant users, so locking those users' ids covers every row. Past the
+ * Projection ids depend only on the user, so locking the ids of the whole roster
+ * (`handoverRoster`) covers every row. Past the
  * writer's id limit the plan holds (`roster_too_large`); nothing is locked.
  */
 function lockProjection(
@@ -475,18 +473,21 @@ async function assessAdoption(
           .limit(READ_LIMIT),
       )
     : [];
-  // The roster's Rails ids, from each person's own user row, locked with the
-  // memberships (PR 189 M1 r1). Past the id limit the plan holds roster_too_large.
-  const roster = rosterUserIds(grants);
+  const memberships = membershipRows.map(membershipFacts);
+  // The roster's Rails ids, and those of whoever an operator changed here, from each
+  // person's own user row, locked with the memberships (PR 189 M1 r1). Past the id
+  // limit the plan holds roster_too_large.
+  const { people, changed } = handoverRoster(grants, memberships);
+  const asked = [...new Set([...people, ...changed])];
   const rosterUsers =
-    roster.length === 0 || roster.length > HANDOVER_ID_LIST_LIMIT
+    asked.length === 0 || asked.length > HANDOVER_ID_LIST_LIMIT
       ? []
       : await lockIf(
           lock,
           transaction
             .select({ id: users.id, legacyRailsUserId: users.legacyRailsUserId })
             .from(users)
-            .where(inArray(users.id, [...roster]))
+            .where(inArray(users.id, asked))
             .orderBy(users.id),
         );
   const organizationGrants = organizationId
@@ -513,7 +514,7 @@ async function assessAdoption(
   const projectionLocked = await lockProjection(
     transaction,
     parsed.stripeSubscriptionId,
-    [...new Set(grants.flatMap((grant) => (grant.userId === null ? [] : [grant.userId])))],
+    people,
     lock,
   );
   // r2 N6: every lock is held before the clock is read, so a lock wait
@@ -521,19 +522,7 @@ async function assessAdoption(
   const now = input.clock();
   const planned = planHandoverAdoption({
     grants,
-    memberships: membershipRows.map((row) => {
-      const parsedRoles = roles.safeParse(row.fields ?? {});
-      return {
-        id: row.id,
-        userId: row.userId || null,
-        roles: parsedRoles.success
-          ? {
-              owner: parsedRoles.data.hasAccountOwnerRole === true,
-              member: parsedRoles.data.hasAccountMemberRole === true,
-            }
-          : null,
-      };
-    }),
+    memberships,
     organizationGrantIds: organizationGrants.map((row) => row.id),
     truncated:
       grants.length >= READ_LIMIT ||
@@ -779,6 +768,8 @@ export function createHandoverStore(database: Database, clock: () => number = Da
           grantsWritten: assessed.rows.length,
           grantsClosed: assessed.plan.closedGrants.length,
           membershipsCleared: assessed.plan.clearedMemberships.length,
+          addedHere: assessed.plan.addedHere,
+          takenOffHere: assessed.plan.takenOffHere,
         };
       });
     },
