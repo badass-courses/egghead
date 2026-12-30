@@ -37,7 +37,7 @@ export async function redirectFormerName(
  */
 export async function redirectFormerEmbed(slug: string) {
   const found = await currentAddress("lesson", slug);
-  if (!found || found.temporary) return;
+  if (!found || found.temporary || found.path.startsWith("/courses/")) return;
   const current = found.path.slice(found.path.lastIndexOf("/") + 1);
   if (await getLessonBySlug(current)) redirect(legacyLessonEmbedPath(current));
 }

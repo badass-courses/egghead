@@ -82,7 +82,7 @@ describe("a file with one wrong line", () => {
     ["The same old address twice: file 1, line 1 and file 2, line 1", [good, good]],
     ["Leads to another old address: file 2, line 1", [good, "/s/abc12\t/lessons/a\n"]],
     ["Leads to another old address: file 1, line 1", ["/lessons/a\t/lessons/a\n"]],
-    ["Leads to another old address: file 1, line 1", ["/lessons/a\t/talks/a\n"]],
+    ["Leads to another old address: file 1, line 1", ["/courses/a\t/talks/a\n/lessons/a\t/b\n"]],
     [
       "Leads to another old address: file 1, line 1",
       ["/lessons/a\t/talks/b\n/lessons/b\t/talks/a\n"],
@@ -91,6 +91,11 @@ describe("a file with one wrong line", () => {
   ])("is refused as a whole: %s", (message, files) => {
     expect(() => readRows(files)).toThrow(new Error(message));
   });
+});
+
+it("a lesson that became a talk of the same name is a good line", () => {
+  const rows = { "/lessons/a": "/talks/a", "/lessons/older-a": "/talks/b" };
+  expect(Object.fromEntries(readRows([text(rows)]))).toEqual(rows);
 });
 
 describe.skipIf(!testUrl)("with a database", () => {
@@ -236,6 +241,20 @@ describe.skipIf(!testUrl)("with a database", () => {
       expect(await table()).toEqual({ ...names, ...links });
       await apply(plan, forgot, "--expect-remove", "2");
       expect(await table()).toEqual(names);
+    });
+
+    it("says before it writes when the undo wouldn't load", async () => {
+      const source = file("names.tsv", names);
+      expect(await run([source])).toMatchObject({
+        undo: "what the table holds now can be loaded again",
+      });
+      await db.query(
+        "INSERT INTO egghead_OldAddress VALUES ('/lessons/a', '/b'), ('/lessons/by-hand', '/Not A Path')",
+      );
+      expect(await run([source])).toMatchObject({
+        mode: "dry-run",
+        undo: "NO: what the table holds now can't be loaded again. In the saved file: Not a path on this site: file 1, line 2",
+      });
     });
 
     it("has another plan for another server or user", async () => {

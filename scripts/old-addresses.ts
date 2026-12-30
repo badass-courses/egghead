@@ -4,6 +4,7 @@
 //   First writes what the table holds to a new file next to the first FILE, then makes
 //   the table hold exactly what the files say. To undo, load that new file the same way.
 //   When rows go away, it also wants their number: --expect-remove <n>
+//   One person at a time: nothing locks the table, and two loads at once would mix.
 //
 // One row per line, no header: old address, tab, path on this site.
 import { createHash } from "node:crypto";
@@ -57,10 +58,13 @@ export function readRows(files: readonly string[]): Rows {
       rows.set(source, target);
     }
   }
-  // A talk's page looks for its old name among the lessons.
-  for (const [source, target] of rows)
-    if (rows.has(target.replace(/^\/talks\//, "/lessons/")))
+  // A talk's page looks for its old name among the lessons. A lesson that became a talk
+  // of the same name finds its own row there, and the page then stays.
+  for (const [source, target] of rows) {
+    const asLesson = target.replace(/^\/talks\//, "/lessons/");
+    if (rows.has(target) || (asLesson !== source && rows.has(asLesson)))
       throw new OldAddressError(`Leads to another old address: ${place.get(source)}`);
+  }
   return rows;
 }
 
@@ -86,6 +90,16 @@ async function save(path: string, text: string) {
 function reason(error: unknown) {
   if (error instanceof OldAddressError) return error.message;
   return `Failed (${error instanceof Error && "code" in error ? String(error.code) : "no code"})`;
+}
+
+/** The saved file is the undo. A row somebody put in by hand could make it useless. */
+function undoCheck(nowText: string) {
+  try {
+    readRows([nowText]);
+    return "what the table holds now can be loaded again";
+  } catch (error) {
+    return `NO: what the table holds now can't be loaded again. In the saved file: ${reason(error)}`;
+  }
 }
 
 function options(args: string[]) {
@@ -152,6 +166,7 @@ export async function run(args: string[]) {
       change: put.length - added,
       remove: remove.length,
       toHomeOrSearch: [...wanted.values()].filter(isStandIn).length,
+      undo: undoCheck(nowText),
       wantedSha256: sha256(wantedText),
       planSha256: plan,
     };

@@ -224,5 +224,8 @@ describe("a former name that only the list in the database has", () => {
     expect(await thrown("embed", "a-name-of-then")).toBe(goes("/lessons/a-lesson/embed", 307));
     io.list.mockResolvedValue("/q/react");
     expect(await thrown("embed", "a-name-of-then")).toBe(NOT_FOUND);
+    // A course, and a lesson that happens to have its name.
+    io.list.mockResolvedValue("/courses/a-lesson");
+    expect(await thrown("embed", "a-name-of-then")).toBe(NOT_FOUND);
   });
 });
