@@ -24,7 +24,9 @@ import {
   updatePostInstructor,
 } from "../../src/lib/posts/write";
 import {
+  addEggheadLessonToPlaylist,
   addResourceToResource,
+  removeEggheadLessonFromPlaylist,
   removePostFromCoursePost,
   removeSection,
   updateResourcePosition,
@@ -450,6 +452,14 @@ afterEach(() => {
   vi.unstubAllEnvs();
   vi.restoreAllMocks();
   expect(mocks.blocked).not.toHaveBeenCalled();
+});
+
+it("leaves the old site's courses alone, also through its two helpers", async () => {
+  link("course", "lesson");
+  const item = { parentResourceId: "course", resourceId: "lesson" };
+  expect(await addEggheadLessonToPlaylist(item)).toBeNull();
+  expect(await removeEggheadLessonFromPlaylist(item)).toBeNull();
+  expect(legacy.getEggheadToken).not.toHaveBeenCalled();
 });
 
 describe.each([
