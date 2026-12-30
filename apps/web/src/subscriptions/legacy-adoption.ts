@@ -4,6 +4,7 @@ import { stripeSubscriptionGrantsAccess } from "./access";
 import { SubscriptionDataError } from "./alerts";
 import {
   subscriptionAvailableSeats,
+  subscriptionGrantsAccess,
   subscriptionInviteState,
   type InviteSeatState,
   subscriptionSnapshotSchema,
@@ -159,4 +160,9 @@ export function rowAvailableSeats(input: RowInput) {
 export function rowInviteState(input: RowInput): InviteSeatState {
   const state = rowState(input);
   return state ? subscriptionInviteState(state, input.now) : "closed";
+}
+
+export function rowGrantsAccess(input: RowInput) {
+  const state = rowState(input);
+  return state !== null && subscriptionGrantsAccess(state, input.now);
 }
