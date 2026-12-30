@@ -9,14 +9,23 @@ import { getEnv } from "../env";
 import { EmailHeldError, EmailRefusedError, EmailUnansweredError } from "./email-failure";
 import type { HoldLift } from "./send-window";
 import { isLoginOnlyCanary } from "./login-only-canary";
+import { leaveLoginOnlyPlace } from "./login-only-deferred-queue";
 import { getEggheadRuntime, isReadOnlyBeta } from "../runtime";
 
 const POSTMARK_EMAIL_ENDPOINT = "https://api.postmarkapp.com/email";
 const POSTMARK_LIFT_ENDPOINT =
   "https://api.postmarkapp.com/message-streams/outbound/suppressions/delete";
-/** Everything Postmark is asked for one requested email, together. The deferred work keeps
- * 30 seconds for the token, the email and this, and 30 more to spare. */
+/** Everything Postmark is asked for one requested email up to the lift, together. The
+ * deferred work keeps 30 seconds for the token, the email and this, and 30 more to spare. */
 const REQUESTED_EMAIL_MS = 20_000;
+/** Postmark goes on refusing for a while after it says that it lifted a hold: between 0.3
+ * and 14.1 seconds in five measured runs. So the email is tried this long after the lift,
+ * until it goes. */
+const LIFTED_TRIES_MS = [0, 1_000, 3_000, 7_000, 15_000, 30_000, 45_000];
+/** The same when somebody is waiting for the answer: no try starts later than this. */
+const LIFTED_FOREGROUND_MS = 4_000;
+/** Each of those tries on its own. */
+const LIFTED_EMAIL_MS = 10_000;
 
 /** What Postmark says in a 422 when it sends nothing to an address any more. */
 const HeldAnswer = z.object({ ErrorCode: z.literal(406) });
@@ -173,12 +182,70 @@ async function askForLift(address: string, request: PostmarkRequest) {
 }
 
 /**
+ * The email after a lift: tried until Postmark takes it or the time is up. Only its answer
+ * that the address is held leads to another try. After no answer the email may have gone,
+ * and nobody should get it twice.
+ *
+ * With `ownLift` false, an earlier request asked for the lift, up to two minutes ago, and
+ * may still be waiting itself. This one's link can be the only one that works, so it waits
+ * as long, counted from now. It was refused a moment ago, so it doesn't try at once. If
+ * Postmark never answers that lift, this one waits for nothing, and the next press gets it.
+ *
+ * When our block list can't be read, that try is left out and nothing goes. The later ones
+ * read it again.
+ *
+ * Deferred work gives its place in the queue to the next one first, so nobody else's email
+ * waits for this.
+ */
+async function sendAfterLift(
+  email: OutboundEmail,
+  request: Pick<PostmarkRequest, "apiKey" | "fetchEmail">,
+  { isSuppressed, ownLift }: { isSuppressed: SuppressionCheck; ownLift: boolean },
+) {
+  const start = performance.now();
+  const lastStart = leaveLoginOnlyPlace() ?? start + LIFTED_FOREGROUND_MS;
+  const attempt = async (
+    [after, ...later]: readonly number[],
+    unread?: { readonly error: unknown },
+  ): Promise<"sent" | "erased"> => {
+    const wait = Math.max(0, start + (after ?? 0) - performance.now());
+    if (after === undefined || performance.now() + wait > lastStart) {
+      if (unread) throw unread.error;
+      throw new EmailHeldError(ownLift);
+    }
+    if (wait) await new Promise((resolve) => globalThis.setTimeout(resolve, wait));
+    // They may have been put on our list since. Asked each time, because any try can be
+    // the one that goes.
+    try {
+      if (await isSuppressed(email.to)) return "erased";
+    } catch (error) {
+      return attempt(later, { error });
+    }
+    // Reading it can take a while.
+    if (performance.now() > lastStart) throw new EmailHeldError(ownLift);
+    try {
+      await postEmail(email, { ...request, signal: AbortSignal.timeout(LIFTED_EMAIL_MS) }, true);
+    } catch (error) {
+      if (!(error instanceof EmailHeldError)) throw error;
+      return attempt(later);
+    }
+    const waited = Math.round((performance.now() - start) / 1000);
+    console.info(
+      `[email] A requested email went after Postmark lifted its hold cause=held-lifted waited=${waited}`,
+    );
+    return "sent";
+  };
+  return attempt(ownLift ? LIFTED_TRIES_MS : LIFTED_TRIES_MS.slice(1));
+}
+
+/**
  * Send now. The caller has asked `isSuppressed` right before.
  *
  * With `liftHold`, it's a link somebody just asked for. One bounce, and Postmark sends
  * nothing to the address any more, so without this they couldn't sign in again. If it's
- * held, ask to lift that and send once more, at most once a day for an address. Whoever is
- * on our own block list keeps the hold, so `isSuppressed` has to be the real one.
+ * held, ask to lift that and send it then, at most once a day for an address. A request
+ * right after that lift waits for it too, without one of its own. Whoever is on our own
+ * block list keeps the hold, so `isSuppressed` has to be the real one.
  */
 export async function sendThroughPostmark(
   email: OutboundEmail,
@@ -208,18 +275,13 @@ export async function sendThroughPostmark(
   if (await isSuppressed(email.to)) return "erased";
   const giveBack = await liftHold(email.to);
   if (!giveBack) throw new EmailHeldError();
-  const lift = await askForLift(email.to, request);
-  if (lift === "unanswered") await giveBack();
-  if (lift !== "lifted") throw new EmailHeldError();
-  // They may have been put on our list since.
-  if (await isSuppressed(email.to)) return "erased";
-  // Out of time, and not asked a second time: so it certainly didn't go.
-  if (request.signal.aborted) throw new EmailHeldError(true);
-  await postEmail(email, request, true).catch((error: unknown) => {
-    throw error instanceof EmailHeldError ? new EmailHeldError(true) : error;
-  });
-  console.info("[email] A requested email went after Postmark lifted its hold cause=held-lifted");
-  return "sent";
+  const ownLift = giveBack !== "just-asked";
+  if (ownLift) {
+    const lift = await askForLift(email.to, request);
+    if (lift === "unanswered") await giveBack();
+    if (lift !== "lifted") throw new EmailHeldError();
+  }
+  return sendAfterLift(email, { apiKey, fetchEmail }, { isSuppressed, ownLift });
 }
 
 async function deliverEmail(
