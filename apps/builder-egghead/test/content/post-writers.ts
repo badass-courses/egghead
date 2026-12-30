@@ -16,6 +16,8 @@ export const OTHER_WRITERS: Record<string, string> = {
   writeCourseOrder: "switchb/whole-way.test.ts checks a refresh after the order commits",
   replacePostVideo: "switchb/whole-way.test.ts checks attach_video",
   storeFields: "saves a transcript and its audit in the same transaction",
+  callbackAdapter: "stages the callback until saveTranscription can commit everything together",
+  saveTranscription: "the handler sends the ready event for video-web-refresh.ts after commit",
   // Parts of a function above.
   replaceCourseBuilderTags: "updatePostTags",
   deleteCourseBuilderResource: "deletePostFromDatabase",

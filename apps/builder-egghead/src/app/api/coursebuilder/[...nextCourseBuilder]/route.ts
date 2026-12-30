@@ -18,7 +18,13 @@ const closed = () => new Response(null, { status: 404 })
 // The callback must carry a valid signature, checked before CourseBuilder's
 // handler runs (sec-20261214-049).
 const transcriptCallback = verifyTranscriptionCallbacks(
-	handlers.POST,
+	async (request) => {
+		// Core reports a failed adapter write as a 400 with the error message.
+		// The sender must be able to retry, and needs no storage details.
+		const response = await handlers.POST(request)
+		if (response.ok) return response
+		return new Response(null, { status: 500 })
+	},
 	() => env.NEXTAUTH_SECRET,
 )
 
