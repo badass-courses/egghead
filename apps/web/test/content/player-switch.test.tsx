@@ -60,6 +60,10 @@ vi.mock("../../src/content/course-lesson-list", () => ({
   CourseCurriculum: () => null,
   courseDurationLabel: () => null,
 }));
+vi.mock("../../src/content/page-head", async (original) => ({
+  ...(await original<typeof import("../../src/content/page-head")>()),
+  StructuredData: () => null,
+}));
 vi.mock("../../src/content/markdown-content", () => ({ MarkdownContent: () => null }));
 vi.mock("@egghead/ui/container", () => ({
   Container: ({ children }: { children: React.ReactNode }) => children,

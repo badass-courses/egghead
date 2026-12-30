@@ -223,7 +223,8 @@ it("static course routes ignore tombstoned direct, child and section links", asy
 it("parent-route contexts ignore tombstoned direct, child and section links", async () => {
   db.execute.mockImplementation(async (sql: string) => {
     for (const alias of ["directLink", "lessonLink", "sectionLink"])
-      expect(sql).toContain(`${alias}.deletedAt IS NULL`);
+      expect(sql).toContain(`${alias}.deletedAt IS NOT NULL`);
+    expect(sql).toContain("WHERE NOT link.removed");
     return [[]];
   });
   // The real helper only needs execute; no connection or database writes occur.

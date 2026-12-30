@@ -1,3 +1,4 @@
+import { sitePage, pageMetadata, StructuredData } from "../../../content/page-head";
 import type { Metadata } from "next";
 import Form from "next/form";
 import Link from "next/link";
@@ -44,21 +45,15 @@ async function searchRouteStateFromProps(props: SearchPageProps): Promise<Search
   };
 }
 
+function searchHead({ contentType, term }: SearchRouteState) {
+  return sitePage(
+    term || contentType || "Search",
+    "Find egghead courses, lessons, articles, talks, and podcasts.",
+    term ? `/q/${encodeURIComponent(term)}` : "/q",
+  );
+}
 export async function generateMetadata(props: SearchPageProps): Promise<Metadata> {
-  const { contentType, term } = await searchRouteStateFromProps(props);
-  const title = term
-    ? `${term} | egghead`
-    : contentType
-      ? `${contentType} | egghead`
-      : "Search | egghead";
-
-  return {
-    title,
-    description: "Find egghead courses, lessons, articles, talks, and podcasts.",
-    alternates: {
-      canonical: term ? `https://egghead.io/q/${encodeURIComponent(term)}` : "https://egghead.io/q",
-    },
-  };
+  return pageMetadata(searchHead(await searchRouteStateFromProps(props)));
 }
 
 const countFormat = new Intl.NumberFormat("en-US");
@@ -292,6 +287,7 @@ async function RoutedSearchContent(props: SearchPageProps) {
 
   return (
     <>
+      <StructuredData page={searchHead(route)} />
       <SearchForm
         contentType={contentType || undefined}
         instructor={instructor || undefined}

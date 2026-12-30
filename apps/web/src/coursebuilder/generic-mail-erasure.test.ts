@@ -405,11 +405,8 @@ it("an awaited enqueue callback cannot preserve stale delivery permission", asyn
   expect(fetchEmail).not.toHaveBeenCalled();
 });
 
-it("the real self-service SQL lift restores access but never generic delivery", async () => {
-  ledger.lifted = false;
-  const { runtimeSuppressionCheck } = await import("../access/erasure-suppression");
-  const access = runtimeSuppressionCheck("access");
-  expect(await access(recipient)).toBe(true);
+/** An allowed address signs in again: the real nonce, and the provider that goes with it. */
+async function selfServiceSignIn() {
   const { getErasureSelfService } = await import("./self-service-runtime");
   const service = getErasureSelfService();
   const prepared = await service.prepare(recipient);
@@ -432,6 +429,22 @@ it("the real self-service SQL lift restores access but never generic delivery", 
     request: new Request("https://fixture.example.test"),
     theme: {},
   });
+  return service;
+}
+
+it("self-service never asks Postmark to lift a hold: it goes ahead without our block list", async () => {
+  ledger.lifted = false;
+  fetchEmail.mockImplementationOnce(async () => Response.json({ ErrorCode: 406 }, { status: 422 }));
+  await expect(selfServiceSignIn()).rejects.toThrow("Postmark request failed with status 422");
+  expect(fetchEmail.mock.calls.map(([url]) => url)).toEqual(["https://api.postmarkapp.com/email"]);
+});
+
+it("the real self-service SQL lift restores access but never generic delivery", async () => {
+  ledger.lifted = false;
+  const { runtimeSuppressionCheck } = await import("../access/erasure-suppression");
+  const access = runtimeSuppressionCheck("access");
+  expect(await access(recipient)).toBe(true);
+  const service = await selfServiceSignIn();
   expect(ledger.tokenWrites).toBe(1);
   expect(fetchEmail).toHaveBeenCalledOnce();
   await service.complete(recipient);

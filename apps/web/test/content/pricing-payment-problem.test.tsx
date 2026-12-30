@@ -22,13 +22,24 @@ vi.mock("../../src/subscriptions/status", () => ({
   getCurrentSubscriptionForUser: mocks.current,
   hasLibraryAccess: mocks.access,
 }));
-vi.mock("../../src/subscriptions/team", () => ({ getOwnedTeamSubscription: mocks.owned }));
+vi.mock("../../src/access/evaluate", () => ({
+  evaluateContentAccessForUser: async () => ({
+    granted: await mocks.access(),
+    entitlementTypes: [],
+  }),
+}));
+vi.mock("../../src/app/profile/actions", () => ({ manageMembership: vi.fn() }));
+vi.mock("../../src/subscriptions/team", () => ({
+  getTeamMembershipForUser: async () => null,
+  getOwnedTeamSubscription: mocks.owned,
+}));
 vi.mock("../../src/subscriptions/team-review", () => ({
   teamCountry: () => "",
   teamEntryReady: () => true,
   teamRates: () => ({ interval: "annual" }),
 }));
 vi.mock("../../src/subscriptions/billing", () => ({
+  getMemberBilling: async () => null,
   membershipIntervalLabel: (interval: string) => interval,
 }));
 vi.mock("../../src/subscriptions/catalog", () => ({

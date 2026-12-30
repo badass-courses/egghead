@@ -1,3 +1,4 @@
+import { StructuredData, lessonHead } from "./page-head";
 import { SkeletonBox } from "skullet/react";
 import { headers } from "next/headers";
 import { freeModeLessonAccess, isEggheadFreeMode } from "../free-mode";
@@ -408,6 +409,7 @@ export async function StandaloneLessonPageStatic({
 
   return (
     <Container as="main" size="narrow">
+      <StructuredData page={lessonHead(lesson)} />
       <LessonMain accessComponent={accessComponent} eyebrow="Lesson" lesson={lesson} />
     </Container>
   );
@@ -424,12 +426,13 @@ export async function CourseLessonPageStatic({
   factsComponent: ReactNode;
   player: ReactNode;
   progressComponent: ReactNode;
-  lesson: LessonForPage;
+  lesson: LessonForPage & { originalPath?: string };
 }) {
   "use cache";
 
   return (
     <Container as="main" size="wide" className="pt-4">
+      <StructuredData page={lessonHead(lesson, course)} />
       <MuxPlayerProvider>
         <Stack gap="loose">
           <CoursePlaybackProvider key={lesson.id} courseSlug={course.slug}>

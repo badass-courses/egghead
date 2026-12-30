@@ -12,12 +12,12 @@ import { normalizeBetaAuthEmail } from "./beta-auth-email-identity";
 import { isAuthEnabled, isBetaAuthEnabled, requireBetaAuthSuppressionKey } from "./auth-capability";
 import { getEnv } from "../env";
 import {
-  askPostmark,
-  EmailUnansweredError,
   formatMagicSignInLink,
   isEmailDeliveryEnabled,
   refuseSyntheticLoginOnlyDelivery,
+  sendThroughPostmark,
 } from "./email-delivery";
+import { EmailUnansweredError } from "./email-failure";
 import { SELF_SIGN_IN_ALLOWANCE_MS, type SelfServiceAllowance } from "./erasure-self-service";
 import { bindSelfServiceVerification } from "./self-service-verification";
 
@@ -103,24 +103,11 @@ export function createPostmarkEmailProvider(
     }
     if (!apiKey) throw new Error("SEND_EMAILS=true requires POSTMARK_API_KEY");
     await refuseSyntheticLoginOnlyDelivery(identifier);
-    const body = JSON.stringify({
-      From: from,
-      To: identifier,
-      Subject: EGGHEAD_SIGN_IN_SUBJECT,
-      TextBody: textBody,
-      HtmlBody: htmlBody,
-      MessageStream: "outbound",
-    });
-    await askPostmark(() =>
-      fetch("https://api.postmarkapp.com/email", {
-        method: "POST",
-        headers: {
-          Accept: "application/json",
-          "Content-Type": "application/json",
-          "X-Postmark-Server-Token": apiKey,
-        },
-        body,
-      }),
+    // Self-service may have no block list in `check`, so it never lifts Postmark's hold.
+    const liftHold = authorization.kind === "strict" ? deferred?.liftHold : undefined;
+    await sendThroughPostmark(
+      { from, to: identifier, subject: EGGHEAD_SIGN_IN_SUBJECT, text: textBody, html: htmlBody },
+      { apiKey, isSuppressed: check, liftHold },
     );
   }
   async function sendSignInEmail(identifier: string, url: string) {

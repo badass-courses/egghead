@@ -89,6 +89,7 @@ describe("the daily sweep of email-limit markers", () => {
       "signin-link-send",
       "payment-note-send",
       "signup-form-send",
+      "hold-lift-send",
     ]);
   });
 

@@ -45,6 +45,9 @@ vi.mock("../../src/subscriptions/request-checkout", () => ({
 vi.mock("../../src/subscriptions/checkout", () => ({ createMembershipCheckout: mocks.start }));
 vi.mock("../../src/subscriptions/production", () => ({ productionWriterRequested: () => true }));
 vi.mock("../../src/subscriptions/write-policy", () => ({ membershipWritesAllowed: () => true }));
+vi.mock("../../src/access/evaluate", () => ({
+  evaluateContentAccessForUser: async () => ({ granted: false, entitlementTypes: [] }),
+}));
 vi.mock("../../src/subscriptions/status", () => ({
   getCurrentSubscriptionForUser: async () => null,
   hasLibraryAccess: async () => false,

@@ -10,8 +10,10 @@
  * matches, by git's glob pathspec rules, as merge-ready reads them. A command
  * it can't read fails, never counts as running nothing.
  *
- * It needs no git: the gate runs on a copy of the tree without one.
+ * It asks git which files there are, so that build output isn't among them. It works without
+ * git too, because the gate runs on a copy of the tree that has none.
  */
+import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
@@ -33,6 +35,7 @@ const isDirectory = (file: string) =>
   existsSync(path.join(ROOT, file)) && statSync(path.join(ROOT, file)).isDirectory();
 const SCRIPT = /\.[cm]?[jt]sx?$/;
 const TEST = /\.test\.[cm]?[jt]sx?$/;
+const THIS_FILE = "scripts/merge-ready-paths.ts";
 const indent = (text: string) => text.search(/\S/);
 
 /** One step's command, the folder it runs in, and the environment its job and step set. */
@@ -177,25 +180,77 @@ function vitestConfig(args: string[], cwd: string): string | undefined {
     .find(isFile);
 }
 
-/** A `vitest run`'s config, test arguments, and its config's include list if it names none. */
+/** The flags of `vitest run` that don't change which files it runs. */
+const VITEST_FLAGS = new Set(["--config", "--no-file-parallelism"]);
+
+/** A quoted text, or a comment outside of one: a glob has a comment's signs in it too. */
+const TEXT_OR_COMMENT =
+  /("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`)|\/\*[\s\S]*?\*\/|\/\/.*$/gm;
+const INCLUDE = /\binclude\s*:/;
+
+/**
+ * The globs in a vitest config's `include` list, or undefined when it has none. Comments
+ * don't count. Throws when the config, or a vitest config it builds on, however far up,
+ * leaves files out again, and when only one it builds on has a list.
+ */
+export function includeList(config: string, readFile = read): string[] | undefined {
+  const sources = new Map<string, string>();
+  const load = (file: string) => {
+    if (sources.has(file)) return;
+    const text = readFile(file).replace(TEXT_OR_COMMENT, "$1");
+    sources.set(file, text);
+    for (const [, name = ""] of text.matchAll(
+      /["'](\.[\w./-]*vitest[\w.-]*\.config)(?:\.ts)?["']/g,
+    ))
+      load(path.join(path.dirname(file), `${name}.ts`));
+  };
+  load(config);
+  for (const [file, text] of sources)
+    if (/\bexclude\s*:/.test(text))
+      throw new Error(`${file}: can't read \`exclude\`. List what runs in \`include\` instead`);
+  const own = sources.get(config) ?? "";
+  if (!INCLUDE.test(own)) {
+    const base = [...sources].find(([, text]) => INCLUDE.test(text))?.[0];
+    if (base) throw new Error(`${config}: only ${base} has an \`include\`. Give it one of its own`);
+    return undefined;
+  }
+  const include = /\binclude\s*:\s*\[([^\]]*)\]/.exec(own)?.[1] ?? "";
+  const listed = [...include.matchAll(/(["'])(.+?)\1/g)].map(([, , name = ""]) => name);
+  if (listed.length === 0) throw new Error(`${config}: can't read its include list`);
+  return listed;
+}
+
+/** A `vitest run`'s config, and the files it runs: the named ones, or its include list. */
 function vitestFiles(args: string[], cwd: string): string[] {
+  const unknown = args.find((arg) => arg.startsWith("-") && !VITEST_FLAGS.has(arg));
+  if (unknown)
+    throw new Error(`can't read: vitest run ${unknown}. Teach ${THIS_FILE} what it does`);
   const named = args
     .filter((arg, at) => !arg.startsWith("-") && args[at - 1] !== "--config")
     .map((arg) => path.join(cwd, arg));
   const config = vitestConfig(args, cwd);
-  if (!config) {
-    if (named.length === 0) throw new Error(`vitest run in ${cwd || "."}: no config and no files`);
-    return named;
-  }
-  if (named.length > 0) return [config, ...named];
-  const include = /include:\s*\[([^\]]*)\]/.exec(read(config))?.[1];
-  if (include === undefined)
+  const listed = config && includeList(config)?.map((glob) => path.join(cwd, glob));
+  const loaded = config ? [config] : [];
+  if (named.length === 0) {
+    if (!config) throw new Error(`vitest run in ${cwd || "."}: no config and no files`);
+    if (listed) return [config, ...listed];
+    // Without a list it runs every test in its folder.
+    if (cwd) return [config, cwd];
     throw new Error(`${config}: vitest run with no files and no include list`);
-  const listed = [...include.matchAll(/(["'])(.+?)\1/g)].map(([, , name = ""]) =>
-    path.join(cwd, name),
-  );
-  if (listed.length === 0) throw new Error(`${config}: can't read its include list`);
-  return [config, ...listed];
+  }
+  // A name on the command line only picks from what the config lets in.
+  const patterns = listed ? listed.map(globPattern) : [TEST];
+  return [
+    ...loaded,
+    ...named.flatMap((name) => {
+      const files = expand(name).filter((file) => patterns.some((pattern) => pattern.test(file)));
+      if (files.length === 0)
+        throw new Error(
+          `${name}: vitest won't run it, because ${config ?? "its default"} doesn't include it`,
+        );
+      return files;
+    }),
+  ];
 }
 
 /** The folder of the workspace package with this name, if there is one. */
@@ -237,6 +292,12 @@ const HARMLESS: ReadonlyArray<{ readonly why: string; readonly is: (words: strin
         (words[0] === "sudo" && words[1] === "apt-get"),
     },
     { why: "prints a tool's version", is: (words) => words.at(-1) === "--version" },
+    {
+      why: "checks types, lint or format, or writes types, and runs no test",
+      is: (words) =>
+        ["tsc", "tsgo", "oxlint", "oxfmt"].includes(words[0] ?? "") ||
+        /^(?:turbo typecheck(?::tsgo)?|next typegen)$/.test(words.join(" ")),
+    },
   ];
 
 /**
@@ -248,6 +309,7 @@ export function launchedTests(script: string): string[] {
   if (!isFile(script)) return [];
   const text = read(script);
   // Only a script that starts a test run: other files, tests included, quote paths as data.
+  if (TEST.test(script)) return [];
   if (!/["'](?:vitest|--test)["']/.test(text)) return [];
   const folders = [
     "",
@@ -289,12 +351,19 @@ function vitestRuns(args: string[], cwd: string, env: Record<string, string>): R
   }));
 }
 
+/** The package.json a command's `pnpm <script>` means, and the folder its scripts run in. */
+type Home = { readonly folder: string; readonly scripts: Record<string, string> };
+const homeOf = (folder: string): Home => ({
+  folder,
+  scripts: packageScripts.parse(JSON.parse(read(path.join(folder, "package.json")))).scripts,
+});
+
 /** Files one command runs or loads, from the repository root. Throws on a command it can't read. */
 function commandFiles(
   command: SimpleCommand,
   cwd: string,
   inherited: Record<string, string>,
-  scripts: Record<string, string>,
+  home: Home,
   seen: Set<string>,
 ): RunFile[] {
   const { words } = command;
@@ -311,19 +380,25 @@ function commandFiles(
       return [...loaded, ...vitestRuns(rest.slice(2), cwd, env)];
     if (first === "--filter" && rest[1] === "exec" && rest[2] === "vitest" && rest[3] === "run")
       return [...loaded, ...vitestRuns(rest.slice(4), filterDirectory(rest[0] ?? ""), env)];
+    const [filter = "", script = ""] = rest;
+    if (first === "--filter" && /^\w[\w:-]*$/.test(script) && rest.length === 2) {
+      const own = homeOf(filterDirectory(filter));
+      const inside = { env: {}, words: ["pnpm", script] };
+      return [...loaded, ...commandFiles(inside, own.folder, env, own, seen)];
+    }
     if (first.startsWith("-") || first === "exec")
       throw new Error(`can't read: ${words.join(" ")}`);
     const name = first === "run" ? (rest[0] ?? "") : first;
-    const script = scripts[name];
-    if (script === undefined) throw new Error(`pnpm ${name}: no such package.json script`);
+    const body = home.scripts[name];
+    if (body === undefined) throw new Error(`pnpm ${name}: no such package.json script`);
     // The same script with other settings runs its files with those settings.
-    const key = `${name} ${JSON.stringify(env)}`;
+    const key = `${home.folder} ${name} ${JSON.stringify(env)}`;
     if (seen.has(key)) return loaded;
     seen.add(key);
-    // Root package.json scripts run at the root, with the caller's environment.
+    // A script runs in its package.json's folder, with the caller's environment.
     return [
       ...loaded,
-      ...simpleCommands(script).flatMap((part) => commandFiles(part, "", env, scripts, seen)),
+      ...simpleCommands(body).flatMap((part) => commandFiles(part, home.folder, env, home, seen)),
     ];
   }
   if (tool === "node") {
@@ -361,20 +436,57 @@ function commandFiles(
     ];
   }
   throw new Error(
-    `can't read: ${words.join(" ")}. Teach scripts/merge-ready-paths.ts this command, or list it in HARMLESS with the reason.`,
+    `can't read: ${words.join(" ")}. Teach ${THIS_FILE} this command, or list it in HARMLESS with the reason.`,
   );
 }
 
-/** Files under a folder, not under node_modules. */
-function filesUnder(folder: string): string[] {
-  return readdirSync(path.join(ROOT, folder), { recursive: true, withFileTypes: true })
-    .filter((entry) => entry.isFile())
-    .map((entry) => path.relative(ROOT, path.join(entry.parentPath, entry.name)))
-    .filter((file) => !file.split(path.sep).includes("node_modules"));
-}
+/** Not looked into when there is no git to say what is ignored. */
+const NOT_OURS = new Set(["node_modules", ".git", ".next", ".turbo", "coverage", "dist"]);
+const walk = (root: string, folder: string): string[] =>
+  readdirSync(path.join(root, folder), { withFileTypes: true }).flatMap((entry) => {
+    const name = path.join(folder, entry.name);
+    if (entry.isDirectory()) return NOT_OURS.has(entry.name) ? [] : walk(root, name);
+    return entry.isFile() ? [name] : [];
+  });
 
-/** A file, or every test file in a folder vitest was pointed at. */
+/** The environment without git's own settings. A hook sets GIT_DIR, and then git works on the
+ * hook's repository, whatever folder it's called in. */
+export const gitEnv = (): NodeJS.ProcessEnv => ({
+  // Next's types ask for this one by name.
+  NODE_ENV: process.env.NODE_ENV,
+  ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("GIT_"))),
+});
+
+/** Every file in the repository, new ones too, without what git ignores. */
+export function repoFiles(root = ROOT): string[] {
+  // A copy without its own `.git` can lie inside another repository.
+  if (!existsSync(path.join(root, ".git"))) return walk(root, "");
+  return execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], {
+    cwd: root,
+    env: gitEnv(),
+    encoding: "utf8",
+    maxBuffer: 64 * 1024 * 1024,
+  })
+    .split("\0")
+    .filter((file) => file !== "" && existsSync(path.join(root, file)));
+}
+let listing: readonly string[] | undefined;
+const allFiles = () => (listing ??= [...new Set(repoFiles())]);
+
+/** Files under a folder. */
+const filesUnder = (folder: string) => {
+  const inside = `${path.normalize(folder).replace(/\/$/, "")}/`;
+  return allFiles().filter((file) => file.startsWith(inside));
+};
+
+/** A file, or every test file in a folder vitest was pointed at or a config's glob matches. */
 function expand(entry: string): string[] {
+  if (/[*?]/.test(entry)) {
+    const matches = globPattern(entry);
+    const found = repoTests().filter((file) => matches.test(file));
+    if (found.length === 0) throw new Error(`${entry}: a vitest config lists it, and it's empty`);
+    return found;
+  }
   if (isDirectory(entry))
     return filesUnder(entry)
       .filter((file) => TEST.test(file))
@@ -387,11 +499,11 @@ type Given = { readonly workflow?: string; readonly scripts?: Record<string, str
 
 /** Every file a test workflow runs or loads, once per run, with that run's environment. */
 export function workflowRuns(workflowFile: string, given: Given = {}): RunFile[] {
-  const scripts = given.scripts ?? packageScripts.parse(JSON.parse(read("package.json"))).scripts;
+  const home = given.scripts ? { folder: "", scripts: given.scripts } : homeOf("");
   const seen = new Set<string>();
   return runCommands(given.workflow ?? read(workflowFile))
     .flatMap(({ command, cwd, env }) =>
-      simpleCommands(command).flatMap((part) => commandFiles(part, cwd, env, scripts, seen)),
+      simpleCommands(command).flatMap((part) => commandFiles(part, cwd, env, home, seen)),
     )
     .flatMap((run) =>
       expand(path.normalize(run.file)).map((file) => ({ file, env: run.env, via: run.via })),
@@ -793,9 +905,9 @@ export function isDatabaseSuite(file: string): boolean {
   return DATABASE_SUITE.test(file) && SUITE_FILE.test(file);
 }
 
-/** Every database suite in the repository, outside node_modules. */
+/** Every database suite in the repository. */
 export function databaseSuites(): string[] {
-  return ["apps", "packages", "scripts"].flatMap(filesUnder).filter(isDatabaseSuite).toSorted();
+  return allFiles().filter(isDatabaseSuite).toSorted();
 }
 
 /**
@@ -845,12 +957,24 @@ export const GUARDED_ELSEWHERE: ReadonlyArray<{
   },
 ];
 
-/** Every test file in the repository, outside node_modules. */
-export function repoTests(): string[] {
-  return ["apps", "packages", "scripts"]
-    .flatMap(filesUnder)
+/** Every test file in the repository, except this file's own. */
+export function repoTests(files: readonly string[] = allFiles()): string[] {
+  return files
     .filter((file) => TEST.test(file) && file !== "scripts/merge-ready-paths.test.ts")
     .toSorted();
+}
+
+/** Test files that neither `pnpm check` nor a test workflow runs. merge-ready runs every step
+ * of `pnpm check`, which a test of its own proves. */
+export function testsNobodyRuns(files = repoTests(), given: Given = {}): string[] {
+  const check = "jobs:\n  check:\n    steps:\n      - run: pnpm check\n";
+  const run = new Set([
+    ...workflowFiles("pnpm check", { ...given, workflow: check }),
+    ...["db-tests", "builder-schema", "inngest-sync"].flatMap((name) =>
+      workflowFiles(`.github/workflows/${name}.yml`),
+    ),
+  ]);
+  return files.filter((file) => !run.has(file));
 }
 
 /** Skip guards in tests no database workflow runs that GUARDED_ELSEWHERE doesn't explain. */

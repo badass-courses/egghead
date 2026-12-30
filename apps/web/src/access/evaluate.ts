@@ -17,6 +17,9 @@ export const ACCESS_ENTITLEMENT_ROWS_SQL = `
   SELECT
     entitlement.entitlementType,
     entitlement.sourceType,
+    CASE WHEN JSON_EXTRACT(membership.fields, '$.hasAccountMemberRole') = TRUE
+           AND JSON_EXTRACT(membership.fields, '$.hasAccountOwnerRole') = FALSE
+      THEN 1 ELSE 0 END AS memberOnly,
     JSON_UNQUOTE(JSON_EXTRACT(entitlement.metadata, '$.status')) AS status,
     JSON_UNQUOTE(JSON_EXTRACT(entitlement.metadata, '$.sellableId')) AS sellableId,
     JSON_UNQUOTE(JSON_EXTRACT(entitlement.metadata, '$.sellableType')) AS sellableType,
@@ -43,6 +46,7 @@ export const ACCESS_ENTITLEMENT_ROWS_SQL = `
 export type AccessEntitlementRow = RowDataPacket & {
   entitlementType: string;
   sourceType: string;
+  memberOnly?: number;
   status: string | null;
   sellableId: string | null;
   sellableType: string | null;
@@ -51,6 +55,7 @@ export type AccessEntitlementRow = RowDataPacket & {
 
 export type AccessEvaluation = {
   granted: boolean;
+  importedTeamSeat?: true;
   reason: string;
   entitlementTypes: string[];
   sourceTypes: string[];
@@ -120,11 +125,14 @@ export function entitlementGrantsAccess(
 ) {
   if (BROAD_GRANTING_ENTITLEMENT_TYPES.has(row.entitlementType)) return true;
 
-  const playlistIds = [input.legacyRailsPlaylistId, ...(input.otherPlaylistIds ?? [])];
+  // Rails counts from 1, so 0 stands for no course.
+  const playlistIds = [input.legacyRailsPlaylistId, ...(input.otherPlaylistIds ?? [])].filter(
+    (id) => Number(id ?? 0) > 0,
+  );
   if (
     row.entitlementType !== PLAYLIST_ENTITLEMENT_TYPE ||
     row.sellableType !== "Playlist" ||
-    !playlistIds.some((id) => id != null && row.sellableId === String(id))
+    !playlistIds.some((id) => row.sellableId === String(id))
   ) {
     return false;
   }
@@ -153,6 +161,14 @@ export function evaluateAccessEntitlementRows(
 
   return {
     granted,
+    ...(grantRows.some(
+      (row) =>
+        row.sourceType === "rails_account_subscription" &&
+        row.entitlementType === "egghead_all_access_subscription" &&
+        row.memberOnly === 1,
+    )
+      ? { importedTeamSeat: true as const }
+      : {}),
     reason: granted ? `granted:${entitlementTypes[0]}` : "denied:no_granting_entitlement",
     entitlementTypes,
     sourceTypes,

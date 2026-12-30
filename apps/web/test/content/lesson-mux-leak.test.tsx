@@ -696,3 +696,59 @@ describe("a free lesson keeps its poster and player for everyone", () => {
     expect(page).not.toContain("Access required");
   });
 });
+
+it.each([true, false])(
+  "uses only visible lesson text for previews, paid %s",
+  async (isProContent) => {
+    asViewer("signed-out");
+    serveDatabase(
+      lessonFields({
+        isProContent,
+        description: "",
+        body: "Learn **use_state** with `__init__`.",
+        transcript: "TranscriptOnly",
+        duration: 93,
+      }),
+      false,
+    );
+    const standalone = await renderStandalone();
+    h.course.value = syntheticCourse(!isProContent);
+    serveDatabase(
+      lessonFields({
+        isProContent,
+        description: "",
+        body: "Learn **use_state** with `__init__`.",
+        transcript: "TranscriptOnly",
+        duration: 93,
+      }),
+      true,
+    );
+    const nested = await renderCourseLesson();
+    for (const output of [standalone, nested]) {
+      const script =
+        output.page.match(/<script type="application\/ld\+json">(.*?)<\/script>/)?.[1] ?? "";
+      expect(output.page.replace(script, "")).toContain("Learn **use_state**");
+      expect(output.metadata).toContain("Learn use_state with __init__.");
+      expectNoMux(script + output.metadata);
+      expect(script + output.metadata).not.toMatch(
+        /TranscriptOnly|contentUrl|embedUrl|VideoObject|\.m3u8/,
+      );
+      expect(JSON.parse(script)).toMatchObject({
+        "@context": "https://schema.org",
+        "@graph": expect.arrayContaining([
+          expect.objectContaining({
+            "@type": "LearningResource",
+            isAccessibleForFree: !isProContent,
+            timeRequired: "PT93S",
+            description: "Learn use_state with __init__.",
+            ...(output === nested
+              ? { isPartOf: expect.objectContaining({ "@type": "Course" }) }
+              : {}),
+          }),
+        ]),
+      });
+    }
+    const embed = await renderEmbed();
+    expect(embed.page + embed.metadata).not.toMatch(/ld\+json|openGraph|twitter/);
+  },
+);

@@ -675,6 +675,15 @@ const allowEmail = (
 /** One request's first question, as production wires it. */
 const firstRequest = (press: string, email: string, now: Date) =>
   runtimeSignupStartDeps().firstRequest(press, email, now);
+/** Today's one lift of Postmark's hold. */
+const lift = (email: string, now?: Date, client: Parameters<typeof emailLimit>[0] = auth()) =>
+  emailLimit(client).liftHold(email, now);
+/** Gives a lift back, if this request took it. */
+const untake = async (taken: Awaited<ReturnType<typeof lift>>) => {
+  if (typeof taken !== "function") throw new Error("No lift taken");
+  await taken();
+};
+const causeLine = (cause: string) => [`[email] An email somebody asked for failed cause=${cause}`];
 const warnings = () => vi.spyOn(console, "warn").mockImplementation(() => {});
 describe("checkout link, sign-in link and payment note limit", () => {
   const MINUTE = 60 * 1000;
@@ -1236,6 +1245,63 @@ describe("checkout link, sign-in link and payment note limit", () => {
         sent.parse(JSON.parse(z.string().parse(request?.body)));
     });
 
+    it.each(Object.entries(people))(
+      "%s, while Postmark holds the address: a link lifts that, a note doesn't",
+      async (person, who) => {
+        const LIFT = "https://api.postmarkapp.com/message-streams/outbound/suppressions/delete";
+        const { email, post, failed, press } = starts(who.route);
+        const why = vi.mocked(console.warn);
+        await who.before(email);
+        const asked: string[] = [];
+        let held = true;
+        post.mockImplementation(async (url, request) => {
+          asked.push(url === LIFT ? "lift" : "send");
+          if (url === LIFT) {
+            expect(JSON.parse(z.string().parse(request?.body))).toEqual({
+              Suppressions: [{ EmailAddress: email }],
+            });
+            held = false;
+            return Response.json({ Suppressions: [{ EmailAddress: email, Status: "Deleted" }] });
+          }
+          return held
+            ? Response.json({ ErrorCode: 406 }, { status: 422 })
+            : Response.json({ ErrorCode: 0 });
+        });
+        await press("a-press-while-held");
+        const link = person !== "someone whose payment we have";
+        expect(asked).toEqual(link ? ["send", "lift", "send"] : ["send"]);
+        expect(failed.mock.calls).toEqual(
+          link ? [] : [["[signup] Native signup email failed alert=signup-email-failed"]],
+        );
+        // A note's refusal isn't read, so it doesn't say that the address is held.
+        const said = () => why.mock.calls.filter(([text]) => String(text).includes("cause="));
+        expect(said()).toEqual(link ? [] : [causeLine("refused")]);
+        // It went after the lift, so the press counts, and only once.
+        asked.length = 0;
+        held = false;
+        const later = ["a-second-press-of-it", "a-third-press-of-it", "a-fourth-press-of-it"];
+        await mapInOrder(later, press);
+        expect(asked).toEqual(link ? ["send", "send"] : ["send", "send", "send"]);
+        if (!link) return;
+        // It bounced, and the address is held again: no second lift today, and what doesn't
+        // go doesn't count.
+        await pool().query(
+          "UPDATE egghead_VerificationToken SET expires = DATE_SUB(expires, INTERVAL 3 MINUTE) WHERE identifier LIKE 'hold-lift-send:%'",
+        );
+        const soon = after(new Date(), 16 * 60);
+        await pool().query(
+          "DELETE FROM egghead_VerificationToken WHERE identifier NOT LIKE 'hold-lift-send:%' AND expires < ?",
+          [soon],
+        );
+        asked.length = 0;
+        held = true;
+        const pressed = ["a-fifth-press-of-it", "a-sixth-press-of-it", "a-seventh-press-of-it"];
+        await mapInOrder([...pressed, "an-eighth-press-of-it"], press);
+        expect(asked).toEqual(["send", "send", "send", "send"]);
+        expect(said()).toEqual(Array.from({ length: 4 }, () => causeLine("held")));
+      },
+    );
+
     it("an email that fails before the mail service is asked uses up nothing", async () => {
       const { email, post, failed, press } = starts({ kind: "cb_new" });
       vi.stubEnv("POSTMARK_API_KEY", undefined);
@@ -1294,6 +1360,95 @@ describe("checkout link, sign-in link and payment note limit", () => {
       post.mockImplementationOnce(answers["500"]);
       expect(await press("a-second-press-of-it")).toBe(true);
       expect(await press("a-third-press-of-it")).toBe(false);
+    });
+  });
+
+  describe("one lift of Postmark's hold a day", () => {
+    const HOUR = 60 * MINUTE;
+    it("many at once get one, and it comes back after a day or when it's given back", async () => {
+      const email = `lift-${RUN}@example.invalid`;
+      const now = new Date();
+      const answers = await Promise.all(Array.from({ length: 6 }, () => lift(email, now)));
+      const got = answers.filter((answer) => typeof answer === "function");
+      expect(got).toHaveLength(1);
+      // The others wait for the one that got it.
+      expect(answers.filter((answer) => answer === "just-asked")).toHaveLength(5);
+      expect(await lift(email.toUpperCase(), at(now, 23 * 60))).toBeNull();
+      expect(await lift(`other-${email}`, now)).not.toBeNull();
+      await Promise.all(got.map((giveBack) => giveBack()));
+      await untake(await lift(email, now));
+      expect(await lift(email, now)).toBeTypeOf("function");
+      expect(await lift(email, now)).toBe("just-asked");
+      expect(await lift(email, new Date(now.getTime() + 24 * HOUR + 1000))).toBeTypeOf("function");
+    });
+
+    it("a request within two minutes of it waits for that one, and a later one doesn't", async () => {
+      const email = `lift-again-${RUN}@example.invalid`;
+      const now = new Date();
+      expect(await lift(email, now)).toBeTypeOf("function");
+      expect(await lift(email, after(now, 1))).toBe("just-asked");
+      expect(await lift(email.toUpperCase(), after(now, 118))).toBe("just-asked");
+      expect(await lift(email, after(now, 122))).toBeNull();
+      expect(await lift(email, at(now, 60))).toBeNull();
+      // Asking again doesn't make it any later.
+      expect(await lift(email, after(now, 122))).toBeNull();
+    });
+
+    it("when that can't be read, the address had its lift: no second one", async () => {
+      const email = `lift-unread-${RUN}@example.invalid`;
+      expect(await lift(email)).toBeTypeOf("function");
+      const client = auth();
+      let calls = 0;
+      const second: Parameters<typeof emailLimit>[0] = {
+        execute: client.execute.bind(client),
+        within: async (ms, work) => {
+          calls += 1;
+          if (calls === 2) throw new Error("ECONNRESET");
+          return client.within(ms, work);
+        },
+      };
+      expect(await lift(email, new Date(), second)).toBeNull();
+      expect(calls).toBe(2);
+    });
+
+    it("the pricing form and an invitation share it, as production wires them", async () => {
+      const [first, second] = [
+        `lift-form-${RUN}@example.invalid`,
+        `lift-team-${RUN}@example.invalid`,
+      ];
+      const form = runtimeSignupStartDeps();
+      const { runtimeTeamInviteSignInDeps } =
+        await import("../src/subscriptions/team-invite-signin");
+      const invitation = runtimeTeamInviteSignInDeps();
+      expect(await form.liftHold(first)).toBeTypeOf("function");
+      expect(await invitation.liftHold(first)).toBe("just-asked");
+      expect(await invitation.liftHold(second)).toBeTypeOf("function");
+      expect(await form.liftHold(second)).toBe("just-asked");
+      expect(await lift(second)).toBe("just-asked");
+    });
+
+    it("an email that didn't go gives its link back, not the lift", async () => {
+      const email = `lift-kept-${RUN}@example.invalid`;
+      const now = new Date();
+      const limit = emailLimit(auth());
+      expect(await limit.allow("signin", email, now)).toBe(true);
+      expect(await limit.liftHold(email, now)).not.toBeNull();
+      await limit.giveBack();
+      const found = await rows(
+        "SELECT identifier, token FROM egghead_VerificationToken WHERE identifier IN (?, ?)",
+        [
+          sendWindowIdentifier("signin-link-send", await signupIdentityHmac(email)),
+          sendWindowIdentifier("hold-lift-send", await signupIdentityHmac(email)),
+        ],
+      );
+      expect(found.map(({ identifier }) => String(identifier).split(":")[0])).toEqual([
+        "hold-lift-send",
+      ]);
+    });
+
+    it("the lift goes ahead when its mark can't be saved", async () => {
+      const broken = failing(AUTH_QUERY_FINGERPRINTS.createToken, "ECONNRESET", 1);
+      await untake(await lift(`lift-lost-${RUN}@example.invalid`, new Date(), broken));
     });
   });
 
