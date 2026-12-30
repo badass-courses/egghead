@@ -1,4 +1,4 @@
-// The links to the code of a lesson, an article or a talk.
+// The links to the code of a lesson, an article or a talk, and the notice on a retired lesson.
 import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -21,6 +21,7 @@ import { type CodeLinks, codeLinksFromFields, NO_CODE } from "../../src/content/
 import type { CourseForPage } from "../../src/content/course";
 import type { LessonForPage } from "../../src/content/lesson";
 import {
+  CourseLessonDetails,
   CourseLessonPageStatic,
   LessonEmbedPageStatic,
   StandaloneLessonPageStatic,
@@ -109,6 +110,7 @@ const lesson: LessonForPage = {
   hasTranscript: false,
   hasSrt: false,
   state: "published",
+  retired: false,
   visibilityState: "indexed",
   unlisted: false,
   hasVideo: true,
@@ -209,6 +211,34 @@ describe.each(Object.entries(pages))("%s", (name, page) => {
     const html = await render(both);
     expect(html).toContain(line);
     expect(await render(NO_CODE)).toBe(html.replace(line, ""));
+  });
+});
+
+describe("a retired lesson", () => {
+  const NOTICE = "⚠️ This lesson is retired and might contain outdated information.";
+  const places: Record<string, (shown: LessonForPage) => Promise<React.ReactNode>> = {
+    "by itself": (shown) =>
+      StandaloneLessonPageStatic({ accessComponent: "[player]", lesson: shown }),
+    // What stands under the player while its progress loads, and once it's there.
+    "in its course, at first": (shown) =>
+      CourseLessonPageStatic({
+        course,
+        factsComponent: null,
+        lesson: shown,
+        player: null,
+        progressComponent: (
+          <CourseLessonDetails header={shown.title} lesson={shown} navigation={null} />
+        ),
+      }),
+  };
+  it.each(Object.entries(places))("%s says so under its title, and only then", async (_, place) => {
+    const html = renderToStaticMarkup(await place({ ...lesson, retired: true }));
+    const [before = "", after] = html.split(NOTICE);
+    expect(after).toBeDefined();
+    expect(before).toContain("A lesson");
+    const current = renderToStaticMarkup(await place({ ...lesson, state: "retired" }));
+    expect(current).not.toMatch(/retired|role="note"/);
+    expect(html.replace(/<p [^>]*role="note">.*?<\/p>/, "")).toBe(current);
   });
 });
 

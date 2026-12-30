@@ -1,13 +1,10 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 
-import { webAddress } from "../apps/web/src/content/code-links";
-
 export class ImportError extends Error {}
 
 const positiveId = z.int().positive();
 const text = z.string().trim().min(1);
-const link = text.refine((value) => webAddress(value) !== null).nullish();
 const muxId = z.string().regex(/^[a-zA-Z0-9]{32,128}$/);
 const lesson = z.strictObject({
   railsId: positiveId,
@@ -32,9 +29,6 @@ const lesson = z.strictObject({
     })
     .nullish(),
   transcript: text.optional(),
-  // Where its code can be seen. Older exports have neither.
-  codeUrl: link,
-  repoUrl: link,
 });
 
 export type Lesson = z.infer<typeof lesson> & { video: { muxPlaybackId: string } };
@@ -79,8 +73,7 @@ export function checkPublicText(
   }
   for (const { line, lesson: row } of rows) {
     if (!row) continue;
-    const { body, codeUrl, repoUrl, slug, summary, title, transcript } = row;
-    for (const field of [title, slug, summary, body, transcript, codeUrl, repoUrl]) {
+    for (const field of [row.title, row.slug, row.summary, row.body, row.transcript]) {
       if (field && containsPlayback(field)) {
         throw new ImportError(`Video reference in public text on line ${line}`);
       }
@@ -180,8 +173,6 @@ export function lessonRows(row: Lesson, createdById: string, planSha256: string,
         freeAccess: row.access === "free",
         freeForever: row.access === "free",
         videoResourceId: videoId,
-        ...(row.codeUrl && { codeUrl: row.codeUrl }),
-        ...(row.repoUrl && { github: row.repoUrl }),
       },
     },
     video: {

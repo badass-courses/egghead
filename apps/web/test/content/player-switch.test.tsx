@@ -101,6 +101,7 @@ function syntheticLesson(id: string): LessonForPage {
     hasTranscript: false,
     hasSrt: false,
     state: "published",
+    retired: false,
     visibilityState: null,
     unlisted: false,
     hasVideo: true,

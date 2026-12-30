@@ -64,39 +64,6 @@ void test("invalid records, repeated identities and public video references are 
   assert.throws(() => readLessons("{"), /line 1/);
 });
 
-/** The lesson's fields as they'd be written, with one thing changed in the export. */
-const fieldsOf = (change: object) => {
-  const row = readLessons(JSON.stringify({ ...fixture(1), ...change }))[0]?.lesson;
-  assert.ok(row);
-  return lessonRows(row, "test", "hash", new Date(0)).lesson.fields;
-};
-
-void test("the addresses of a lesson's code come along, and only web addresses pass", () => {
-  const before = fieldsOf({});
-  assert.ok(!("codeUrl" in before) && !("github" in before));
-  assert.deepEqual(fieldsOf({ codeUrl: null, repoUrl: null }), before);
-  const codeUrl = "https://codesandbox.io/s/example";
-  const repoUrl = "https://github.com/eggheadio/example/tree/main";
-  assert.deepEqual(fieldsOf({ codeUrl }), { ...before, codeUrl });
-  assert.deepEqual(fieldsOf({ repoUrl }), { ...before, github: repoUrl });
-  assert.deepEqual(fieldsOf({ codeUrl, repoUrl }), { ...before, codeUrl, github: repoUrl });
-  for (const key of ["codeUrl", "repoUrl"]) {
-    for (const address of [
-      "",
-      "github.com/a",
-      "javascript:alert(1)",
-      "https://a:b@github.com/",
-      1,
-    ]) {
-      assert.throws(() => fieldsOf({ [key]: address }), new RegExp(`line 1: ${key}`));
-    }
-    assert.throws(
-      () => fieldsOf({ [key]: `https://a.test/${fixture(1).video.muxPlaybackId}` }),
-      /public text on line 1/,
-    );
-  }
-});
-
 void test("playback is required even when an asset exists", () => {
   for (const video of [
     undefined,

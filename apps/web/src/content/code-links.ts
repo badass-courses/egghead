@@ -11,7 +11,7 @@ export type CodeLinks = {
 export const NO_CODE: CodeLinks = { github: null, playground: null };
 
 /** An ordinary web address, or nothing. People typed these in, so a stored value can be anything. */
-export function webAddress(value: string | null) {
+function webAddress(value: string | null) {
   if (!value || !URL.canParse(value)) return null;
   const { href, password, protocol, username } = new URL(value);
   const web = protocol === "https:" || protocol === "http:";

@@ -699,6 +699,36 @@ describe.skipIf(!testUrl)("archive plans and public listing parity", () => {
       expect(await codeOf("code-draft-article")).toBeUndefined();
     });
 
+    it("knows a retired lesson from one that only lost its video in the first import", async () => {
+      const lost = "Video source file not found during migration";
+      const rows = [
+        ["old-retired", { state: "retired" }, true],
+        ["old-capitals", { state: "Retired" }, true],
+        ["old-other-reason", { state: "retired", retiredReason: "Out of date" }, true],
+        ["old-lost-video", { state: "retired", retiredReason: lost }, false],
+        ["old-published", { state: "published" }, false],
+        ["old-no-state", {}, false],
+      ] as const;
+      await db.query(
+        "INSERT INTO egghead_ContentResource (id, type, createdById, fields) VALUES ?",
+        [
+          rows.map(([id, fields]) => [
+            id,
+            "lesson",
+            "maker",
+            JSON.stringify({ slug: id, title: id, ...fields }),
+          ]),
+        ],
+      );
+      const read = await Promise.all(
+        rows.map(async ([id]) => [
+          (await getLessonBySlug(id))?.retired,
+          (await getLessonById(id))?.retired,
+        ]),
+      );
+      expect(read).toEqual(rows.map(([, , retired]) => [retired, retired]));
+    });
+
     it("no picture made from an email address gets into an article's page", async () => {
       vi.stubGlobal("React", React);
       const article = await getPublicContentBySlug("article-by-mail", ["article"]);
