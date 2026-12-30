@@ -107,6 +107,32 @@ beforeEach(async () => {
   );
   await input([member, basic]);
 });
+void test("contact lookup writes only the open page contact to a new private file", async () => {
+  await marker();
+  const id = randomUUID();
+  const identifier = "co_123456789abcd";
+  await db.insert(marketingOptOut).values({
+    id,
+    eventKey: "visit",
+    kind: "contact",
+    identifier,
+    source: "mail-page",
+    refusedAt: new Date(),
+  });
+  const path = join(dir, randomUUID());
+  const output: string[] = [];
+  const lookup = (destination: string) =>
+    runMarketing(["contact", "--row", id, "--output", destination], (s) => output.push(s));
+  delete process.env["MARKETING_WRITER_DATABASE_URL"];
+  assert.equal(await lookup(path), 0);
+  assert.equal(await readFile(path, "utf8"), identifier + "\n");
+  assert.equal((await stat(path)).mode & 0o777, 0o600);
+  assert.equal(await lookup(path), 2);
+  await pool.execute("UPDATE egghead_MarketingOptOut SET endedAt=NOW() WHERE id=?", [id]);
+  assert.equal(await lookup(path + "-ended"), 2);
+  assert.deepEqual(output, []);
+});
+
 void test("dry run and disabled commands do not write, first real line and marker commit together", async () => {
   const hash = await plan();
   assert.deepEqual(await rows(), []);

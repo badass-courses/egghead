@@ -129,6 +129,7 @@ it.each(["unsubscribed", "", " ", undefined, null])(
       {},
       expect.objectContaining({ contact, profile, time: base.timestamp }),
       expect.any(AbortSignal),
+      { afterCommit: api.after },
     );
     expect(api.fetch).not.toHaveBeenCalled();
   },

@@ -1,6 +1,6 @@
 # Marketing opt-outs
 
-Both settings default to off. Keep them off when deploying this change.
+The marketing settings default to off. Keep them off when deploying this change.
 Sign-in links, receipts and renewal notices use their own mail rules.
 
 ## Before enabling
@@ -169,13 +169,8 @@ The two new POST routes are closed.
 Old unsubscribe links on `app.egghead.io` lead to the contact page until
 this setting is on, then to `/unsubscribed`.
 
-**The pages alone cannot stop delivery at Customer.io.** Before enabling them,
-the provider integration must resolve each contact and signed-in member
-separately, record delivery work with the choice and start it immediately.
-Retry failed updates until readback confirms the change. Recheck ownership,
-deletion blocks and newer choices before each attempt. Recover missed work
-hourly and compare the lists nightly. Prove the stop and the return to mail
-with test recipients before the release operator sets
+**The pages alone cannot stop delivery at Customer.io.** Prove the stop,
+recovery and comparison with test recipients before the release operator sets
 `EGGHEAD_MARKETING_PAGES=true`. The site needs permission to read and update
 the list as well as insert rows. This setting requires the existing list
 switch and keys. It never enables marketing sends.
@@ -209,6 +204,60 @@ after retry, and navigation after saving and undoing.
 ```sh
 TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx scripts/marketing-pages.browser.ts
 ```
+
+## Delivering stops
+
+Leave `EGGHEAD_MARKETING_DELIVERY` unset. It controls only the stop.
+Read-only hosts and sites without the list switch cannot run the writer.
+Keep `EGGHEAD_MARKETING_CONFIRM` and `EGGHEAD_MARKETING_LIST_VERIFIED` off.
+Use Support for a return to mail until restoration and readback are available.
+This writer adds profile rows that an earlier receipt cannot cover. It issues
+no undo offer if both delivery and confirmation are enabled.
+
+Before activation, verify the [delivery schema](migrations/0002-marketing-delivery.sql)
+and run fresh erasure dry runs with tools that cover saved choices for both
+site and old-site-only accounts. Check the marker, both list keys, read and
+insert permissions, the read-only `CUSTOMERIO_APP_API_KEY` and the separate
+`CUSTOMERIO_TRACK_SITE_ID` and `CUSTOMERIO_TRACK_API_KEY`. Verify monitoring
+and the nightly comparison. Test with approved profiles only.
+
+With `EGGHEAD_MARKETING_DELIVERY=true`, verify that Inngest registered
+`marketing-deliver` and `marketing-recover`. Each page or report transaction
+records the work in the refusal itself. After commit the job gets a local
+row ID. For a report it may also get an encrypted lookup bound to that row
+and event. The writer verifies the address hash and records matching profile
+numbers. It never delivers an import, a copy or an unresolved conflict.
+The contact and signed-in reader stay separate. A link click alone adds
+only a verified profile number. A provider report can also link a verified
+account and address. Original rows stay in place.
+
+The writer checks the current choice and ownership under lock on each side
+of the update. It preserves the first explicit topic and channel choices
+before a mark and never repoints them. A verified global, channel or topic
+stop needs no update. Otherwise only the provider number goes in the Track
+path. The update sets only `unsubscribed` and `_update` to true. Read back the
+same profile, contact, address and stop. Retry unresolved stops at one, five
+and thirty minutes. Never create, unblock or rename a profile.
+
+Every five minutes check six hours of changes. Hourly, check every open
+page and report regardless of age. A late report can carry yesterday's time.
+Watch for `marketing-recovery` or three hours without an hourly completion.
+Review `marketing-delivery-` alerts by local row ID. For an unconfirmed
+stop, verify the provider record and the current refusal before repair.
+A `choices` alert means the stop took priority over the snapshot. Review
+preferences manually before restoring mail. If an address-only lookup was
+lost before a profile was recorded, use the full comparison to resolve it.
+
+For a missing page contact use the reader and a fresh file in a private
+directory outside the checkout. The command writes only the contact number
+with mode 0600. It prints nothing. Check its exit status before using the file.
+
+```sh
+pnpm --silent marketing:contact --row "$row" --output "$private_file"
+```
+
+To pause updates, unset delivery and verify the jobs are disabled. Keep
+the local refusals and reconcile all open choices before resuming.
 
 ## Customer.io reports
 

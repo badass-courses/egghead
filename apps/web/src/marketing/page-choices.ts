@@ -1,3 +1,4 @@
+import { deliveryEnabled, requestDelivery } from "./delivery-request";
 import { randomUUID } from "node:crypto";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
@@ -16,6 +17,7 @@ import {
   writeRefusal,
 } from "./opt-out";
 import { issueProof, readProof } from "./page-proof";
+import { mailRestartEnabled } from "./page-enabled";
 
 type Tx = Pick<MySql2Database, "select" | "update" | "insert" | "execute">;
 type Database = { transaction<T>(work: (tx: Tx) => Promise<T>): Promise<T> };
@@ -123,8 +125,14 @@ function singlePageRefusal(rows: Row[], kind: "contact" | "user") {
   return matching.length === 1 && matching[0]?.source === source ? matching[0] : null;
 }
 
-export function unsubscribe(db: Database, contact: string, userId: string | null) {
-  return withList<SavedChoice>(db, userId, "unsubscribe", async (tx, owner) => {
+export async function unsubscribe(
+  db: Database,
+  contact: string,
+  userId: string | null,
+  afterCommit?: (work: Promise<void>) => void,
+) {
+  const delivery = deliveryEnabled();
+  const committed = await withList(db, userId, "unsubscribe", async (tx, owner) => {
     const before = await current(tx, owner, contact);
     const saved: string[] = [];
     const refusedAt = new Date();
@@ -138,15 +146,16 @@ export function unsubscribe(db: Database, contact: string, userId: string | null
       saved.push(...(await writeRefusal(tx, action)));
     };
     // The link may have been forwarded. Never join these people in an event.
-    if (!before.some((r) => r.kind === "contact")) {
+    const covers = (row: Row) => !delivery || (row.source === source && !row.originalId);
+    if (!before.some((r) => r.kind === "contact" && covers(r))) {
       // Competing first visits must also agree on one event at READ COMMITTED.
       const history = await tx
-        .select({ id: stops.id, endedAt: stops.endedAt })
+        .select({ id: stops.id, endedAt: stops.endedAt, source: stops.source })
         .from(stops)
         .where(and(eq(stops.kind, "contact"), eq(stops.identifier, contact)))
         .orderBy(stops.id)
         .for("update");
-      if (history.every((row) => row.endedAt)) {
+      if (history.every((row) => row.endedAt || (delivery && row.source !== source))) {
         const eventId = eventDigest(
           "page-contact",
           contact,
@@ -156,7 +165,10 @@ export function unsubscribe(db: Database, contact: string, userId: string | null
       }
     }
     // The member lock serializes account choices, even across different links.
-    if (owner && (!before.some((r) => r.kind === "user") || singlePageRefusal(before, "user"))) {
+    if (
+      owner &&
+      (!before.some((r) => r.kind === "user" && covers(r)) || singlePageRefusal(before, "user"))
+    ) {
       const action = await prepareRefusal(tx, {
         source,
         eventId: randomUUID(),
@@ -179,13 +191,25 @@ export function unsubscribe(db: Database, contact: string, userId: string | null
     if (!recipient || (owner && !rows.some((r) => r.kind === "user")))
       throw new Error("Incomplete refusal");
     const result: SavedChoice = { view: "saved", signedIn: !!owner };
+    const ids = rows
+      .filter((row) => saved.includes(row.id) && (row.kind === "contact" || row.kind === "user"))
+      .map((row) => row.id);
     if ((userId && !owner) || owner?.blocked || rows.some((r) => r.source !== source))
-      return result;
+      return { result, ids };
+    // Recording the provider profile changes the event. The current undo
+    // cannot cover those rows. Leave Support as the way back.
+    if (delivery && mailRestartEnabled()) return { result, ids };
     // Only the visitor who inserted every row may take the refusal back.
     if (rows.every((r) => saved.includes(r.id)) && (await complete(tx, rows)))
       result.proof = issueProof(snapshot(owner, rows), recipient.id);
-    return result;
+    return { result, ids };
   });
+  if (delivery && committed.ids.length) {
+    const send = Promise.all(committed.ids.map((id) => requestDelivery(id))).then(() => undefined);
+    if (afterCommit) afterCommit(send);
+    else await send;
+  }
+  return committed.result;
 }
 
 export async function confirm(

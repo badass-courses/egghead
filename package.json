@@ -43,6 +43,7 @@
     "marketing:import": "tsx --tsconfig apps/web/tsconfig.json scripts/marketing-cli.ts import",
     "marketing:compare": "tsx --tsconfig apps/web/tsconfig.json scripts/marketing-cli.ts compare",
     "marketing:link": "tsx --tsconfig apps/web/tsconfig.json scripts/marketing-cli.ts link",
+    "marketing:contact": "tsx --tsconfig apps/web/tsconfig.json scripts/marketing-cli.ts contact",
     "erasure:cb": "tsx --tsconfig apps/web/tsconfig.json scripts/erasure-cb-pass.ts",
     "erasure:native-request": "tsx --tsconfig apps/web/tsconfig.json scripts/erasure-cb-native-request.ts",
     "erasure:kept-file": "tsx --tsconfig apps/web/tsconfig.json scripts/erasure-cb-kept-file.ts",

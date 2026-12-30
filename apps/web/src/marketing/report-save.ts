@@ -1,3 +1,4 @@
+import { deliveryEnabled, requestDelivery } from "./delivery-request";
 import { normalizeSuppressionEmail, suppressionHmac } from "@egghead/core/erasure-suppression";
 import { eq, inArray } from "drizzle-orm";
 import type { MySql2Database } from "drizzle-orm/mysql2";
@@ -24,7 +25,11 @@ type Database = {
     config: { isolationLevel: "read committed" },
   ): Promise<T>;
 };
-type SaveOptions = { retries?: number; confirmedRestartKey?: string };
+type SaveOptions = {
+  afterCommit?: (work: Promise<void>) => void;
+  retries?: number;
+  confirmedRestartKey?: string;
+};
 type Refusal = Report & { contacts?: string[]; profiles?: string[]; checks?: ProfileChoice[] };
 type Row = typeof stops.$inferSelect;
 type Target = Pick<Row, "kind" | "identifier">;
@@ -235,14 +240,30 @@ export async function saveReport(
     throw new Error("Reports unavailable");
   signal?.throwIfAborted();
   try {
-    return await db.transaction(
+    const { result: outcome, id } = await db.transaction(
       async (tx) => {
         const result = await save(tx, report, options, signal);
+        const [row] =
+          result === "saved" && deliveryEnabled()
+            ? await tx
+                .select({ id: stops.id })
+                .from(stops)
+                .where(eq(stops.eventKey, report.key))
+                .orderBy(stops.id)
+                .limit(1)
+                .for("update")
+            : [];
         signal?.throwIfAborted();
-        return result;
+        return { result, id: row?.id };
       },
       { isolationLevel: "read committed" },
     );
+    if (id) {
+      const send = requestDelivery(id, { key: report.key, address: report.addresses[0] });
+      if (options.afterCommit) options.afterCommit(send);
+      else await send;
+    }
+    return outcome;
   } catch (error) {
     const retries = options.retries ?? 2;
     const safe = marketingError(error);

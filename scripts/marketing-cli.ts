@@ -21,7 +21,7 @@ import {
   saveMarketingOptOutIn,
   validIdentifier,
 } from "../apps/web/src/marketing/opt-out";
-import { readPaidPrivate } from "./access-bridge-private";
+import { paidPrivatePath, readPaidPrivate, writeBridgePrivate } from "./access-bridge-private";
 import { connect } from "./erasure-cb-store";
 import { compareFile } from "./marketing-compare";
 import { loadFile, readInput, utc, type Report } from "./marketing-import";
@@ -33,16 +33,17 @@ const flags = {
   import: { file: text, apply, plan: text },
   compare: { file: text, differences: text },
   link: { user: text, contact: text, profile: text, "refused-at": text, apply },
+  contact: { row: text, output: text },
 };
 
 async function run(argv: string[], report: Report) {
   if (!marketingEnabled()) throw new Error();
   marketingKey();
-  const mode = z.enum(["import", "compare", "link"]).parse(argv[0]);
+  const mode = z.enum(["import", "compare", "link", "contact"]).parse(argv[0]);
   const { values, tokens } = parseArgs({
     tokens: true,
     args: argv.slice(1),
-    options: { ...flags.import, ...flags.compare, ...flags.link },
+    options: { ...flags.import, ...flags.compare, ...flags.link, ...flags.contact },
   });
   const args = tokens.flatMap((token) => (token.kind === "option" ? [token.name] : []));
   if (args.some((k) => !Object.hasOwn(flags[mode], k)) || new Set(args).size !== args.length)
@@ -50,19 +51,42 @@ async function run(argv: string[], report: Report) {
   if (mode === "import" && (values.apply !== (values.plan !== undefined) || values.plan === ""))
     throw new Error();
   const key =
-    mode === "compare" ? "MARKETING_READER_DATABASE_URL" : "MARKETING_WRITER_DATABASE_URL";
+    mode === "compare" || mode === "contact"
+      ? "MARKETING_READER_DATABASE_URL"
+      : "MARKETING_WRITER_DATABASE_URL";
   const url = z.string().min(1).parse(process.env[key]);
   if (values.apply) {
     if (process.env["EGGHEAD_DB_READ_ONLY"]) throw new Error();
     assertCommerceWritesAllowed(url);
   } else assertDatabaseUrlForRuntime(url);
   const file = values.file ?? "";
-  const bytes = mode === "link" ? "" : await readPaidPrivate(file);
+  const bytes = mode === "link" || mode === "contact" ? "" : await readPaidPrivate(file);
   const lines = mode === "compare" ? readInput(bytes, report) : [];
   const connection = await connect(url, values.apply ? "read-write" : "read-only");
   try {
     const db = drizzle(connection);
     await assertSuppressionKey(connection, blockKey());
+    if (mode === "contact") {
+      await checkMarker(db, marketingKey());
+      const [row] = await db
+        .select({ identifier: stops.identifier })
+        .from(stops)
+        .where(
+          and(
+            eq(stops.id, z.uuid().parse(values.row)),
+            eq(stops.source, "mail-page"),
+            eq(stops.kind, "contact"),
+            isNull(stops.originalId),
+            isNull(stops.endedAt),
+          ),
+        );
+      const id = z
+        .string()
+        .regex(/^co_(?:[0-9a-z]{13}|[0-9a-f]{20})$/)
+        .parse(row?.identifier);
+      await writeBridgePrivate(await paidPrivatePath(z.string().parse(values.output)), id + "\n");
+      return 0;
+    }
     return await (mode === "link"
       ? link(db, values, report)
       : mode === "compare"
@@ -79,7 +103,7 @@ export async function runMarketing(argv: string[], emit: (text: string) => void 
     report["code"] ??= "UNAVAILABLE";
     return 2;
   });
-  emit(JSON.stringify(report));
+  if (argv[0] !== "contact") emit(JSON.stringify(report));
   return exit;
 }
 

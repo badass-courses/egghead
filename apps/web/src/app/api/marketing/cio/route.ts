@@ -69,7 +69,7 @@ async function receive(request: Request, signal: AbortSignal) {
     });
     if (!result.ids.length) throw new Error("Preference check unavailable");
   } else {
-    const outcome = await saveReport(getEggheadDatabase(), report, signal);
+    const outcome = await saveReport(getEggheadDatabase(), report, signal, { afterCommit: after });
     if (outcome === "conflict" || outcome === "blocked") reportAlert(outcome, report);
   }
   return reply(200);
