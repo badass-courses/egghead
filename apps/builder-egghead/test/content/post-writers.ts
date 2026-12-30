@@ -35,6 +35,7 @@ export const OTHER_WRITERS: Record<string, string> = {
   moveLink: "updateResourcePosition, updateResourcePositions and saveCourseOrder",
   removeLink: "removePostFromCoursePost and saveCourseOrder",
   saveCourseOrder: "writeCourseOrder",
+  retireSection: "writeCourseOrder",
   savePostFields: "writePostUpdateToDatabase",
   moveTeacherCredit: "updatePostInstructor",
   // A new post is a draft.

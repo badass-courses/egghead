@@ -6,6 +6,7 @@ import type { ContentAudit } from "@egghead/core/content";
 import {
   ContentFailure,
   type CourseOrder,
+  type deleteEmptySectionContract,
   type setCourseLessonsContract,
 } from "@egghead/core/contracts/content";
 import type { AppAbility } from "@/ability";
@@ -28,7 +29,7 @@ import { refreshPostInTypeSense } from "@/lib/typesense/post";
 
 type Row = typeof contentResource.$inferSelect;
 type Edge = typeof links.$inferSelect;
-type Change = typeof setCourseLessonsContract.input.Type;
+type Change = typeof setCourseLessonsContract.input.Type | typeof deleteEmptySectionContract.input.Type;
 const missing = (id?: string) =>
   new ContentFailure({ code: "NotFound", id, message: "Course or lesson unavailable." });
 const conflict = (message: string) => new ContentFailure({ code: "Conflict", message });
@@ -164,16 +165,59 @@ function inOrder<T>(items: Iterable<T>, work: (item: T) => Promise<void>) {
   return Array.from(items).reduce((done, item) => done.then(() => work(item)), Promise.resolve());
 }
 
+async function retireSection(
+  tx: CourseTransaction,
+  ability: AppAbility,
+  outline: Outline,
+  sectionId: string,
+  audit: ContentAudit,
+) {
+  const { course, rows } = outline;
+  const { id } = course;
+  const target = rows.get(sectionId);
+  if (!target || !section(target)) throw missing(sectionId);
+  editable(ability, target);
+
+  // Even links omitted from the outline can affect lesson access. Lock the
+  // links themselves, including those whose other end is no longer visible.
+  const parents = await tx
+    .select({ id: links.resourceOfId })
+    .from(links)
+    .where(eq(links.resourceId, sectionId))
+    .for("update");
+  if (parents.length !== 1 || parents[0]?.id !== id) throw unsupported(sectionId);
+  const [child] = await tx
+    .select({ id: links.resourceId })
+    .from(links)
+    .where(eq(links.resourceOfId, sectionId))
+    .limit(1)
+    .for("update");
+  if (child) throw conflict("The section still has content. Move its lessons first.");
+
+  // As with a deleted post, keep the row and its original place for recovery.
+  await tx
+    .update(contentResource)
+    .set({
+      deletedAt: new Date(),
+      fields: { ...target.fields, state: "deleted", ...recordPostWrite(target.fields, audit) },
+    })
+    .where(eq(contentResource.id, sectionId));
+  const remaining = outline.order.filter((item) => item.id !== sectionId);
+  const access = await siteAccess([course, ...rows.values()], tx);
+  return {
+    result: { ...describe(outline, remaining, access), removedLessonIds: [] },
+    refresh: [id],
+  };
+}
+
 async function saveCourseOrder(
   tx: CourseTransaction,
   ability: AppAbility,
-  { id, lastKnown, order }: Change,
-  audit: ContentAudit,
+  outline: Outline,
+  order: CourseOrder,
 ) {
-  const outline = await load(tx, ability, id, true);
   const { course, rows, sections, edges } = outline;
-  if (!isDeepStrictEqual(outline.order, lastKnown))
-    throw conflict("The course order changed. Read the course again.");
+  const { id } = course;
   const before = positions(id, outline.order);
   const after = positions(id, order);
   const requested = order.filter((item) => item.lessonIds).map((item) => item.id);
@@ -265,10 +309,6 @@ async function saveCourseOrder(
       });
     }
   }
-  await tx
-    .update(contentResource)
-    .set({ fields: { ...course.fields, ...recordPostWrite(course.fields, audit) } })
-    .where(eq(contentResource.id, id));
   return {
     result: { ...describe(outline, order, proposed), removedLessonIds },
     // Search has these in the wrong place, so they go first in case the rest is cut off.
@@ -286,9 +326,20 @@ async function saveCourseOrder(
 
 export async function writeCourseOrder(ability: AppAbility, input: Change, audit: ContentAudit) {
   if (!courseBuilderStructure()) throw conflict("Course editing is disabled.");
-  const { result, refresh } = await db.transaction((tx) =>
-    saveCourseOrder(tx, ability, input, audit),
-  );
+  const { result, refresh } = await db.transaction(async (tx) => {
+    const outline = await load(tx, ability, input.id, true);
+    if (!isDeepStrictEqual(outline.order, input.lastKnown))
+      throw conflict("The course order changed. Read the course again.");
+    const saved = "sectionId" in input
+      ? await retireSection(tx, ability, outline, input.sectionId, audit)
+      : await saveCourseOrder(tx, ability, outline, input.order);
+    const { course } = outline;
+    await tx
+      .update(contentResource)
+      .set({ fields: { ...course.fields, ...recordPostWrite(course.fields, audit) } })
+      .where(eq(contentResource.id, course.id));
+    return saved;
+  });
   const failed = new Set<string>();
   try {
     invalidatePosts(refresh);

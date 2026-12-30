@@ -146,6 +146,20 @@ Keep every existing section and use each lesson once at most. Omitted lessons le
 
 If the order would change who can watch a lesson, the entire change is refused. Review `changes` and set each affected lesson's access explicitly with `update_post` first. Then retry the same order. Imported lessons require separate editing. Publishing, withdrawing, archiving, deleting or changing a course's visibility can also change lesson access. Those actions succeed with `warnings`. A draft warning describes future access. If a warning gives only the lesson ID, tell its owner.
 
+### Remove an empty section
+
+Move its lessons first with `set_course_lessons`. Read the course again with `get_course`. Check that the section has an empty `lessonIds` array. Save the full reply as `$work/course.json`, then substitute the section ID below.
+
+```sh
+jq --arg section "section-id" '.result | {id, sectionId: $section, lastKnown: .order}' \
+  "$work/course.json" > "$work/remove-section.json"
+content call delete_empty_section "$work/remove-section.json"
+```
+
+You must manage both the course and the section. The command refuses shared sections, sections with any child links and changes based on an outdated order. If an empty section still has links, ask Support to check them. The section leaves the outline, but its record and position remain recoverable. The course text version stays the same.
+
+If the order changed or the reply was lost, read the course again before retrying. If the section is already gone, refresh the course with `update_post` using only the course ID.
+
 ## 5. Review the transcript
 
 ```sh
