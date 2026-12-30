@@ -12,7 +12,7 @@ export type RenewalAlert = {
 };
 export type RenewalBatchResult = {
   day: string | null;
-  status: "disabled" | "failed" | "before-cutover" | "handed-back" | "complete";
+  status: "disabled" | "failed" | "before-cutover" | "complete";
   counts: Record<string, number>;
   ownerMismatches: string[];
   activationBlocked: boolean;
@@ -21,13 +21,15 @@ export type RenewalBatchResult = {
   alerts: RenewalAlert[];
 };
 export type RenewalBatchInput = {
-  /** The first notice day that's ours, and the first one that Rails sends again. */
+  /** The first notice day that's ours, and the first one that Rails sends again, except for
+   * plans we own. */
   firstDay: string | undefined;
   untilDay: string | undefined;
   baselineTotal: number;
   enabled(): boolean;
   discover(day: string): Promise<RenewalCandidate[]>;
-  attempt(candidate: RenewalCandidate, day: string): Promise<string>;
+  /** `ownPlansOnly`: Rails sends for all the others on that day. */
+  attempt(candidate: RenewalCandidate, day: string, ownPlansOnly: boolean): Promise<string>;
   backlog(): Promise<RenewalBacklog[]>;
 };
 function result(day: string | null, status: RenewalBatchResult["status"]): RenewalBatchResult {
@@ -52,11 +54,12 @@ function failed(day: string | null, code: string) {
 
 /** Pure collection, not emission: Inngest emits these from one memoized end step.
  * Final candidate failure -> failed receipt -> next candidate. Existing rows are
- * never reclaimed. A run looks at three calendar days, and only at the ones that are ours:
- * none before the first, none from the day Rails sends again. So the two runs after our
- * last day still make up for it, because Rails never looks back.
- * Rails is silent on our days whether we send or not, so a day of ours in a run without
- * sending is an alarm, and so are days nobody can read.
+ * never reclaimed. A run looks at three calendar days, but at none before our first. From
+ * the day Rails sends again, only plans we own are ours. So the two runs after our last
+ * whole day still make up for it, because Rails never looks back.
+ * Rails is silent on our days, and about our own plans on every day, whether we send or
+ * not. So from our first day on a run without sending is an alarm, and so are days nobody
+ * can read.
  */
 export async function runRenewalBatch(input: RenewalBatchInput & { day: string }) {
   const days = renewalDays(input);
@@ -64,18 +67,15 @@ export async function runRenewalBatch(input: RenewalBatchInput & { day: string }
   if (days.state === "unset" && !enabled) return result(input.day, "disabled");
   if (days.state !== "set") return failed(input.day, "renewal-cutover-day-invalid");
   const { firstDay, untilDay } = days;
-  const ourDays = renewalRunDays(input.day).filter(
-    (day) => day >= firstDay && (untilDay === null || day < untilDay),
-  );
+  const ourDays = renewalRunDays(input.day).filter((day) => day >= firstDay);
   if (!enabled)
     return ourDays.length === 0
       ? result(input.day, "disabled")
       : failed(input.day, "renewal-day-not-sent");
   if (ourDays.length === 0) {
-    const status = input.day < firstDay ? "before-cutover" : "handed-back";
-    const output = result(input.day, status);
+    const output = result(input.day, "before-cutover");
     output.activationBlocked = true;
-    output.alerts.push({ code: `renewal-${status}`, level: "warning", day: input.day });
+    output.alerts.push({ code: "renewal-before-cutover", level: "warning", day: input.day });
     return output;
   }
   const output = result(input.day, "complete");
@@ -85,6 +85,7 @@ export async function runRenewalBatch(input: RenewalBatchInput & { day: string }
   await mapInOrder(ourDays, async (day) => {
     // Run-scoped machine: closed -- provider-error --> open. No reset in this run.
     if (output.providerCircuit === "open") return;
+    const ownPlansOnly = untilDay !== null && day >= untilDay;
     let candidates: RenewalCandidate[];
     try {
       candidates = await input.discover(day);
@@ -112,7 +113,7 @@ export async function runRenewalBatch(input: RenewalBatchInput & { day: string }
       }
       let status: string;
       try {
-        status = await input.attempt(candidate, day);
+        status = await input.attempt(candidate, day, ownPlansOnly);
       } catch {
         status = "failed";
       }

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { emitRenewalReport, runRenewalBatch, type RenewalBatchInput } from "./batch";
 import { attemptRenewal, renewalCandidates, type RenewalDeps } from "./handler";
+import { cbBornCustomerMetadata } from "@egghead/core/owner-timeline";
 import { chicagoDayOffset, renewalDays, renewalRunDays } from "./policy";
 import type { JournalState, RenewalJournal } from "./journal";
 
@@ -12,7 +13,7 @@ function fixture() {
   const states = new Map<string, JournalState>();
   const rows = ["sub_synthetic_flaky", "sub_synthetic_healthy"].map((id) => ({
     id,
-    customer: "cus_synthetic",
+    customer: `cus_${id}`,
     created: 100,
     status: "active",
     cancel_at_period_end: false,
@@ -57,7 +58,7 @@ function fixture() {
       if (broken.has(id)) throw new Error("private database details");
       return rows.find((row) => row.id === id);
     },
-    retrieveCustomer: async () => ({ id: "cus_synthetic" }),
+    retrieveCustomer: async (id) => ({ id }),
     recipient: async () => ({
       userId: "owner",
       legacyUserId: null,
@@ -76,7 +77,7 @@ function fixture() {
     baselineTotal: 0,
     enabled: () => deps.enabled(),
     discover: (window) => renewalCandidates(deps, window),
-    attempt: (candidate, window) => attemptRenewal(deps, candidate, window),
+    attempt: (candidate, window, own) => attemptRenewal(deps, candidate, window, own),
     backlog: () => journal.unresolved(),
   };
   return {
@@ -226,42 +227,56 @@ describe("isolated collection, not replayed emission", () => {
     expect(backlog).not.toHaveBeenCalled();
   });
   it.each([
-    [-1, [-1, -2, -3]],
-    [0, [-1, -2]],
-    [1, [-1]],
-  ])("run %i days from the day Rails sends again looks at the days %j", async (offset, ours) => {
-    const { input } = fixture();
-    const discover = vi.fn(async (_day: string) => []);
-    const backlog = vi.fn(async () => []);
-    const run = await runRenewalBatch({
-      ...input,
-      untilDay: day,
-      day: chicagoDayOffset(day, offset),
-      discover,
-      backlog,
-    });
-    expect(run).toMatchObject({ status: "complete", alerts: [] });
-    expect(discover.mock.calls).toEqual(ours.map((back) => [chicagoDayOffset(day, back)]));
-    expect(backlog).toHaveBeenCalledOnce();
-  });
-  it("then nothing is left to look at, and it says so", async () => {
-    const { input } = fixture();
-    const never = vi.fn(async () => []);
-    const today = chicagoDayOffset(day, 2);
-    expect(
-      await runRenewalBatch({
+    [-1, []],
+    [0, [0]],
+    [1, [1, 0]],
+    [2, [2, 1, 0]],
+    [40, [40, 39, 38]],
+  ])(
+    "run %i days from the day Rails sends again asks for our own plans only on the days %j",
+    async (offset, own) => {
+      const { input, deps } = fixture();
+      const [candidate] = await renewalCandidates(deps, day);
+      if (!candidate) throw new Error("Missing candidate");
+      const attempt = vi.fn<RenewalBatchInput["attempt"]>(async () => "sent");
+      const backlog = vi.fn(async () => []);
+      const today = chicagoDayOffset(day, offset);
+      const run = await runRenewalBatch({
         ...input,
         untilDay: day,
         day: today,
-        discover: never,
-        backlog: never,
-      }),
-    ).toMatchObject({
-      status: "handed-back",
-      activationBlocked: true,
-      alerts: [{ code: "renewal-handed-back", level: "warning", day: today }],
+        discover: async () => [candidate],
+        attempt,
+        backlog,
+      });
+      // Always three days, and nobody is told to switch sending off.
+      expect(run).toMatchObject({ status: "complete", counts: { sent: 3 }, alerts: [] });
+      expect(attempt.mock.calls).toEqual(
+        renewalRunDays(today).map((window, back) => [
+          candidate,
+          window,
+          own.includes(offset - back),
+        ]),
+      );
+      expect(backlog).toHaveBeenCalledOnce();
+    },
+  );
+  it("goes on writing to people whose plan we own, and leaves the others to Rails", async () => {
+    const { input, deps, broken, send, states } = fixture();
+    broken.clear();
+    deps.retrieveCustomer = async (id) => ({
+      id,
+      metadata: id === "cus_sub_synthetic_healthy" ? cbBornCustomerMetadata() : {},
     });
-    expect(never).not.toHaveBeenCalled();
+    const later = { ...input, untilDay: "2026-02-01", day };
+    expect(await runRenewalBatch(later)).toMatchObject({
+      status: "complete",
+      activationBlocked: false,
+      counts: { sent: 1, "left-to-rails": 1 },
+      alerts: [],
+    });
+    expect(send).toHaveBeenCalledTimes(1);
+    expect([...states.keys()]).toEqual([expect.stringContaining("sub_synthetic_healthy:")]);
   });
   it.each([1, 2])(
     "makes up for our last day %i days later, though Rails sends again by then",
@@ -322,11 +337,21 @@ describe("isolated collection, not replayed emission", () => {
     ["2026-W05-7", undefined, "unreadable"],
     ["soon", undefined, "unreadable"],
   ])("from %j until %j: %s sends the notices of 2026-02-21", async (firstDay, untilDay, sender) => {
-    const { input } = fixture();
-    const discover = vi.fn(async (_day: string) => []);
+    const { input, deps } = fixture();
+    const candidates = await renewalCandidates(deps, day);
+    const attempt = vi.fn<RenewalBatchInput["attempt"]>(async () => "sent");
     const today = "2026-02-21";
-    await runRenewalBatch({ ...input, firstDay, untilDay, day: today, discover });
-    expect(discover.mock.calls.flat().includes(today)).toBe(sender === "web");
+    await runRenewalBatch({
+      ...input,
+      firstDay,
+      untilDay,
+      day: today,
+      discover: async () => candidates,
+      attempt,
+    });
+    // For every plan, not only for the ones we own.
+    const everybody = attempt.mock.calls.filter(([, window, own]) => window === today && !own);
+    expect(everybody).toHaveLength(sender === "web" ? candidates.length : 0);
     const invalid = renewalDays({ firstDay, untilDay }).state === "invalid";
     expect(invalid).toBe(sender === "unreadable");
   });

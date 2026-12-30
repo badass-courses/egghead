@@ -1,9 +1,10 @@
 import { z } from "zod";
 import { FixedMessageError, safeFixedErrorMessage } from "../alerts";
 import type { RenewalJournal, TerminalState } from "./journal";
-import { renewalCandidate, type RenewalCandidate } from "./policy";
+import { renewalCandidate, renewalRunAt, type RenewalCandidate } from "./policy";
 import type { RenewalRecipient } from "./recipient";
 import type { TenantCatalogue } from "@egghead/core/egghead-tenant";
+import { ownerAt, readOwnerMarker } from "@egghead/core/owner-timeline";
 
 const customer = z.object({
   id: z.string(),
@@ -55,16 +56,27 @@ function existingOutcome(state: string | null) {
   if (state === "provider-error" || state === "rejected") return state;
   return state === "ambiguous" || state === null ? "ambiguous" : "duplicate";
 }
-export async function attemptRenewal(deps: RenewalDeps, planned: RenewalCandidate, day: string) {
+/** `ownPlansOnly`: Rails sends for all the others on that day. */
+export async function attemptRenewal(
+  deps: RenewalDeps,
+  planned: RenewalCandidate,
+  day: string,
+  ownPlansOnly: boolean,
+) {
   try {
-    return await attemptRenewalChecked(deps, planned, day);
+    return await attemptRenewalChecked(deps, planned, day, ownPlansOnly);
   } catch {
     // Permit step retries before a known outcome; the batch catches the final
     // failure and records failed without preventing subsequent subscriptions.
     throw new FixedMessageError("Renewal attempt unavailable");
   }
 }
-async function attemptRenewalChecked(deps: RenewalDeps, planned: RenewalCandidate, day: string) {
+async function attemptRenewalChecked(
+  deps: RenewalDeps,
+  planned: RenewalCandidate,
+  day: string,
+  ownPlansOnly: boolean,
+) {
   if (!deps.enabled()) return "disabled";
   const report = (status: string) => reportRenewalOutcome(deps, planned, status);
   // Catch-up only retries absent rows; every existing claim is permanent.
@@ -87,13 +99,14 @@ async function attemptRenewalChecked(deps: RenewalDeps, planned: RenewalCandidat
   )
     return report("changed");
   const rawCustomer = customer.safeParse(await deps.retrieveCustomer(actual.customerId));
-  if (
-    !rawCustomer.success ||
-    rawCustomer.data.id !== actual.customerId ||
-    rawCustomer.data.deleted ||
-    (rawCustomer.data.metadata?.["site"] &&
-      !["egghead", "egghead.io"].includes(rawCustomer.data.metadata["site"]))
-  )
+  if (!rawCustomer.success || rawCustomer.data.id !== actual.customerId || rawCustomer.data.deleted)
+    return report("owner-mismatch");
+  const { metadata } = rawCustomer.data;
+  // Rails asks the same marker in that day's run, and counts one it can't read as its own.
+  // Whoever has moved since then has had Rails' notice, or still gets ours.
+  if (ownPlansOnly && ownerAt(readOwnerMarker(metadata).timeline, renewalRunAt(day)) !== "cb")
+    return report("left-to-rails");
+  if (metadata?.["site"] && !["egghead", "egghead.io"].includes(metadata["site"]))
     return report("owner-mismatch");
   const recipient = await deps.recipient(actual.subscriptionId, actual.customerId);
   if (!recipient) return report("owner-mismatch");
