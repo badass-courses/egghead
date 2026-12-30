@@ -23,7 +23,12 @@ const stored = (entry: Entry): Entry =>
 /** The few calls the builder and `search:check` make, over the real client's wire. */
 export async function fakeTypesenseServer(collection: string) {
   const entries = new Map<string, Entry>();
-  const hooks = { down: false, cut: false, afterWrite: () => {} };
+  const hooks = {
+    down: false,
+    cut: false,
+    beforeSearch: async (): Promise<void> => {},
+    afterWrite: () => {},
+  };
   const base = `/collections/${collection}`;
   const server = createServer((request, response) => {
     // Lines of JSON aren't JSON, and the client goes by this.
@@ -40,7 +45,8 @@ export async function fakeTypesenseServer(collection: string) {
       if (call === "GET /documents/export")
         return answer(200, (hooks.cut ? all.slice(1) : all).map((entry) => JSON.stringify(entry)).join("\n"), "text/plain");
       if (call === "GET /documents/search") {
-        const hits = all.filter(reads(filter)).slice(0, Number(url.searchParams.get("per_page") ?? 10));
+        await hooks.beforeSearch();
+        const hits = [...entries.values()].filter(reads(filter)).slice(0, Number(url.searchParams.get("per_page") ?? 10));
         return answer(200, JSON.stringify({ hits: hits.map((document) => ({ document })) }));
       }
       if (call === "POST /documents/import" || call === "POST /documents") {
@@ -51,6 +57,7 @@ export async function fakeTypesenseServer(collection: string) {
       if (call === "DELETE /documents") {
         const gone = all.filter(reads(filter));
         for (const { id } of gone) entries.delete(id);
+        hooks.afterWrite();
         return answer(200, JSON.stringify({ num_deleted: gone.length }));
       }
       return answer(404, JSON.stringify({ message: `Not Found: ${call}` }));

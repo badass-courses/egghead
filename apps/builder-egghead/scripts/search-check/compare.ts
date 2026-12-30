@@ -8,6 +8,7 @@ import {
 } from '@egghead/core/publication'
 
 import { searchEntries, type Wanted } from '@/lib/typesense/old-entries'
+import { REPLACED_LESSONS } from '../../../web/src/routing/replaced-lessons'
 
 /** What belongs into search, what's in it, and how the two differ. Nothing here reads or writes. */
 
@@ -61,36 +62,47 @@ const isListed = (row: Row) => isListedResource(marks(row))
 /** A retired lesson keeps its page, and its place in search. */
 const opens = (row: Row) =>
 	(isLesson(row) ? isRouteableLesson : isPublishedResource)(marks(row))
+const saysUnlisted = (mark: string | null) => mark?.toLowerCase() === 'unlisted'
 const isUnlisted = ({ visibility, visibilityState }: Row) =>
-	[visibility, visibilityState].some((mark) => mark?.toLowerCase() === 'unlisted')
+	[visibility, visibilityState].some(saysUnlisted)
 
 const isNotWanted = (type: string, slug: string) =>
 	type === COURSE ? NOT_A_COURSE.has(slug) : type === 'lesson' && DOUBLE_LESSONS.has(slug)
 
+/** A row's own number. Rails counted lessons and courses each from 1, so never the other one. */
+function numbersOf(row: Row) {
+	const isCourse = kindOfRow(row) === 'course'
+	return {
+		postType: kindOfRow(row),
+		eggheadLessonId: isCourse ? null : row.lesson,
+		eggheadPlaylistId: isCourse ? row.playlist : null,
+	}
+}
+
 /** The names the builder looks under, as it does for its own posts. */
-export const builderFields = ({ type, lesson, playlist }: Row) =>
-	type === 'post'
-		? {}
-		: { postType: type, eggheadLessonId: lesson, eggheadPlaylistId: playlist }
+export const builderFields = (row: Row) => (row.type === 'post' ? {} : numbersOf(row))
 
 /** Where a row's entry can be. The import wrote some numbers under other names. */
 function placesOf(row: Row): Wanted[] {
-	const kind = kindOfRow(row)
 	return [
-		...searchEntries({
-			id: row.id,
-			fields: {
-				postType: kind,
-				eggheadLessonId: kind === 'course' ? null : row.lesson,
-				eggheadPlaylistId: kind === 'course' ? row.playlist : null,
-			},
-		}),
+		...searchEntries({ id: row.id, fields: numbersOf(row) }),
 		...(row.podcast ? [{ kinds: ['podcast'], ids: [`podcast_${row.podcast}`] }] : []),
 	]
 }
 
+/** Everywhere an entry of this page could be by now: under its numbers, its id or its address. */
+export const anywhere = (row: Row): Wanted[] => [
+	...placesOf(row),
+	...(row.slug ? [{ slugs: [row.slug], kinds: [typeOf(row)] }] : []),
+]
+
 const addressOf = (entry: Entry) => RIGHT_ADDRESS.get(entry.id) ?? textOf(entry.slug)
 const at = (type: string, slug: string) => `${type} ${slug}`
+/** The page that stays, if this one is a copy of it. */
+const fullOf = (entry: Entry) =>
+	entry.type === COURSE
+		? LOOK_ALIKE_COURSES.get(addressOf(entry))
+		: DOUBLE_LESSONS.get(addressOf(entry))?.stays
 
 /** One row for each entry, and what's left over on both sides. */
 export function pairs(rows: Row[], entries: Entry[], order: ReadonlyMap<string, number>) {
@@ -136,26 +148,44 @@ export function pairs(rows: Row[], entries: Entry[], order: ReadonlyMap<string, 
 				: (one[differs] ?? 0) - (other[differs] ?? 0)
 		})[0]
 
-	const found: { entry: Entry; row: Row }[] = []
-	const twice: Entry[] = []
+	const found: Pair[] = []
+	const twice: Pair[] = []
 	const alone: Entry[] = []
+	const won = new Map<string, Pair[]>()
 	for (const entry of entries) {
 		const row = best(claims.get(entry.id) ?? [], entry)
-		if (!row) alone.push(entry)
-		else if (entriesOf.get(row.id)?.[0] === entry) found.push({ entry, row })
-		else twice.push(entry)
+		if (row) won.set(row.id, [...(won.get(row.id) ?? []), { entry, row }])
+		else alone.push(entry)
+	}
+	// Of what is a row's own, the first place counts. Another row can have won that one.
+	for (const [id, own] of won) {
+		const places = entriesOf.get(id) ?? []
+		const [first, ...others] = own.toSorted(
+			(a, b) => places.indexOf(a.entry) - places.indexOf(b.entry),
+		)
+		if (first) found.push(first)
+		twice.push(...others)
 	}
 
-	// A page with several rows is missing once, and only if none of them has an entry.
-	const known = new Set(rows.filter(({ id }) => entriesOf.has(id)).map((row) => at(typeOf(row), row.slug ?? '')))
-	const without = rows.filter(
-		(row) => row.slug && !entriesOf.has(row.id) && isListed(row) && !known.has(at(typeOf(row), row.slug)),
+	const pages = [
+		...Map.groupBy(rows.filter(({ slug }) => slug), (row) => at(typeOf(row), row.slug ?? '')).values(),
+	].map((same) => ({ same, front: best(same) }))
+	const shown = new Set(pages.map(({ front }) => front))
+	// Missing once, however many rows it has, and only if none of them has an entry.
+	// Then the row it shows decides whether it's listed, not one behind it.
+	const missing = pages.flatMap(({ same, front }) =>
+		front && isListed(front) && !same.some(({ id }) => entriesOf.has(id)) ? [front] : [],
 	)
-	const missing = [
-		...Map.groupBy(without, (row) => at(typeOf(row), row.slug ?? '')).values(),
-	].flatMap((same) => best(same) ?? [])
-	return { found, twice, alone, missing }
+	return {
+		found,
+		twice,
+		alone,
+		missing,
+		/** Whether it's this row that the page shows. */
+		isShown: (row: Row) => shown.has(row),
+	}
 }
+type Pair = { entry: Entry; row: Row }
 
 /** Rows that share an entry or an address: which one shows is then a matter of order. */
 export function needOrder(rows: Row[]) {
@@ -173,18 +203,40 @@ export function needOrder(rows: Row[]) {
 
 /** What to do about each of them. */
 export function sortOut(rows: Row[], entries: Entry[], order: ReadonlyMap<string, number>) {
-	const { found, twice, alone, missing } = pairs(rows, entries, order)
+	const { found, twice, alone, missing, isShown } = pairs(rows, entries, order)
 	const unwanted = (entry: Entry) => isNotWanted(entry.type, addressOf(entry))
 	const recordedAgain = (entry: Entry) => RECORDED_AGAIN.has(entry.id)
-	const paired = found.filter(({ entry }) => !unwanted(entry))
+	// A copy only goes when people still find the full one, by an entry of its own.
+	const inSearch = new Set(
+		found.flatMap(({ entry, row }) =>
+			isListed(row) && row.slug === addressOf(entry) && !unwanted(entry) ? [at(entry.type, row.slug)] : [],
+		),
+	)
+	const canGo = (entry: Entry) => {
+		const full = fullOf(entry)
+		return !full || inSearch.has(at(entry.type, full))
+	}
+	const copies = [
+		...[...found, ...twice].map(({ entry }) => entry),
+		...alone,
+	].filter(unwanted)
+	// A save in the builder takes these out too.
+	const isHidden = ({ row }: Pair) => opens(row) && saysUnlisted(row.visibility) && isShown(row)
+	const hidden = [...found, ...twice].filter((pair) => !unwanted(pair.entry) && isHidden(pair))
+	const paired = found.filter((pair) => !unwanted(pair.entry) && !hidden.includes(pair))
+	const second = twice.filter((pair) => !unwanted(pair.entry) && !hidden.includes(pair))
 	const canAdd = (row: Row) => ['lesson', 'course', 'talk'].includes(kindOfRow(row))
 	const wanted = missing.filter((row) => !isNotWanted(typeOf(row), row.slug ?? ''))
+
+	const going = (reason: string, entry: Entry, row?: Row) => ({ entry, row, reason })
 	return {
 		remove: [
-			...found.map(({ entry }) => entry).filter(unwanted),
-			...twice.filter(unwanted),
+			...copies.filter(canGo).map((entry) => going('not wanted', entry)),
 			// A lesson that has a row again isn't gone.
-			...alone.filter((entry) => unwanted(entry) || recordedAgain(entry)),
+			...alone
+				.filter((entry) => !unwanted(entry) && recordedAgain(entry))
+				.map((entry) => going('not wanted', entry)),
+			...hidden.map(({ entry, row }) => going('its page is unlisted', entry, row)),
 		],
 		compare: paired.filter(({ row }) => opens(row)),
 		add: wanted.filter(canAdd),
@@ -192,7 +244,12 @@ export function sortOut(rows: Row[], entries: Entry[], order: ReadonlyMap<string
 			'has no row, a person decides': alone.filter(
 				(entry) => !unwanted(entry) && !recordedAgain(entry),
 			),
-			'is there a second time': twice.filter((entry) => !unwanted(entry)),
+			"is a copy, and the full one isn't in search": copies.filter((entry) => !canGo(entry)),
+			'is there a second time': second.map(({ entry }) => entry),
+			// Search on the site leaves tips out, so this is how people find them.
+			'forwards to a tip': paired
+				.map(({ entry }) => entry)
+				.filter((entry) => entry.type === 'lesson' && REPLACED_LESSONS.has(addressOf(entry).toLowerCase())),
 			"has a page that doesn't open": paired
 				.filter(({ row }) => !opens(row))
 				.map(({ entry }) => entry),
@@ -218,27 +275,43 @@ function primaryOf(tag: unknown): string {
 	return 'fields' in tag ? primaryOf(tag.fields) : ''
 }
 
-export type Teacher = { id: string; name: string }
+/** `railsIds`: their accounts on the old site. */
+export type Teacher = { id: string; name: string; railsIds: string[] }
 const nameKey = (name: unknown) => instructorMatchKey(textOf(name))
+const ofInstructor = (entry: Entry | undefined, name: string): unknown =>
+	Object.entries(entry?.instructor ?? {}).find(([key]) => key === name)?.[1]
+/** The address of their feed. */
+const feedOf = (entry?: Entry) => textOf(ofInstructor(entry, 'slug'))
+const profileOf = (entry?: Entry) => ({
+	// The old site's own fields for the same. Without them, they're somebody else's.
+	instructor_avatar_url: entry?.instructor_avatar_url,
+	instructor_path: entry?.instructor_path,
+	instructor_url: entry?.instructor_url,
+})
 
 /**
  * What to write about a teacher whose name search doesn't have for this page. Their
- * feed finds them by the address in `instructor`, so a bare name isn't enough.
+ * feed finds them by the address in `instructor`, so a bare name isn't enough. Nothing
+ * if that would take the feed from whoever is there: then a person has to look.
  */
 export function teacherWriter(pages: { entry?: Entry; teachers: Teacher[] }[]) {
 	const known = new Map<string, Entry>()
-	const names = new Set<string>()
 	for (const { entry, teachers } of pages)
-		for (const { id, name } of teachers) {
-			names.add(nameKey(name))
-			if (entry?.instructor && nameKey(entry.instructor_name) === nameKey(name) && !known.has(id))
+		for (const { id, name } of teachers)
+			if (
+				entry?.instructor &&
+				nameKey(entry.instructor_name) === nameKey(name) &&
+				(!known.has(id) || (!feedOf(known.get(id)) && feedOf(entry)))
+			)
 				known.set(id, entry)
-		}
-	return ({ id, name }: Teacher, there?: Entry) => {
+	return ({ id, name, railsIds }: Teacher, there?: Entry) => {
 		const theirs = known.get(id)
-		// Nobody goes by the name that's there: it's what this person was called before.
-		const renamed = !theirs && !!there?.instructor && !names.has(nameKey(there.instructor_name))
-		const from = theirs ?? (renamed ? there : undefined)
+		const account = ofInstructor(there, 'user_id')
+		// The same person by the number of their account, under the name they had before.
+		const renamed = !feedOf(theirs) && !!account && railsIds.includes(`${account}`)
+		const isFree = !there || (!there.instructor && !textOf(there.instructor_name))
+		if (!feedOf(theirs) && !renamed && !isFree) return
+		const from = renamed ? there : theirs
 		const instructor = typeof from?.instructor === 'object' ? from.instructor : null
 		return {
 			instructor_name: name,
@@ -247,10 +320,7 @@ export function teacherWriter(pages: { entry?: Entry; teachers: Teacher[] }[]) {
 				...(renamed && instructor && 'full_name' in instructor && { full_name: name }),
 				...((!instructor || (renamed && 'name' in instructor)) && { name }),
 			},
-			// The old site's own fields for the same. Without them, they're somebody else's.
-			instructor_avatar_url: from?.instructor_avatar_url,
-			instructor_path: from?.instructor_path,
-			instructor_url: from?.instructor_url,
+			...profileOf(from),
 		}
 	}
 }
@@ -293,8 +363,10 @@ export function corrected(
 		})
 
 	const [teacher] = teachers
-	if (teacher && !teachers.some(({ name }) => nameKey(name) === nameKey(entry.instructor_name)))
-		put('teacher', written(teacher, entry))
+	const isOther =
+		!!teacher && !teachers.some(({ name }) => nameKey(name) === nameKey(entry.instructor_name))
+	const theirs = isOther ? written(teacher, entry) : undefined
+	if (theirs) put('teacher', theirs)
 
 	const course = textOf(now.belongs_to_resource_slug)
 	if (
@@ -313,7 +385,7 @@ export function corrected(
 	// egghead.io reads it for lessons only.
 	if (entry.type === 'lesson' && now.access_state && now.access_state !== entry.access_state)
 		put('free mark', { access_state: now.access_state })
-	return { next: plain(next), reasons }
+	return { next: plain(next), reasons, isUnclear: isOther && !theirs }
 }
 
 /** As the index keeps it: a value that is undefined or null isn't there. */

@@ -1,16 +1,18 @@
+import { createHash } from 'node:crypto'
 import { closeSync, fsyncSync, openSync, readFileSync, statSync, writeSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
-import { and, asc, inArray, isNull, sql } from 'drizzle-orm'
+import { and, asc, eq, inArray, isNull, sql } from 'drizzle-orm'
 import { z } from 'zod'
 
 import { db } from '@/db'
-import { contentResource } from '@/db/schema'
+import { accounts, contentResource } from '@/db/schema'
 import { teacherCredits } from '@/lib/posts/credits'
 import type { createTypesenseClient } from '@/lib/typesense/client'
 import {
 	displayName,
 	type EntriesOf,
+	filterFor,
 	KnownEntry,
 	oldEntry,
 } from '@/lib/typesense/old-entries'
@@ -18,6 +20,7 @@ import { searchContexts, searchRows } from '@/lib/typesense/search-rows'
 import { canonicalLessonOrderSql } from '../../../web/src/content/canonical-order'
 
 import {
+	anywhere,
 	asOld,
 	builderFields,
 	corrected,
@@ -32,10 +35,24 @@ import {
 
 export type Action = 'add' | 'correct' | 'remove'
 type Collection = ReturnType<ReturnType<typeof createTypesenseClient>['collections']>
-type Change = { id: string; before: Entry | null; after: Entry | null }
-type Line = Change & { row?: string; reasons: string[] }
+type Change = {
+	id: string
+	before: Entry | null
+	after: Entry | null
+	/** Its page as it was read. If that's different by now, nothing is written. */
+	row?: Row
+}
+type Line = Change & { reasons: string[] }
 
 export class SearchCheckError extends Error {}
+
+/** A driver's error can hold a query, an address or a key. Its code says enough. */
+export function reasonOf(error: unknown) {
+	if (error instanceof SearchCheckError) return error.message
+	if (!(error instanceof Error)) return 'No data: unknown error'
+	const code = 'code' in error ? error.code : 'httpStatus' in error ? error.httpStatus : ''
+	return `No data: ${error.name} ${code}`.trim()
+}
 
 const chunks = <T>(items: readonly T[], size: number) =>
 	Array.from({ length: Math.ceil(items.length / size) }, (_, i) =>
@@ -62,7 +79,8 @@ const text = (field: string) =>
 		string | null
 	>`NULLIF(JSON_UNQUOTE(JSON_EXTRACT(${contentResource.fields}, ${sql.raw(`'$.${field}'`)})), 'null')`
 
-async function readRows() {
+/** Every page, or only these. */
+async function readRows(ids?: string[]) {
 	const kinds = ['post', 'lesson', 'course']
 	const rows: Row[] = await db
 		.select({
@@ -82,8 +100,14 @@ async function readRows() {
 			podcast: text('legacyRailsPodcastId'),
 		})
 		.from(contentResource)
-		.where(and(inArray(contentResource.type, kinds), isNull(contentResource.deletedAt)))
-	if (!rows.length) throw new SearchCheckError('No data: the database has no pages')
+		.where(
+			and(
+				inArray(contentResource.type, kinds),
+				isNull(contentResource.deletedAt),
+				...(ids ? [inArray(contentResource.id, ids)] : []),
+			),
+		)
+	if (!rows.length && !ids) throw new SearchCheckError('No data: the database has no pages')
 	return rows
 }
 
@@ -96,6 +120,16 @@ async function readOrder(ids: string[]) {
 		.where(inArray(contentResource.id, ids))
 		.orderBy(sql.raw(canonicalLessonOrderSql('egghead_ContentResource')), asc(contentResource.id))
 	return new Map(rows.map(({ id }, i) => [id, i]))
+}
+
+/** Each person's accounts on the old site. */
+async function railsAccounts(userIds: string[]) {
+	if (!userIds.length) return new Map<string, never>()
+	const rows = await db
+		.select({ userId: accounts.userId, railsId: accounts.providerAccountId })
+		.from(accounts)
+		.where(and(inArray(accounts.userId, userIds), eq(accounts.provider, 'egghead')))
+	return Map.groupBy(rows, ({ userId }) => userId)
 }
 
 /** The index as it was read, for the builder's own code to ask. */
@@ -127,6 +161,9 @@ async function currentEntries(rows: Row[], entriesOf: EntriesOf) {
 			createdBy: row.type === 'post' ? row.createdBy : { name: null },
 		}))
 		const context = await searchContexts(full)
+		const railsIds = await railsAccounts([
+			...new Set(full.flatMap((row) => row.contributions.map(({ userId }) => userId))),
+		])
 		for (const row of part) {
 			const read = full.find(({ id }) => id === row.id)
 			try {
@@ -136,7 +173,10 @@ async function currentEntries(rows: Row[], entriesOf: EntriesOf) {
 					teachers: teacherCredits(read.contributions, read.createdById).flatMap(
 						({ userId, user }) => {
 							const name = displayName(user?.name)
-							return name ? [{ id: userId, name }] : []
+							const theirs = railsIds.get(userId) ?? []
+							return name
+								? [{ id: userId, name, railsIds: theirs.map(({ railsId }) => railsId) }]
+								: []
 						},
 					),
 				})
@@ -169,13 +209,13 @@ export async function plan(collection: Collection) {
 		})),
 		...sorted.add.map((row) => ({ teachers: found.get(row.id)?.teachers ?? [] })),
 	])
+	const otherTeacher: Entry[] = []
 	const correct = sorted.compare.flatMap(({ entry, row }): Line[] => {
 		const now = found.get(row.id)
 		if (!now) return []
-		const { next, reasons } = corrected(entry, now.entry, now.teachers, written)
-		return reasons.length
-			? [{ id: entry.id, row: row.id, reasons, before: entry, after: next }]
-			: []
+		const { next, reasons, isUnclear } = corrected(entry, now.entry, now.teachers, written)
+		if (isUnclear) otherTeacher.push(entry)
+		return reasons.length ? [{ id: entry.id, row, reasons, before: entry, after: next }] : []
 	})
 	const add = new Map<string, Line>()
 	const samePlace: Row[] = []
@@ -189,10 +229,16 @@ export async function plan(collection: Collection) {
 				? now.entry
 				: asOld({ ...now.entry, ...(teacher && written(teacher)) })
 		if (add.has(after.id)) samePlace.push(row)
-		else add.set(after.id, { id: after.id, row: row.id, reasons: ['missing'], before: null, after })
+		else add.set(after.id, { id: after.id, row, reasons: ['missing'], before: null, after })
 	}
 	const remove = sorted.remove.map(
-		(entry): Line => ({ id: entry.id, reasons: ['not wanted'], before: entry, after: null }),
+		({ entry, row, reason }): Line => ({
+			id: entry.id,
+			row,
+			reasons: [reason],
+			before: entry,
+			after: null,
+		}),
 	)
 	return {
 		entries,
@@ -200,10 +246,25 @@ export async function plan(collection: Collection) {
 		actions: { add: [...add.values()], correct, remove } satisfies Record<Action, Line[]>,
 		report: {
 			...sorted.report,
+			'names another teacher than our record, a person decides': otherTeacher,
 			"has a row that can't be read": unreadable,
 			'is missing, and another one goes to its place': samePlace,
 		},
 	}
+}
+
+const inOrder = (_: string, value: unknown): unknown =>
+	value && typeof value === 'object' && !Array.isArray(value)
+		? Object.fromEntries(Object.entries(value).toSorted(([a], [b]) => (a < b ? -1 : 1)))
+		: value
+
+/** The count and a short hash: another set of changes has another one, also when it's as many. */
+export function markOf(changes: Change[]) {
+	const all = changes
+		.toSorted((a, b) => (a.id < b.id ? -1 : 1))
+		.map(({ id, before, after, row }) => ({ id, before, after, row }))
+	const hash = createHash('sha256').update(JSON.stringify(all, inOrder)).digest('hex')
+	return `${changes.length}:${hash.slice(0, 8)}`
 }
 
 /** Entries can name their teacher's address. They only go where nobody else can look. */
@@ -225,7 +286,7 @@ export function writePrivate(path: string, lines: object[]) {
 async function entriesNow(collection: Collection, ids: string[]) {
 	const { hits = [] } = await collection.documents().search({
 		q: '*',
-		filter_by: `id:=[${ids.map((id) => `\`${id}\``).join(', ')}]`,
+		filter_by: filterFor([{ ids }]),
 		per_page: ids.length,
 	})
 	return new Map(hits.map(({ document }) => [EntryLine.parse(document).id, EntryLine.parse(document)]))
@@ -234,37 +295,75 @@ async function entriesNow(collection: Collection, ids: string[]) {
 const isSame = (one: Entry | null | undefined, other: Entry | null | undefined) =>
 	isDeepStrictEqual(one ? plain(one) : null, other ? plain(other) : null)
 
+/** An entry of this page, under any of its names. */
+async function isInSearch(collection: Collection, row: Row) {
+	const { hits = [] } = await collection
+		.documents()
+		.search({ q: '*', filter_by: filterFor(anywhere(row)), per_page: 1 })
+	return hits.length > 0
+}
+
+/** What's left to do of a block, right before it's written. */
+async function lookAgain(collection: Collection, part: Change[]) {
+	const now = await entriesNow(collection, part.map(({ id }) => id))
+	const already = part.filter(({ id, after }) => isSame(now.get(id), after))
+	const asRead = part.filter(
+		(change) => !already.includes(change) && isSame(now.get(change.id), change.before),
+	)
+	const ids = asRead.flatMap(({ row }) => row?.id ?? [])
+	const rows = new Map((ids.length ? await readRows(ids) : []).map((row) => [row.id, row]))
+	const samePage = asRead.filter(({ row }) => !row || isDeepStrictEqual(rows.get(row.id), row))
+	const ours: Change[] = []
+	for (const change of samePage) {
+		const isNew = !change.before && change.row
+		if (!isNew || !(await isInSearch(collection, isNew))) ours.push(change)
+	}
+	const pageChanged = asRead.length - samePage.length
+	return {
+		ours,
+		already: already.length,
+		pageChanged,
+		savedSince: part.length - ours.length - already.length - pageChanged,
+	}
+}
+
 /**
  * Writes the changes, a few at a time. An entry that isn't as it was read has been
  * saved since, and stays. Every write is read again.
  */
-export async function write(collection: Collection, changes: Change[]) {
-	const result = { written: 0, already: 0, savedSince: 0 }
+export async function write(collection: Collection, changes: Change[], wayBack: string) {
+	const result = { written: 0, already: 0, savedSince: 0, pageChanged: 0 }
 	for (const part of chunks(changes, 40)) {
-		const ids = part.map(({ id }) => id)
-		const now = await entriesNow(collection, ids)
-		const already = part.filter(({ id, after }) => isSame(now.get(id), after))
-		const ours = part.filter(
-			(change) => !already.includes(change) && isSame(now.get(change.id), change.before),
-		)
-		const gone = ours.filter(({ after }) => !after).map(({ id }) => id)
-		const put = ours.flatMap(({ after }) => after ?? [])
-		if (put.length) await collection.documents().import(put, { action: 'upsert' })
-		if (gone.length)
-			await collection
-				.documents()
-				.delete({ filter_by: `id:=[${gone.map((id) => `\`${id}\``).join(', ')}]` })
-		const then = await entriesNow(collection, ids)
-		const lost = ours.filter(({ id, after }) => !isSame(then.get(id), after))
-		if (lost.length)
+		try {
+			const { ours, ...rest } = await lookAgain(collection, part)
+			await writePart(collection, ours)
+			result.written += ours.length
+			result.already += rest.already
+			result.savedSince += rest.savedSince
+			result.pageChanged += rest.pageChanged
+		} catch (error) {
 			throw new SearchCheckError(
-				`${lost.length} entries aren't as written. Look before you go on: ${lost.map(({ id }) => id).join(', ')}`,
+				`Stopped halfway. ${reasonOf(error)}\n${result.written} of ${changes.length} changes are confirmed. The next ${part.length} may be in search or not. ${wayBack}`,
 			)
-		result.written += ours.length
-		result.already += already.length
-		result.savedSince += part.length - ours.length - already.length
+		}
 	}
 	return result
+}
+
+async function writePart(collection: Collection, ours: Change[]) {
+	const ids = ours.map(({ id }) => id)
+	if (!ids.length) return
+	const gone = ours.filter(({ after }) => !after).map(({ id }) => id)
+	const put = ours.flatMap(({ after }) => after ?? [])
+	if (put.length) await collection.documents().import(put, { action: 'upsert' })
+	if (gone.length) await collection.documents().delete({ filter_by: filterFor([{ ids: gone }]) })
+
+	const then = await entriesNow(collection, ids)
+	const lost = ours.filter(({ id, after }) => !isSame(then.get(id), after))
+	if (lost.length)
+		throw new SearchCheckError(
+			`${lost.length} entries aren't as written. Look before you go on: ${lost.map(({ id }) => id).join(', ')}.`,
+		)
 }
 
 const ChangeLine = z.object({

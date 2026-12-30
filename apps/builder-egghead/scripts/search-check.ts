@@ -3,11 +3,11 @@
  * A person runs it, after a data fix by SQL for example. Nothing runs it by itself.
  *
  *   pnpm search:check [--list <new file>] [--save <new file>]
- *   pnpm search:check --save <new file> --add <n> | --correct <n> | --remove <n>
+ *   pnpm search:check --save <new file> --add <n:hash> | --correct … | --remove …
  *   pnpm search:check --restore <file of an earlier --save>
  *
- * Without a flag it only reads, and prints counts. `n` is the count of the run before:
- * with any other number nothing is written. One action at a time.
+ * Without a flag it only reads, and prints counts. `n:hash` is what the run before said:
+ * if by now it would do anything else, nothing is written. One action at a time.
  *
  * `--save` writes a copy of the whole index. With an action there's a second file, with
  * `.changes` at its end: every entry the action touches, before and after. `--restore`
@@ -25,7 +25,16 @@ import { parseArgs } from 'node:util'
 import Typesense from 'typesense'
 
 import { pool } from './search-check/db'
-import { type Action, plan, readChanges, SearchCheckError, write, writePrivate } from './search-check/run'
+import {
+	type Action,
+	markOf,
+	plan,
+	readChanges,
+	reasonOf,
+	SearchCheckError,
+	write,
+	writePrivate,
+} from './search-check/run'
 
 const ACTIONS = ['add', 'correct', 'remove'] as const satisfies Action[]
 
@@ -39,21 +48,24 @@ function readFlags<T>(read: () => T) {
 
 function options() {
 	const file = { type: 'string' } as const
-	const names = { list: file, save: file, restore: file, add: file, correct: file, remove: file }
-	const { values } = readFlags(() => parseArgs({ options: names }))
+	const { values } = readFlags(() =>
+		parseArgs({
+			options: { list: file, save: file, restore: file, add: file, correct: file, remove: file },
+		}),
+	)
 	const path = (name?: string) =>
 		name === undefined ? undefined : resolve(process.env.INIT_CWD ?? '.', name)
 	const [action, more] = ACTIONS.filter((name) => values[name] !== undefined)
 	const wanted = action && values[action]
 	if (more) throw new SearchCheckError('One action at a time')
-	if (wanted !== undefined && !/^\d+$/.test(wanted))
-		throw new SearchCheckError(`--${action} needs the number of the run before`)
+	if (wanted !== undefined && !/^\d+:[0-9a-f]{8}$/.test(wanted))
+		throw new SearchCheckError(`--${action} needs what the run before said, like 12:0a1b2c3d`)
 	if (action && !values.save) throw new SearchCheckError(`--${action} needs --save <new file>`)
 	if (values.restore && Object.keys(values).length > 1)
 		throw new SearchCheckError('--restore stands alone')
 	return {
 		action,
-		count: Number(wanted),
+		wanted,
 		list: path(values.list),
 		save: path(values.save),
 		restore: path(values.restore),
@@ -86,17 +98,24 @@ const count = (name: string, n: number) => console.log(`${String(n).padStart(6)}
 const changesOf = (save: string) => `${save}.changes`
 
 async function run() {
-	const { action, count: wanted, list, save, restore } = options()
+	const { action, wanted, list, save, restore } = options()
 	const collection = openCollection()
 	const show = (result: Awaited<ReturnType<typeof write>>) => {
 		count('written', result.written)
 		count('were like that already', result.already)
 		count('saved by somebody since, left alone', result.savedSince)
+		count('page changed since, left alone', result.pageChanged)
 	}
 
 	if (restore) {
 		const changes = readChanges(changesOf(restore))
-		show(await write(collection, changes.map(({ id, before, after }) => ({ id, before: after, after: before }))))
+		show(
+			await write(
+				collection,
+				changes.map(({ id, before, after }) => ({ id, before: after, after: before })),
+				'Run the same --restore again.',
+			),
+		)
 		return
 	}
 
@@ -106,10 +125,11 @@ async function run() {
 	for (const name of ACTIONS) {
 		console.log('')
 		count(`to ${name}`, actions[name].length)
-		if (name !== 'correct') continue
-		const reasons = actions.correct.flatMap((change) => change.reasons)
-		for (const [reason, same] of Map.groupBy(reasons, (reason) => reason))
-			count(`  ${reason}`, same.length)
+		const reasons = actions[name].flatMap((change) => change.reasons)
+		if (name !== 'add')
+			for (const [reason, same] of Map.groupBy(reasons, (reason) => reason))
+				count(`  ${reason}`, same.length)
+		if (actions[name].length) console.log(`        with --${name} ${markOf(actions[name])}`)
 	}
 	console.log('\nLeft alone:')
 	for (const [reason, found] of Object.entries(report)) count(reason, found.length)
@@ -129,20 +149,22 @@ async function run() {
 				})),
 			),
 		])
-	if (action && actions[action].length !== wanted)
+	if (action && markOf(actions[action]) !== wanted)
 		throw new SearchCheckError(
-			`--${action} ${wanted}, but it's ${actions[action].length} now. Nothing is written.`,
+			`--${action} ${wanted}, but it's ${markOf(actions[action])} now. Nothing is written.`,
 		)
 	if (save) writePrivate(save, entries)
 	if (!save || !action) return
-	const changes = actions[action].map(({ id, before, after }) => ({ id, before, after }))
-	writePrivate(changesOf(save), changes)
+	writePrivate(
+		changesOf(save),
+		actions[action].map(({ id, before, after }) => ({ id, before, after })),
+	)
 	console.log('')
-	show(await write(collection, changes))
+	show(await write(collection, actions[action], `To take them back: --restore ${save}`))
 }
 
 /** For reading: only the fields that change, and long texts cut. */
-function differences({ before, after, ...rest }: Awaited<ReturnType<typeof plan>>['actions']['add'][number]) {
+function differences({ id, reasons, row, before, after }: Awaited<ReturnType<typeof plan>>['actions']['add'][number]) {
 	const short = (value: unknown) =>
 		typeof value === 'string' && value.length > 160 ? `${value.slice(0, 160)}…` : value
 	const entry = after ?? before
@@ -151,20 +173,20 @@ function differences({ before, after, ...rest }: Awaited<ReturnType<typeof plan>
 	)
 	const only = (from: typeof before) =>
 		from && Object.fromEntries(names.map((name) => [name, short(from[name])]))
-	return { ...rest, slug: entry?.slug, before: only(before), after: only(after) }
-}
-
-function codeOf(error: unknown) {
-	if (!(error instanceof Error)) return 'unknown error'
-	const code = 'code' in error ? error.code : 'httpStatus' in error ? error.httpStatus : ''
-	return `${error.name} ${code}`.trim()
+	return {
+		id,
+		row: row?.id,
+		reasons,
+		slug: entry?.slug,
+		before: only(before),
+		after: only(after),
+	}
 }
 
 try {
 	await run()
 } catch (error) {
-	// A driver's error can hold a query, an address or a key. Its code says enough.
-	console.error(error instanceof SearchCheckError ? error.message : `No data: ${codeOf(error)}`)
+	console.error(reasonOf(error))
 	process.exitCode = 1
 } finally {
 	pool.end(() => {})

@@ -7,10 +7,12 @@ const list = (text: string) => text.replaceAll("`", "").split(", ");
 /** The entries a filter names, like Typesense does. A filter it can't read is an error. */
 export function reads(filter: string) {
   const parts = filter.split(" || ").map((part) => {
-    const [, ids, kinds] = /^\(id:=\[(`[^\]]+`)\] && type:=\[([a-z, -]+)\]\)$/.exec(part) ?? [];
-    if (ids && kinds) {
-      const [wanted, types] = [list(ids), list(kinds)];
-      return (entry: Entry) => wanted.includes(entry.id) && types.includes(String(entry["type"]));
+    const [, field, names, kinds] =
+      /^\((id|slug):=\[(`[^\]]+`)\] && type:=\[([a-z, -]+)\]\)$/.exec(part) ?? [];
+    if (field && names && kinds) {
+      const [wanted, types] = [list(names), list(kinds)];
+      return (entry: Entry) =>
+        wanted.includes(String(entry[field])) && types.includes(String(entry["type"]));
     }
     const [, key, values] = /^(id|slug):=\[(`[\w~`, -]+`)\]$/.exec(part) ?? [];
     if (!key || !values) throw new Error(`can't read ${part}`);

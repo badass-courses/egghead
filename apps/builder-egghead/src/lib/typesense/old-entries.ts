@@ -86,7 +86,7 @@ export function entriesFilter(post: Placed, kept?: string) {
 const oneOf = (field: string, values?: string[]) =>
 	values ? [`${field}:=[${values.map((value) => `\`${value}\``).join(', ')}]`] : []
 
-const filterFor = (wanted: Wanted[]) =>
+export const filterFor = (wanted: Wanted[]) =>
 	wanted
 		.map(({ ids, kinds, slugs }) => {
 			const parts = [
