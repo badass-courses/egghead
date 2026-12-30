@@ -11,7 +11,12 @@ import {
   oldMailDestination,
   recoveryDestination,
 } from "./routing/legacy-redirects";
-import { EGGHEAD_ORIGIN, isRailsHost, railsHostRoute } from "./routing/rails-host";
+import {
+  EGGHEAD_ORIGIN,
+  isRailsHost,
+  railsHostRoute,
+  unsubscribeLocation,
+} from "./routing/rails-host";
 import { replacedLessonDestination } from "./routing/replaced-lessons";
 import { workshopInvoicePath } from "./workshops/invoice-address";
 
@@ -162,7 +167,9 @@ export function proxy(request: NextRequest) {
     });
   }
   if (route.kind === "redirect") {
-    return NextResponse.redirect(route.location, {
+    const { pathname, searchParams } = request.nextUrl;
+    const unsubscribe = mailPagesEnabled() ? unsubscribeLocation(pathname, searchParams) : null;
+    return NextResponse.redirect(unsubscribe ?? route.location, {
       status: route.status,
       headers: PRIVATE_HEADERS,
     });
