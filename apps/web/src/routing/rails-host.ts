@@ -105,7 +105,7 @@ export function isLegacyGiftPath(path: string) {
 }
 
 type RailsHostRoute =
-  | { kind: "serve-feed"; path: string }
+  | { kind: "serve-feed" | "serve"; path: string }
   | { kind: "redirect"; location: string; status: 301 | 307 | 308 }
   | { kind: "retire"; reason: "member-feed" | "magic-link" | "legacy-api" | "saml" }
   | { kind: "retry-webhook" }
@@ -124,9 +124,7 @@ export function railsHostRoute(pathname: string): RailsHostRoute {
   if (INVOICE.test(path)) {
     return { kind: "redirect", location: `${EGGHEAD_ORIGIN}/invoices`, status: 307 };
   }
-  if (SHORT_LINK.test(path)) {
-    return { kind: "redirect", location: `${EGGHEAD_ORIGIN}/`, status: 307 };
-  }
+  if (SHORT_LINK.test(path)) return { kind: "serve", path };
   if (isLegacyGiftPath(path)) {
     return { kind: "redirect", location: `${EGGHEAD_ORIGIN}/gifts/claim`, status: 307 };
   }

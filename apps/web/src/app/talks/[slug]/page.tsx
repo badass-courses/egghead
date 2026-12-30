@@ -38,7 +38,7 @@ export async function generateMetadata({ params }: TalkPageProps): Promise<Metad
 export default async function TalkPage({ params }: TalkPageProps) {
   const slug = await slugFromParams(params);
   // The old site kept its talks as lessons.
-  if (!(await getPublicContentBySlug(slug, ["talk"]))) redirectFormerName("lesson", slug);
+  if (!(await getPublicContentBySlug(slug, ["talk"]))) await redirectFormerName("lesson", slug);
 
   return renderPublicContentRoute({ eyebrow: "Talk", families: ["talk"], slug });
 }
