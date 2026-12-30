@@ -1,7 +1,13 @@
 import mysql from "mysql2/promise";
 import { grantDatabaseOptions } from "../grants/mysql-store";
 import { createShadowStripeReader } from "../shadow/stripe-reader";
-import { renewalSendingEnabled, sendRenewalNotice, renewalSuppression } from "./delivery";
+import { isUsableSuppressionKey } from "../receipt/delivery";
+import {
+  blockListAnswer,
+  renewalSendingEnabled,
+  renewalSuppression,
+  sendRenewalNotice,
+} from "./delivery";
 import { renewalStripeSubscriptions } from "./stripe";
 import { createRenewalJournal } from "./journal";
 import { renewalRecipient, type RenewalRecipient } from "./recipient";
@@ -79,7 +85,9 @@ export async function renewalDependencies(
   const raw = env["RENEWAL_DATABASE_URL"];
   const key = env["STRIPE_SECRET_TOKEN"];
   if (!raw || !key) throw new Error("Renewal write configuration missing");
-  if (!env["POSTMARK_API_KEY"] || !env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"])
+  const hmacKey = env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
+  // A key with a space around it, or one cut short, would match nobody on the block list.
+  if (!env["POSTMARK_API_KEY"] || !isUsableSuppressionKey(hmacKey))
     throw new Error("Renewal delivery configuration missing");
   const db = await renewalConnection(raw);
   // Explicit autocommit: a journal INSERT must be durable before the provider call.
@@ -88,6 +96,16 @@ export async function renewalDependencies(
     ...renewalReadPorts(db, key),
     enabled: () => renewalSendingEnabled(env),
     journal: createRenewalJournal(db),
+    confirmBlockListReadable: async (recipient, candidate) => {
+      await blockListAnswer({
+        db,
+        key: hmacKey,
+        ownerRailsUserId: recipient.legacyUserId,
+        subscriptionCreated: candidate.created,
+        now: Date.now,
+        email: recipient.email,
+      });
+    },
     send: (recipient, candidate) =>
       sendRenewalNotice({
         recipient,

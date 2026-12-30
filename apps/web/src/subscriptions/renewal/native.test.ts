@@ -159,6 +159,7 @@ describe("IDs-only dry run and Rails parity", () => {
         complete: forbidden,
         unresolved: forbidden,
       },
+      confirmBlockListReadable: forbidden,
       send: forbidden,
       log: () => {},
     };

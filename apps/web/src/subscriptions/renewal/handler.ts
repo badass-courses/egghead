@@ -20,6 +20,8 @@ export interface RenewalReadDeps {
 export interface RenewalDeps extends RenewalReadDeps {
   enabled(): boolean;
   journal: RenewalJournal;
+  /** Throws when the block list gives no answer about this person and plan. */
+  confirmBlockListReadable(recipient: RenewalRecipient, candidate: RenewalCandidate): Promise<void>;
   send(
     recipient: RenewalRecipient,
     candidate: RenewalCandidate,
@@ -95,6 +97,8 @@ async function attemptRenewalChecked(deps: RenewalDeps, planned: RenewalCandidat
     return report("owner-mismatch");
   const recipient = await deps.recipient(actual.subscriptionId, actual.customerId);
   if (!recipient) return report("owner-mismatch");
+  // Before the claim: without an answer there is no row yet, so the step can try again.
+  await deps.confirmBlockListReadable(recipient, actual);
   if (!(await deps.journal.claim(actual))) {
     const state = await deps.journal.state(actual);
     const neighbor = state === null ? await deps.journal.nearby(actual) : null;

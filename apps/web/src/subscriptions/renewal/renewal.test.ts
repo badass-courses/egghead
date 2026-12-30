@@ -86,6 +86,7 @@ function setup() {
     retrieveCustomer: async () => ({ id: "cus_synthetic", metadata: {} }),
     recipient: async () => owner,
     journal,
+    confirmBlockListReadable: async () => {},
     send,
     log,
     catalogue,
@@ -263,6 +264,27 @@ describe("durable attempt", () => {
       ).toSorted(),
     ).toEqual(["stuck-claimed", "sent"].toSorted());
     expect(await attemptRenewal(deps, planned, day)).toBe("duplicate");
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+  it("asks the block list about this owner and plan before the claim", async () => {
+    const { deps, planned, states } = setup();
+    const confirm = vi.fn<RenewalDeps["confirmBlockListReadable"]>(async () => {
+      expect(states.size).toBe(0);
+    });
+    deps.confirmBlockListReadable = confirm;
+    expect(await attemptRenewal(deps, planned, day)).toBe("sent");
+    expect(confirm.mock.calls).toEqual([[owner, planned]]);
+  });
+  it("without an answer from the block list nothing is claimed, and a retry sends", async () => {
+    const { deps, planned, send, states } = setup();
+    deps.confirmBlockListReadable = async () => {
+      throw new Error("sensitive lookup details");
+    };
+    await expect(attemptRenewal(deps, planned, day)).rejects.toThrow("Renewal attempt unavailable");
+    expect(states.size).toBe(0);
+    expect(send).not.toHaveBeenCalled();
+    deps.confirmBlockListReadable = async () => {};
+    expect(await attemptRenewal(deps, planned, day)).toBe("sent");
     expect(send).toHaveBeenCalledTimes(1);
   });
   it("network failure becomes ambiguous, is surfaced, and never auto-resent", async () => {

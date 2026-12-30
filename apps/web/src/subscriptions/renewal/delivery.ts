@@ -119,6 +119,22 @@ export function renewalSuppression(input: {
     }
   };
 }
+/** The block list's answer about this address. No answer throws, it never means "blocked":
+ * a claim is for good, so the renewal job asks this once before it claims. */
+export async function blockListAnswer(
+  input: Omit<Parameters<typeof renewalSuppression>[0], "onUnreadable"> & { email: string },
+) {
+  let unreadable = false;
+  const suppressed = renewalSuppression({
+    ...input,
+    onUnreadable: () => {
+      unreadable = true;
+    },
+  });
+  const answer = await suppressed(input.email);
+  if (unreadable) throw new FixedMessageError("Renewal suppression lookup unavailable");
+  return answer;
+}
 const acceptedNotice = z.object({ ErrorCode: z.literal(0), MessageID: z.string().min(1) });
 const rejectedNotice = z.object({ ErrorCode: z.number().int().positive() });
 
@@ -150,14 +166,17 @@ export async function sendRenewalNotice(input: {
 }) {
   // Guard before rendering, DB lookup or network; no disabled recipient previews.
   if (!input.enabled || !renewalSendingEnabled()) return { status: "disabled" } as const;
-  const suppressed = renewalSuppression({
+  // Asked again after the claim: somebody may have been erased since. Without an answer it
+  // throws here too. That leaves the row ambiguous, which raises an alert, never erased.
+  const erased = await blockListAnswer({
     db: input.db,
     key: process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"],
     ownerRailsUserId: input.recipient.legacyUserId,
     subscriptionCreated: input.subscriptionCreated,
     now: input.now ?? Date.now,
+    email: input.recipient.email,
   });
-  if (await suppressed(input.recipient.email)) return { status: "erased" } as const;
+  if (erased) return { status: "erased" } as const;
   if (!input.apiKey) throw new FixedMessageError("Renewal Postmark key missing");
   const email = renewalEmail(input.recipient);
   const response = await (input.fetchEmail ?? fetch)("https://api.postmarkapp.com/email", {

@@ -234,7 +234,14 @@ these must hold too:
 A lift for another account opens no older plan, so one the erased account owned stays
 suppressed. So does an older plan whose owner has no known Rails id, or whose address was
 lifted by a sign-in, which names no account.
-Missing key/identity/clock, malformed timestamps, and lookup failure all suppress.
+
+**No answer is not a no.** A lookup that fails, a row that can't be read, or a plan that
+starts later than our clock never sends, and never counts as erased either. The job asks
+before the claim: without an answer it throws, there is no row, and the step tries again.
+When the tries run out, that's `alert=renewal-failed`, and the next two days' runs catch up.
+The transport asks again after the claim, because somebody may have been erased since. If
+that second lookup gives no answer, the row becomes `ambiguous`, with its alert. A missing
+or unusable suppression key stops the job before it opens a connection.
 No tombstone mutation or consent inference.
 
 The transport applies the fresh subscription-bound check itself. It independently
