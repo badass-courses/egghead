@@ -185,6 +185,43 @@ void test("existing post slug, reserved ids and legacy ids survive apply and und
   assert.deepEqual(await snapshot(), original);
 });
 
+void test("the own number of a podcast or success story is no lesson's", async (t) => {
+  await db.query(`INSERT INTO egghead_ContentResource (id, type, createdById, fields) VALUES
+    ('podcast', 'post', 'sample-creator', '{"postType":"podcast","legacySourceId":41}'),
+    ('story', 'post', 'sample-creator', '{"postType":"success-story","legacySourceId":"42"}'),
+    ('talk', 'post', 'sample-creator', '{"postType":"talk","legacySourceId":43}'),
+    ('untyped', 'post', 'sample-creator', '{"legacySourceId":44}'),
+    ('unknown', 'post', 'sample-creator', '{"postType":"other","legacySourceId":45}'),
+    ('numbered-podcast', 'post', 'sample-creator',
+      '{"postType":"podcast","legacySourceId":47,"eggheadLessonId":46}'),
+    ('own-type', 'lesson', 'sample-creator', '{"postType":"podcast","legacySourceId":48}')`);
+  const original = await snapshot();
+  const { plan, run } = await review(
+    t,
+    [41, 42, 43, 44, 45, 46, 48].map((id) => fixture(id)),
+  );
+  const refused = Array<string>(5).fill("existing_legacyRailsId");
+  assert.deepEqual(
+    plan.actions.map((x) => x.action),
+    ["insert", "insert", ...refused],
+  );
+  const applied = await run("--apply");
+  assert.equal(applied.failed, false);
+  assert.deepEqual(
+    applied.actions.map((x) => x.action),
+    ["inserted", "inserted", ...refused],
+  );
+  assert.deepEqual(
+    (await run("--apply")).actions.map((x) => x.action),
+    ["already_imported", "already_imported", ...refused],
+  );
+  assert.deepEqual(
+    (await run("--undo")).actions.slice(0, 2).map((x) => x.action),
+    ["removed", "removed"],
+  );
+  assert.deepEqual(await snapshot(), original);
+});
+
 void test("a post arriving after review blocks the insert and cannot be undone", async (t) => {
   const batch = await review(t, [fixture(11)]);
   await db.query(
