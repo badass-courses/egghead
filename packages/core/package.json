@@ -5,6 +5,7 @@
   "exports": {
     "./course-access": "./src/course-access.ts",
     "./lesson-access": "./src/lesson-access.ts",
+    "./look-alikes": "./src/look-alikes.ts",
     "./publication": "./src/publication.ts",
     "./content-return": "./src/content-return.ts",
     "./membership-offer": "./src/membership-offer.ts",

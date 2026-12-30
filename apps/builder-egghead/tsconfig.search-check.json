@@ -1,0 +1,10 @@
+{
+	"extends": "./tsconfig.json",
+	"compilerOptions": {
+		"paths": {
+			"@/db": ["./scripts/search-check/db.ts"],
+			"server-only": ["./node_modules/next/dist/compiled/server-only/empty.js"],
+			"@/*": ["./src/*"]
+		}
+	}
+}

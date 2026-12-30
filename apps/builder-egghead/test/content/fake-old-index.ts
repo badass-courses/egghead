@@ -5,7 +5,7 @@ type Entry = Record<string, unknown> & { id: string };
 const list = (text: string) => text.replaceAll("`", "").split(", ");
 
 /** The entries a filter names, like Typesense does. A filter it can't read is an error. */
-function reads(filter: string) {
+export function reads(filter: string) {
   const parts = filter.split(" || ").map((part) => {
     const [, ids, kinds] = /^\(id:=\[(`[^\]]+`)\] && type:=\[([a-z, -]+)\]\)$/.exec(part) ?? [];
     if (ids && kinds) {

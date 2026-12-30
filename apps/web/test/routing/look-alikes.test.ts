@@ -15,7 +15,8 @@ import {
   LEGACY_REDIRECTS,
   movedPageDestination,
 } from "../../src/routing/legacy-redirects";
-import { DOUBLE_LESSONS, LOOK_ALIKE_COURSES, RECORDED_AGAIN } from "../../src/routing/look-alikes";
+import { DOUBLE_LESSONS, LOOK_ALIKE_COURSES } from "@egghead/core/look-alikes";
+import { RECORDED_AGAIN } from "../../src/routing/look-alikes";
 import { REPLACED_LESSONS, replacedLessonDestination } from "../../src/routing/replaced-lessons";
 import { firstMatch, redirects, resolveAppRoute } from "./route-table";
 
