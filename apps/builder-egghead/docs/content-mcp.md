@@ -88,7 +88,9 @@ jq '. + {fields: {access: "pro", visibility: "public"}}' "$work/post.json" > "$w
 content call update_post "$work/edit.json"
 ```
 
-- `create_post` accepts `lesson`, `article`, `podcast` or `course`, a title of 2–90 characters, optional `body`, `fields` and `videoResourceId`. Draft fields are `description`, `summary`, `image`, `ogImage`, `github` and `gitpod`.
+When you create or edit a post or draft, the tool trims whitespace from both ends of any title you send. The title must then be 2–90 characters long. Trimming alone keeps the existing page address.
+
+- `create_post` accepts `lesson`, `article`, `podcast` or `course`, a title, and optional `body`, `fields` and `videoResourceId`. Draft fields are `description`, `summary`, `image`, `ogImage`, `github` and `gitpod`.
 - `update_post` changes only supplied fields, including `title`, `body`, `access` and `visibility` (public, unlisted or private). Send the last read `version` alongside `id` to check for text changes. Use state-changing tools to publish or withdraw.
 - `create_draft` requires `title`, `postType`, `body`, `fields` and, in publishing mode, `idempotencyKey`. Empty body and `{}` are valid. `update_draft` takes `id` and optional `title`, `body` and `fields`. It checks the post is still a draft.
 - To find a post again, call `list_posts` with `{"limit":10}`. Pass `nextCursor` as `cursor` until it is null. Limits range from 1 to 50.

@@ -477,7 +477,7 @@ it.skipIf(!mysqlUrl)(
 
 		// It creates a lesson with the video: a draft in its owner's name, not in search.
 		expect((await program('POST', '/api/posts', { title: 'Missing key' })).status).toBe(400)
-		const invalidCreate = await program('POST', '/api/posts', { title: 'x' })
+		const invalidCreate = await program('POST', '/api/posts', { title: ' x ' })
 		expect(invalidCreate.status).toBe(400)
 		const invalidFields = await invalidCreate.json()
 		expect(invalidFields.error).toContain('title')
@@ -910,6 +910,22 @@ it.skipIf(!mysqlUrl)(
 			await refusal('attach_video', { id: apiLesson.id, videoResourceId: pending }),
 		).toMatchObject({ code: 'Unauthorized' })
 		expect((await stored(apiLesson.id)).linked).toEqual([{ resourceId: VIDEO }])
+
+		// An older title can have trailing spaces and an address unrelated to its words.
+		const oldTitle = 'Title with padding '
+		const oldSlug = 'original-address'
+		await pool.query(
+			"INSERT INTO egghead_ContentResource (id,type,createdById,fields) VALUES ('padded','post',?,JSON_OBJECT('postType','article','state','draft','title',?,'slug',?))",
+			[author.id, oldTitle, oldSlug],
+		)
+		await mcp('update_post', { id: 'padded', fields: { body: 'Only the body' } })
+		expect((await stored('padded')).post?.fields).toMatchObject({
+			title: oldTitle, slug: oldSlug, body: 'Only the body',
+		})
+		await mcp('update_post', { id: 'padded', fields: { title: oldTitle, body: 'Another edit' } })
+		expect((await stored('padded')).post?.fields).toMatchObject({
+			title: 'Title with padding', slug: oldSlug, body: 'Another edit',
+		})
 
 		const articleInput = {
 			title: 'An article',
