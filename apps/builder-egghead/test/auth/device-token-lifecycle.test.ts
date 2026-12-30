@@ -42,7 +42,7 @@ vi.mock("@/lib/posts/client-update", () => ({
 vi.mock("@/lib/posts-new-query", () => ({ writeNewPostToDatabase: vi.fn() }));
 vi.mock("@/lib/egghead", () => ({ getEggheadUserProfile: vi.fn() }));
 vi.mock("@/lib/tags", () => ({ EggheadTagSchema: {} }));
-vi.mock("@/lib/tags-query", () => ({ getAllEggheadTagsCached: vi.fn() }));
+vi.mock("@/lib/tags-query", () => ({ getTopics: vi.fn() }));
 vi.mock("@/inngest/inngest.server", () => ({ inngest: { send: vi.fn() } }));
 import { POST as issue } from "../../src/app/oauth/token/route";
 import { POST as revoke } from "../../src/app/oauth/revoke/route";

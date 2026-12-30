@@ -416,6 +416,8 @@ beforeEach(() => {
   vi.stubEnv("BUILDER_CB_POSTS", "true");
   vi.stubEnv("BUILDER_CB_INDEX", "true");
   vi.stubEnv("BUILDER_TYPESENSE_STAGED_COLLECTION", "staged_test");
+  // The first form of /api/posts. test/switchb/whole-way.test.ts has the other one.
+  vi.stubEnv("BUILDER_HEADLESS_PUBLISHING", undefined);
   for (const key of ["BUILDER_INDEX_PAUSED", "BUILDER_PUBLISHING_PAUSED", "BUILDER_STRUCTURE_PAUSED"])
     vi.stubEnv(key, undefined);
   signIn();

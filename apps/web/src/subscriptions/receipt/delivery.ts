@@ -2,7 +2,7 @@ import { z } from "zod";
 import { isEmailDeliveryEnabled } from "../../coursebuilder/email-delivery";
 import { isReadOnlyBeta } from "../../runtime";
 import { FixedMessageError } from "../alerts";
-import { renewalSuppression } from "../renewal/delivery";
+import { isUsableSuppressionKey, renewalSuppression } from "../renewal/delivery";
 import type { RenewalSql } from "../renewal/journal";
 import type { RenewalRecipient } from "../renewal/recipient";
 import { receiptEmail, type ReceiptFacts } from "./email";
@@ -13,12 +13,6 @@ export function receiptSendingEnabled(env: Record<string, string | undefined> = 
     isEmailDeliveryEnabled(env["SEND_EMAILS"]) &&
     !isReadOnlyBeta()
   );
-}
-/** A key that cannot be right must stop the send, never turn into a permanent 'erased'
- * row: the renewal check reports a missing key as suppressed. Surrounding whitespace
- * would change every digest, so no tombstone would match. */
-export function isUsableSuppressionKey(key: string | undefined): key is string {
-  return key !== undefined && key.length >= 32 && key.trim() === key;
 }
 const accepted = z.object({ ErrorCode: z.literal(0), MessageID: z.string().min(1) });
 const rejected = z.object({ ErrorCode: z.number().int().positive() });

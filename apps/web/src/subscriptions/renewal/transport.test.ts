@@ -17,7 +17,7 @@ beforeEach(() => {
   vi.stubEnv("VERCEL_PROJECT_PRODUCTION_URL", undefined);
   vi.stubEnv("SEND_EMAILS", "true");
   vi.stubEnv("EGGHEAD_RENEWAL_SEND_ENABLED", "true");
-  vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", "synthetic-key");
+  vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", "synthetic-suppression-key-0123456789");
 });
 afterEach(() => vi.unstubAllEnvs());
 function setup() {
@@ -72,18 +72,55 @@ describe("named renewal transport guards", () => {
     expect(execute).not.toHaveBeenCalled();
     expect(fetchEmail).not.toHaveBeenCalled();
   });
-  it("missing suppression key is refused before lookup, render or network", async () => {
-    vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", undefined);
+  it.each([
+    ["missing", undefined],
+    ["cut", "synthetic-suppression-key-01234"],
+    ["padded", "synthetic-suppression-key-0123456789 "],
+  ])("a %s suppression key is refused before lookup, render or network", async (_case, key) => {
+    vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", key);
     const { input, execute, fetchEmail } = setup();
-    expect(await sendRenewalNotice(input)).toEqual({ status: "erased" });
+    await expect(sendRenewalNotice(input)).rejects.toThrow("suppression lookup unavailable");
     expect(execute).not.toHaveBeenCalled();
     expect(fetchEmail).not.toHaveBeenCalled();
   });
   it.each(["", " \t"])("a blank address %j is refused before lookup or network", async (email) => {
     const { input, execute, fetchEmail } = setup();
     const recipient = { ...input.recipient, email };
-    expect(await sendRenewalNotice({ ...input, recipient })).toEqual({ status: "erased" });
+    await expect(sendRenewalNotice({ ...input, recipient })).rejects.toThrow(
+      "suppression lookup unavailable",
+    );
     expect(execute).not.toHaveBeenCalled();
+    expect(fetchEmail).not.toHaveBeenCalled();
+  });
+  it.each<[string, () => Promise<unknown>]>([
+    [
+      "the query fails",
+      async () => {
+        throw new Error("private database details");
+      },
+    ],
+    ["a row isn't what we expect", async () => [[{ liftedAt: "yesterday" }], []]],
+    [
+      "the lift for this owner is ahead of our clock",
+      async () => [
+        [
+          {
+            liftedAt: new Date(500_001),
+            railsReturnedAt: new Date(100_000),
+            railsReturnedUserId: "20",
+            reErasedAt: null,
+          },
+        ],
+        [],
+      ],
+    ],
+  ])("never sends and never says erased when %s", async (_case, execute) => {
+    const { input, fetchEmail } = setup();
+    // Not "erased": that is final and silent. A throw is retried, or raises an alert.
+    const recipient = { ...input.recipient, legacyUserId: "20" };
+    await expect(sendRenewalNotice({ ...input, recipient, db: { execute } })).rejects.toThrow(
+      /^Renewal suppression lookup unavailable$/,
+    );
     expect(fetchEmail).not.toHaveBeenCalled();
   });
   it("a lifted new buyer uses the transactional Postmark stream and exact mail envelope", async () => {
