@@ -11,6 +11,8 @@ import NextCourseBuilder, {
 	type NextCourseBuilderConfig,
 } from '@coursebuilder/next'
 
+import { callbackAdapter } from './callback-adapter'
+
 export const courseBuilderConfig: NextCourseBuilderConfig = {
 	baseUrl: env.COURSEBUILDER_URL,
 	adapter: courseBuilderAdapter,
@@ -33,4 +35,12 @@ export const courseBuilderConfig: NextCourseBuilderConfig = {
 export const {
 	handlers,
 	coursebuilder,
-} = NextCourseBuilder(courseBuilderConfig)
+} = NextCourseBuilder((request) => {
+	const videoId = request?.nextUrl.searchParams.get('videoResourceId')
+	if (!videoId || request?.nextUrl.pathname !== '/api/coursebuilder/webhook/deepgram')
+		return courseBuilderConfig
+	return {
+		...courseBuilderConfig,
+		adapter: callbackAdapter(courseBuilderAdapter, videoId),
+	}
+})
