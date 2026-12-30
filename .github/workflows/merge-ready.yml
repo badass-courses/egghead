@@ -156,6 +156,7 @@ jobs:
               "packages/workshop-catalog/**" \
               "packages/workshops/**" \
               "apps/web/src/db/**" \
+              "apps/web/src/content/canonical-order.ts" \
               "apps/web/src/content/course.ts" \
               "apps/web/src/content/course-access.ts" \
               "apps/web/src/content/lesson.ts" \
@@ -163,6 +164,7 @@ jobs:
               "apps/web/src/content/publication.ts" \
               "apps/web/src/content/search.ts" \
               "apps/web/src/feeds/instructor-podcast.ts" \
+              "apps/web/src/routing/replaced-lessons.ts" \
               "packages/core/**" \
               "scripts/mysql-schema-load.ts" \
               "package.json" \
