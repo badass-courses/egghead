@@ -12,24 +12,12 @@ export type StaffAccountPresentation = {
 export function staffAccountPresentation(
   role: EggheadAccountRole,
 ): StaffAccountPresentation | null {
-  if (role === "contributor") {
-    return {
-      actionLabel: "Open instructor dashboard",
-      description:
-        "Create and manage your lessons, courses, and other instructor activity in the egghead builder.",
-      heading: "Manage your instructor activity",
-      status: "Instructor account",
-    };
-  }
+  if (role === "user") return null;
 
-  if (role === "admin") {
-    return {
-      actionLabel: "Open egghead builder",
-      description: "Manage egghead content and instructor activity in the egghead builder.",
-      heading: "Manage egghead content",
-      status: "Administrator account",
-    };
-  }
-
-  return null;
+  return {
+    actionLabel: "Open publishing guide and support",
+    description: "Contact support to publish on egghead or use the command line guide.",
+    heading: "Publishing on egghead",
+    status: role === "admin" ? "Administrator account" : "Instructor account",
+  };
 }

@@ -192,7 +192,11 @@ async function retireSection(
     .where(eq(links.resourceOfId, sectionId))
     .limit(1)
     .for("update");
-  if (child) throw conflict("The section still has content. Move its lessons first.");
+  if (child) {
+    const entry = outline.order.find((item) => item.id === sectionId);
+    if (entry?.lessonIds?.length) throw conflict("The section still has content. Move its lessons first.");
+    throw conflict("This section has hidden links. Ask Support to check them.");
+  }
 
   // As with a deleted post, keep the row and its original place for recovery.
   await tx

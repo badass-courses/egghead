@@ -1,30 +1,20 @@
-import * as React from 'react'
-import { type Metadata } from 'next'
-import { Landing } from '@/app/_components/landing'
-import { coursebuilder } from '@/coursebuilder/course-builder-config'
-import { env } from '@/env.mjs'
+import { StaffSupportLink } from '@/components/staff-support-link'
+import { SignOut } from './_components/sign-out'
 
-export const metadata: Metadata = {
-	title: 'egghead Post Builder',
-	description:
-		'egghead Post Builder for building egghead courses with Course Builder',
-	openGraph: {
-		images: [
-			{
-				url: `${env.NEXT_PUBLIC_URL}/api/og?title=${encodeURIComponent('egghead Post Builder - Build Professional Programming Content')}`,
-			},
-		],
-	},
-}
-
-export default async function PlaygroundPage() {
-	const cb = await coursebuilder()
-
+export default function BuilderHome() {
 	return (
-		<main>
-			<article className="prose sm:prose-lg dark:prose-invert mx-auto w-full max-w-2xl px-5 py-8 sm:py-16">
-				<Landing />
-			</article>
+		<main className="mx-auto flex w-full max-w-xl flex-1 flex-col items-start justify-center gap-6 px-6 py-16">
+			<h1 className="text-3xl font-bold tracking-tight">Publishing on egghead</h1>
+			<p className="leading-7">
+				To publish a lesson or course, contact <StaffSupportLink />.
+			</p>
+			<a
+				className="font-medium underline underline-offset-4"
+				href="https://github.com/badass-courses/egghead/blob/main/apps/builder-egghead/docs/content-mcp.md"
+			>
+				Read the command line publishing guide
+			</a>
+			<SignOut />
 		</main>
 	)
 }

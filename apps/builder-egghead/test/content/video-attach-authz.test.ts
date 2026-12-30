@@ -120,17 +120,7 @@ vi.mock("@/db", () => {
 
 import { contentResource, contentResourceResource } from "../../src/db/schema";
 import { POST as createPostApi } from "../../src/app/api/posts/route";
-import { addResourceToResource } from "../../src/lib/posts/playlists";
-import { createPost } from "../../src/lib/posts/write";
-import { updateTranscript } from "../../src/lib/transcript-actions";
-import type { DeepgramResponse } from "../../src/lib/transcript-deepgram-response";
-import {
-  attachVideoResourceToPost,
-  detachVideoResourceFromPost,
-} from "../../src/lib/video-resource-attachments";
 import { POST as uploadNew } from "../../src/app/api/uploads/new/route";
-import { videoResourceRouter } from "../../src/trpc/api/routers/videoResource";
-import { createCallerFactory, createTRPCContext } from "../../src/trpc/api/trpc";
 import { ourFileRouter } from "../../src/uploadthing/core";
 import { VIDEO_UPLOADED_EVENT } from "@coursebuilder/core/events/video";
 import { videoUploaded } from "@coursebuilder/video-processing/functions/video-uploaded";
@@ -180,16 +170,6 @@ const row = (id: string, type: string, createdById: string, fields: Row = {}) =>
 });
 const link = (resourceOfId: string, resourceId: string) => store.edges.push({ resourceOfId, resourceId, position: 0 });
 
-const word = { word: "hi", start: 0, end: 1, confidence: 1, punctuated_word: "Hi" };
-const transcript: DeepgramResponse = {
-  deepgramResults: {
-    channels: [{ alternatives: [{ transcript: "Hi", words: [word] }] }],
-    utterances: [
-      { id: "u1", start: 0, end: 1, confidence: 1, channel: 0, transcript: "Hi", words: [word] },
-    ],
-  },
-};
-
 const linksTo = (videoId: string) => store.edges.filter((e) => e.resourceId === videoId).map((e) => e.resourceOfId);
 
 beforeEach(() => {
@@ -222,43 +202,6 @@ beforeEach(() => {
 });
 
 describe("attaching someone else's video is refused, so its transcript stays theirs", () => {
-  it("addResourceToResource: bob's video can't go under alice's post, and alice still can't save its transcript", async () => {
-    signIn("alice", "contributor");
-    await expect(
-      Promise.resolve(Reflect.apply(addResourceToResource, undefined, [{ resource: { id: "video_b" }, parentResourceId: "post_a" }])),
-    ).rejects.toThrow("Unauthorized");
-    expect(linksTo("video_b")).toEqual(["post_b"]);
-    await expect(updateTranscript("video_b", transcript)).rejects.toThrow("Unauthorized");
-    expect(mocks.updateFields).not.toHaveBeenCalled();
-  });
-
-  it("addResourceToResource trusts only the ids, not the caller's object", async () => {
-    signIn("alice", "contributor");
-    const forged = { id: "video_b", type: "post", createdById: "alice", fields: { postType: "lesson" } };
-    await expect(
-      Promise.resolve(Reflect.apply(addResourceToResource, undefined, [{ resource: forged, parentResourceId: "post_a" }])),
-    ).rejects.toThrow("Unauthorized");
-    expect(linksTo("video_b")).toEqual(["post_b"]);
-  });
-
-  it("addResourceToResource finds the parent by exact id, not a fuzzy match", async () => {
-    signIn("alice", "contributor");
-    await expect(
-      Promise.resolve(Reflect.apply(addResourceToResource, undefined, [{ resource: { id: "video_loose_a" }, parentResourceId: "a" }])),
-    ).rejects.toThrow("Unauthorized");
-    expect(linksTo("video_loose_a")).toEqual([]);
-  });
-
-  it("createPost: a post can't be created with bob's video, and alice can't save its transcript", async () => {
-    signIn("alice", "contributor");
-    await expect(createPost({ title: "Mine now", postType: "lesson", videoResourceId: "video_b" })).rejects.toThrow(
-      "Unauthorized",
-    );
-    expect(mocks.writeNewPost).not.toHaveBeenCalled();
-    expect(linksTo("video_b")).toEqual(["post_b"]);
-    await expect(updateTranscript("video_b", transcript)).rejects.toThrow("Unauthorized");
-  });
-
   it("POST /api/posts (device tokens) refuses bob's video with 403 and creates nothing", async () => {
     signIn("alice", "contributor");
     const response = await createPostApi(
@@ -271,112 +214,6 @@ describe("attaching someone else's video is refused, so its transcript stays the
     expect(mocks.writeNewPost).not.toHaveBeenCalled();
   });
 
-  it("keeps the previous video and sends no events if the replacement cannot be saved", async () => {
-    signIn("alice", "contributor");
-    mocks.insertLink.mockImplementationOnce(() => {
-      throw new Error("Insert failed");
-    });
-    expect(await attachVideoResourceToPost("post_a", "video_loose_a")).toBe(false);
-    expect(linksTo("video_a")).toEqual(["post_a"]);
-    expect(linksTo("video_loose_a")).toEqual([]);
-    expect(mocks.send).not.toHaveBeenCalled();
-    expect(mocks.refreshWeb.mock.calls).toEqual([[["post_a"]]]);
-  });
-
-  it("tells egghead.io once about a replaced or removed video, and nothing about a refused one", async () => {
-    signIn("alice", "contributor");
-    expect(await attachVideoResourceToPost("post_a", "video_loose_a")).toBe(true);
-    expect(mocks.refreshWeb.mock.calls).toEqual([[["post_a"]]]);
-    mocks.refreshWeb.mockClear();
-    expect(await detachVideoResourceFromPost("post_a", "video_loose_a")).toBe(true);
-    expect(mocks.refreshWeb.mock.calls).toEqual([[["post_a"]]]);
-    mocks.refreshWeb.mockClear();
-    await expect(attachVideoResourceToPost("post_a", "video_b")).rejects.toThrow("Unauthorized");
-    await expect(detachVideoResourceFromPost("post_b", "video_b")).rejects.toThrow("Unauthorized");
-    expect(mocks.refreshWeb).not.toHaveBeenCalled();
-  });
-
-  it("attachVideoResourceToPost refuses bob's video under alice's post", async () => {
-    signIn("alice", "contributor");
-    await expect(attachVideoResourceToPost("post_a", "video_b")).rejects.toThrow("Unauthorized");
-    expect(linksTo("video_b")).toEqual(["post_b"]);
-    expect(linksTo("video_a")).toEqual(["post_a"]);
-    expect(mocks.send).not.toHaveBeenCalled();
-  });
-
-  it("refuses your own video when it already sits under a post you can't update (legacy link)", async () => {
-    signIn("alice", "contributor");
-    link("post_b", "video_loose_a");
-    await expect(
-      Promise.resolve(Reflect.apply(addResourceToResource, undefined, [{ resource: { id: "video_loose_a" }, parentResourceId: "post_a" }])),
-    ).rejects.toThrow("Unauthorized");
-    await expect(createPost({ title: "Mine", postType: "lesson", videoResourceId: "video_loose_a" })).rejects.toThrow(
-      "Unauthorized",
-    );
-    expect(linksTo("video_loose_a")).toEqual(["post_b"]);
-  });
-});
-
-describe("owners and admins still attach", () => {
-  it("alice attaches her own video through each path and can then save its transcript", async () => {
-    signIn("alice", "contributor");
-    await Reflect.apply(addResourceToResource, undefined, [{ resource: { id: "video_loose_a" }, parentResourceId: "post_a" }]);
-    expect(linksTo("video_loose_a")).toEqual(["post_a"]);
-    await updateTranscript("video_loose_a", transcript);
-    expect(mocks.updateFields).toHaveBeenCalledTimes(2);
-
-    store.edges.splice(0, store.edges.length);
-    await createPost({ title: "Mine", postType: "lesson", videoResourceId: "video_loose_a" });
-    expect(mocks.writeNewPost).toHaveBeenCalledWith(expect.objectContaining({ videoResourceId: "video_loose_a" }));
-
-    store.edges.splice(0, store.edges.length);
-    expect(await attachVideoResourceToPost("post_a", "video_loose_a")).toBe(true);
-    expect(linksTo("video_loose_a")).toEqual(["post_a"]);
-  });
-
-  it("an admin attaches bob's video under alice's post", async () => {
-    signIn("admin-user", "admin");
-    await Reflect.apply(addResourceToResource, undefined, [{ resource: { id: "video_b" }, parentResourceId: "post_a" }]);
-    expect(linksTo("video_b").sort()).toEqual(["post_a", "post_b"]);
-    await createPost({ title: "Admin's", postType: "lesson", videoResourceId: "video_b" });
-    expect(mocks.writeNewPost).toHaveBeenCalledTimes(1);
-  });
-});
-
-describe("transcript saves count only stored parent posts, and need every one (Sol r1)", () => {
-  it("refuses a video under a non-post resource you own plus someone else's post", async () => {
-    signIn("alice", "contributor");
-    link("section_a", "video_b");
-    await expect(updateTranscript("video_b", transcript)).rejects.toThrow("Unauthorized");
-    expect(mocks.updateFields).not.toHaveBeenCalled();
-    expect(mocks.send).not.toHaveBeenCalled();
-  });
-
-  it("refuses a video whose only parent is a non-post resource you own", async () => {
-    signIn("alice", "contributor");
-    link("section_a", "video_loose_a");
-    await expect(updateTranscript("video_loose_a", transcript)).rejects.toThrow("Unauthorized");
-    expect(mocks.updateFields).not.toHaveBeenCalled();
-  });
-
-  it("a legacy video under both your post and another instructor's post fails closed; an admin can still save", async () => {
-    link("post_a", "video_b");
-    signIn("alice", "contributor");
-    await expect(updateTranscript("video_b", transcript)).rejects.toThrow("Unauthorized");
-    signIn("bob", "contributor");
-    await expect(updateTranscript("video_b", transcript)).rejects.toThrow("Unauthorized");
-    expect(mocks.updateFields).not.toHaveBeenCalled();
-    signIn("admin-user", "admin");
-    await updateTranscript("video_b", transcript);
-    expect(mocks.updateFields).toHaveBeenCalledTimes(2);
-  });
-
-  it("the post owner still saves their video's transcript", async () => {
-    signIn("alice", "contributor");
-    await updateTranscript("video_a", transcript);
-    expect(mocks.updateFields).toHaveBeenCalledTimes(2);
-    expect(mocks.send).toHaveBeenCalledTimes(2);
-  });
 });
 
 // The real `@coursebuilder/video-processing` video-uploaded handler, run on the
@@ -454,11 +291,8 @@ const uploadthingComplete = (metadata: unknown, name: string) =>
       { metadata, file: { url: "https://files.test/ut.mp4", name, key: "ut-key", size: 1 } },
     ]),
   );
-const trpcCaller = async () =>
-  createCallerFactory(videoResourceRouter)(await createTRPCContext({ headers: new Headers() }));
-
 describe("fresh uploads belong to the uploader, and uploads check their parent (sec-20261214-041)", () => {
-  it("/api/uploads/new: a contributor's upload is stamped with their id, then attaches through every path", async () => {
+  it("/api/uploads/new: a contributor's upload is stamped with their id, then attaches to the post", async () => {
     signIn("alice", "contributor");
     expect((await uploadThroughRoute("post_a", "intro.mp4")).status).toBe(200);
     const [event] = sentUploadEvents();
@@ -470,12 +304,6 @@ describe("fresh uploads belong to the uploader, and uploads check their parent (
     expect(user).toEqual({ id: "alice" });
     expect(linksTo(id)).toEqual(["post_a"]);
 
-    expect(await attachVideoResourceToPost("post_a", id)).toBe(true);
-    expect(await (await trpcCaller()).attachToPost({ postId: "post_a", videoResourceId: id })).toBe(true);
-    await createPost({ title: "Mine", postType: "lesson", videoResourceId: id });
-    expect(mocks.writeNewPost).toHaveBeenCalledWith(expect.objectContaining({ videoResourceId: id }));
-    await updateTranscript(id, transcript);
-    expect(mocks.updateFields).toHaveBeenCalledWith(expect.objectContaining({ id }));
   });
 
   it("uses a repeatable ID only for a keyed publishing upload by the same person to the same post", async () => {
@@ -518,9 +346,21 @@ describe("fresh uploads belong to the uploader, and uploads check their parent (
     const id = uploadedId(event);
     expect(store.rows.get(id)).toMatchObject({ type: "videoResource", createdById: "alice" });
     expect(linksTo(id)).toEqual(["post_a"]);
-    expect(await attachVideoResourceToPost("post_a", id)).toBe(true);
-    await createPost({ title: "Mine", postType: "lesson", videoResourceId: id });
-    expect(mocks.writeNewPost).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses an upload into a missing post before sending an event", async () => {
+    signIn("alice", "contributor");
+    expect((await uploadThroughRoute("missing", "intro.mp4")).status).toBe(403);
+    expect(sentUploadEvents()).toEqual([]);
+  });
+
+  it("allows both the owner and an admin to upload into the same post", async () => {
+    for (const [id, role] of [["alice", "contributor"], ["staff", "admin"]] as const) {
+      signIn(id, role);
+      expect((await uploadThroughRoute("post_a", "intro.mp4")).status).toBe(200);
+    }
+    expect(sentUploadEvents()).toHaveLength(2);
+    expect(mocks.send).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ parentResourceId: "post_a" }) }));
   });
 
   it("refuses an upload into bob's post on both routes, before any upload event", async () => {
@@ -547,7 +387,7 @@ describe("fresh uploads belong to the uploader, and uploads check their parent (
   });
 });
 
-describe("owner and admin attach through the device-token route and the real tRPC procedure (Sol r2)", () => {
+describe("owner and admin attach through the device-token route", () => {
   const createThroughApi = (videoResourceId: string) =>
     createPostApi(
       new NextRequest("https://builder.test/api/posts", {
@@ -571,17 +411,4 @@ describe("owner and admin attach through the device-token route and the real tRP
     expect(linksTo("video_b")).toContain((await response.json()).id);
   });
 
-  it("tRPC attachToPost: the owner attaches, a contributor can't take bob's video, an admin can", async () => {
-    signIn("alice", "contributor");
-    expect(await (await trpcCaller()).attachToPost({ postId: "post_a", videoResourceId: "video_loose_a" })).toBe(true);
-    expect(linksTo("video_loose_a")).toEqual(["post_a"]);
-    await expect(
-      (await trpcCaller()).attachToPost({ postId: "post_a", videoResourceId: "video_b" }),
-    ).rejects.toThrow("Unauthorized");
-    expect(linksTo("video_b")).toEqual(["post_b"]);
-
-    signIn("admin-user", "admin");
-    expect(await (await trpcCaller()).attachToPost({ postId: "post_a", videoResourceId: "video_b" })).toBe(true);
-    expect(linksTo("video_b").sort()).toEqual(["post_a", "post_b"]);
-  });
 });

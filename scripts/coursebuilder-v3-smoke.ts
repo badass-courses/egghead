@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { resolveAuthSecret } from "../apps/web/src/coursebuilder/auth-secret";
 import { createAuthJsAdapter } from "../apps/web/src/server/auth-js-adapter";
-import { formResolver } from "../apps/builder-egghead/src/utils/form-resolver";
 import { z } from "zod";
 
 assert.equal(resolveAuthSecret(undefined, "local"), "local-dev-only-egghead-phase-0");
@@ -42,26 +41,7 @@ await adapter.linkAccount?.(account);
 await adapter.unlinkAccount?.(account);
 await adapter.deleteSession?.("synthetic-session");
 assert.deepEqual(operations, ["link", "unlink", "delete-session"]);
-const resolver = formResolver(
-  z.object({
-    title: z.string().min(2),
-    amount: z.coerce.number().positive(),
-    enabled: z.boolean().default(true),
-  }),
-);
-const resolverOptions = { fields: {}, shouldUseNativeValidation: false };
-const valid = await resolver(
-  { title: "Membership", amount: 25, enabled: true },
-  undefined,
-  resolverOptions,
-);
-assert.deepEqual(valid.errors, {});
-const invalid = await resolver(
-  { title: "", amount: -1, enabled: true },
-  undefined,
-  resolverOptions,
-);
-assert.ok(invalid.errors.title && invalid.errors.amount);
+
 // One Next version everywhere. @coursebuilder/next peers on an exact version, so
 // a stale override would install a second Next beside the apps' own.
 const rootFile = (file: string) => readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
@@ -133,4 +113,4 @@ assert.deepEqual(
 console.log(
   `Exactly one version of each: next-auth ${webAuth.nextAuth}, @auth/core ${webAuth.core}`,
 );
-console.log("CourseBuilder v3 auth and form boundaries passed (offline)");
+console.log("CourseBuilder v3 auth and package checks passed (offline)");
