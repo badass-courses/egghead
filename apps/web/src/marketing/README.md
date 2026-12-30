@@ -199,3 +199,45 @@ after retry, and navigation after saving and undoing.
 ```sh
 TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx scripts/marketing-pages.browser.ts
 ```
+
+## Customer.io reports
+
+Leave `EGGHEAD_MARKETING_CIO_REPORTS` unset. This keeps
+`POST /api/marketing/cio` closed and the preference job unregistered.
+Read-only hosts always refuse it. This setting never opens the mail pages,
+changes a provider profile or enables sends.
+
+Before enabling, check the list switch, marker, erasure key and database
+permissions. Use a separate reporting webhook with its own
+`CUSTOMERIO_WEBHOOK_SIGNING_KEY` and a read-only `CUSTOMERIO_APP_API_KEY`.
+Set `EGGHEAD_MARKETING_CIO_REPORTS=true`, verify that Inngest registered
+`marketing-preference-check`, then direct the second webhook here. Keep the
+old webhook running. Use a plain URL without query parameters. Verify the
+alerts below and compare both receivers by person before retiring either.
+To roll back, keep the old receiver, disable the new webhook at the sender,
+drain pending checks and unset the switch. A disabled webhook misses events.
+
+- A signature covers the timestamp header and the exact body. The sender
+  can retry for seven days. On `marketing-report-signature` (401), alert the
+  operator and list owner within an hour. Check the key and URL. Use the
+  first failure's deadline, even if later attempts give a later date.
+- A missing or blank metric counts as an unsubscribe. Save a contact ID,
+  a profile ID or a keyed address hash even if there is no member.
+  A direct unsubscribe for a known recipient counts even when it predates
+  a click to resume and arrives later. Without that match, an existing
+  refusal covers an echo. Ignore an older echo only for a reliable time
+  strictly before the second of a recorded click. Ties favor the refusal.
+  A retry of the same saved event never reopens it.
+- The receiver never assigns an account. Conflicting addresses or a
+  conflict with a proven link get separate records and one
+  `marketing-report-conflict` alert. Check the provider before linking.
+  An event without usable identity or with an unhandled metric gets 200
+  and an `identity` or `unknown` alert. Look up the event by its reference.
+  Never copy a report body into a log.
+- An unsaved refusal or failed preference handoff gets 500 for retry.
+  A committed refusal needs no job for acknowledgement. The request
+  budget is 3.5 seconds. The preference job uses an encrypted lookup,
+  reads by contact ID, provider ID or address, and saves only if the
+  email channel is off. After a recent click it waits ten minutes and
+  reads again. On `marketing-report-preference`, check the reader and
+  retry the job. A topic change alone neither stops nor restarts mail.
