@@ -142,8 +142,6 @@ for (const [from, to, status] of [
   ["/users/unlock/new", "/login", 301],
   ["/users/auth/github", "/login", 301],
   ["/users/auth/github/callback", "/login", 301],
-  ["/s/abc123", "/", 307],
-  ["/s/%21", "/", 307],
   ["/ask", "/contact", 307],
   ["/pay/sample-code", "/contact", 307],
   ["/payment_requests/sample-code/accept", "/contact", 307],
@@ -326,6 +324,28 @@ void test("member feeds are gone only on the legacy host and never repeat tokens
       assert.equal(response.body, null);
     }
   }
+});
+
+void test("a short link reaches the page that looks it up, without its query", () => {
+  for (const [path, seen] of [
+    ["/s/abc123", null],
+    ["/s/abc123/", "/s/abc123"],
+    ["/s/abc123?user_token=fake", "/s/abc123"],
+    ["/s/%21", null],
+  ] as const) {
+    for (const method of ["GET", "HEAD"]) {
+      const response = proxy(request(path, method));
+      assert.equal(response.status, 200, path);
+      assert.equal(response.headers.get("location"), null);
+      const rewrite = response.headers.get("x-middleware-rewrite");
+      assert.equal(rewrite, seen && `https://${legacyHost}${seen}`, path);
+      assert.equal(response.headers.get("x-middleware-next"), seen ? null : "1", path);
+    }
+  }
+  assert.equal(proxy(request("/s/abc123", "POST")).status, 405);
+  assert.equal(proxy(request("/s/abc123/more")).status, 404);
+  assert.equal(proxy(request("/s")).status, 404);
+  assert.equal(resolveAppRoute("/s/abc123"), "/s/[code]");
 });
 
 void test("company sign-on is gone only on the legacy host", () => {
@@ -651,7 +671,7 @@ void describe("legacy address replay", () => {
         ["no rule", 404],
         ["redirect", 301],
         ["feed", 200],
-        ["redirect", 307],
+        ["page", 200],
         ["no rule", 405],
         ["retry", 503],
       ],

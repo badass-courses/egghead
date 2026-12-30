@@ -76,7 +76,7 @@ export default async function PodcastPage({ params }: PodcastPageProps) {
 
   if (publicPodcast) permanentRedirect(publicPodcast.canonicalPath);
 
-  redirectFormerName("podcast", slug);
+  await redirectFormerName("podcast", slug);
 
   return renderPublicContentRoute({ eyebrow: "Podcast", families: ["podcast"], slug });
 }

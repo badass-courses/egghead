@@ -51,7 +51,7 @@ export default async function LessonLegacyRedirectPage({ params }: LessonPagePro
 
   if (path) permanentRedirect(path);
 
-  redirectFormerName("lesson", slug);
+  await redirectFormerName("lesson", slug);
 
   notFound();
 }
