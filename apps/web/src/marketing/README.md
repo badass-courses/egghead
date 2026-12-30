@@ -280,7 +280,9 @@ Older refusals stay in the list. `marketing:compare` checks the provider
 export against our list. Separately check our open refusals against the
 provider for missing stops, including refusals over seven days old.
 Watch for `marketing-recovery` or three hours without an hourly completion.
-Review `marketing-delivery-` alerts by local row ID. For an unconfirmed
+Review `marketing-delivery-` alerts by local row ID. For a
+`marketing-delivery-identity` alert, first check for a recent address
+change or release. For an unconfirmed
 stop, verify the provider record and the current refusal before repair.
 Retry a failed save of preferences before marking. On the last attempt a
 `choices` alert means the stop took priority. Review preferences manually
