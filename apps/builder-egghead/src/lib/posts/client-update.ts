@@ -7,6 +7,7 @@ import {
 	Post,
 	PostAccessSchema,
 	PostStateSchema,
+	PostTitleSchema,
 	PostTypeSchema,
 	PostVisibilitySchema,
 } from '@/lib/posts'
@@ -25,7 +26,7 @@ import { z } from 'zod'
 export const ClientPostUpdateSchema = z.object({
 	id: z.string(),
 	fields: z.object({
-		title: z.string().min(2).max(90),
+		title: PostTitleSchema,
 		postType: PostTypeSchema.optional(),
 		body: z.string().nullish(),
 		description: z.string().nullish(),

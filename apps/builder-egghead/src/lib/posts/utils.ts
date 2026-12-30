@@ -8,14 +8,16 @@ import { Post } from './types'
  * Updates a post's slug based on a new title
  *
  * If the title has changed, generates a new slug using the new title while preserving
- * the unique identifier part of the existing slug (or generating a new one if needed)
+ * the unique identifier part of the existing slug (or generating a new one if needed).
+ * Spaces around a title don't change it: a save takes them away, and the page keeps its
+ * address.
  *
  * @param currentPost - The current post object
  * @param newTitle - The new title for the post
  * @returns The updated slug string
  */
 export function updatePostSlug(currentPost: Post, newTitle: string): string {
-	if (newTitle !== currentPost.fields.title) {
+	if (newTitle.trim() !== currentPost.fields.title.trim()) {
 		const currentSlug = currentPost?.fields?.slug || ''
 		const splitSlug = currentSlug.split('~')
 		const uniqueId = splitSlug[1] || guid()
