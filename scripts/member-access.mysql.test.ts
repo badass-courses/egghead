@@ -1,0 +1,944 @@
+// Access given, ended or dated by hand, on real MySQL 8. The access rule, the block list and
+// the login are the real ones. Creates and drops its own loopback *_test schema from the
+// live-schema fixture.
+// MEMBER_ACCESS_MYSQL_URL=mysql://root@127.0.0.1:3306/ pnpm member:access:mysql-test
+import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { after, before as beforeAll, test } from "node:test";
+import { suppressionHmac } from "@egghead/core/erasure-suppression";
+import mysql, { type RowDataPacket } from "mysql2/promise";
+import { z } from "zod";
+import { bridgeHash } from "../apps/web/src/access/access-bridge-model";
+import {
+  ACCESS_ENTITLEMENT_ROWS_SQL,
+  evaluateAccessEntitlementRows,
+  type AccessEntitlementRow,
+} from "../apps/web/src/access/evaluate";
+import { suppressionKeyFingerprint } from "../apps/web/src/signup/legacy-identity-hmac";
+import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
+import { fixtureStatements } from "./fixtures/erasure-cb/schema";
+import { APPROVAL, printMemberAccess, runMemberAccess } from "./member-access";
+import { accessReceiptSchema, parsePlanText, planText } from "./member-access-model";
+import { connectWithoutStripe } from "./member-email-change";
+import { privateScratchRoot } from "./private-scratch";
+
+const raw = process.env["MEMBER_ACCESS_MYSQL_URL"];
+if (!raw) throw new Error("MEMBER_ACCESS_MYSQL_URL must name a disposable loopback MySQL");
+const server = new URL(raw);
+if (server.protocol !== "mysql:" || !["127.0.0.1", "localhost"].includes(server.hostname))
+  throw new Error("The member access suite refuses nonlocal MySQL");
+const schema = `member_access_${process.pid}_${Date.now()}_test`;
+const schemaUrl = new URL(server.href);
+schemaUrl.pathname = `/${schema}`;
+
+const KEY = "synthetic-suppression-key-not-a-real-secret";
+process.env["EGGHEAD_RUNTIME"] = "local";
+process.env["DATABASE_URL"] = schemaUrl.href;
+process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"] = KEY;
+// It has no business with Stripe, so it must not ask for a key either.
+delete process.env["STRIPE_SECRET_TOKEN"];
+
+const admin = await mysql.createConnection({ uri: server.href, timezone: "Z" });
+await admin.query(`CREATE DATABASE \`${schema}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci`);
+const db = await mysql.createConnection({ uri: schemaUrl.href, timezone: "Z" });
+const root = await mkdtemp(join(await privateScratchRoot(), "member-access-"));
+after(async () => {
+  await db.end();
+  await admin.query(`DROP DATABASE IF EXISTS \`${schema}\``);
+  await admin.end();
+  await rm(root, { recursive: true });
+});
+
+const printed: string[] = [];
+for (const method of ["log", "info", "warn", "error", "debug"] as const)
+  console[method] = (...values: unknown[]) => {
+    printed.push(values.map(String).join(" "));
+  };
+
+const file = (path: string) => readFile(new URL(path, import.meta.url), "utf8");
+beforeAll(async () => {
+  const migrations = await Promise.all(
+    [
+      "../apps/web/src/signup/migrations/0001-legacy-identity-index.sql",
+      "./sql/returned-payer-lift.sql",
+    ].map(file),
+  );
+  const ddl = migrations.flatMap((sql) =>
+    sql
+      .replaceAll(/^\s*--.*$/gm, "")
+      .split(";")
+      .map((part) => part.trim())
+      .filter(Boolean),
+  );
+  const fixture = await file("../apps/builder-egghead/test/fixtures/live-schema.sql");
+  await mapInOrder([...fixtureStatements(fixture), ...ddl], (statement) => db.query(statement));
+  await db.query(
+    "UPDATE egghead_LegacyIdentityIndexLock SET suppressionKeyFingerprint = ? WHERE id = 1",
+    [await suppressionKeyFingerprint(KEY)],
+  );
+  await course("900", "published");
+  await course("901", "draft");
+});
+
+// --- People and rows -----------------------------------------------------------
+
+const course = (number: string, state: string) =>
+  db.query(
+    "INSERT INTO egghead_ContentResource (id, type, createdById, fields) VALUES (?, 'course', 'x', ?)",
+    [`course-${number}`, JSON.stringify({ state, legacyRailsPlaylistId: Number(number) })],
+  );
+let sequence = 0;
+async function person(options: { email?: string; role?: string } = {}) {
+  const n = ++sequence;
+  const userId = `person-${n}`;
+  const email = options.email ?? `person-${n}@example.invalid`;
+  await db.query(
+    "INSERT INTO egghead_User (id, email, name, role, fields) VALUES (?, ?, 'Synthetic', ?, ?)",
+    [
+      userId,
+      email,
+      options.role ?? "user",
+      JSON.stringify({ legacyRailsUserId: String(5000 + n) }),
+    ],
+  );
+  return { userId, email, rails: String(5000 + n) };
+}
+type Person = Awaited<ReturnType<typeof person>>;
+
+const PRO = "egghead_all_access_subscription";
+const COURSE = "egghead_playlist_access";
+const LIFETIME = "egghead_membership_access";
+type RowInput = {
+  type?: string;
+  ends?: Date | null;
+  closed?: boolean;
+  metadata?: object;
+  organizationId?: string;
+};
+async function row(who: Person | null, source: string, sourceId: string, options: RowInput = {}) {
+  const id = `row-${++sequence}`;
+  await db.query(
+    "INSERT INTO egghead_Entitlement (id, entitlementType, userId, organizationId, sourceType, sourceId, metadata, expiresAt, deletedAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    [
+      id,
+      options.type ?? PRO,
+      who?.userId ?? null,
+      options.organizationId ?? null,
+      source,
+      sourceId,
+      JSON.stringify(options.metadata ?? {}),
+      options.ends ?? null,
+      options.closed ? new Date("2026-01-01T00:00:00Z") : null,
+    ],
+  );
+  return id;
+}
+const bought = (who: Person, sourceId: string, courseId: string, options: RowInput = {}) =>
+  row(who, "rails_sellable_purchase", sourceId, {
+    type: COURSE,
+    ...options,
+    metadata: { sellableType: "Playlist", sellableId: courseId, railsUserId: who.rails },
+  });
+const secondRow = (
+  who: Person,
+  sourceId: string,
+  courseId: string,
+  first: string,
+  options: RowInput = {},
+) =>
+  row(who, "course_copy_merge", sourceId, {
+    type: COURSE,
+    ...options,
+    metadata: { sellableType: "Playlist", sellableId: courseId, fromEntitlementId: first },
+  });
+const seat = (who: Person, team: string, options: RowInput = {}) =>
+  row(who, "rails_managed_subscription", `${team}:${who.rails}`, options);
+
+const stateOf = async (id: string) => {
+  const [rows] = await db.query<RowDataPacket[]>(
+    "SELECT expiresAt, deletedAt, metadata, sourceType, userId, entitlementType FROM egghead_Entitlement WHERE id = ?",
+    [id],
+  );
+  const [found] = z
+    .array(
+      z.object({
+        expiresAt: z.date().nullable(),
+        deletedAt: z.date().nullable(),
+        metadata: z.record(z.string(), z.unknown()),
+        sourceType: z.string(),
+        userId: z.string().nullable(),
+        entitlementType: z.string(),
+      }),
+    )
+    .parse(rows);
+  assert(found);
+  return found;
+};
+const ends = async (id: string) => (await stateOf(id)).expiresAt?.toISOString() ?? null;
+const isClosed = async (id: string) => (await stateOf(id)).deletedAt !== null;
+/** By the statement and the rule every lesson page asks with. */
+const opens = async (who: Person, courseId: number | null = null) => {
+  const [rows] = await db.query<AccessEntitlementRow[]>(ACCESS_ENTITLEMENT_ROWS_SQL, [
+    who.userId,
+    who.userId,
+    who.userId,
+  ]);
+  return evaluateAccessEntitlementRows(rows, { legacyRailsPlaylistId: courseId }).granted;
+};
+
+// --- Running it ----------------------------------------------------------------
+
+const DAY = 24 * 60 * 60 * 1000;
+const inDays = (days: number) => new Date(Math.floor(Date.now() / DAY + days) * DAY);
+const dayIn = (days: number) => inDays(days).toISOString().slice(0, 10);
+const CASE = {
+  version: 1,
+  reason: "Refunded in full",
+  supportReference: "case-1",
+  reviewer: "Desk",
+};
+
+type Files = { folder: string; plan: string; receipt: string };
+async function files(): Promise<Files> {
+  const folder = await mkdtemp(join(root, "case-"));
+  return { folder, plan: join(folder, "plan.json"), receipt: join(folder, "receipt.json") };
+}
+const save = async (folder: string, content: object) => {
+  const path = join(folder, "request.json");
+  await writeFile(path, JSON.stringify(content), { mode: 0o600 });
+  return path;
+};
+const target = ["--database", schema, "--branch", "main"];
+type Connect = Parameters<typeof runMemberAccess>[1];
+const connect: Connect = (options) => connectWithoutStripe({ ...options, approval: APPROVAL });
+const outcome = z.record(z.string(), z.unknown());
+type Outcome = Record<string, unknown> & { readonly refused: string | null };
+/** Exactly what the command prints and how it exits, and never anything personal in it. */
+async function run(args: string[], how: Connect = connect): Promise<Outcome> {
+  printed.length = 0;
+  process.env[APPROVAL] = "true";
+  const code = await printMemberAccess([...args, ...target], how);
+  const [line, ...more] = printed;
+  assert(line);
+  for (const text of printed) assert.doesNotMatch(text, /@|Synthetic|person-\d|sub_|row-\d/);
+  const result = outcome.parse(JSON.parse(line));
+  const codes = z.array(z.string()).optional().parse(result["codes"]);
+  assert.equal(code, codes ? 1 : 0);
+  assert.equal(more.length, codes?.includes("INPUT_INVALID") ? 1 : 0);
+  return { ...result, refused: codes?.join() ?? null };
+}
+type Dry = { files: Files; result: Outcome; sha: string; confirm: string };
+
+async function dry(from: string[], at?: Files): Promise<Dry> {
+  const where = at ?? (await files());
+  const result = await run([...from, "--plan", where.plan]);
+  assert.equal(result.refused, null);
+  return {
+    files: where,
+    result,
+    sha: z.string().parse(result["planSha256"]),
+    confirm: z.string().parse(result["confirm"]),
+  };
+}
+async function dryRun(request: object) {
+  const where = await files();
+  return dry(["--request", await save(where.folder, { ...CASE, ...request })], where);
+}
+const applyArgs = (plan: Dry, confirm: string | null = plan.confirm) => [
+  "--request",
+  join(plan.files.folder, "request.json"),
+  "--plan",
+  plan.files.plan,
+  "--apply",
+  "--expect-plan",
+  plan.sha,
+  "--receipt",
+  plan.files.receipt,
+  ...(confirm === null ? [] : ["--confirm", confirm]),
+];
+const apply = (plan: Dry, confirm?: string | null, how?: Connect) =>
+  run(applyArgs(plan, confirm === undefined ? plan.confirm : confirm), how);
+async function done(request: object) {
+  const plan = await dryRun(request);
+  assert.deepEqual(await apply(plan), {
+    mode: "apply",
+    state: "done",
+    already: false,
+    refused: null,
+  });
+  return plan;
+}
+const undoArgs = (plan: Dry) => ["--undo", plan.files.receipt];
+const applyUndo = (plan: Dry, undo: Dry, confirm: string | null = undo.confirm) =>
+  run([
+    ...undoArgs(plan),
+    "--plan",
+    undo.files.plan,
+    "--apply",
+    "--expect-plan",
+    undo.sha,
+    ...(confirm === null ? [] : ["--confirm", confirm]),
+  ]);
+async function undone(plan: Dry) {
+  const undo = await dry(undoArgs(plan));
+  const answer = await applyUndo(plan, undo);
+  assert.deepEqual(answer, { mode: "apply", state: "undone", already: false, refused: null });
+  return undo;
+}
+async function refused(request: object, code: string) {
+  const { folder, plan } = await files();
+  const result = await run([
+    "--request",
+    await save(folder, { ...CASE, ...request }),
+    "--plan",
+    plan,
+  ]);
+  assert.equal(result.refused, code, JSON.stringify(request));
+  await assert.rejects(readFile(plan), { code: "ENOENT" });
+  return result;
+}
+async function undoRefused(plan: Dry, code: string) {
+  const result = await run([...undoArgs(plan), "--plan", (await files()).plan]);
+  assert.equal(result.refused, code);
+}
+const block = async (email: string, lifted = false) =>
+  db.query(
+    "INSERT INTO egghead_ErasureSuppression (hmac, source, liftedAt) VALUES (?, 'fixture', IF(?, UTC_TIMESTAMP(3), NULL))",
+    [await suppressionHmac(email, KEY), lifted],
+  );
+const purchase = (who: Person, sourceId: string) => ({
+  email: who.email,
+  source: "rails_sellable_purchase",
+  sourceId,
+});
+
+// --- Ending --------------------------------------------------------------------
+
+void test("a refunded bundle closes with every course it opened, and nothing else", async () => {
+  const buyer = await person();
+  const first = await bought(buyer, "1001", "10");
+  const seconds = [
+    await secondRow(buyer, "1001", "11", first),
+    await secondRow(buyer, "1001", "12", first),
+  ];
+  const other = await bought(buyer, "1002", "20");
+  const metadata = (await stateOf(first)).metadata;
+
+  const plan = await dryRun({ action: "end", ...purchase(buyer, "1001") });
+  assert.deepEqual(plan.result, {
+    mode: "dry-run",
+    action: "end",
+    undo: false,
+    planSha256: plan.sha,
+    takesAway: true,
+    confirm: bridgeHash(buyer.userId).slice(0, 12),
+    people: 1,
+    rows: ["rails_sellable_purchase", "course_copy_merge", "course_copy_merge"].map((source) => ({
+      source,
+      from: "no end",
+      to: "closed",
+    })),
+    alsoHas: ["rails_sellable_purchase"],
+    refused: null,
+  });
+  // Nobody loses anything until the person is named again.
+  assert.equal((await apply(plan, null)).refused, "CONFIRMATION_MISSING");
+  assert.equal((await apply(plan, "0".repeat(12))).refused, "CONFIRMATION_MISSING");
+  assert.equal(await opens(buyer, 11), true);
+
+  assert.equal((await apply(plan))["already"], false);
+  assert.deepEqual(
+    [
+      await opens(buyer, 10),
+      await opens(buyer, 11),
+      await opens(buyer, 12),
+      await opens(buyer, 20),
+    ],
+    [false, false, false, true],
+  );
+  const closed = await stateOf(first);
+  const note = z.record(z.string(), z.unknown()).parse(closed.metadata["byHand"]);
+  assert.deepEqual(
+    { ...note, change: 0, at: 0 },
+    { action: "end", reason: "Refunded in full", supportReference: "case-1", change: 0, at: 0 },
+  );
+  assert.deepEqual({ ...closed.metadata, byHand: 0 }, { ...metadata, byHand: 0 });
+
+  // A second time it says so, and the row keeps the moment it was closed.
+  assert.equal((await apply(plan))["already"], true);
+  assert.deepEqual((await stateOf(first)).deletedAt, closed.deletedAt);
+
+  const undo = await undone(plan);
+  assert.equal(undo.result["takesAway"], false);
+  assert.deepEqual(
+    [await opens(buyer, 10), await opens(buyer, 11), await opens(buyer, 12)],
+    [true, true, true],
+  );
+  const open = await stateOf(first);
+  assert.equal(
+    z.object({ undoes: z.string() }).parse(open.metadata["byHand"]).undoes,
+    note["change"],
+  );
+  assert.deepEqual({ ...open.metadata, byHand: 0 }, { ...metadata, byHand: 0 });
+  // The undone change is over for good, and so is its undo.
+  assert.equal((await apply(plan)).refused, "PLAN_MISMATCH");
+  assert.equal((await applyUndo(plan, undo))["already"], true);
+  await undoRefused(plan, "CHANGED_SINCE");
+  assert.equal(await opens(buyer, 11), true);
+  assert.deepEqual([await isClosed(seconds[0] ?? ""), await isClosed(other)], [false, false]);
+});
+
+void test("a second row somebody forgot closes too", async () => {
+  const buyer = await person();
+  const first = await bought(buyer, "1101", "10", { closed: true });
+  await secondRow(buyer, "1101", "11", first);
+  assert.equal(await opens(buyer, 11), true);
+  // A new date would only help one half.
+  await refused(
+    { action: "move", ...purchase(buyer, "1101"), lastDay: dayIn(9) },
+    "RECORDS_DISAGREE",
+  );
+  await done({ action: "end", ...purchase(buyer, "1101") });
+  assert.equal(await opens(buyer, 11), false);
+  await refused({ action: "end", ...purchase(buyer, "1101") }, "NOTHING_OPEN");
+});
+
+void test("a second row that names another first row stops it", async () => {
+  const buyer = await person();
+  await bought(buyer, "1201", "10");
+  await secondRow(buyer, "1201", "11", "row-of-somebody-else");
+  await refused({ action: "end", ...purchase(buyer, "1201") }, "RECORDS_DISAGREE");
+});
+
+void test("a lifetime membership closes with its role, whichever of the two is named", async () => {
+  const [one, two] = [await person(), await person()];
+  const role = (who: Person) =>
+    row(who, "rails_user_role", `lifetime_subscriber:${who.rails}`, {
+      type: "egghead_lifetime_access",
+    });
+  const pairs = await mapInOrder([one, two], async (who) => ({
+    buys: await row(who, "rails_sellable_purchase", `20${who.rails}`, { type: LIFETIME }),
+    role: await role(who),
+    // Another role of theirs has nothing to do with it.
+    teaches: await row(who, "rails_user_role", `instructor:${who.rails}`, {
+      type: "egghead_staff_special_access",
+    }),
+  }));
+  await done({ action: "end", ...purchase(one, `20${one.rails}`) });
+  await done({
+    action: "end",
+    email: two.email,
+    source: "rails_user_role",
+    sourceId: `lifetime_subscriber:${two.rails}`,
+  });
+  assert.deepEqual(
+    await mapInOrder(
+      pairs.flatMap((pair) => [pair.buys, pair.role, pair.teaches]),
+      isClosed,
+    ),
+    [true, true, false, true, true, false],
+  );
+
+  const three = await person();
+  const alone = await role(three);
+  await done({
+    action: "end",
+    email: three.email,
+    source: "rails_user_role",
+    sourceId: `lifetime_subscriber:${three.rails}`,
+  });
+  assert.equal(await isClosed(alone), true);
+
+  // Bought twice, one of them refunded: a person has to say what the role stands for.
+  const four = await person();
+  await role(four);
+  await row(four, "rails_sellable_purchase", "2901", { type: LIFETIME });
+  await row(four, "rails_sellable_purchase", "2902", { type: LIFETIME });
+  await refused({ action: "end", ...purchase(four, "2901") }, "SEVERAL_PURCHASES");
+});
+
+void test("what a plan keeps is never touched, and the plan is named", async () => {
+  const member = await person();
+  const plans = [
+    ["rails_account_subscription", "3001"],
+    ["stripe_subscription", "our-own-3002"],
+  ] as const;
+  const rows = await mapInOrder(plans, ([source, sourceId]) =>
+    row(member, source, sourceId, { ends: inDays(20) }),
+  );
+  await mapInOrder(
+    plans.flatMap(([source, sourceId]) => [
+      { action: "end", source, sourceId },
+      { action: "move", lastDay: dayIn(90), source, sourceId },
+    ]),
+    async (request) => {
+      const result = await refused({ ...request, email: member.email }, "KEPT_BY_A_PLAN");
+      assert.deepEqual(result["keptBy"], { source: request.source, sourceId: request.sourceId });
+    },
+  );
+  await refused(
+    { action: "end", email: member.email, source: "stripe_subscription", sourceId: "nobody's" },
+    "NOTHING_OPEN",
+  );
+  assert.deepEqual(
+    await mapInOrder(rows, ends),
+    rows.map(() => inDays(20).toISOString()),
+  );
+});
+
+void test("every other kind can be ended, one at a time", async () => {
+  const member = await person();
+  const kinds = [
+    "rails_gift",
+    "rails_bare_pro_active",
+    "rails_legacy_basic_role",
+    "rails_legacy_subscription",
+  ];
+  const rows = await mapInOrder(kinds, (source) => row(member, source, "1"));
+  await mapInOrder([0, 1, 2, 3], async (at) => {
+    await done({ action: "end", email: member.email, source: kinds[at], sourceId: "1" });
+    assert.deepEqual(
+      await mapInOrder(rows, isClosed),
+      rows.map((_, index) => index <= at),
+    );
+  });
+  assert.equal(await opens(member), false);
+});
+
+// --- Company teams ---------------------------------------------------------------
+
+void test("a company team that paid again gets its new day, everybody at once", async () => {
+  const [one, two, left, neighbour, joined] = await mapInOrder([1, 2, 3, 4, 5], () => person());
+  assert(one && two && left && neighbour && joined);
+  const old = new Date("2036-02-16T00:00:00.000Z");
+  const rows = [await seat(one, "7", { ends: old }), await seat(two, "7", { ends: old })];
+  const gone = await seat(left, "7", { ends: old, closed: true });
+  // Its number only starts like theirs.
+  const other = await seat(neighbour, "71", { ends: old });
+  const give = await done({
+    action: "give",
+    email: joined.email,
+    opens: "company_team",
+    companyTeam: "7",
+  });
+  const { plan: given } = accessReceiptSchema.parse(
+    JSON.parse(await readFile(give.files.receipt, "utf8")),
+  );
+  rows.push(given.changes[0]?.row.id ?? "");
+  assert.equal(await opens(joined), true);
+  assert.equal(await ends(rows[2] ?? ""), old.toISOString());
+
+  const renewal = await done({ action: "move", companyTeam: "7", paidTo: "2037-01-16" });
+  assert.deepEqual(
+    [renewal.confirm, renewal.result["takesAway"], renewal.result["people"]],
+    ["7", false, 3],
+  );
+  // The whole paid day, and 30 days of grace, in UTC.
+  assert.deepEqual(
+    await mapInOrder(rows, ends),
+    rows.map(() => "2037-02-16T00:00:00.000Z"),
+  );
+  assert.equal(await ends(gone), old.toISOString());
+  assert.equal(await isClosed(gone), true);
+  assert.equal(await ends(other), old.toISOString());
+  await refused({ action: "move", companyTeam: "7", paidTo: "2037-01-16" }, "NOTHING_TO_CHANGE");
+
+  // Earlier takes something away, so the team has to be named again.
+  const shorter = await dryRun({ action: "move", companyTeam: "7", lastDay: "2037-01-16" });
+  assert.equal(shorter.result["takesAway"], true);
+  assert.equal((await apply(shorter, null)).refused, "CONFIRMATION_MISSING");
+  assert.equal((await apply(shorter, "71")).refused, "CONFIRMATION_MISSING");
+  assert.equal((await apply(shorter, "7")).refused, null);
+  assert.equal(await ends(rows[0] ?? ""), "2037-01-17T00:00:00.000Z");
+  const undo = await undone(shorter);
+  assert.equal(undo.result["takesAway"], false);
+  assert.equal(await ends(rows[0] ?? ""), "2037-02-16T00:00:00.000Z");
+
+  // One seat never gets a day of its own: the next renewal would stop on it.
+  await refused(
+    {
+      action: "move",
+      email: one.email,
+      source: "rails_managed_subscription",
+      sourceId: `7:${one.rails}`,
+      lastDay: "2037-05-01",
+    },
+    "MOVE_THE_WHOLE_TEAM",
+  );
+  await refused(
+    {
+      action: "move",
+      email: joined.email,
+      source: "given_by_hand",
+      sourceId: given.changes[0]?.row.sourceId,
+      lastDay: "2037-05-01",
+    },
+    "MOVE_THE_WHOLE_TEAM",
+  );
+
+  await done({ action: "end", companyTeam: "7" });
+  assert.deepEqual(
+    [await opens(one), await opens(two), await opens(joined), await opens(neighbour)],
+    [false, false, false, true],
+  );
+  await refused({ action: "end", companyTeam: "7" }, "TEAM_NOT_FOUND");
+  await refused({ action: "end", companyTeam: "8" }, "TEAM_NOT_FOUND");
+});
+
+void test("a company team whose day is over comes back when it pays", async () => {
+  const member = await person();
+  const id = await seat(member, "72", { ends: inDays(-3) });
+  assert.equal(await opens(member), false);
+  await refused({ action: "end", companyTeam: "72" }, "NOTHING_OPEN");
+  await done({ action: "move", companyTeam: "72", paidTo: "2037-01-16" });
+  assert.equal(await opens(member), true);
+  assert.equal(await isClosed(id), false);
+});
+
+void test("a seat that ends on another day than its team stops the renewal", async () => {
+  await seat(await person(), "73", { ends: inDays(30) });
+  await seat(await person(), "73", { ends: inDays(31) });
+  await refused({ action: "move", companyTeam: "73", paidTo: "2037-01-16" }, "RECORDS_DISAGREE");
+  const newcomer = { email: (await person()).email, opens: "company_team", companyTeam: "73" };
+  await refused({ action: "give", ...newcomer }, "RECORDS_DISAGREE");
+  await seat(await person(), "74");
+  await refused({ action: "give", ...newcomer, companyTeam: "74" }, "RECORDS_DISAGREE");
+  await refused({ action: "give", ...newcomer, companyTeam: "75" }, "TEAM_NOT_FOUND");
+});
+
+void test("somebody put back on a company team gets the day it has by now", async () => {
+  const [stays, leaves] = [await person(), await person()];
+  await seat(stays, "76", { ends: inDays(30) });
+  const id = await seat(leaves, "76", { ends: inDays(30) });
+  const taken = await done({
+    action: "end",
+    email: leaves.email,
+    source: "rails_managed_subscription",
+    sourceId: `76:${leaves.rails}`,
+  });
+  assert.equal(await opens(stays), true);
+  await done({ action: "move", companyTeam: "76", paidTo: "2037-01-16" });
+  await undone(taken);
+  assert.equal(await ends(id), "2037-02-16T00:00:00.000Z");
+  await done({ action: "move", companyTeam: "76", paidTo: "2037-02-16" });
+});
+
+void test("a company team that ended by mistake comes back as it was", async () => {
+  const [one, two, before] = [await person(), await person(), await person()];
+  const rows = [await seat(one, "79"), await seat(two, "79")];
+  const gone = await seat(before, "79", { closed: true });
+  const ended = await done({ action: "end", companyTeam: "79" });
+  assert.deepEqual([await opens(one), await opens(two)], [false, false]);
+  const undo = await undone(ended);
+  assert.deepEqual([undo.confirm, undo.result["people"]], ["79", 2]);
+  assert.deepEqual([await opens(one), await opens(two)], [true, true]);
+  assert.deepEqual(await mapInOrder(rows, ends), [null, null]);
+  assert.equal(await isClosed(gone), true);
+});
+
+void test("a team's change can't be undone once somebody joined", async () => {
+  await seat(await person(), "77", { ends: inDays(30) });
+  const moved = await done({ action: "move", companyTeam: "77", paidTo: "2037-01-16" });
+  await done({
+    action: "give",
+    email: (await person()).email,
+    opens: "company_team",
+    companyTeam: "77",
+  });
+  await undoRefused(moved, "CHANGED_SINCE");
+});
+
+// --- Giving -----------------------------------------------------------------------
+
+void test("everything until a day, everything for good, and one course", async () => {
+  const guest = await person();
+  const give = { action: "give", email: guest.email, opens: "everything" };
+  const plan = await done({ ...give, lastDay: "2036-03-31" });
+  assert.equal(await opens(guest), true);
+  const { plan: made } = accessReceiptSchema.parse(
+    JSON.parse(await readFile(plan.files.receipt, "utf8")),
+  );
+  const id = made.changes[0]?.row.id ?? "";
+  // The whole last day counts.
+  assert.equal(await ends(id), "2036-04-01T00:00:00.000Z");
+  assert.equal((await stateOf(id)).sourceType, "given_by_hand");
+  await refused({ ...give, lastDay: "2036-03-31" }, "ALREADY_HAS_ACCESS");
+  await refused({ ...give, lastDay: "2036-02-01" }, "ALREADY_HAS_ACCESS");
+
+  const longer = {
+    email: guest.email,
+    source: "given_by_hand",
+    sourceId: made.changes[0]?.row.sourceId,
+  };
+  await done({ action: "move", ...longer, lastDay: "none" });
+  assert.equal(await ends(id), null);
+  await refused({ ...give, lastDay: "none" }, "ALREADY_HAS_ACCESS");
+  // The first change isn't the last one any more.
+  await undoRefused(plan, "CHANGED_SINCE");
+  await done({ action: "end", ...longer });
+  assert.equal(await opens(guest), false);
+
+  // Another course of theirs has nothing to do with it.
+  await bought(guest, "1999", "20");
+  const single = { action: "give", email: guest.email, opens: "course", course: "900" };
+  const one = await done({ ...single, lastDay: "none" });
+  assert.deepEqual(
+    [await opens(guest, 900), await opens(guest, 21), await opens(guest)],
+    [true, false, false],
+  );
+  await refused({ ...single, lastDay: "2036-03-31" }, "ALREADY_HAS_ACCESS");
+  await refused({ ...single, course: "901", lastDay: "none" }, "COURSE_NOT_FOUND");
+  await refused({ ...single, course: "902", lastDay: "none" }, "COURSE_NOT_FOUND");
+
+  // Taking back what was given takes something away.
+  const undo = await dry(undoArgs(one));
+  assert.equal(undo.result["takesAway"], true);
+  assert.equal((await applyUndo(one, undo, null)).refused, "CONFIRMATION_MISSING");
+  assert.equal((await applyUndo(one, undo)).refused, null);
+  assert.equal(await opens(guest, 900), false);
+  // Its row is still there, closed. The same plan doesn't make a second one.
+  assert.equal((await apply(one)).refused, "PLAN_MISMATCH");
+});
+
+void test("somebody with a seat on a running team already has everything", async () => {
+  const mate = await person();
+  await db.query("INSERT INTO egghead_Organization (id, name, fields) VALUES ('o1', 'T', '{}')");
+  await db.query(
+    "INSERT INTO egghead_OrganizationMembership (id, organizationId, role, invitedById, userId, fields) VALUES ('m1', 'o1', 'member', 'x', ?, '{\"hasAccountMemberRole\": true}')",
+    [mate.userId],
+  );
+  await row(null, "rails_account_subscription", "4001", { ends: inDays(30), organizationId: "o1" });
+  const give = { action: "give", email: mate.email, opens: "everything" };
+  await refused({ ...give, lastDay: dayIn(20) }, "ALREADY_HAS_ACCESS");
+  // Longer than the team's: the team is named, and it's given.
+  const longer = await done({ ...give, lastDay: dayIn(60) });
+  assert.deepEqual(longer.result["alsoHas"], ["rails_account_subscription"]);
+});
+
+void test("nobody blocked, banned or unknown gets access, also not by an undo", async () => {
+  const give = { action: "give", opens: "everything", lastDay: "none" };
+  const [blocked, lifted, buyer] = [await person(), await person(), await person()];
+  await block(blocked.email);
+  await block(lifted.email, true);
+  await refused({ ...give, email: blocked.email }, "PERSON_BLOCKED");
+  await done({ ...give, email: lifted.email });
+  await refused({ ...give, email: (await person({ role: "banned" })).email }, "PERSON_UNAVAILABLE");
+  await refused({ ...give, email: "nobody@example.invalid" }, "PERSON_NOT_FOUND");
+  // The column takes these two for the same.
+  await person({ email: "jose@example.invalid" });
+  await refused({ ...give, email: "josé@example.invalid" }, "INPUT_INVALID");
+  await person({ email: "strasse@example.invalid" });
+  await refused({ ...give, email: "STRASSE@example.invalid.example" }, "PERSON_NOT_FOUND");
+
+  await bought(buyer, "1301", "10");
+  const closed = await done({ action: "end", ...purchase(buyer, "1301") });
+  await block(buyer.email);
+  await undoRefused(closed, "PERSON_BLOCKED");
+  // Ending something works all the same.
+  const gift = await row(blocked, "rails_gift", "1:1");
+  await done({ action: "end", email: blocked.email, source: "rails_gift", sourceId: "1:1" });
+  assert.equal(await isClosed(gift), true);
+});
+
+void test("an undo finds the account after its address changed", async () => {
+  const buyer = await person();
+  await bought(buyer, "1401", "10");
+  const plan = await done({ action: "end", ...purchase(buyer, "1401") });
+  await db.query("UPDATE egghead_User SET email = 'moved@example.invalid' WHERE id = ?", [
+    buyer.userId,
+  ]);
+  await undone(plan);
+  assert.equal(await opens(buyer, 10), true);
+});
+
+// --- What is refused before anything is read ----------------------------------------
+
+void test("days and words nobody can use", async () => {
+  const guest = await person();
+  const gift = await row(guest, "rails_gift", "5:1", { ends: inDays(30) });
+  const move = { action: "move", email: guest.email, source: "rails_gift", sourceId: "5:1" };
+  await refused({ ...move, lastDay: dayIn(-1) }, "DATE_UNUSABLE");
+  await refused({ ...move, lastDay: "2038-01-17" }, "DATE_UNUSABLE");
+  await refused({ ...move, lastDay: "2036-02-30" }, "INPUT_INVALID");
+  const reasons = [
+    "no",
+    "asked by person@example.invalid",
+    "refund of ch_3ABCDEFGH",
+    "ended sub_1ABCDEFGH today",
+  ];
+  await mapInOrder(reasons, (reason) =>
+    refused({ ...move, lastDay: dayIn(60), reason }, "INPUT_INVALID"),
+  );
+  await refused({ ...move, lastDay: dayIn(60), supportReference: "a b" }, "INPUT_INVALID");
+  // Never a list, and never both.
+  await refused({ ...move, lastDay: dayIn(60), companyTeam: "7" }, "INPUT_INVALID");
+  await refused({ action: "end", companyTeam: ["7", "8"] }, "INPUT_INVALID");
+  await refused({ action: "end", email: guest.email }, "INPUT_INVALID");
+  await refused({ ...move, action: "end", source: "course_copy_merge" }, "INPUT_INVALID");
+  assert.equal(await ends(gift), inDays(30).toISOString());
+  // It had no end, so any day is less than that.
+  await bought(guest, "1998", "10");
+  const dated = await dryRun({
+    action: "move",
+    ...purchase(guest, "1998"),
+    lastDay: "2037-12-31",
+  });
+  assert.equal(dated.result["takesAway"], true);
+  assert.equal((await apply(dated, null)).refused, "CONFIRMATION_MISSING");
+  // Today still counts: they have it to the end of the day.
+  await done({ ...move, lastDay: dayIn(0) });
+  assert.equal(await ends(gift), inDays(1).toISOString());
+});
+
+void test("the list says what there is, in a private file only", async () => {
+  const member = await person();
+  await bought(member, "1501", "10");
+  await row(member, "rails_gift", "6:1", { closed: true });
+  await seat(member, "78", { ends: inDays(30) });
+  const { folder, plan } = await files();
+  const look = (request: object) => save(folder, { version: 1, action: "look", ...request });
+  const path = await look({ email: member.email });
+  assert.deepEqual(await run(["--request", path, "--plan", plan]), {
+    mode: "look",
+    people: 1,
+    rows: 3,
+    seats: 0,
+    refused: null,
+  });
+  const listed = z
+    .object({ rows: z.array(z.object({ sourceType: z.string(), sourceId: z.string() })) })
+    .parse(JSON.parse(await readFile(plan, "utf8")));
+  assert.deepEqual(
+    listed.rows.map((found) => found.sourceId).toSorted((a, b) => a.localeCompare(b)),
+    [`78:${member.rails}`, "1501", "6:1"].toSorted((a, b) => a.localeCompare(b)),
+  );
+  const team = await files();
+  await look({ companyTeam: "78" });
+  assert.equal((await run(["--request", path, "--plan", team.plan])).refused, null);
+  assert.equal(
+    (await run(["--request", path, "--plan", team.plan, "--apply"])).refused,
+    "INPUT_INVALID",
+  );
+});
+
+void test("only with the approval, and only the plan somebody read", async () => {
+  const buyer = await person();
+  const id = await bought(buyer, "1601", "10");
+  const plan = await dryRun({ action: "end", ...purchase(buyer, "1601") });
+  const args = applyArgs(plan);
+  delete process.env[APPROVAL];
+  await assert.rejects(runMemberAccess([...args, ...target], connect), /APPROVAL_REQUIRED/);
+  await assert.rejects(
+    runMemberAccess([...args, "--database", "another", "--branch", "main"], connect),
+    /WRONG_DATABASE/,
+  );
+  const wrong = args.map((arg) => (arg === plan.sha ? "0".repeat(64) : arg));
+  assert.equal((await run(wrong)).refused, "PLAN_MISMATCH");
+  // Another plan for the same request, a day later.
+  const text = await readFile(plan.files.plan, "utf8");
+  const old = { ...parsePlanText(text, plan.sha), createdAt: "2026-01-01T00:00:00.000Z" };
+  await writeFile(plan.files.plan, planText(old));
+  const late = args.map((arg) => (arg === plan.sha ? bridgeHash(planText(old)) : arg));
+  assert.equal((await run(late)).refused, "PLAN_EXPIRED");
+  assert.equal(await isClosed(id), false);
+});
+
+void test("something changed since the dry run", async () => {
+  const buyer = await person();
+  const first = await bought(buyer, "1701", "10");
+  const plan = await dryRun({ action: "end", ...purchase(buyer, "1701") });
+  const second = await secondRow(buyer, "1701", "11", first);
+  assert.equal((await apply(plan)).refused, "PLAN_MISMATCH");
+  assert.deepEqual([await isClosed(first), await isClosed(second)], [false, false]);
+});
+
+void test("a lost answer to the commit is found out by the same command", async () => {
+  const buyer = await person();
+  await bought(buyer, "1801", "10");
+  const plan = await dryRun({ action: "end", ...purchase(buyer, "1801") });
+  const losing =
+    (saves: boolean): Connect =>
+    async (options) => {
+      const deps = await connect(options);
+      const commit = deps.db.commit.bind(deps.db);
+      deps.db.commit = async () => {
+        if (saves) await commit();
+        else await deps.db.rollback();
+        throw new Error("lost, quoting person-1@example.invalid");
+      };
+      return deps;
+    };
+  assert.equal((await apply(plan, undefined, losing(false))).refused, "COMMIT_UNKNOWN");
+  assert.equal(await opens(buyer, 10), true);
+  assert.equal((await apply(plan, undefined, losing(true))).refused, "COMMIT_UNKNOWN");
+  assert.equal(await opens(buyer, 10), false);
+  assert.equal((await apply(plan))["already"], true);
+});
+
+void test("half a change is never saved", async () => {
+  const buyer = await person();
+  const first = await bought(buyer, "1901", "10");
+  const second = await secondRow(buyer, "1901", "11", first);
+  const plan = await dryRun({ action: "end", ...purchase(buyer, "1901") });
+  const breaking =
+    (error: Error): Connect =>
+    async (options) => {
+      const deps = await connect(options);
+      const query = deps.db.query.bind(deps.db);
+      let writes = 0;
+      Reflect.set(deps.db, "query", async (sql: string, values: unknown[]) => {
+        if (sql.startsWith("UPDATE") && ++writes === 2) throw error;
+        return query(sql, values);
+      });
+      return deps;
+    };
+  const broken = new Error("the connection is gone, quoting person-1@example.invalid");
+  assert.equal((await apply(plan, undefined, breaking(broken))).refused, "UNEXPECTED_FAILURE");
+  const deadlock = Object.assign(new Error("Deadlock"), { errno: 1213 });
+  assert.equal((await apply(plan, undefined, breaking(deadlock))).refused, "TRY_AGAIN");
+  assert.deepEqual([await isClosed(first), await isClosed(second)], [false, false]);
+  assert.equal((await apply(plan)).refused, null);
+});
+
+void test("a row that turns up while it waits isn't left open", async () => {
+  const buyer = await person();
+  const first = await bought(buyer, "1961", "10");
+  const plan = await dryRun({ action: "end", ...purchase(buyer, "1961") });
+  await db.beginTransaction();
+  await db.query("SELECT id FROM egghead_User WHERE id = ? FOR UPDATE", [buyer.userId]);
+  const waiting = apply(plan);
+  await new Promise((resolve) => {
+    setTimeout(resolve, 300);
+  });
+  await secondRow(buyer, "1961", "11", first);
+  await db.commit();
+  assert.equal((await waiting).refused, "PLAN_MISMATCH");
+  assert.equal(await isClosed(first), false);
+});
+
+void test("two at once: the second one finds out", async () => {
+  const buyer = await person();
+  const id = await bought(buyer, "1951", "10", { ends: inDays(30) });
+  const longer = await dryRun({
+    action: "move",
+    ...purchase(buyer, "1951"),
+    lastDay: dayIn(90),
+  });
+  const closing = await dryRun({ action: "end", ...purchase(buyer, "1951") });
+  // Somebody else holds the person, and changes the row before letting go.
+  await db.beginTransaction();
+  await db.query("SELECT id FROM egghead_User WHERE id = ? FOR UPDATE", [buyer.userId]);
+  await db.query(
+    "UPDATE egghead_Entitlement SET metadata = JSON_SET(metadata, '$.byHand', 'theirs') WHERE id = ?",
+    [id],
+  );
+  const waiting = apply(longer);
+  await new Promise((resolve) => {
+    setTimeout(resolve, 300);
+  });
+  await db.commit();
+  assert.equal((await waiting).refused, "PLAN_MISMATCH");
+  assert.equal((await apply(closing)).refused, "PLAN_MISMATCH");
+  assert.equal(await ends(id), inDays(30).toISOString());
+});

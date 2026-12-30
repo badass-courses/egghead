@@ -1,0 +1,503 @@
+// Access given, ended or dated by hand, for one person or one company team, and when that is
+// refused. No I/O here: member-access.ts reads the rows and writes what a plan says.
+import { z } from "zod";
+import { bridgeHash, canonicalBridge } from "../apps/web/src/access/access-bridge-model";
+import { managedAccessEnd } from "../apps/web/src/access/rails-access-delta";
+
+/** Every reason this script stops. Codes only: safe to print and to log. */
+export type AccessRefusal =
+  /** The request, plan or receipt isn't the approved one, or isn't usable. */
+  | "INPUT_INVALID"
+  | "PLAN_MISMATCH"
+  | "PLAN_EXPIRED"
+  /** Somebody would lose access, and `--confirm` doesn't name them. */
+  | "CONFIRMATION_MISSING"
+  /** The person or the team. */
+  | "PERSON_NOT_FOUND"
+  | "PERSON_BLOCKED"
+  | "PERSON_UNAVAILABLE"
+  | "TEAM_NOT_FOUND"
+  | "COURSE_NOT_FOUND"
+  /** The access. */
+  | "ALREADY_HAS_ACCESS"
+  | "NOTHING_OPEN"
+  | "NOTHING_TO_CHANGE"
+  | "KEPT_BY_A_PLAN"
+  | "MOVE_THE_WHOLE_TEAM"
+  | "RECORDS_DISAGREE"
+  | "SEVERAL_PURCHASES"
+  | "DATE_UNUSABLE"
+  /** Since the change an undo takes back. */
+  | "CHANGED_SINCE"
+  /** The database didn't say whether it committed. The same command finds out. */
+  | "COMMIT_UNKNOWN"
+  | "TRY_AGAIN";
+
+/** A plan's row, by our own names for it: never a Stripe id. */
+export type KeptBy = { readonly source: string; readonly sourceId: string };
+
+export class AccessRefused extends Error {
+  readonly code: AccessRefusal;
+  readonly keptBy: KeptBy | null;
+  constructor(code: AccessRefusal, keptBy: KeptBy | null = null) {
+    super(`member_access_refused: ${code}`);
+    this.name = "AccessRefused";
+    this.code = code;
+    this.keptBy = keptBy;
+  }
+}
+export function refuse(code: AccessRefusal, keptBy: KeptBy | null = null): never {
+  throw new AccessRefused(code, keptBy);
+}
+
+// --- The request --------------------------------------------------------------
+
+/** What this script writes. Every other source is somebody else's. */
+export const GIVEN = "given_by_hand";
+const PURCHASE = "rails_sellable_purchase";
+const SECOND_ROW = "course_copy_merge";
+const ROLE = "rails_user_role";
+const COMPANY = "rails_managed_subscription";
+const LIFETIME_ROLE = "lifetime_subscriber:";
+export const EVERYTHING_TYPE = "egghead_membership_access";
+export const COURSE_TYPE = "egghead_playlist_access";
+/** Stripe's messages keep these. Whatever this wrote, the next message would undo. */
+const PLANS = ["rails_account_subscription", "stripe_subscription"] as const;
+const BY_HAND = [
+  PURCHASE,
+  ROLE,
+  COMPANY,
+  GIVEN,
+  "rails_gift",
+  "rails_bare_pro_active",
+  "rails_legacy_basic_role",
+  "rails_legacy_subscription",
+] as const;
+
+const id = z.string().min(1).max(191);
+const hash = z.string().regex(/^[a-f0-9]{64}$/);
+const number = z.string().regex(/^[1-9][0-9]{0,11}$/);
+const day = z.iso.date();
+const email = z.string().trim().pipe(z.email().max(255));
+const asked = {
+  version: z.literal(1),
+  /** Goes into the row, for whoever looks at it in a year. So no address and no Stripe id. */
+  reason: z
+    .string()
+    .trim()
+    .min(5)
+    .max(200)
+    .refine((text) => !/@|\b[a-z]{2,6}_[A-Za-z0-9]{6,}/.test(text)),
+  /** The desk's case reference; never an address, name or provider id. */
+  supportReference: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
+  reviewer: z.string().trim().min(1).max(120),
+};
+/** One access of one person, by the two names it has in the list. */
+const one = { email, source: z.enum([...PLANS, ...BY_HAND]), sourceId: id };
+/** The last day they have it, in UTC. `none`: it never ends by itself. */
+const lastDay = z.union([day, z.literal("none")]);
+
+const changeRequest = z.union([
+  z.strictObject({
+    ...asked,
+    action: z.literal("give"),
+    email,
+    opens: z.literal("everything"),
+    lastDay,
+  }),
+  z.strictObject({
+    ...asked,
+    action: z.literal("give"),
+    email,
+    opens: z.literal("course"),
+    /** The course's number on the old site. */
+    course: number,
+    lastDay,
+  }),
+  /** Like everybody else on that team, and it ends with them. */
+  z.strictObject({
+    ...asked,
+    action: z.literal("give"),
+    email,
+    opens: z.literal("company_team"),
+    companyTeam: number,
+  }),
+  z.strictObject({ ...asked, action: z.literal("end"), ...one }),
+  z.strictObject({ ...asked, action: z.literal("end"), companyTeam: number }),
+  z.strictObject({ ...asked, action: z.literal("move"), ...one, lastDay }),
+  z.strictObject({ ...asked, action: z.literal("move"), companyTeam: number, lastDay: day }),
+  /** The team has paid to this day. It gets the usual days of grace on top. */
+  z.strictObject({ ...asked, action: z.literal("move"), companyTeam: number, paidTo: day }),
+]);
+export type ChangeRequest = z.infer<typeof changeRequest>;
+export const accessRequestSchema = z.union([
+  changeRequest,
+  z.strictObject({ version: z.literal(1), action: z.literal("look"), email }),
+  z.strictObject({ version: z.literal(1), action: z.literal("look"), companyTeam: number }),
+]);
+export type AccessRequest = z.infer<typeof accessRequestSchema>;
+export const requestSha256 = (request: ChangeRequest) => bridgeHash(canonicalBridge(request));
+
+// --- Rows ---------------------------------------------------------------------
+
+const metadata = z.record(z.string(), z.unknown());
+/** What a change can touch. Everything else about a row stays. */
+const stateSchema = z.strictObject({
+  expiresAt: z.iso.datetime().nullable(),
+  closed: z.boolean(),
+  metadata,
+});
+export type RowState = z.infer<typeof stateSchema>;
+const rowSchema = z.strictObject({
+  id,
+  entitlementType: z.string(),
+  userId: z.string().nullable(),
+  sourceType: z.string(),
+  sourceId: z.string(),
+  state: stateSchema,
+});
+export type AccessRow = z.infer<typeof rowSchema>;
+
+/** The key in a row's `metadata`: the last change by hand, whoever reads it. */
+export const BY_HAND_KEY = "byHand";
+
+const live = (row: AccessRow, now: number) =>
+  !row.state.closed && (row.state.expiresAt === null || Date.parse(row.state.expiresAt) > now);
+const isLifetimePurchase = (row: AccessRow) =>
+  row.sourceType === PURCHASE && row.entitlementType === EVERYTHING_TYPE;
+const isLifetimeRole = (row: AccessRow) =>
+  row.sourceType === ROLE && row.sourceId.startsWith(LIFETIME_ROLE);
+
+/**
+ * All rows of one person that stand for the same thing: a purchase with the second rows it
+ * got when courses were merged, and a lifetime membership with the role that came with it.
+ * One of them left open would keep all of it open.
+ */
+export function belongTogether(
+  rows: readonly AccessRow[],
+  source: string,
+  sourceId: string,
+): AccessRow[] {
+  const named = rows.filter((row) => row.sourceType === source && row.sourceId === sourceId);
+  if (named.length === 0) return refuse("NOTHING_OPEN");
+  if (named.some(isLifetimePurchase) || named.some(isLifetimeRole)) {
+    const purchases = rows.filter((row) => isLifetimePurchase(row) && !row.state.closed);
+    // The role stands for all of them, and nothing says which one it should go with.
+    if (new Set(purchases.map((row) => row.sourceId)).size > 1) refuse("SEVERAL_PURCHASES");
+    const ids = new Set([...named, ...purchases, ...rows.filter(isLifetimeRole)].map((r) => r.id));
+    return rows.filter((row) => ids.has(row.id));
+  }
+  if (source !== PURCHASE) return named;
+  const first = new Set(named.map((row) => row.id));
+  const second = rows.filter(
+    (row) =>
+      row.sourceType === SECOND_ROW &&
+      (first.has(String(row.state.metadata["fromEntitlementId"])) || row.sourceId === sourceId),
+  );
+  // Same purchase, but it names another first row: whose is it?
+  if (second.some((row) => !first.has(String(row.state.metadata["fromEntitlementId"]))))
+    refuse("RECORDS_DISAGREE");
+  return [...named, ...second];
+}
+
+// --- Dates --------------------------------------------------------------------
+
+/** The database can't store more. The import leaves out later dates for the same reason. */
+const LAST_DATE = Date.UTC(2038, 0, 17);
+const DAY = 24 * 60 * 60 * 1000;
+
+/** The first moment without access: the day after, in UTC. */
+function endOf(request: ChangeRequest, now: number): string | null {
+  const ends =
+    "paidTo" in request
+      ? managedAccessEnd({ currentPeriodEnd: request.paidTo, heldReason: null })
+      : "lastDay" in request && request.lastDay !== "none"
+        ? new Date(Date.parse(request.lastDay) + DAY).toISOString()
+        : null;
+  if (ends === null) return "paidTo" in request ? refuse("DATE_UNUSABLE") : null;
+  // To take access away there is `end`, which closes the row and says so.
+  if (Date.parse(ends) <= now || Date.parse(ends) > LAST_DATE) return refuse("DATE_UNUSABLE");
+  return ends;
+}
+
+// --- The plan -----------------------------------------------------------------
+
+export const PLAN_FORMAT = "egghead-member-access/v1";
+/** An approval is for the facts someone just read, so it doesn't keep. */
+export const PLAN_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const changeSchema = z.strictObject({
+  row: rowSchema.omit({ state: true }),
+  /** Null: the apply makes this row. */
+  before: stateSchema.nullable(),
+  after: stateSchema,
+});
+export type RowChange = z.infer<typeof changeSchema>;
+const personSchema = z.strictObject({ userId: id, email: z.string() });
+const planSchema = z.strictObject({
+  format: z.literal(PLAN_FORMAT),
+  createdAt: z.iso.datetime(),
+  /** Every changed row carries it, so an undo finds out whether somebody changed it since. */
+  changeId: z.uuid(),
+  undoes: z.uuid().nullable(),
+  /** The whole request, so its case, reason and reviewer are part of what is approved. */
+  requestSha256: hash,
+  target: hash,
+  live: z.boolean(),
+  action: z.enum(["give", "end", "move"]),
+  companyTeam: number.nullable(),
+  /** Addresses in clear: this file is private, and someone has to read them. */
+  people: z.array(personSchema).min(1),
+  /** Somebody has less afterwards. */
+  takesAway: z.boolean(),
+  /** What `--confirm` has to say then: the team's number, or this person's hash. */
+  confirm: z.string().min(1),
+  changes: z.array(changeSchema).min(1),
+  /** What else gives this one person access, by its source. It stays as it is. */
+  alsoHas: z.array(z.string()),
+});
+export type AccessPlan = z.infer<typeof planSchema>;
+export const planText = (plan: AccessPlan) => `${canonicalBridge(plan)}\n`;
+export const planSha256 = (plan: AccessPlan) => bridgeHash(planText(plan));
+export function parsePlanText(text: string, expected: string | undefined): AccessPlan {
+  if (!expected || bridgeHash(text) !== expected) return refuse("PLAN_MISMATCH");
+  return planSchema.safeParse(JSON.parse(text)).data ?? refuse("PLAN_MISMATCH");
+}
+
+/** Written before anything changes. With it, an undo can put everything back. */
+export const RECEIPT_FORMAT = "egghead-member-access-receipt/v1";
+export const accessReceiptSchema = z
+  .strictObject({
+    format: z.literal(RECEIPT_FORMAT),
+    planSha256: hash,
+    request: changeRequest,
+    plan: planSchema,
+  })
+  .refine(
+    ({ plan, request, ...receipt }) =>
+      receipt.planSha256 === planSha256(plan) &&
+      plan.undoes === null &&
+      plan.requestSha256 === requestSha256(request),
+  );
+export type AccessReceipt = z.infer<typeof accessReceiptSchema>;
+
+export type Person = z.infer<typeof personSchema> & {
+  /** Banned, erased, or with an address nobody can sign in with. */
+  readonly unavailable: boolean;
+  readonly blocked: boolean;
+};
+export type Facts = {
+  /** The one person, or everybody on the team. */
+  readonly people: readonly Person[];
+  /** All rows of the person, or all of the company team. */
+  readonly rows: readonly AccessRow[];
+  /** For one person's seat on a company team: all rows of that team. */
+  readonly team: readonly AccessRow[];
+  /** What a seat on another team opens for them, by its source. */
+  readonly seats: readonly { readonly source: string; readonly expiresAt: string | null }[];
+  readonly courseExists: boolean;
+};
+export type Draft = Pick<AccessPlan, "createdAt" | "changeId" | "target" | "live">;
+
+const personHash = (userId: string) => bridgeHash(userId).slice(0, 12);
+const less = ({ before, after }: RowChange) =>
+  before !== null &&
+  !before.closed &&
+  (after.closed ||
+    (after.expiresAt !== null &&
+      (before.expiresAt === null || Date.parse(after.expiresAt) < Date.parse(before.expiresAt))));
+const same = (a: RowState | null, b: RowState | null) => canonicalBridge(a) === canonicalBridge(b);
+
+/** The rows are where this plan found them, or where it puts them. */
+export const rowsAre = (
+  plan: AccessPlan,
+  when: "before" | "after",
+  rows: readonly AccessRow[],
+): boolean =>
+  plan.changes.every((change) =>
+    same(change[when], rows.find((row) => row.id === change.row.id)?.state ?? null),
+  );
+
+/** A company team's rows all end on the same day. Otherwise one of them was changed alone. */
+function teamEnd(open: readonly AccessRow[]) {
+  const ends = new Set(open.map((row) => row.state.expiresAt));
+  if (ends.size > 1) refuse("RECORDS_DISAGREE");
+  return [...ends][0] ?? null;
+}
+
+/** The company team one person's seat is on. */
+export function teamOfSeat(request: ChangeRequest): string | null {
+  if (request.action === "give")
+    return request.opens === "company_team" ? request.companyTeam : null;
+  if ("companyTeam" in request) return null;
+  if (request.source === COMPANY) return request.sourceId.split(":")[0] ?? null;
+  return request.source === GIVEN && request.sourceId.startsWith("company_team:")
+    ? (request.sourceId.split(":")[1] ?? null)
+    : null;
+}
+
+const lasts = (end: string | null, until: string | null) =>
+  end === null || (until !== null && Date.parse(end) >= Date.parse(until));
+
+/** The rows as they should be, without the note about who changed them. */
+function wanted(request: ChangeRequest, facts: Facts, draft: Draft): RowChange[] {
+  const now = Date.parse(draft.createdAt);
+  if (request.action === "give") {
+    const [person] = facts.people;
+    if (!person) return refuse("PERSON_NOT_FOUND");
+    if (request.opens === "course" && !facts.courseExists) refuse("COURSE_NOT_FOUND");
+    const team = facts.team.filter((row) => live(row, now));
+    if (request.opens === "company_team" && team.length === 0) refuse("TEAM_NOT_FOUND");
+    const ends = request.opens === "company_team" ? teamEnd(team) : endOf(request, now);
+    // A team without an end has nobody who ends it. Give it one first.
+    if (request.opens === "company_team" && ends === null) refuse("RECORDS_DISAGREE");
+    const course = request.opens === "course" ? request.course : null;
+    const has = facts.rows.filter(
+      (row) =>
+        live(row, now) &&
+        lasts(row.state.expiresAt, ends) &&
+        (course === null
+          ? row.entitlementType !== COURSE_TYPE && row.entitlementType !== QUARANTINE_TYPE
+          : row.entitlementType === COURSE_TYPE && row.state.metadata["sellableId"] === course),
+    );
+    if (has.length > 0 || (course === null && facts.seats.some((s) => lasts(s.expiresAt, ends))))
+      refuse("ALREADY_HAS_ACCESS");
+    const what =
+      request.opens === "course"
+        ? `course:${request.course}`
+        : request.opens === "company_team"
+          ? `company_team:${request.companyTeam}`
+          : "everything";
+    return [
+      {
+        row: {
+          id: `${GIVEN}:${draft.changeId}`,
+          entitlementType: course === null ? EVERYTHING_TYPE : COURSE_TYPE,
+          userId: person.userId,
+          sourceType: GIVEN,
+          sourceId: `${what}:${draft.changeId}`,
+        },
+        before: null,
+        after: {
+          expiresAt: ends,
+          closed: false,
+          // The access rule opens a course by these two.
+          metadata:
+            course === null
+              ? { source: GIVEN }
+              : { source: GIVEN, sellableType: "Playlist", sellableId: course },
+        },
+      },
+    ];
+  }
+  const whole = "companyTeam" in request;
+  if (!whole && (PLANS as readonly string[]).includes(request.source)) {
+    const { source, sourceId } = request;
+    const known = facts.rows.some((row) => row.sourceType === source && row.sourceId === sourceId);
+    return known ? refuse("KEPT_BY_A_PLAN", { source, sourceId }) : refuse("NOTHING_OPEN");
+  }
+  const rows = whole ? facts.rows : belongTogether(facts.rows, request.source, request.sourceId);
+  const open = rows.filter((row) => !row.state.closed);
+  if (whole && open.length === 0) refuse("TEAM_NOT_FOUND");
+  const change = (state: (row: AccessRow) => Partial<RowState>): RowChange[] =>
+    open.map(({ state: before, ...row }) => {
+      const after = { ...before, ...state({ ...row, state: before }) };
+      return { row, before, after };
+    });
+  if (request.action === "end") {
+    if (!open.some((row) => live(row, now))) refuse("NOTHING_OPEN");
+    return change(() => ({ closed: true }));
+  }
+  // One seat with a date of its own would stop the whole team's next renewal.
+  if (teamOfSeat(request) !== null) refuse("MOVE_THE_WHOLE_TEAM");
+  if (open.length === 0) refuse("NOTHING_OPEN");
+  // Half of it was closed before. A new date would only help the other half.
+  if (!whole && open.length < rows.length) refuse("RECORDS_DISAGREE");
+  if (whole) teamEnd(open);
+  const ends = endOf(request, now);
+  if (open.every((row) => row.state.expiresAt === ends)) refuse("NOTHING_TO_CHANGE");
+  return change(() => ({ expiresAt: ends }));
+}
+const QUARANTINE_TYPE = "egghead_legacy_pro_quarantine";
+
+/** Judge the request on the facts, and say exactly which rows change to what. */
+export function draftPlan(
+  draft: Draft,
+  request: ChangeRequest,
+  receipt: AccessReceipt | null,
+  facts: Facts,
+): AccessPlan {
+  const { createdAt, changeId } = draft;
+  const note = {
+    change: changeId,
+    action: receipt ? "undo" : request.action,
+    at: createdAt,
+    reason: request.reason,
+    supportReference: request.supportReference,
+    ...(receipt ? { undoes: receipt.plan.changeId } : {}),
+  };
+  const companyTeam =
+    request.action !== "give" && "companyTeam" in request ? request.companyTeam : null;
+  if (receipt) {
+    // Somebody who joined the team since would be left with another date than the rest.
+    const open = facts.rows.filter((row) => !row.state.closed).map((row) => row.id);
+    const ours = new Set(receipt.plan.changes.map((change) => change.row.id));
+    if (
+      !rowsAre(receipt.plan, "after", facts.rows) ||
+      (companyTeam !== null && open.some((row) => !ours.has(row)))
+    )
+      refuse("CHANGED_SINCE");
+  }
+  const team = facts.team.filter(
+    (row) => !row.state.closed && !receipt?.plan.changes.some((change) => change.row.id === row.id),
+  );
+  const changes = (
+    receipt
+      ? receipt.plan.changes.map(
+          ({ row, before, after }): RowChange => ({
+            row,
+            before: after,
+            after:
+              before === null
+                ? { ...after, closed: true }
+                : // The team may have paid since. A seat ends with its team.
+                  { ...before, expiresAt: team.length > 0 ? teamEnd(team) : before.expiresAt },
+          }),
+        )
+      : wanted(request, facts, draft)
+  ).map(({ row, before, after }) => ({
+    row,
+    before,
+    after: { ...after, metadata: { ...after.metadata, [BY_HAND_KEY]: note } },
+  }));
+  const gives = changes.some(({ before, after }) => !after.closed && (before?.closed ?? true));
+  if (gives && companyTeam === null) {
+    if (facts.people.some((person) => person.blocked)) refuse("PERSON_BLOCKED");
+    if (facts.people.some((person) => person.unavailable)) refuse("PERSON_UNAVAILABLE");
+  }
+  const now = Date.parse(createdAt);
+  const changed = new Set(changes.map((change) => change.row.id));
+  const [person] = facts.people;
+  return {
+    format: PLAN_FORMAT,
+    ...draft,
+    undoes: receipt?.plan.changeId ?? null,
+    requestSha256: requestSha256(request),
+    action: request.action,
+    companyTeam,
+    people: facts.people.map(({ userId, email: address }) => ({ userId, email: address })),
+    takesAway: changes.some(less),
+    confirm: companyTeam ?? personHash(person?.userId ?? refuse("PERSON_NOT_FOUND")),
+    changes,
+    alsoHas:
+      companyTeam === null
+        ? [
+            ...new Set([
+              ...facts.rows
+                .filter((row) => live(row, now) && !changed.has(row.id))
+                .map((row) => row.sourceType),
+              ...facts.seats.map((seat) => seat.source),
+            ]),
+          ].toSorted((a, b) => a.localeCompare(b))
+        : [],
+  };
+}
