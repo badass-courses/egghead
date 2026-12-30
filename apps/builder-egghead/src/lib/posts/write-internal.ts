@@ -17,6 +17,8 @@ import {
 	PostStateSchema,
 	postVersion,
 	updatePostSlug,
+	firstPublication,
+	wasPublic,
 } from '@/lib/posts'
 import { and, eq, inArray, isNull } from 'drizzle-orm'
 import { EggheadTag } from '../tags'
@@ -166,17 +168,18 @@ export async function writePostUpdateToDatabase(input: {
 	if (!sent.title && (!input.device || input.device.titleSupplied)) {
 		throw new Error('Title is required')
 	}
-	const postSlug = updatePostSlug(currentPost, sent.title)
 	requireIndexOpen()
 	const patch = sentFields(sent)
 	// A partial edit leaves a concurrent title and its address together.
 	const keepTitle = input.device && !input.device.titleSupplied
-	if (keepTitle) delete patch.title
+	if (keepTitle) {
+		delete patch.title
+		delete patch.slug
+	}
 	const changes = await savePostFields(
 		currentPost.id,
 		{
 			...patch,
-			...(!keepTitle && { slug: postSlug }),
 			...(chosenAccess && accessMarks(chosenAccess)),
 		},
 		{
@@ -185,8 +188,8 @@ export async function writePostUpdateToDatabase(input: {
 			videoResourceId: input.device?.videoResourceId,
 			publishing: action === 'publish',
 			checkCourseAccess: !!input.device?.reportAccess,
-			publicationFields: (row) =>
-				publicationFields(
+			publicationFields: (row) => {
+				const publication = publicationFields(
 					row,
 					currentPost,
 					sent.visibility,
@@ -194,7 +197,12 @@ export async function writePostUpdateToDatabase(input: {
 					lastKnownState,
 					input.device?.draftOnly,
 					input.device?.version,
-				),
+				)
+				if (keepTitle) return publication
+				// From the locked row: it may have been published since we read it.
+				const slug = updatePostSlug(row, sent.title, { ...patch, ...publication })
+				return { ...publication, slug }
+			},
 		},
 	)
 
@@ -345,11 +353,11 @@ function publicationFields(
 	}[action]
 	// Public timestamps disappear on archive or unpublish. Keep the first
 	// publication on the stored row so a later publish retains its feed date.
+	// Some older posts are out without a date. The feeds take the day the
+	// row was made for those, so a correction must not date them today.
 	const firstPublishedAt =
-		stored.firstPublishedAt ??
-		(stored.state === 'published'
-			? (stored.publishedAt ?? stored.published_at)
-			: null) ??
+		firstPublication(stored) ??
+		(wasPublic(stored) ? row.createdAt?.toISOString() : null) ??
 		(state === 'published' ? new Date().toISOString() : null)
 	const publishedAt = state === 'published' ? firstPublishedAt : null
 	return {
