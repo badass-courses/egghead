@@ -780,6 +780,18 @@ describe.skipIf(!mysqlUrl)("search:check", { timeout: 60_000 }, () => {
     expect(ids).not.toContain("lesson_5170");
   });
 
+  it("takes back what it added, also when the page has changed since", async () => {
+    await everything();
+    const before = await index.all();
+    expect(before.has("20")).toBe(false);
+    const written = (await act("add")).counts["written"];
+    expect(await idsNow()).toContain("20");
+    await change("rails-lesson-20", { visibility: "unlisted" });
+    const { counts } = await check("--restore", file("add"));
+    expect(counts).toMatchObject({ written, "page changed since, left alone": 0 });
+    expect(await index.all()).toEqual(before);
+  });
+
   it("puts back both entries of a page, also in different blocks", async () => {
     for (let i = 200; i < 241; i++) {
       await page(`many-${i}`, "lesson", { ...same, visibility: "unlisted", legacyRailsId: i }, `many-${i}`);
