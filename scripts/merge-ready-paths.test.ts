@@ -294,6 +294,8 @@ void test("a test file that quotes another one's path doesn't run it", () => {
   assert.deepEqual(launchedTests("scripts/merge-ready-paths.test.ts"), []);
 });
 
+const git = (cwd: string, ...args: string[]) =>
+  execFileSync("git", args, { cwd, env: gitEnv(), encoding: "utf8" });
 void test("it lists the repository's files, new ones and new folders too, without what git ignores", () => {
   const root = mkdtempSync(path.join(tmpdir(), "repo-files-"));
   const other = mkdtempSync(path.join(tmpdir(), "repo-hook-"));
@@ -316,8 +318,6 @@ void test("it lists the repository's files, new ones and new folders too, withou
     put(".gitignore", "out/\nnode_modules\n");
     put("out/x.test.js");
     put("gone.test.ts");
-    const git = (cwd: string, ...args: string[]) =>
-      execFileSync("git", args, { cwd, env: gitEnv(), encoding: "utf8" });
     // A hook of another repository runs this. That one must stay as it is.
     git(other, "init", "-q");
     writeFileSync(path.join(other, ".git/info/exclude"), "apps\n");
