@@ -1065,3 +1065,88 @@ void test("a deadlock retries a save three times at most and alerts only on exha
     await pool.query("RENAME TABLE offline TO egghead_User");
   }
 });
+
+void test("delivery schema preserves the list and current writes through rollback", async () => {
+  const migration = ddl("marketing/migrations/0002-marketing-delivery.sql");
+  const [apply, undo] = migration.split("-- Rollback SQL");
+  assert.ok(apply && undo);
+  const execute = async (source: string) => {
+    const statements = source
+      .split(";")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    assert.equal(statements.length, 2);
+    await mapInOrder(statements, (statement) => pool.query(statement));
+  };
+  const list = () => db.select().from(marketingOptOut).orderBy(marketingOptOut.id);
+  const before = await list();
+  assert.ok(before.some((r) => r.kind === "key"));
+  assert.ok(before.some((r) => r.endedAt));
+  await execute(apply.replace(/^--.*$/gm, ""));
+  assert.deepEqual(await list(), before);
+  const [columns] = await pool.query(`SELECT COLUMN_NAME AS field, COLUMN_TYPE AS type,
+      IS_NULLABLE AS nullable, COLLATION_NAME AS collationName
+    FROM information_schema.columns WHERE TABLE_SCHEMA = DATABASE() AND
+      (TABLE_NAME = 'egghead_MarketingSavedChoice' OR
+       (TABLE_NAME = 'egghead_MarketingOptOut' AND COLUMN_NAME = 'endConfirmedAt'))
+    ORDER BY TABLE_NAME, ORDINAL_POSITION`);
+  assert.deepEqual(columns, [
+    { field: "endConfirmedAt", type: "datetime(3)", nullable: "YES", collationName: null },
+    { field: "cioId", type: "varchar(255)", nullable: "NO", collationName: "ascii_bin" },
+    { field: "choices", type: "json", nullable: "NO", collationName: null },
+    { field: "readAt", type: "datetime(3)", nullable: "NO", collationName: null },
+    { field: "refusalId", type: "char(36)", nullable: "NO", collationName: "ascii_bin" },
+  ]);
+
+  const indexes = async () => {
+    const [rows] = await pool.query(`SELECT INDEX_NAME AS name,
+      GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX) AS cols
+      FROM information_schema.statistics WHERE TABLE_SCHEMA = DATABASE()
+      AND ((TABLE_NAME = 'egghead_MarketingOptOut'
+        AND INDEX_NAME IN ('MarketingOptOut_ended', 'MarketingOptOut_refused'))
+        OR TABLE_NAME = 'egghead_MarketingSavedChoice')
+      GROUP BY INDEX_NAME ORDER BY INDEX_NAME`);
+    return rows;
+  };
+  assert.deepEqual(await indexes(), [
+    { name: "MarketingOptOut_ended", cols: "endedAt,id" },
+    { name: "MarketingOptOut_refused", cols: "refusedAt,id" },
+    { name: "MarketingSavedChoice_refusal", cols: "refusalId" },
+    { name: "PRIMARY", cols: "cioId" },
+  ]);
+  const write = (eventId: string) =>
+    saveMarketingOptOut(db, { ...event, eventId, cioIds: [eventId] });
+  await write("schema-active");
+  const updated = await list();
+  const row = updated.find((r) => r.identifier === "schema-active");
+  assert.ok(row);
+  const [counts] = await pool.query(
+    "SELECT COUNT(endConfirmedAt) AS confirmations FROM egghead_MarketingOptOut",
+  );
+  assert.deepEqual(counts, [{ confirmations: 0 }]);
+  const choices = { topics: { topic_5: false }, channels: { email: true } };
+  const snapshot = (profile: string) =>
+    pool.execute(
+      "INSERT INTO egghead_MarketingSavedChoice (cioId,choices,readAt,refusalId) VALUES (?,?,?,?)",
+      [profile, JSON.stringify(choices), "2025-01-02 03:04:05.678", row.id],
+    );
+  await snapshot("Profile");
+  await snapshot("profile");
+  await assert.rejects(snapshot("Profile"), { code: "ER_DUP_ENTRY" });
+  const [saved] = await pool.query(`SELECT choices, MICROSECOND(readAt) AS micros, refusalId
+    FROM egghead_MarketingSavedChoice WHERE cioId = 'Profile'`);
+  assert.deepEqual(saved, [{ choices, micros: 678000, refusalId: row.id }]);
+
+  await pool.execute("DELETE FROM egghead_MarketingSavedChoice WHERE refusalId = ?", [row.id]);
+  await execute(undo.replace(/^-- /gm, ""));
+  assert.deepEqual(await indexes(), []);
+  assert.deepEqual(await list(), updated);
+  await assert.rejects(pool.query("SELECT 1 FROM egghead_MarketingSavedChoice"), {
+    code: "ER_NO_SUCH_TABLE",
+  });
+  await assert.rejects(pool.query("SELECT endConfirmedAt FROM egghead_MarketingOptOut"), {
+    code: "ER_BAD_FIELD_ERROR",
+  });
+  await write("schema-removed");
+  assert.ok((await list()).some((r) => r.identifier === "schema-removed"));
+});

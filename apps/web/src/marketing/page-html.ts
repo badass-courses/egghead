@@ -6,7 +6,7 @@ type Action = { contact: string } | { proof: string };
 export type Page =
   | Choice
   | { view: "auto" | "manual" | "topic"; contact: string }
-  | { view: "missing" | "confirmed" }
+  | { view: "missing" | "confirmed" | "closed" }
   | { view: "retry"; action: Action };
 const support = '<a href="mailto:support@egghead.io">support@egghead.io</a>';
 const topicHeading = "<h1>Do you want to stop our newsletters, announcements and offers?</h1>";
@@ -50,6 +50,9 @@ function content(page: Page): string {
         ${form({ proof: page.proof ?? "" }, "Yes, send me those emails")}`;
     case "confirmed":
       return "<h1>You’ll get our emails again.</h1><p>You can unsubscribe at any time.</p>";
+    case "closed":
+      return `<h1>We couldn’t turn your emails back on here.</h1>
+        <p>Please email ${support} from the address you want them at.</p>`;
     case "support":
       return `<h1>We couldn’t turn your emails back on here.</h1>
         <p>Please <a href="/login">sign in</a> and open this page again, or email ${support} from the address you want them at.</p>`;

@@ -180,6 +180,13 @@ with test recipients before the release operator sets
 the list as well as insert rows. This setting requires the existing list
 switch and keys. It never enables marketing sends.
 
+The pages setting only opens the way out. `EGGHEAD_MARKETING_CONFIRM=true`
+also opens the way back: the undo button on the receipt, the offer on
+`/confirmed` and `POST /api/marketing/confirm`. It does nothing while the
+pages are off. Without it the receipt and `/confirmed` name Support, and the
+POST refuses every receipt, including one issued before the setting changed.
+Unset it on its own to close the way back and keep unsubscribing open.
+
 An ordinary link shows a form. The script submits it as soon as the page
 is active, even if the logo is still loading. Without the script or for a
 topic that needs confirmation, the visitor clicks the button. The link names a
@@ -237,6 +244,11 @@ drain pending checks and unset the switch. A disabled webhook misses events.
 - A report without a recipient may repeat our own mark. Queue a fresh
   profile read for every such unsubscribe and every preference change,
   regardless of timestamp. Acknowledge only after the job is accepted.
+- If an unsubscribe without a recipient still shows mail enabled, wait
+  ten minutes and read again. Save a refusal under the original event key.
+  If both reads allow mail and the event has no saved refusal, review
+  `marketing-report-unsubscribe-unconfirmed` by event reference. Leave the
+  local choices alone. An empty topic change needs only one read.
 - The receiver never assigns an account. When addresses, proven links or
   profile IDs disagree, keep each identity in a separate event. A conflict
   repeats the `marketing-report-conflict` alert on retry. If a restart
