@@ -11,7 +11,8 @@
  *
  * `--save` writes a copy of the whole index. With an action there's a second file, with
  * `.changes` at its end: every entry the action touches, before and after. `--restore`
- * takes the first name and puts those back. An entry that was saved in between stays.
+ * takes the first name and puts those back. An entry that was saved in between stays, and
+ * nothing comes back whose page has changed or has another entry by now.
  * The files hold whole entries, so they go into a folder only you can read. `--list`
  * writes what each action would do, for reading.
  *
@@ -112,7 +113,7 @@ async function run() {
 		show(
 			await write(
 				collection,
-				changes.map(({ id, before, after }) => ({ id, before: after, after: before })),
+				changes.map(({ id, before, after, row }) => ({ id, before: after, after: before, row })),
 				'Run the same --restore again.',
 			),
 		)
@@ -157,7 +158,7 @@ async function run() {
 	if (!save || !action) return
 	writePrivate(
 		changesOf(save),
-		actions[action].map(({ id, before, after }) => ({ id, before, after })),
+		actions[action].map(({ id, before, after, row }) => ({ id, before, after, row })),
 	)
 	console.log('')
 	show(await write(collection, actions[action], `To take them back: --restore ${save}`))

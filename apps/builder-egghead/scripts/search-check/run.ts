@@ -107,6 +107,7 @@ async function readRows(ids?: string[]) {
 				...(ids ? [inArray(contentResource.id, ids)] : []),
 			),
 		)
+		.orderBy(asc(contentResource.id))
 	if (!rows.length && !ids) throw new SearchCheckError('No data: the database has no pages')
 	return rows
 }
@@ -295,30 +296,32 @@ async function entriesNow(collection: Collection, ids: string[]) {
 const isSame = (one: Entry | null | undefined, other: Entry | null | undefined) =>
 	isDeepStrictEqual(one ? plain(one) : null, other ? plain(other) : null)
 
-/** An entry of this page, under any of its names. */
-async function isInSearch(collection: Collection, row: Row) {
+/** Whether the page has another entry by now, under any of its names. Not one of `mine`. */
+async function isInSearch(collection: Collection, { row, after }: Change, mine: Set<string>) {
+	if (!after) return false
+	const wanted = row ? anywhere(row) : [{ slugs: [`${after.slug}`], kinds: [after.type] }]
 	const { hits = [] } = await collection
 		.documents()
-		.search({ q: '*', filter_by: filterFor(anywhere(row)), per_page: 1 })
-	return hits.length > 0
+		.search({ q: '*', filter_by: filterFor(wanted), per_page: 50 })
+	return hits.some(({ document }) => !mine.has(EntryLine.parse(document).id))
 }
 
-/** What's left to do of a block, right before it's written. */
-async function lookAgain(collection: Collection, part: Change[]) {
+/** What's left to do of a block. Its entries and pages are read last, right before it's written. */
+async function lookAgain(collection: Collection, part: Change[], mine: Set<string>) {
+	const elsewhere = await Promise.all(
+		part.map((change) => !change.before && isInSearch(collection, change, mine)),
+	)
 	const now = await entriesNow(collection, part.map(({ id }) => id))
+	const ids = part.flatMap(({ row }) => row?.id ?? [])
+	const rows = new Map((ids.length ? await readRows(ids) : []).map((row) => [row.id, row]))
+
 	const already = part.filter(({ id, after }) => isSame(now.get(id), after))
 	const asRead = part.filter(
-		(change) => !already.includes(change) && isSame(now.get(change.id), change.before),
+		(change, i) =>
+			!already.includes(change) && !elsewhere[i] && isSame(now.get(change.id), change.before),
 	)
-	const ids = asRead.flatMap(({ row }) => row?.id ?? [])
-	const rows = new Map((ids.length ? await readRows(ids) : []).map((row) => [row.id, row]))
-	const samePage = asRead.filter(({ row }) => !row || isDeepStrictEqual(rows.get(row.id), row))
-	const ours: Change[] = []
-	for (const change of samePage) {
-		const isNew = !change.before && change.row
-		if (!isNew || !(await isInSearch(collection, isNew))) ours.push(change)
-	}
-	const pageChanged = asRead.length - samePage.length
+	const ours = asRead.filter(({ row }) => !row || isDeepStrictEqual(rows.get(row.id), row))
+	const pageChanged = asRead.length - ours.length
 	return {
 		ours,
 		already: already.length,
@@ -333,9 +336,10 @@ async function lookAgain(collection: Collection, part: Change[]) {
  */
 export async function write(collection: Collection, changes: Change[], wayBack: string) {
 	const result = { written: 0, already: 0, savedSince: 0, pageChanged: 0 }
+	const mine = new Set(changes.map(({ id }) => id))
 	for (const part of chunks(changes, 40)) {
 		try {
-			const { ours, ...rest } = await lookAgain(collection, part)
+			const { ours, ...rest } = await lookAgain(collection, part, mine)
 			await writePart(collection, ours)
 			result.written += ours.length
 			result.already += rest.already
@@ -366,10 +370,24 @@ async function writePart(collection: Collection, ours: Change[]) {
 		)
 }
 
+const maybe = z.string().nullable()
+const RowLine = z.strictObject({
+	id: z.string(),
+	type: z.string(),
+	postType: maybe,
+	slug: maybe,
+	state: maybe,
+	visibility: maybe,
+	visibilityState: maybe,
+	lesson: maybe,
+	playlist: maybe,
+	podcast: maybe,
+}) satisfies z.ZodType<Row>
 const ChangeLine = z.object({
 	id: z.string(),
 	before: EntryLine.nullable(),
 	after: EntryLine.nullable(),
+	row: RowLine.optional(),
 })
 export const readChanges = (path: string) =>
 	asLines(readFileSync(path, 'utf8')).map((line) => ChangeLine.parse(JSON.parse(line)))

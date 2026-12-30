@@ -170,19 +170,36 @@ export function pairs(rows: Row[], entries: Entry[], order: ReadonlyMap<string, 
 	const pages = [
 		...Map.groupBy(rows.filter(({ slug }) => slug), (row) => at(typeOf(row), row.slug ?? '')).values(),
 	].map((same) => ({ same, front: best(same) }))
-	const shown = new Set(pages.map(({ front }) => front))
-	// Missing once, however many rows it has, and only if none of them has an entry.
-	// Then the row it shows decides whether it's listed, not one behind it.
+	const shownAt = Map.groupBy(
+		pages.flatMap(({ front }) => (front && opens(front) ? [front] : [])),
+		({ slug }) => slug ?? '',
+	)
+	const addresses = new Set(entries.map((entry) => at(entry.type, addressOf(entry))))
+	// Missing once, however many rows it has, and only if none of them has an entry, and
+	// none is at its address. Then the row it shows decides whether it's listed, not one
+	// behind it.
 	const missing = pages.flatMap(({ same, front }) =>
-		front && isListed(front) && !same.some(({ id }) => entriesOf.has(id)) ? [front] : [],
+		front &&
+		isListed(front) &&
+		!same.some(({ id }) => entriesOf.has(id)) &&
+		!addresses.has(at(typeOf(front), front.slug ?? ''))
+			? [front]
+			: [],
 	)
 	return {
 		found,
 		twice,
 		alone,
 		missing,
-		/** Whether it's this row that the page shows. */
-		isShown: (row: Row) => shown.has(row),
+		/**
+		 * Whether people see another row at the entry's address, though its number is this
+		 * one's. If nothing is there any more, the address of this row decides.
+		 */
+		leadsElsewhere: ({ entry, row }: Pair) => {
+			const there = shownAt.get(addressOf(entry)) ?? shownAt.get(row.slug ?? '') ?? []
+			const ofItsType = there.filter((front) => typeOf(front) === entry.type)
+			return there.length > 0 && !(ofItsType.length ? ofItsType : there).includes(row)
+		},
 	}
 }
 type Pair = { entry: Entry; row: Row }
@@ -203,7 +220,7 @@ export function needOrder(rows: Row[]) {
 
 /** What to do about each of them. */
 export function sortOut(rows: Row[], entries: Entry[], order: ReadonlyMap<string, number>) {
-	const { found, twice, alone, missing, isShown } = pairs(rows, entries, order)
+	const { found, twice, alone, missing, leadsElsewhere } = pairs(rows, entries, order)
 	const unwanted = (entry: Entry) => isNotWanted(entry.type, addressOf(entry))
 	const recordedAgain = (entry: Entry) => RECORDED_AGAIN.has(entry.id)
 	// A copy only goes when people still find the full one, by an entry of its own.
@@ -221,10 +238,20 @@ export function sortOut(rows: Row[], entries: Entry[], order: ReadonlyMap<string
 		...alone,
 	].filter(unwanted)
 	// A save in the builder takes these out too.
-	const isHidden = ({ row }: Pair) => opens(row) && saysUnlisted(row.visibility) && isShown(row)
-	const hidden = [...found, ...twice].filter((pair) => !unwanted(pair.entry) && isHidden(pair))
-	const paired = found.filter((pair) => !unwanted(pair.entry) && !hidden.includes(pair))
-	const second = twice.filter((pair) => !unwanted(pair.entry) && !hidden.includes(pair))
+	const isHidden = ({ row }: Pair) => opens(row) && saysUnlisted(row.visibility)
+	const hidden = [...found, ...twice].filter(
+		(pair) => !unwanted(pair.entry) && !leadsElsewhere(pair) && isHidden(pair),
+	)
+	const ofOthers = found.filter((pair) => !unwanted(pair.entry) && leadsElsewhere(pair))
+	const paired = found.filter(
+		(pair) => !unwanted(pair.entry) && !hidden.includes(pair) && !ofOthers.includes(pair),
+	)
+	// Two rows of a page can each have an entry too. The one it shows is the first.
+	const sharing = Map.groupBy([...paired, ...ofOthers], ({ entry }) => at(entry.type, addressOf(entry)))
+	const second = [
+		...twice.filter((pair) => !unwanted(pair.entry) && !hidden.includes(pair)),
+		...[...sharing.values()].flatMap(([, ...others]) => others),
+	]
 	const canAdd = (row: Row) => ['lesson', 'course', 'talk'].includes(kindOfRow(row))
 	const wanted = missing.filter((row) => !isNotWanted(typeOf(row), row.slug ?? ''))
 
@@ -246,6 +273,7 @@ export function sortOut(rows: Row[], entries: Entry[], order: ReadonlyMap<string
 			),
 			"is a copy, and the full one isn't in search": copies.filter((entry) => !canGo(entry)),
 			'is there a second time': second.map(({ entry }) => entry),
+			'its address shows another row': ofOthers.map(({ entry }) => entry),
 			// Search on the site leaves tips out, so this is how people find them.
 			'forwards to a tip': paired
 				.map(({ entry }) => entry)

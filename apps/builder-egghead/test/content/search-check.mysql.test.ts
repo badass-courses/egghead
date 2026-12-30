@@ -446,6 +446,40 @@ describe.skipIf(!mysqlUrl)("search:check", { timeout: 60_000 }, () => {
     await page("in-front", "lesson", same, "shared");
     await link("course", "in-front", 3);
     await index.put(oldEntry("lesson_32", "shared"));
+    // Their number is one row's, and their address leads to another: to one that is
+    // listed, to one that comes first, and to a tip.
+    await page("moved", "lesson", { ...same, visibility: "unlisted", legacyRailsId: 44 }, "moved-to");
+    await page("still-there", "lesson", same, "left-behind");
+    await index.put(oldEntry("lesson_44", "left-behind"));
+    await page("by-number", "lesson", { ...same, title: "Not this", legacyRailsId: 45 }, "one-address");
+    await page("before-it", "lesson", same, "one-address");
+    await link("course", "before-it", 4);
+    await index.put(oldEntry("lesson_45", "one-address"));
+    await page("post_tip48", "post", { ...same, postType: "tip", eggheadLessonId: 48, access: "pro" }, "tip-there");
+    await index.put(oldEntry("48", "tip-there", { type: "tip" }));
+    await page("gone-48", "lesson", { ...same, title: "Not this", state: "retired", legacyRailsId: 48 }, "gone-48");
+    await index.put(oldEntry("lesson_48", "tip-there"));
+    // Its address is gone, and the page of its number's row shows another one.
+    await page("behind-49", "lesson", { ...same, visibility: "unlisted", legacyRailsId: 49 }, "now-here");
+    await page("front-49", "lesson", same, "now-here");
+    await link("course", "front-49", 6);
+    await index.put(oldEntry("lesson_49", "was-here"));
+    // At its address is a page nobody can open: then its number is right.
+    await page("closed-50", "lesson", { ...same, state: "draft" }, "closed-there");
+    await page("open-50", "lesson", { ...same, legacyRailsId: 50 }, "open-here");
+    await index.put(oldEntry("lesson_50", "closed-there"));
+    // Two rows of a page, and each has an entry.
+    for (const n of [46, 47]) {
+      await page(`row-${n}`, "lesson", { ...same, legacyRailsId: n }, "two-rows");
+    }
+    await link("course", "row-47", 5);
+    await index.put(oldEntry("lesson_46", "two-rows"));
+    await index.put(
+      oldEntry("lesson_47", "two-rows", {
+        belongs_to_resource_title: "The course",
+        belongs_to_resource_slug: "the-course",
+      }),
+    );
     // A course twice: that's not the builder's own beside the old one.
     await index.put(oldEntry("30", "the-course", { type: "playlist", title: "The course", name: "The course" }));
   }
@@ -457,8 +491,8 @@ describe.skipIf(!mysqlUrl)("search:check", { timeout: 60_000 }, () => {
     expect(code).toBe(0);
     expect(await index.all()).toEqual(before);
     expect(counts).toEqual({
-      "entries in search": 28,
-      "pages in the database": 37,
+      "entries in search": 36,
+      "pages in the database": 49,
       "to add": 4,
       "to correct": 5,
       title: 3,
@@ -474,11 +508,12 @@ describe.skipIf(!mysqlUrl)("search:check", { timeout: 60_000 }, () => {
       "its page is unlisted": 1,
       "has no row, a person decides": 1,
       "is a copy, and the full one isn't in search": 1,
-      "is there a second time": 3,
+      "is there a second time": 4,
+      "its address shows another row": 6,
       "forwards to a tip": 1,
       "names another teacher than our record, a person decides": 1,
       "has a page that doesn't open": 1,
-      "is unlisted now": 2,
+      "is unlisted now": 1,
       "is missing, of a kind this leaves alone": 1,
       "is missing, and a copy": 2,
       "is unlisted by its second mark only": 2,
@@ -501,6 +536,13 @@ describe.skipIf(!mysqlUrl)("search:check", { timeout: 60_000 }, () => {
         "lesson_31",
         "lesson_32",
         "lesson_34",
+        "lesson_44",
+        "lesson_45",
+        // Both a second one, and of a row its page doesn't show.
+        "lesson_46",
+        "lesson_46",
+        "lesson_48",
+        "lesson_49",
         "playlist_30",
         "playlist_41",
         "post_talked",
@@ -720,6 +762,37 @@ describe.skipIf(!mysqlUrl)("search:check", { timeout: 60_000 }, () => {
     expect(await idsNow()).not.toContain("21");
   });
 
+  it("puts nothing back that has changed, or that is there by another name", async () => {
+    await everything();
+    await act("remove");
+    await change("hidden", { visibility: "public" });
+    await index.put(oldEntry("somewhere-else", "egghead-an-introduction-to-faunadb"));
+    const { code, counts } = await check("--restore", file("remove"));
+    expect(code).toBe(0);
+    expect(counts).toMatchObject({
+      written: 1,
+      "saved by somebody since, left alone": 1,
+      "page changed since, left alone": 1,
+    });
+    const ids = await idsNow();
+    expect(ids).toContain("playlist_40");
+    expect(ids).not.toContain("lesson_27");
+    expect(ids).not.toContain("lesson_5170");
+  });
+
+  it("puts back both entries of a page, also in different blocks", async () => {
+    for (let i = 200; i < 241; i++) {
+      await page(`many-${i}`, "lesson", { ...same, visibility: "unlisted", legacyRailsId: i }, `many-${i}`);
+      await index.put(oldEntry(`${i}`, `many-${i}`, { type: "lesson" }));
+      await index.put(oldEntry(`lesson_${i}`, `many-${i}`));
+    }
+    const before = await index.all();
+    expect((await act("remove")).counts["written"]).toBe(82);
+    expect(await idsNow()).toEqual([]);
+    expect((await check("--restore", file("remove"))).counts["written"]).toBe(82);
+    expect(await index.all()).toEqual(before);
+  });
+
   it("says how far it came when search stops answering", async () => {
     for (let i = 100; i < 145; i++) await page(`many-${i}`, "lesson", { legacyRailsId: i });
     await index.put(oldEntry("lesson_123", "slug-of-many-123"));
@@ -742,13 +815,15 @@ describe.skipIf(!mysqlUrl)("search:check", { timeout: 60_000 }, () => {
     await everything();
     if (!fake) return;
     const { hooks, put } = fake;
-    let isFirst = true;
-    hooks.beforeSearch = async () => {
-      if (!isFirst) return;
-      isFirst = false;
+    const happens = async () => {
       await change("rails-lesson-20", { visibility: "unlisted" });
       // Somebody's save, which went to another place.
       await put(oldEntry("lesson_21", "slug-of-post_new"));
+    };
+    let once: Promise<void> | undefined;
+    // While it asks for the pages under all their names. Only the ids alone come later.
+    hooks.beforeSearch = async (filter) => {
+      if (!filter.startsWith("id:=")) await (once ??= happens());
     };
     const { code, counts } = await act("add");
     expect(code).toBe(0);

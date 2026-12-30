@@ -26,7 +26,7 @@ export async function fakeTypesenseServer(collection: string) {
   const hooks = {
     down: false,
     cut: false,
-    beforeSearch: async (): Promise<void> => {},
+    beforeSearch: async (_filter: string): Promise<void> => {},
     afterWrite: () => {},
   };
   const base = `/collections/${collection}`;
@@ -45,7 +45,7 @@ export async function fakeTypesenseServer(collection: string) {
       if (call === "GET /documents/export")
         return answer(200, (hooks.cut ? all.slice(1) : all).map((entry) => JSON.stringify(entry)).join("\n"), "text/plain");
       if (call === "GET /documents/search") {
-        await hooks.beforeSearch();
+        await hooks.beforeSearch(filter);
         const hits = [...entries.values()].filter(reads(filter)).slice(0, Number(url.searchParams.get("per_page") ?? 10));
         return answer(200, JSON.stringify({ hits: hits.map((document) => ({ document })) }));
       }
