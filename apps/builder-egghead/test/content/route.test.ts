@@ -121,6 +121,7 @@ const writes = [
   "set_tags",
   "get_course",
   "set_course_lessons",
+  "delete_empty_section",
   "set_author",
   "get_transcript",
   "set_transcript",
@@ -150,6 +151,9 @@ async function toolsWithSettings(missing?: string) {
     expect(description("get_transcript")).toMatch(/no words.*redo_transcript/i);
     expect(description("set_transcript")).toMatch(/punctuated_word.*sentence.*text/i);
     expect(description("redo_transcript")).toMatch(/replaces.*corrections.*while.*wait/i);
+    const remove = listed.result.tools.find((tool: { name: string }) => tool.name === "delete_empty_section");
+    expect(remove.annotations.destructiveHint).toBe(true);
+    expect(remove.inputSchema.required).toEqual(["id", "sectionId", "lastKnown"]);
     for (const name of ["get_post", "update_post", "publish_post"])
       expect(description(name)).toMatch(/lesson list.*order/i);
   }
