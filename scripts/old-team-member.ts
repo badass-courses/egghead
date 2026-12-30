@@ -384,9 +384,10 @@ async function readPerson(
   const [row] = rows;
   // One whose date is over gives nobody anything. An add leaves it, and so does its undo.
   const live = open.filter((found) => found.live === 1);
-  // Something else than the import gave them this. It isn't ours to close.
-  if (!gives && !live.every(imported)) return refuse("TEAM_RECORDS_DISAGREE");
-  const closes = receipt ? live : open.filter(imported);
+  const closes = receipt ? live : open;
+  // Something else than the import gave them this. It isn't ours to close, and with a new date
+  // it would bring them back.
+  if (!gives && !closes.every(imported)) return refuse("TEAM_RECORDS_DISAGREE");
   const canonical = parseBetaAuthEmail(user.email);
   const readers = mysqlSignupRouteReaders(db);
   const email = normalizeSuppressionEmail(user.email);

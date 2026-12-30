@@ -29,7 +29,7 @@ export interface MissedChange {
   readonly until: string | null;
   /** Whether they'd start or stop running that team. Null when that stays as it is. */
   readonly owner: "starts" | "stops" | null;
-  /** Of the whole op, so that a yes is for exactly this one. */
+  /** Of the whole op: a yes is for this one, and not for another with the same key. */
   readonly opSha256: string;
 }
 const grantChange = (kind: DeltaOpKind): MissedChange["grant"] => {

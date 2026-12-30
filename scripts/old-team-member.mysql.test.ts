@@ -1126,9 +1126,9 @@ void test("somebody whose old grant only ran out can come back, and an undo leav
   await seat(team, former, { onTeam: false });
   const [old, gift] = [`over-${team.n}`, `over-gift-${team.n}`];
   await ownGrant(team, former, old, { ends: inDays(-40) });
+  assert.deepEqual((await remove(fake, team, former.email)).refusals, ["NOT_ON_TEAM"]);
   await ownGrant(team, former, gift, { ends: inDays(-40), source: "manual" });
   const before = [await grantOf(old), await grantOf(gift)];
-  assert.deepEqual((await remove(fake, team, former.email)).refusals, ["NOT_ON_TEAM"]);
   const back = await add(fake, team, former.email);
   assert.deepEqual(back.refusals, []);
   assert.deepEqual(await back.apply(), applied());
@@ -1158,14 +1158,20 @@ void test("what comes alive again after an add is closed by its undo", async () 
 void test("taking somebody out also closes what only ran out, so it can't come alive again", async () => {
   const fake = fakeStripe();
   const team = await teamOf(fake);
-  const [old, gift] = [`ran-out-${team.n}`, `ran-out-gift-${team.n}`];
+  const old = `ran-out-${team.n}`;
   await ownGrant(team, team.mate, old, { ends: inDays(-40) });
-  await ownGrant(team, team.mate, gift, { ends: inDays(-40), source: "manual" });
   const out = await remove(fake, team, team.mate.email);
   assert.deepEqual(await out.apply(), applied());
   assert.equal((await grantOf(old))?.["open"], 0);
-  assert.equal((await grantOf(gift))?.["open"], 1);
   assert.deepEqual(await opens(team.mate.userId), []);
+
+  // Not the import's: it can't be closed here, so nobody is taken out over it.
+  const other = await teamOf(fake);
+  await ownGrant(other, other.mate, `ran-out-gift-${other.n}`, {
+    ends: inDays(-40),
+    source: "manual",
+  });
+  await refuses(remove(fake, other, other.mate.email), "TEAM_RECORDS_DISAGREE");
 });
 
 void test("the team: every reason it isn't one this command changes", async () => {
