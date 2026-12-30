@@ -1455,7 +1455,7 @@ void test("the choices saved before their mail was stopped go with the refusals,
     await w.listed(OLD_ONLY, "101");
     await w.db.query(await migration("marketing/migrations/0001-marketing-opt-out"));
     const delivery = await readFile(
-      new URL("./fixtures/erasure-cb/marketing-delivery.sql", import.meta.url),
+      new URL("../apps/web/src/marketing/migrations/0002-marketing-delivery.sql", import.meta.url),
       "utf8",
     );
     await sequence(
@@ -1523,6 +1523,13 @@ void test("the choices saved before their mail was stopped go with the refusals,
     await refused("link-9", "d", "user", "a-member");
     assert.deepEqual(await holds(), shared);
     await w.db.query("DELETE FROM egghead_MarketingOptOut WHERE id IN ('link-0','link-9')");
+    // So many that not all of them are read: the list's word about one could be missed.
+    const many = Array.from({ length: 99 }, (_, n) => `a-${String(n).padStart(3, "0")}`);
+    await sequence(many, async (profile) => {
+      await saved(profile, "own-1");
+    });
+    assert.deepEqual(await holds(), shared);
+    await w.db.query("DELETE FROM egghead_MarketingSavedChoice WHERE cioId LIKE 'a-%'");
     // The list says that the profile is a member's.
     await refused("link-1", "c", "cio", "profile-1");
     await refused("link-2", "c", "user", "a-member");

@@ -160,6 +160,7 @@ export async function readRefusals(
     choices: [...choices.keys()].toSorted(),
     shared:
       all.length > MOST ||
+      choices.size > MOST ||
       profilesOf("cio") > 1 ||
       profilesOf("contact") > 1 ||
       all.some(

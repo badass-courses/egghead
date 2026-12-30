@@ -846,11 +846,17 @@ export async function buildPlan(input: {
       // unless the other one is somebody else's or nobody knows whose.
       const own = new Set(selected.get(marketing));
       // A mailbox can have been several members'. Its refusal alone doesn't say which, and
-      // neither does the copy that somebody got by signing up with it.
+      // neither does the copy that somebody got by signing up with it. One that has ended
+      // isn't copied any more, so nothing would name the member who had it.
       const sure = (row: Row) =>
         own.has(row) &&
-        ((row["kind"] !== "address" && !copied(row)) || !otherMembers.has(row["eventKey"]));
-      const maybe = (row: Row) => own.has(row) || (copied(row) && events.has(row["eventKey"]));
+        ((row["kind"] !== "address" && !copied(row)) || !otherMembers.has(row["eventKey"])) &&
+        (row["kind"] !== "address" || row["endedAt"] === null);
+      const copiedFrom = new Set([...own].filter(copied).map((row) => row["originalId"]));
+      const maybe = (row: Row) =>
+        own.has(row) ||
+        copiedFrom.has(row["id"] ?? null) ||
+        (copied(row) && events.has(row["eventKey"]));
       const unclear: string[] = [];
       selected.set(
         savedChoices,

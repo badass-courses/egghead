@@ -7895,7 +7895,7 @@ void test("marketing erasure leaves the other member's address intact when only 
 async function savedChoicesTarget(f: Awaited<ReturnType<typeof setup>>) {
   await marketingTarget(f);
   const sql = await readFile(
-    new URL("./fixtures/erasure-cb/marketing-delivery.sql", import.meta.url),
+    new URL("../apps/web/src/marketing/migrations/0002-marketing-delivery.sql", import.meta.url),
     "utf8",
   );
   const statements = sql.replace(/^--.*$/gm, "").split(";");
@@ -7965,6 +7965,12 @@ void test("saved marketing choices go with the person, by the refusal or the pro
       ["mailbox", "three", "address", address],
       ["other", "four", "user", "other"],
       ["other-profile", "four", "cio", "known"],
+      // Somebody signed up at an address this member had: their own refusal is still theirs.
+      ["direct", "five", "user", "target"],
+      ["their-copy", "five", "user", "other", "test", "direct"],
+      // The other way round. The mailbox's refusal goes, and the other member's own stays.
+      ["mailbox-now", "six", "address", address],
+      ["their-direct", "six", "user", "other"],
     ]);
     await seedChoices(f, [
       // By the member's own refusal, with no line about the profile. Two of one refusal.
@@ -7972,32 +7978,34 @@ void test("saved marketing choices go with the person, by the refusal or the pro
       ["by-member-too", "member"],
       ["by-contact", "contact"],
       ["by-mailbox", "mailbox"],
+      ["by-direct", "direct"],
       // By the profile: the refusal it was saved for isn't there any more.
       ["Known", "gone"],
       // Somebody else's. One differs only in upper and lower case.
       ["known", "other-profile"],
       ["theirs", "other"],
+      ["theirs-too", "their-direct"],
       ["nobody-knows", "gone-too"],
     ]);
     const others = () =>
       queryRows(
         f.db,
-        "SELECT cioId, CAST(choices AS CHAR) AS choices, readAt, refusalId FROM egghead_MarketingSavedChoice WHERE cioId IN ('known','theirs','nobody-knows') ORDER BY cioId",
+        "SELECT cioId, CAST(choices AS CHAR) AS choices, readAt, refusalId FROM egghead_MarketingSavedChoice WHERE cioId IN ('known','theirs','theirs-too','nobody-knows') ORDER BY cioId",
       );
     const before = await others();
-    assert.equal(before.length, 3);
+    assert.equal(before.length, 4);
     await f.dry();
     const receipt = await receiptData(f.out);
     assert.equal(receipt.unprovenSavedChoices, 0);
-    assert.equal(await plannedChoices(f.out), 5);
+    assert.equal(await plannedChoices(f.out), 6);
     assert.doesNotMatch(await readFile(f.out, "utf8"), /by-member|Known|topic_5/);
     const apply = await f.applyArgs();
     assert.equal(await runCli(apply.argv, f.env, { http: emptyHttp, emit: f.emit }), 0);
-    assert.deepEqual(await savedProfiles(f), ["known", "nobody-knows", "theirs"]);
+    assert.deepEqual(await savedProfiles(f), ["known", "nobody-knows", "theirs", "theirs-too"]);
     assert.deepEqual(await others(), before);
     assert.deepEqual(
       await queryRows(f.db, "SELECT id FROM egghead_MarketingOptOut WHERE kind<>'key' ORDER BY id"),
-      [{ id: "other" }, { id: "other-profile" }],
+      [{ id: "other" }, { id: "other-profile" }, { id: "their-copy" }, { id: "their-direct" }],
     );
     // A second run finds nobody, so there is nothing more to delete.
     const again = path.join(f.dir, "again.json");
@@ -8055,6 +8063,16 @@ void test("a saved choice that may be somebody else's holds the person until an 
         ],
         "copy",
       ],
+      [
+        "the refusal of a mailbox I had after another member, saved for the mailbox itself",
+        [
+          ["old-box", "box", "address", "b".repeat(64)],
+          ["direct", "box", "user", "other"],
+          ["copy", "box", "user", "target", "test", "old-box"],
+        ],
+        "old-box",
+      ],
+      ["a mailbox's refusal that has ended", [["ended", "box", "address", address]], "ended"],
     ];
     const dry = async (name: string, expected: number) => {
       const out = path.join(f.dir, `${name}.json`);
@@ -8070,6 +8088,9 @@ void test("a saved choice that may be somebody else's holds the person until an 
       await f.db.query("DELETE FROM egghead_MarketingOptOut WHERE kind<>'key'");
       await f.db.query("DELETE FROM egghead_MarketingSavedChoice");
       await seedRefusals(f, seeds);
+      await f.db.query(
+        "UPDATE egghead_MarketingOptOut SET endedAt='2020-01-02',endReason='click' WHERE id='ended'",
+      );
       await seedChoices(f, [["disputed", refusal]]);
       const held = await dry(`held-${n}`, 3);
       assert.deepEqual(held.targets[0]?.blockers, [code], name);
