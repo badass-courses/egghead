@@ -55,6 +55,8 @@ export const PostSchema = ContentResourceSchema.merge(
 			description: z.string().nullish(),
 			github: z.string().nullish(),
 			gitpod: z.string().nullish(),
+			// egghead.io shows it. A save can't change it, but a version keeps it.
+			codeUrl: z.string().nullish(),
 			primaryTagId: z.string().nullish(),
 		}),
 		tags: z.array(z.any()).nullish(),

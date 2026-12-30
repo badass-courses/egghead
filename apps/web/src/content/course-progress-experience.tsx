@@ -50,7 +50,7 @@ export async function CourseLessonProgressExperience({
             titleLeading={<LessonProgressControl lessonResourceId={lesson.id} />}
           />
         }
-        instructors={lesson.instructors}
+        lesson={lesson}
         navigation={
           <CourseLessonProgressNavigation activeLessonSlug={lesson.slug} course={course} />
         }

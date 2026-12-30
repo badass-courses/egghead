@@ -23,6 +23,7 @@ import { getEggheadSitemapEntriesUncached } from "../../src/content/sitemap";
 import { readFeedCourse, readInstructorFeed, readProFeedLessons } from "../../src/feeds/content";
 import { courseFeedChannel } from "../../src/feeds/feeds";
 import { articleCanonicalPathForLegacySlug } from "../../src/routing/article-alias";
+import imported from "../routing/fixtures/content-gap-imported.json";
 
 const testUrl = process.env["LISTING_MYSQL_TEST_URL"];
 let db: mysql.Connection;
@@ -53,10 +54,21 @@ const inSitemap = async () =>
 const inOpenClass = async () =>
   (await getCourseBySlug("open-class"))?.lessons.map((lesson) => lesson.canonicalPath);
 
+/** Where the code of an article or a talk is, or undefined without a page. */
+const codeOf = async (slug: string) =>
+  (await getPublicContentBySlug(slug, [...STANDALONE_PUBLIC_CONTENT_FAMILIES]))?.codeLinks;
+
 /** The rows of the unlisted cases in what a reader returned, without its other rows. */
 const mine = (ids: readonly string[]) =>
   ids.flatMap((id) => id.match(/(?:open|quiet)-[a-z]+/g)?.at(-1) ?? []).toSorted();
 const open = (...names: string[]) => names.map((name) => `open-${name}`).toSorted();
+/** A row of its own name, by nobody in particular. */
+const named = (slug: string, type: string, fields: object) => [
+  slug,
+  type,
+  "x",
+  JSON.stringify({ slug, title: slug, ...fields }),
+];
 const picture = (who: string) => `https://avatars.githubusercontent.com/${who}.png`;
 
 async function plan(sql: string, params: string[]) {
@@ -434,6 +446,72 @@ describe.skipIf(!testUrl)("archive plans and public listing parity", () => {
       }
     });
 
+    it("keeps the older courses' lessons out of the sitemap, and opens each in its course", async () => {
+      // The other lessons came into courses that were here before. Those are open to find.
+      const older = new Set(imported.courses);
+      const inCourse = Object.entries(imported.lessons).flatMap(([lesson, address]) => {
+        const [course = ""] = address.slice(1).split("/");
+        return older.has(course) ? [{ lesson, course, address }] : [];
+      });
+      expect(inCourse).toHaveLength(116);
+      const none: string[] = [];
+      const listed = async () => {
+        const ours = new Set(inCourse.flatMap(({ lesson, address }) => [address, `/${lesson}`]));
+        return (await inSitemap()).filter((path) => ours.has(path)).toSorted();
+      };
+      await db.query("SAVEPOINT older");
+      try {
+        await db.query(
+          "INSERT INTO egghead_ContentResource (id, type, createdById, fields) VALUES ?",
+          [
+            [
+              ...imported.courses.map((slug) => named(slug, "course", { visibility: "unlisted" })),
+              ...inCourse.map(({ lesson }, i) =>
+                named(lesson, "lesson", {
+                  state: "retired",
+                  visibility: "pro",
+                  isProContent: i % 8 !== 0,
+                  freeAccess: i % 8 === 0,
+                }),
+              ),
+            ],
+          ],
+        );
+        await db.query(
+          "INSERT INTO egghead_ContentResourceResource (resourceOfId, resourceId, position) VALUES ?",
+          [inCourse.map(({ lesson, course }, i) => [course, lesson, i])],
+        );
+        // The hidden course alone doesn't do it. Each lesson has to say so itself.
+        expect(await listed()).toEqual(inCourse.map(({ address }) => address).toSorted());
+        await db.query(
+          "UPDATE egghead_ContentResource SET fields = JSON_SET(fields, '$.visibility', 'unlisted') WHERE id IN (?)",
+          [inCourse.map(({ lesson }) => lesson)],
+        );
+        expect(await listed()).toEqual(none);
+        const sitemap = await inSitemap();
+        for (const course of imported.courses) expect(sitemap).not.toContain(`/${course}`);
+
+        await Promise.all(
+          inCourse.map(async ({ lesson, address }) => {
+            const opened = { id: lesson, canonicalPath: address, unlisted: true };
+            expect(await getLessonBySlug(lesson)).toMatchObject(opened);
+            expect(await getLessonById(lesson)).toMatchObject(opened);
+          }),
+        );
+        const inside = await Promise.all(
+          imported.courses.map(async (slug) => (await getCourseBySlug(slug))?.lessons ?? []),
+        );
+        expect(
+          inside
+            .flat()
+            .map(({ canonicalPath }) => canonicalPath)
+            .toSorted(),
+        ).toEqual(inCourse.map(({ address }) => address).toSorted());
+      } finally {
+        await db.query("ROLLBACK TO SAVEPOINT older");
+      }
+    });
+
     it("stays in its course's own list and feed", async () => {
       const course = await getCourseBySlug("open-class");
       const inside = ["open-linked", "quiet-linked", "open-nested", "quiet-nested"].toSorted();
@@ -647,6 +725,82 @@ describe.skipIf(!testUrl)("archive plans and public listing parity", () => {
       expect(queries.filter(({ sql }) => sql.includes("egghead_ContentContribution"))).toHaveLength(
         asked,
       );
+    });
+
+    it("reads where the code of a lesson, an article and a talk is, and of nothing closed", async () => {
+      const code = {
+        github: "https://github.com/eggheadio/a",
+        codeUrl: "https://codesandbox.io/s/a",
+      };
+      const rows = [
+        ["code-lesson", "lesson", {}],
+        ["code-retired", "lesson", { state: "retired" }],
+        ["code-post", "post", { postType: "lesson" }],
+        ["code-article", "post", { postType: "article" }],
+        ["code-talk", "talk", {}],
+        ["code-study", "case-study", {}],
+        ["code-draft", "lesson", { state: "draft" }],
+        ["code-private", "lesson", { visibility: "private" }],
+        ["code-draft-article", "article", { state: "draft" }],
+      ] as const;
+      await db.query(
+        "INSERT INTO egghead_ContentResource (id, type, createdById, fields) VALUES ?",
+        [
+          rows.map(([id, type, fields]) => [
+            id,
+            type,
+            "maker",
+            JSON.stringify({ slug: id, title: id, ...code, ...fields }),
+          ]),
+        ],
+      );
+      const links = { github: code.github, playground: code.codeUrl };
+      const none = { github: null, playground: null };
+      const lessons = ["code-lesson", "code-retired", "code-post"];
+      expect(
+        await Promise.all(
+          lessons
+            .flatMap((id) => [getLessonBySlug(id), getLessonById(id)])
+            .map(async (lesson) => (await lesson)?.codeLinks),
+        ),
+      ).toEqual(Array.from({ length: 6 }, () => links));
+      expect(await codeOf("code-article")).toEqual(links);
+      expect(await codeOf("code-talk")).toEqual(links);
+      expect(await codeOf("code-study")).toEqual(none);
+      expect(await codeOf("talk-given")).toEqual(none);
+      expect(await getLessonBySlug("code-draft")).toBeNull();
+      expect(await getLessonBySlug("code-private")).toBeNull();
+      expect(await codeOf("code-draft-article")).toBeUndefined();
+    });
+
+    it("knows a retired lesson from one that only lost its video in the first import", async () => {
+      const lost = "Video source file not found during migration";
+      const rows = [
+        ["old-retired", { state: "retired" }, true],
+        ["old-capitals", { state: "Retired" }, true],
+        ["old-other-reason", { state: "retired", retiredReason: "Out of date" }, true],
+        ["old-lost-video", { state: "retired", retiredReason: lost }, false],
+        ["old-published", { state: "published" }, false],
+        ["old-no-state", {}, false],
+      ] as const;
+      await db.query(
+        "INSERT INTO egghead_ContentResource (id, type, createdById, fields) VALUES ?",
+        [
+          rows.map(([id, fields]) => [
+            id,
+            "lesson",
+            "maker",
+            JSON.stringify({ slug: id, title: id, ...fields }),
+          ]),
+        ],
+      );
+      const read = await Promise.all(
+        rows.map(async ([id]) => [
+          (await getLessonBySlug(id))?.retired,
+          (await getLessonById(id))?.retired,
+        ]),
+      );
+      expect(read).toEqual(rows.map(([, , retired]) => [retired, retired]));
     });
 
     it("no picture made from an email address gets into an article's page", async () => {
