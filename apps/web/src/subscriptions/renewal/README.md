@@ -94,7 +94,40 @@ EGGHEAD_RENEWAL_FIRST_DAY is required for sending.
 Catch-up never crosses before that watermark: earlier days belonged to Rails and
 have no CB journal rows. Missing/malformed watermark alerts before reads and sends
 nothing. If sending is enabled before that day, a lower-level warning is queued.
-Never backdate it, or catch-up could duplicate previously sent Rails notices.
+Never backdate it, or catch-up could duplicate previously sent Rails notices. The one
+exception is a last day on which Rails sent nothing at all, see below.
+
+### Rails' last run
+
+Rails sends for the last time at 00:10 Chicago time on the day before our first day. If
+that run fails, Sidekiq tries it again. But from midnight on Rails is silent, also in a
+retry, and we don't look at days before our first. So look at Rails' log for that day in
+the morning, while Rails can still send:
+
+- `subscription.renewal_batch_started` with `renewal_count`: how many it found.
+- `subscription.renewal_reminder_sent`: one line for each notice, with the plan's
+  `account_subscription_id`.
+
+As many lines as it found, or a count of 0: done. Fewer can be right too, because Rails
+leaves out a plan that has moved to us, and one whose owner it couldn't read
+(`stripe.worker.ownership_refused`). Otherwise find out why, and let Rails finish before
+midnight. **A retry starts from the beginning.** So when some notices have gone out, don't
+let it run again. Delete the retry and go on with the second case.
+
+If it's past midnight and notices are missing, it depends on whether Rails sent any for
+that day:
+
+1. **Not one line: we send that day.** Set EGGHEAD_RENEWAL_FIRST_DAY one day earlier, here
+   and in Rails, and read both back. That has to be live here before our run on the second
+   day after the missed one, the last run that looks back to it. That run makes up for the
+   missed day. Notices we have sent since are in the journal, so nobody gets a second one.
+2. **At least one line: Rails sends the rest, by hand.** Leave the first day where it is,
+   or our catch-up mails everybody Rails has already written to. In Rails, take the yearly
+   plans that are enabled, not cancelled, and renew 15 days after the missed day. Leave out
+   the ids that have a line, and those that have moved to us. Send
+   `RenewalMailer.reminder` for each one left. The settings stop only the nightly job, not
+   this mailer. Compare the list with `pnpm renewal:dry-run` for that day first, and have a
+   second person look at it. This is a send to customers, so it needs its own approval.
 
 ## Recipient evidence
 
@@ -264,10 +297,8 @@ The dry run does not consult the journal and is not a definitive send list.
    write down why it's right. Review suppressed and unknown owners too.
 5. Land PR 105 and reprove generic refusal. Set EGGHEAD_RENEWAL_FIRST_DAY to the same day
    here and in Rails, and read both back (see "Whose day it is"). The new journal cannot
-   deduplicate an old Rails send; do not backdate the day. In the night before the first
-   day, look for `subscription.renewal_batch_started` in Rails' log. If that last run fails
-   and is tried again after the next midnight, Rails is already silent, and we never look
-   back before our first day.
+   deduplicate an old Rails send; do not backdate the day. On the morning before the
+   first day, check Rails' last run (see "Rails' last run").
 6. Only egghead-web production can send. With separate approval, turn off Stripe’s
    upcoming-renewal email and enable EGGHEAD_RENEWAL_SEND_ENABLED=true in the same
    step. Verify SEND_EMAILS=true. Checkout stays open.
