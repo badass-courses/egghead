@@ -148,13 +148,50 @@ default suggestions, or up to eight matching suggestions for `?q=<name>`. Unknow
 an empty list. Lookup failures propagate as errors, not successful empty results; the dropdown
 shows "Unable to load instructors." rather than retaining stale suggestions.
 
-Existing canonical collections missing `instructorNames`/`instructorKeys` need schema provisioning
-and a full reindex before indexed instructor search is available. Deploying source alone does
-not create those fields or contributor data. For the guarded migration collection, recreation
-and reindexing use:
+### Stage a canonical search rebuild
 
-```bash
-EGGHEAD_TYPESENSE_INDEX_APPROVED=true pnpm search:typesense-index --recreate
-```
+Use this only with authorization for the chosen database and cluster. The command builds a
+new physical collection. It never replaces a collection, moves an alias or changes app settings.
+Bare writes, limited builds, `--create-only` and `--recreate` are disabled.
 
-Do not run that command against a shared or production collection without explicit authorization.
+1. Record the deployed web and Builder settings and previous collection names. Freeze publishing,
+   edits, deletes, imports and scheduled writers across all instances. Drain outstanding jobs and
+   reconcile incomplete saves. Keep the freeze through cutover. `BUILDER_INDEX_PAUSED` alone
+   cannot prevent database changes. The CLI flag acknowledges a freeze, it doesn't acquire one.
+   If you cannot hold it, stop.
+2. Verify the web database source and run `pnpm search:typesense-index --dry-run`. Compare the
+   full document total, type counts, credited documents and unique instructor keys with a trusted
+   inventory. Investigate missing resources or credits before continuing. A digest pins the input,
+   it cannot establish that the input is complete. Canonical suggestions use SQL contributions,
+   so an incomplete migration can lose teachers that the legacy catalog still knows.
+3. Set the web Typesense host, port and protocol, actual reader key
+   (`NEXT_PUBLIC_TYPESENSE_API_KEY`) and a separate `TYPESENSE_WRITE_API_KEY` with create,
+   retrieve and import access for new `egghead_content_<uuid>` collections. Use the reviewed digest.
+
+   ```bash
+   EGGHEAD_TYPESENSE_INDEX_APPROVED=true pnpm search:typesense-index --stage="$DIGEST" --publishing-paused
+   ```
+
+   Require exit zero and a target name. The command checks Builder schema compatibility,
+   every create result, stored and reader counts, a normalized instructor filter and facet,
+   then rereads the source. On failure or an interrupted freeze, leave readers unchanged,
+   quarantine any partial target and restart from step 1. Never resume an import into it.
+
+4. Before any cutover, test web against the target in isolation. Compare published IDs and
+   instructor coverage against the previous catalog (map legacy IDs by resource), account for
+   every removal and check default and typed instructor suggestions, filtered lessons and courses.
+   Check direct reader queries too, since canonical SQL fallback can mask errors. Stop on unexplained
+   differences. Builder's staged projection can use different teacher names from SQL. Verify the
+   publishing paths in use can maintain those credits and all required content types.
+5. For a separately approved switch, keep Builder's `TYPESENSE_COLLECTION_NAME` on the legacy
+   collection. Require `BUILDER_CB_INDEX=true` and deploy `BUILDER_TYPESENSE_STAGED_COLLECTION`
+   with the exact physical target to all writers. Verify permissions and deployment before
+   switching web's `TYPESENSE_COLLECTION_NAME`. Rerun the dry run and require the same digest.
+   Smoke test web and retain the legacy collection before releasing the freeze. Monitor
+   `builder_index_refresh_failed` and `SavedIncomplete`, retry affected saves by ID and verify both copies.
+
+**Rollback** Freeze again and drain writes. Verify the legacy index received all intervening
+changes, repairing missed saves before routing web back to `content_production`. Verify instructor
+discovery and course results, then restore Builder's prior settings and resume publishing.
+A previous canonical stage stops receiving saves when replaced. Reconcile it before reuse.
+Keep failed and old targets isolated until separately approved cleanup.

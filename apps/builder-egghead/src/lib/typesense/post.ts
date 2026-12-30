@@ -1,7 +1,7 @@
 import 'server-only'
 
 import { isDeepStrictEqual } from 'node:util'
-import { EGGHEAD_TYPESENSE_COLLECTION_SCHEMA } from '@egghead/core/typesense-schema'
+import { assertStagedTypesenseSchema } from '@egghead/core/typesense-schema'
 import { db } from '@/db'
 import {
 	contentContributions,
@@ -338,28 +338,7 @@ async function stagedCollection() {
 	}
 	const collection = createTypesenseClient().collections(name)
 	const schema = await collection.retrieve()
-	const expected = EGGHEAD_TYPESENSE_COLLECTION_SCHEMA
-	const fields = new Map(schema.fields?.map((field) => [field.name, field]))
-	// Refuse aliases and schemas that cannot support the learner queries.
-	if (
-		schema.name !== name ||
-		!schema.enable_nested_fields ||
-		schema.default_sorting_field !== expected.default_sorting_field ||
-		!expected.fields.every((required) => {
-			const field = fields.get(required.name)
-			// Typesense reserves id and can omit it from retrieved schemas.
-			if (!field) return required.name === 'id'
-			return (
-				field.type === required.type &&
-				field.index !== false &&
-				(field.optional ?? false) === (required.optional ?? false) &&
-				(field.facet ?? false) === (required.facet ?? false) &&
-				(required.sort === undefined || field.sort === required.sort)
-			)
-		})
-	) {
-		throw new Error('Incompatible staged Typesense collection')
-	}
+	assertStagedTypesenseSchema(name, schema)
 	return collection
 }
 

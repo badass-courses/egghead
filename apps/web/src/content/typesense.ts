@@ -1,11 +1,6 @@
 import Typesense from "typesense";
 
-import {
-  EGGHEAD_TYPESENSE_COLLECTION_NAME,
-  EGGHEAD_TYPESENSE_COLLECTION_SCHEMA,
-  LEGACY_SEARCH_DOCUMENT_TYPES,
-  type SearchIndexDocument,
-} from "./search-document";
+import { EGGHEAD_TYPESENSE_COLLECTION_NAME, LEGACY_SEARCH_DOCUMENT_TYPES } from "./search-document";
 
 type TypesenseNode = {
   host: string;
@@ -22,11 +17,6 @@ type TypesenseRuntimeConfig = {
   protocol: string;
   searchApiKey: string | null;
   writeApiKey: string | null;
-};
-
-type TypesenseImportLine = {
-  success?: boolean;
-  error?: string;
 };
 
 function env(name: string) {
@@ -154,116 +144,4 @@ export function createEggheadTypesenseWriteClient() {
   }
 
   return createClient(config.writeApiKey);
-}
-
-export function assertEggheadTypesenseWriteApproved() {
-  const config = getEggheadTypesenseConfig();
-
-  if (process.env["EGGHEAD_TYPESENSE_INDEX_APPROVED"] !== "true") {
-    throw new Error("Refusing Typesense writes without EGGHEAD_TYPESENSE_INDEX_APPROVED=true.");
-  }
-
-  if (config.collectionName !== EGGHEAD_TYPESENSE_COLLECTION_NAME) {
-    throw new Error(
-      `Refusing Typesense writes to ${config.collectionName}; expected ${EGGHEAD_TYPESENSE_COLLECTION_NAME}.`,
-    );
-  }
-}
-
-export function eggheadTypesenseCollectionSchema() {
-  const config = getEggheadTypesenseConfig();
-  return {
-    ...EGGHEAD_TYPESENSE_COLLECTION_SCHEMA,
-    name: config.collectionName,
-  };
-}
-
-export async function ensureEggheadTypesenseCollection({
-  recreate = false,
-}: {
-  recreate?: boolean;
-} = {}) {
-  assertEggheadTypesenseWriteApproved();
-
-  const config = getEggheadTypesenseConfig();
-  const client = createEggheadTypesenseWriteClient();
-  const collection = client.collections(config.collectionName);
-
-  try {
-    await collection.retrieve();
-    if (!recreate) return { collectionName: config.collectionName, created: false };
-    await collection.delete();
-  } catch (error) {
-    const status =
-      error && typeof error === "object" && "httpStatus" in error ? error.httpStatus : null;
-    if (status !== 404) throw error;
-  }
-
-  await client.collections().create(eggheadTypesenseCollectionSchema());
-
-  return { collectionName: config.collectionName, created: true };
-}
-
-function importLineFromJson(line: string): TypesenseImportLine {
-  const parsed: unknown = JSON.parse(line);
-  return importLineFromUnknown(parsed);
-}
-
-function importLineFromUnknown(parsed: unknown): TypesenseImportLine {
-  if (!parsed || typeof parsed !== "object") return {};
-
-  const success =
-    "success" in parsed && typeof parsed.success === "boolean" ? parsed.success : undefined;
-  const error = "error" in parsed && typeof parsed.error === "string" ? parsed.error : undefined;
-
-  return {
-    ...(typeof success === "boolean" ? { success } : {}),
-    ...(error ? { error } : {}),
-  };
-}
-
-function summarizeImportLines(lines: TypesenseImportLine[]) {
-  return {
-    imported: lines.filter((line) => line.success === true).length,
-    failed: lines.filter((line) => line.success !== true).length,
-    errors: lines
-      .filter((line) => line.success !== true && line.error)
-      .slice(0, 5)
-      .map((line) => line.error ?? "unknown Typesense import error"),
-  };
-}
-
-function parseImportResult(result: unknown) {
-  if (Array.isArray(result)) {
-    return summarizeImportLines(result.map(importLineFromUnknown));
-  }
-
-  if (typeof result !== "string") {
-    return { imported: 0, failed: 0, errors: [] as string[] };
-  }
-
-  const lines = result
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .map(importLineFromJson);
-
-  return summarizeImportLines(lines);
-}
-
-export async function importEggheadTypesenseDocuments(documents: readonly SearchIndexDocument[]) {
-  assertEggheadTypesenseWriteApproved();
-
-  const config = getEggheadTypesenseConfig();
-  const client = createEggheadTypesenseWriteClient();
-  const result = await client
-    .collections<SearchIndexDocument>(config.collectionName)
-    .documents()
-    .import([...documents], { action: "upsert", batch_size: 100 });
-
-  return {
-    collectionName: config.collectionName,
-    documents: documents.length,
-    ...parseImportResult(result),
-  };
 }
