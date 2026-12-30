@@ -103,6 +103,7 @@ export function queryLimiter(pool: string) {
       clearTimeout(wakingUp);
     };
     const heard = () => {
+      clearTimeout(wakingUp);
       heardAt = performance.now();
       timer ??= setTimeout(() => quiet(heardAt, heardAt + limits.ours), limits.ours).unref();
       timer.refresh();

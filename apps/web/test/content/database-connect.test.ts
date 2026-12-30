@@ -969,6 +969,8 @@ it("a word of the answer after waking up gives it the full 18 seconds again", as
   await pass(QUERY_LIMITS.ours, 60_000);
   db.send(...OK.slice(0, 4));
   await pause(50);
+  // The two seconds are over with it: a second timer could outlive the connection.
+  expect(vi.getTimerCount()).toBe(1);
   await pass(QUERY_LIMITS.ours - 1);
   expect(state.ended).toBeUndefined();
   db.send(...OK.slice(4));
@@ -993,8 +995,9 @@ it("a connection closed while it was waking up leaves nothing behind", async () 
   expect(vi.getTimerCount()).toBeGreaterThan(0);
   // To mysql2 the statement still runs after this, for good.
   connection.destroy();
+  // Asking whether it's still there would send it something, and that ends the wait as well.
+  await until(() => vi.getTimerCount() === 0);
   expect(await db.stillThere()).toBe(0);
-  expect(vi.getTimerCount()).toBe(0);
   await pass(4000);
   expect(state.ended).toBeUndefined();
   expect(warnings).not.toHaveBeenCalled();

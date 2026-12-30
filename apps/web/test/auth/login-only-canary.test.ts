@@ -1700,6 +1700,7 @@ function oldAccounts() {
       fixture.users.set(id, { ...user, id, email: OLD });
       return id;
     },
+    newUserId: () => "came-back",
     reads: new Array<string>(),
   };
   vi.stubEnv("EGGHEAD_OLD_ACCOUNTS_BACK", "1");
@@ -1726,7 +1727,7 @@ function oldAccounts() {
   vi.doMock("../../src/subscriptions/account-at-address", () => ({
     accountAtAddress: (_: unknown, __: unknown, deps: { newUserId: () => string }) =>
       state.account(deps.newUserId),
-    runtimeAccountDeps: { newUserId: () => "came-back" },
+    runtimeAccountDeps: { newUserId: () => state.newUserId() },
   }));
   onTestFinished(() => {
     vi.doUnmock("../../src/signup/signup-route");
@@ -4276,6 +4277,22 @@ describe("an old free account that comes back", () => {
     logs.length = 0;
     expect(await press()).toBe(`${BASE}/lessons/intro?a=1`);
     expect(logs).toEqual([]);
+  });
+
+  it("an account our first try saved is counted, though only the second one hears of it", async () => {
+    const old = oldAccounts();
+    await ask();
+    let ids = 0;
+    old.newUserId = () => `came-back-${++ids}`;
+    const save = old.account;
+    old.account = async (newUserId) => {
+      const saved = await save(newUserId);
+      old.account = async () => saved;
+      throw Object.assign(new Error("Deadlock found"), { errno: 1213 });
+    };
+    logs.length = 0;
+    expect(await press()).toBe(`${BASE}/lessons/intro?a=1`);
+    expect(logs).toEqual([came("came_back")]);
   });
 
   it("when the sign-in fails after the account was made, the account stays and signs in the ordinary way", async () => {
