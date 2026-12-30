@@ -1,4 +1,17 @@
-import { and, eq, gt, gte, inArray, isNull, lt, lte, notExists, or } from "drizzle-orm";
+import {
+  and,
+  eq,
+  exists,
+  gt,
+  gte,
+  inArray,
+  isNull,
+  lt,
+  lte,
+  notExists,
+  or,
+  sql,
+} from "drizzle-orm";
 import { alias } from "drizzle-orm/mysql-core";
 import type { MySql2Database } from "drizzle-orm/mysql2";
 import { marketingOptOut as stops } from "../db/marketing-opt-out";
@@ -25,6 +38,7 @@ export async function recoveryPage(
     await checkMarker(db, marketingKey());
     const prior = alias(stops, "prior");
     const from = new Date(now - 6 * 60 * 60 * 1000);
+    const weekAgo = new Date(now - 7 * 86400000);
     const through = new Date(now);
     const earlier = db
       .select({ id: prior.id })
@@ -35,6 +49,19 @@ export async function recoveryPage(
           eq(prior.source, stops.source),
           isNull(prior.originalId),
           lt(prior.id, stops.id),
+        ),
+      );
+    // A hash alone cannot recover the lookup. Leave its job to the
+    // receiver so a scan cannot claim the singleton ahead of it.
+    const target = alias(stops, "target");
+    const recoverable = db
+      .select({ id: target.id })
+      .from(target)
+      .where(
+        and(
+          eq(target.eventKey, stops.eventKey),
+          isNull(target.originalId),
+          inArray(target.kind, ["user", "contact", "cio"]),
         ),
       );
     const eligible = and(
@@ -50,14 +77,14 @@ export async function recoveryPage(
         : undefined,
       or(
         and(eq(stops.source, page), inArray(stops.kind, ["user", "contact"])),
-        and(eq(stops.source, reportSources.refusal), notExists(earlier)),
+        and(eq(stops.source, reportSources.refusal), notExists(earlier), exists(recoverable)),
       ),
     );
     const fields = { id: stops.id, time: stops.refusedAt };
     const starts = await db
       .select(fields)
       .from(stops)
-      .where(and(eligible, full ? undefined : gte(stops.refusedAt, from)))
+      .where(and(eligible, sql`deliveredAt IS NULL`, gte(stops.refusedAt, full ? weekAgo : from)))
       .orderBy(stops.refusedAt, stops.id)
       .limit(batch);
     // An ended choice never authorizes mail here. Recheck any older stop
@@ -69,17 +96,14 @@ export async function recoveryPage(
           .selectDistinct(fields)
           .from(ended)
           .innerJoin(stops, and(eq(ended.kind, stops.kind), eq(ended.identifier, stops.identifier)))
-          .where(
-            and(
-              eligible,
-              lt(stops.refusedAt, from),
-              gte(ended.endedAt, from),
-              lte(ended.endedAt, through),
-            ),
-          )
+          .where(and(eligible, gte(ended.endedAt, from), lte(ended.endedAt, through)))
           .orderBy(stops.refusedAt, stops.id)
           .limit(batch);
-    const rows = [...ends, ...starts].slice(0, batch);
+    // A recent end can also match a recent start. Merge in cursor order
+    // before cutting the page so no item can fall behind the cursor.
+    const rows = [...new Map([...ends, ...starts].map((row) => [row.id, row])).values()]
+      .toSorted((a, b) => a.time.getTime() - b.time.getTime() || (a.id < b.id ? -1 : 1))
+      .slice(0, batch);
     const last = rows.at(-1);
     return {
       ids: rows.map((row) => row.id),

@@ -19,7 +19,7 @@ export function deliveryAlert(reason: string, refusalId: string) {
 // The database row is the work record. A failed wake-up cannot undo a commit.
 export async function requestDelivery(
   refusalId: string,
-  report?: { key: string; address?: string | undefined },
+  report?: { key: string; address: string | undefined; required: boolean },
 ) {
   if (!deliveryEnabled()) return;
   try {
@@ -31,5 +31,6 @@ export async function requestDelivery(
     if (!result.ids.length) throw new Error();
   } catch {
     deliveryAlert("dispatch", refusalId);
+    if (report?.required) throw new Error("Delivery unavailable");
   }
 }

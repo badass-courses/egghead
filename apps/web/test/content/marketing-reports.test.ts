@@ -157,7 +157,7 @@ it("unusable identities and unrelated events are acknowledged with a stable alar
   expect(api.save).not.toHaveBeenCalled();
   expect(api.send).not.toHaveBeenCalled();
 });
-it("retries unsaved refusals but never relies on a job for a committed refusal", async () => {
+it("a direct report with a profile can acknowledge a committed refusal before dispatch", async () => {
   api.save.mockRejectedValueOnce(new Error("private"));
   expect((await POST(signed(direct))).status).toBe(500);
   api.send.mockRejectedValue(new Error("private"));
@@ -470,6 +470,20 @@ it.each([{ topic_5: false }, { topic_6: "false", topic_5: true }])(
     await POST(signed(preferences));
     expect(await checkPreference(api.send.mock.calls[0]?.[0].data.payload)).toBe("unchanged");
     expect(api.info).toHaveBeenCalledExactlyOnceWith("marketing_report count=1 partial_topics");
+    expect(api.save).not.toHaveBeenCalled();
+  },
+);
+
+it.each([null, "bad", Math.floor(Date.now() / 1000) + 60])(
+  "checks current preferences for a direct report without a reliable time %s",
+  async (timestamp) => {
+    expect((await POST(signed({ ...direct, timestamp }))).status).toBe(200);
+    expect(api.save).not.toHaveBeenCalled();
+    expect(api.send).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ name: "egghead/marketing.preferences" }),
+    );
+    api.fetch.mockResolvedValue(attributes({}));
+    expect(await runJob(vi.fn())).toBe("unchanged");
     expect(api.save).not.toHaveBeenCalled();
   },
 );

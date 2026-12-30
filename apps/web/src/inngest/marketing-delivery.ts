@@ -5,7 +5,10 @@ import { deliveryAlert, deliveryEnabled } from "../marketing/delivery-request";
 import { recoveryPage } from "../marketing/delivery-recovery";
 import { inngest } from "./client";
 
-const done = (status: string) => ["inactive", "ended", "delivered"].includes(status);
+// A mark racing a restart already raised an alert. Only Support can
+// resolve it. A retry would see an ordinary end and lose the outcome.
+const stopRetrying = (status: string) =>
+  ["inactive", "ended", "delivered", "ended-after-mark"].includes(status);
 
 // All writes use this one function. Serialize its active steps even when a
 // member event and a contact event turn out to name the same profile.
@@ -24,29 +27,29 @@ export const marketingDeliver = inngest.createFunction(
   async ({ event, step }) => {
     const request = event.data;
     const row = z.uuid().parse(request.refusalId);
-    const attempt = async () => {
+    const attempt = async (last = false) => {
       if (!deliveryEnabled()) return "inactive";
       try {
         const db = getEggheadDatabase();
-        const status = await deliverRefusal(db, request);
-        return status === "changed" ? await deliverRefusal(db, { refusalId: row }) : status;
+        const status = await deliverRefusal(db, request, last);
+        return status === "changed" ? await deliverRefusal(db, { refusalId: row }, last) : status;
       } catch {
         throw new Error("Delivery unavailable");
       }
     };
 
-    let result = await step.run("Stop mail", attempt);
-    if (done(result)) return result;
+    let result = await step.run("Stop mail", () => attempt());
+    if (stopRetrying(result)) return result;
     await step.sleep("Wait one minute", "1m");
-    result = await step.run("Verify after one minute", attempt);
-    if (done(result)) return result;
+    result = await step.run("Verify after one minute", () => attempt());
+    if (stopRetrying(result)) return result;
     await step.sleep("Wait until five minutes", "4m");
-    result = await step.run("Verify after five minutes", attempt);
-    if (done(result)) return result;
+    result = await step.run("Verify after five minutes", () => attempt());
+    if (stopRetrying(result)) return result;
     await step.sleep("Wait until thirty minutes", "25m");
     return step.run("Verify after thirty minutes", async () => {
-      const last = await attempt();
-      if (!done(last)) deliveryAlert(last, row);
+      const last = await attempt(true);
+      if (!stopRetrying(last)) deliveryAlert(last, row);
       return last;
     });
   },

@@ -61,7 +61,7 @@ async function receive(request: Request, signal: AbortSignal) {
     return reply(200);
   }
   signal.throwIfAborted();
-  if (report.kind === "preferences" || !report.direct) {
+  if (report.kind === "preferences" || !report.direct || report.time === null) {
     const result = await inngest.send({
       name: "egghead/marketing.preferences",
       id: report.key,

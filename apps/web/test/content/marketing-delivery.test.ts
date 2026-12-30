@@ -66,7 +66,7 @@ it.each(["ended", "delivered"])("ends retries when a fresh check says %s", async
 it("discards the old lookup if erasure detached the address", async () => {
   api.deliver.mockResolvedValueOnce("changed").mockResolvedValue("ended");
   expect(await run(marketingDeliver)).toBe("ended");
-  expect(api.deliver).toHaveBeenLastCalledWith({}, { refusalId });
+  expect(api.deliver).toHaveBeenLastCalledWith({}, { refusalId }, false);
 });
 it("a disabled writer never resumes from a sleeping job", async () => {
   api.deliver.mockResolvedValue("unconfirmed");

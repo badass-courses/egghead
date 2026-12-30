@@ -146,16 +146,22 @@ export async function unsubscribe(
       saved.push(...(await writeRefusal(tx, action)));
     };
     // The link may have been forwarded. Never join these people in an event.
-    const covers = (row: Row) => !delivery || (row.source === source && !row.originalId);
+    const covers = (row: Pick<Row, "source" | "originalId">) =>
+      !delivery || (row.source === source && !row.originalId);
     if (!before.some((r) => r.kind === "contact" && covers(r))) {
       // Competing first visits must also agree on one event at READ COMMITTED.
       const history = await tx
-        .select({ id: stops.id, endedAt: stops.endedAt, source: stops.source })
+        .select({
+          id: stops.id,
+          endedAt: stops.endedAt,
+          source: stops.source,
+          originalId: stops.originalId,
+        })
         .from(stops)
         .where(and(eq(stops.kind, "contact"), eq(stops.identifier, contact)))
         .orderBy(stops.id)
         .for("update");
-      if (history.every((row) => row.endedAt || (delivery && row.source !== source))) {
+      if (history.every((row) => row.endedAt || !covers(row))) {
         const eventId = eventDigest(
           "page-contact",
           contact,
@@ -191,8 +197,14 @@ export async function unsubscribe(
     if (!recipient || (owner && !rows.some((r) => r.kind === "user")))
       throw new Error("Incomplete refusal");
     const result: SavedChoice = { view: "saved", signedIn: !!owner };
+    // A repeat press asks us to check again even after a confirmed stop.
     const ids = rows
-      .filter((row) => saved.includes(row.id) && (row.kind === "contact" || row.kind === "user"))
+      .filter(
+        (row) =>
+          row.source === source &&
+          !row.originalId &&
+          (row.kind === "contact" || row.kind === "user"),
+      )
       .map((row) => row.id);
     if ((userId && !owner) || owner?.blocked || rows.some((r) => r.source !== source))
       return { result, ids };

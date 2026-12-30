@@ -266,7 +266,7 @@ export async function deliveryProfilesByEmail(email: string) {
 export async function markStopped(person: DeliveryProfile) {
   const site = process.env["CUSTOMERIO_TRACK_SITE_ID"];
   const key = process.env["CUSTOMERIO_TRACK_API_KEY"];
-  if (!deliveryEnabled() || !site?.trim() || !key?.trim() || person.stopped)
+  if (!deliveryEnabled() || !site?.trim() || !key?.trim() || person.marked)
     throw new Error("Update unavailable");
   const response = await fetch(
     "https://track.customer.io/api/v1/customers/cio_" + profileNumber.parse(person.cioId),

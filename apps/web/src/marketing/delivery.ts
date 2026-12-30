@@ -53,12 +53,16 @@ async function readEvent(db: Database, { refusalId, lookup }: Delivery) {
     .filter((r) => r.kind === "cio" && r.source === reportSources.link)
     .map((r) => r.identifier);
   let email = "";
+  let previousBlock: string | undefined;
   if (lookup) {
     try {
       email = openLookup("marketing-address-" + refusalId + row.eventKey, lookup);
     } catch {
       return "missing-address";
     }
+    if ((await suppressionHmac(email, marketingKey())) !== address || (await erased(db, email)))
+      return "identity";
+    previousBlock = await suppressionHmac(email, blockKey());
   }
   if (user) {
     const [member] = await db
@@ -68,31 +72,75 @@ async function readEvent(db: Database, { refusalId, lookup }: Delivery) {
     if (member?.id !== user || !member.email) return "identity";
     email = member.email;
   }
-  if (
+  const moved = !!(
+    user &&
     email &&
-    (!address ||
-      (await suppressionHmac(email, marketingKey())) !== address ||
-      (await erased(db, email)))
+    address &&
+    (await suppressionHmac(email, marketingKey())) !== address
+  );
+  if (
+    user &&
+    (!address || (await erased(db, email)) || (moved && row.source !== page && !previousBlock))
   )
     return "identity";
-  return { row, contact, profile, email, pinned, address, user };
+  return { row, contact, profile, email, pinned, address, user, moved, previousBlock };
 }
 
 type Event = Exclude<Awaited<ReturnType<typeof readEvent>>, string | null>;
 class SnapshotFailure extends Error {}
 
+// A page press asks for a global stop. Reports can instead confirm the
+// channel or topics the person already switched off at the provider.
+const needsMark = (event: Event, person: DeliveryProfile) =>
+  event.row.source === page ? !person.marked : !person.stopped;
+
+// Keep this delivery-only column out of normal reads and inserts. Those
+// must also work before the operator applies the delivery migration.
+async function complete(tx: Tx, row: Row) {
+  await tx.execute(sql`UPDATE ${stops} SET deliveredAt=UTC_TIMESTAMP(3)
+    WHERE id=${row.id} AND eventKey=${row.eventKey} AND endedAt IS NULL`);
+}
+
+type Check =
+  | { phase: "prepare" | "loss"; person: DeliveryProfile }
+  | { phase: "confirm"; person: DeliveryProfile; completed: ReadonlySet<string> | null }
+  | { phase: "absent"; person: null };
+
+// These hashes use the erasure key. A page records its own user and
+// address together under the account lock. A provider report also needs
+// its original lookup to prove which address the member left.
+async function validMoves(tx: Tx, event: Event, block: string, ownerId: string | undefined) {
+  const moves = await tx
+    .select()
+    .from(changes)
+    .where(
+      and(
+        or(eq(changes.oldHmac, block), ownerId ? eq(changes.userId, ownerId) : undefined),
+        gte(changes.createdAt, event.row.refusedAt),
+      ),
+    )
+    .for("update");
+  if (!event.moved) return !moves.length;
+  if (!event.user || event.user !== ownerId || moves.some((m) => m.userId !== ownerId))
+    return false;
+  return moves.some(
+    (m) =>
+      m.createdAt > event.row.refusedAt &&
+      m.newHmac === block &&
+      (event.row.source === page || m.oldHmac === event.previousBlock),
+  );
+}
+
 // The same checks bracket each provider update. Erasure locks the member,
 // then the refusal, then saved choices. Never hold a lock over a network call.
-async function guard(
-  db: Database,
-  event: Event,
-  person: DeliveryProfile,
-  phase: "prepare" | "loss" | "confirm",
-) {
+async function guard(db: Database, event: Event, check: Check) {
   const { row } = event;
-  const address = await suppressionHmac(person.email, marketingKey());
-  const block = await suppressionHmac(person.email, blockKey());
-  if (event.address && event.address !== address) return "identity";
+  const { person, phase } = check;
+  const email = person?.email ?? event.email;
+  const address = await suppressionHmac(email, marketingKey());
+  const block = await suppressionHmac(email, blockKey());
+  if (event.user && normalize(email) !== normalize(event.email)) return "identity";
+  if (event.address && !event.moved && event.address !== address) return "identity";
   return db.transaction(
     async (tx) => {
       if (!deliveryEnabled()) return "inactive";
@@ -100,32 +148,26 @@ async function guard(
       const members = await tx
         .select({ id: users.id, email: users.email, createdAt: users.createdAt })
         .from(users)
-        .where(eq(users.email, normalize(person.email)))
+        .where(event.user ? eq(users.id, event.user) : eq(users.email, normalize(email)))
         .limit(2)
         .for("update");
       const [owner] = members;
+      const newer = owner?.createdAt && owner.createdAt > row.refusedAt;
+      const exact =
+        person &&
+        ((event.contact && event.contact === person.contact.toLowerCase()) ||
+          event.profile === person.cioId);
       if (
         members.length > 1 ||
         (owner &&
-          (normalize(owner.email) !== normalize(person.email) ||
+          (normalize(owner.email) !== normalize(email) ||
             !owner.createdAt ||
-            owner.createdAt > row.refusedAt)) ||
+            (newer && (event.user || !exact)))) ||
         (event.user && owner?.id !== event.user)
       )
         return "identity";
-      if (await erased(tx, person.email)) return "blocked";
-      const [moved] = await tx
-        .select({ id: changes.id })
-        .from(changes)
-        .where(
-          and(
-            or(eq(changes.oldHmac, block), owner ? eq(changes.userId, owner.id) : undefined),
-            gte(changes.createdAt, row.refusedAt),
-          ),
-        )
-        .limit(1)
-        .for("update");
-      if (moved) return "identity";
+      if (await erased(tx, email)) return "blocked";
+      if (!(await validMoves(tx, event, block, owner?.id))) return "identity";
       const [current] = await tx.select().from(stops).where(eq(stops.id, row.id)).for("update");
       if (!current || current.endedAt) return "ended";
       if (current.eventKey !== row.eventKey) return "changed";
@@ -148,19 +190,30 @@ async function guard(
         locked.some((r) => !r.originalId && r.endedAt)
       )
         return "ended";
+      if (event.moved) {
+        const own = locked.filter(
+          (r) => !r.originalId && (row.source !== page || r.source === page),
+        );
+        if (value(own, "user") !== event.user || value(own, "address") !== event.address)
+          return "identity";
+      }
       if (
         locked.some(
           (r) =>
             !r.originalId &&
             ((r.kind === "user" && r.identifier !== owner?.id) ||
-              (r.kind === "address" && r.identifier !== address) ||
+              (r.kind === "address" && r.identifier !== (event.moved ? event.address : address)) ||
               (r.kind === "cio" &&
-                (original(r) || event.contact) &&
-                r.identifier !== person.cioId) ||
-              (r.kind === "contact" && r.identifier !== person.contact.toLowerCase())),
+                (!person || ((original(r) || event.contact) && r.identifier !== person.cioId))) ||
+              (r.kind === "contact" && r.identifier !== person?.contact.toLowerCase())),
         )
       )
         return "identity";
+      if (phase === "absent") {
+        if (row.kind !== "user" || !owner || row.source !== page) return "identity";
+        await complete(tx, row);
+        return "current";
+      }
       const ids: Target[] = [{ kind: "cio", identifier: person.cioId }];
       if (person.contact) ids.push({ kind: "contact", identifier: person.contact.toLowerCase() });
       const prior = await tx
@@ -178,16 +231,22 @@ async function guard(
                 stops.eventKey,
                 prior.map((r) => r.eventKey),
               ),
-              inArray(stops.source, ["operator-link", reportSources.link]),
+              // A page event keeps the original member beside the verified profile.
+              inArray(stops.source, ["operator-link", reportSources.link, page]),
             ),
           )
           .for("update");
+        const sameOwner = new Set(
+          links
+            .filter((r) => !r.originalId && r.kind === "user" && r.identifier === owner?.id)
+            .map((r) => r.eventKey),
+        );
         if (
           links.some(
             (r) =>
               !r.originalId &&
               ((r.kind === "user" && r.identifier !== owner?.id) ||
-                (r.kind === "address" && r.identifier !== address)),
+                (r.kind === "address" && r.identifier !== address && !sameOwner.has(r.eventKey))),
           )
         )
           return "identity";
@@ -197,7 +256,13 @@ async function guard(
       const pending: Target[] = [{ kind: "cio", identifier: person.cioId }];
       // A page link can be forwarded. Only an independent provider report
       // can add an account or a mailbox to that report's own event.
-      if (phase === "confirm" && row.source === reportSources.refusal && owner) {
+      if (
+        phase === "confirm" &&
+        row.source === reportSources.refusal &&
+        owner &&
+        !newer &&
+        !event.moved
+      ) {
         pending.push(
           { kind: "address", identifier: address },
           { kind: "user", identifier: owner.id },
@@ -209,7 +274,13 @@ async function guard(
         refusedAt: row.refusedAt,
         pending,
       });
-      if (phase === "prepare" && !person.stopped && person.choices) {
+      if (check.phase === "confirm" && check.completed) {
+        const confirmed = check.completed;
+        if (locked.some((r) => !r.originalId && r.kind === "cio" && !confirmed.has(r.identifier)))
+          return "changed";
+        await complete(tx, row);
+      }
+      if (phase === "prepare" && needsMark(event, person) && person.choices) {
         try {
           await tx
             .insert(snapshots)
@@ -230,7 +301,14 @@ async function guard(
   );
 }
 
-async function deliverOne(db: Database, event: Event, id: string, match: DeliveryProfile | null) {
+async function deliverOne(
+  db: Database,
+  event: Event,
+  id: string,
+  match: DeliveryProfile | null,
+  completed: ReadonlySet<string> | null,
+  last: boolean,
+) {
   const person = await deliveryProfile(id, "cio");
   if (!person) return "missing-profile";
   if (
@@ -238,28 +316,43 @@ async function deliverOne(db: Database, event: Event, id: string, match: Deliver
     (match.cioId !== id || match.contact !== person.contact || match.email !== person.email)
   )
     return "identity";
-  const check = await guard(db, event, person, "prepare").catch(async (error: unknown) => {
-    if (!(error instanceof SnapshotFailure)) throw error;
-    // The failed transaction may have lost its locks. Check again from scratch.
-    const current = await guard(db, event, person, "loss");
-    if (current === "current") deliveryAlert("choices", event.row.id);
-    return current;
-  });
+  const check = await guard(db, event, { person, phase: "prepare" }).catch(
+    async (error: unknown) => {
+      if (!last || !(error instanceof SnapshotFailure)) throw error;
+      // The failed transaction may have lost its locks. Check again from scratch.
+      const current = await guard(db, event, { person, phase: "loss" });
+      if (current === "current") deliveryAlert("choices", event.row.id);
+      return current;
+    },
+  );
   if (check !== "current") return check;
-  if (!person.stopped) await markStopped(person);
-  const after = await deliveryProfile(person.cioId, "cio");
+  const sent = needsMark(event, person);
+  const readback = async () => {
+    if (sent) await markStopped(person);
+    return deliveryProfile(person.cioId, "cio");
+  };
+  const after = await readback().catch(() => null);
   if (
     !after ||
     after.contact !== person.contact ||
     after.email !== person.email ||
-    !(person.stopped ? after.stopped : after.marked)
-  )
+    (sent || event.row.source === page ? !after.marked : !after.stopped)
+  ) {
+    // Even a lost response can mean the provider applied our mark.
+    // Check for a concurrent end before a retry can hide it.
+    if (sent) {
+      const rows = await db.select().from(stops).where(eq(stops.eventKey, event.row.eventKey));
+      if (!rows.some((r) => r.id === event.row.id) || rows.some((r) => !r.originalId && r.endedAt))
+        return "ended-after-mark";
+    }
     return "unconfirmed";
-  const final = await guard(db, event, after, "confirm");
+  }
+  const final = await guard(db, event, { person: after, phase: "confirm", completed });
+  if (sent && final === "ended") return "ended-after-mark";
   return final === "current" ? "delivered" : final;
 }
 
-export async function deliverRefusal(db: Database, request: Delivery) {
+export async function deliverRefusal(db: Database, request: Delivery, last = false) {
   try {
     if (!deliveryEnabled()) return "inactive";
     const event = await readEvent(db, request);
@@ -273,11 +366,31 @@ export async function deliverRefusal(db: Database, request: Delivery) {
     if (match) ids.add(match.cioId);
     if (!match && email && (!profile || contact))
       for (const id of await deliveryProfilesByEmail(email)) ids.add(id);
+    // Only an empty search for the signed-in reader can settle this way.
+    // A known profile that disappeared after a write still needs review.
+    if (!ids.size && last && email && event.row.kind === "user") {
+      const result = await guard(db, event, { person: null, phase: "absent" });
+      if (result !== "current") return result;
+      console.info("marketing_delivery missing_member_profile=1 row=" + event.row.id);
+      return "delivered";
+    }
     if (!ids.size)
       return email ? "missing-profile" : contact ? "missing-contact" : "missing-address";
-    const results = await mapInOrder([...ids], (id) =>
-      deliverOne(db, event, id, match).catch(() => "unconfirmed" as const),
-    );
+    // Only the last successful readback can complete the work row. Still
+    // try the other profiles if one failed.
+    let confirmed = 0;
+    const results = await mapInOrder([...ids], async (id) => {
+      const completed = confirmed + 1 === ids.size ? ids : null;
+      const result = await deliverOne(db, event, id, match, completed, last).catch(
+        () => "unconfirmed" as const,
+      );
+      if (result === "delivered") confirmed++;
+      return result;
+    });
+    if (results.includes("ended-after-mark")) {
+      deliveryAlert("ended-after-mark", event.row.id);
+      return "ended-after-mark";
+    }
     if (results.includes("changed")) return "changed";
     return results.find((result) => result !== "delivered") ?? "delivered";
   } catch {

@@ -46,6 +46,9 @@ const ddl = migration("marketing/migrations/0002-marketing-delivery.sql")
   .filter((s) => s.trim());
 await pool.query(ddl[0] ?? "");
 await pool.query(ddl[1] ?? "");
+const deliveryMigration = migration("marketing/migrations/0003-marketing-delivered.sql");
+await pool.query(deliveryMigration);
+
 await pool.query(migration("signup/migrations/0004-member-email-change.sql"));
 await pool.query(
   "CREATE TABLE egghead_User (id VARCHAR(255) PRIMARY KEY, email VARCHAR(255) UNIQUE, createdAt DATETIME(3))",
@@ -80,6 +83,24 @@ beforeEach(async (t) => {
   await pool.query("DELETE FROM egghead_MemberEmailChange");
   await pool.query("INSERT INTO egghead_User VALUES (?,?, '2021-01-01')", ["member", email]);
   await db.insert(stops).values(markerRow(key));
+});
+
+void test("delivery starts pending and rolling back before use preserves the refusal", async () => {
+  await visit();
+  const [initial] = await pool.query(
+    "SELECT deliveredAt FROM egghead_MarketingOptOut WHERE kind='contact'",
+  );
+  assert.deepEqual(initial, [{ deliveredAt: null }]);
+  const undo = deliveryMigration.split("-- Rollback SQL")[1]?.trim().replace(/^-- /gm, "");
+  assert.ok(undo);
+  await pool.query(undo);
+  try {
+    delete process.env["EGGHEAD_MARKETING_DELIVERY"];
+    await unsubscribe(db, contact, null);
+    assert.equal((await rows()).length, 2);
+  } finally {
+    await pool.query(deliveryMigration);
+  }
 });
 
 void test("an imported stop cannot replace the visitor's own event", async () => {
@@ -238,10 +259,17 @@ for (const [reason, settings] of Object.entries({
     topics: { topic_5: false, topic_6: false, topic_7: false, topic_8: "false", topic_9: false },
   },
 })) {
-  void test("a verified " + reason + " stop preserves the choices without a write", async (t) => {
+  void test("the page saves a " + reason + " stop and applies the global mark", async (t) => {
+    const { writes } = provider(t, [profile("profile-A", contact, email, settings)]);
+    assert.equal(await deliverRefusal(db, await visit()), "delivered");
+    assert.deepEqual(writes, ["profile-A"]);
+    assert.deepEqual((await snapshots())[0]?.choices, settings);
+  });
+  void test("a reported " + reason + " stop preserves the choices without a write", async (t) => {
     const { writes, people } = provider(t, [profile("profile-A", contact, email, settings)]);
     const start = JSON.stringify(people);
-    assert.equal(await deliverRefusal(db, await visit()), "delivered");
+    await sendReport({ recipient: email, customer_id: contact });
+    assert.equal(await deliverRefusal(db, job()), "delivered");
     assert.deepEqual(writes, []);
     assert.equal(JSON.stringify(people), start);
     assert.deepEqual(await snapshots(), []);
@@ -268,7 +296,8 @@ void test("the last read before writing can reveal a new channel stop", async (t
     if (id === "profile-A" && people[0])
       people[0].attributes.cio_subscription_preferences = '{"channels":{"email":false}}';
   };
-  assert.equal(await deliverRefusal(db, await visit()), "delivered");
+  await sendReport({ recipient: email, customer_id: contact });
+  assert.equal(await deliverRefusal(db, job()), "delivered");
   assert.deepEqual(writes, []);
 });
 void test("only a visit or report can record the profile, and a forwarded click never links an account", async (t) => {
@@ -347,6 +376,69 @@ void test("address-only reports verify every match before using profile numbers,
   assert.equal(writes.length, 2);
 });
 
+void test("an address-only job must be accepted before acknowledgment and can retry on an open replay", async (t) => {
+  const { writes } = provider(t);
+  const event = parseReport(
+    Buffer.from(
+      JSON.stringify({
+        event_id: "only-address",
+        data: { recipient: email },
+        timestamp: Math.floor(Date.now() / 1000),
+      }),
+    ),
+  );
+  process.env["EGGHEAD_MARKETING_CIO_REPORTS"] = "true";
+  const log = t.mock.method(console, "error", () => {});
+  const failed = t.mock.method(inngest, "send", async () => ({ ids: [] }));
+  const deferred: Promise<void>[] = [];
+  const receive = () =>
+    saveReport(db, event, undefined, {
+      afterCommit: (work) => {
+        deferred.push(work);
+      },
+    });
+  await assert.rejects(receive());
+  const [saved] = await rows();
+  assert.ok(saved);
+  assert.equal(log.mock.callCount(), 1);
+  assert.equal(deferred.length, 0);
+  assert.deepEqual((await recoveryPage(db, Date.now(), false)).ids, []);
+  assert.deepEqual((await recoveryPage(db, Date.now(), true)).ids, []);
+  failed.mock.restore();
+  assert.equal(await receive(), "replay");
+  assert.equal(job().refusalId, saved.id);
+  assert.ok(job().lookup);
+  assert.equal(deferred.length, 0);
+  assert.equal(await deliverRefusal(db, job()), "delivered");
+  assert.deepEqual(writes, ["profile-A"]);
+  assert.equal(await receive(), "replay");
+  assert.equal(jobs.length, 1);
+});
+void test("an address replay cannot send a different, blocked or ended address", async () => {
+  assert.equal(await sendReport({ recipient: email }), "saved");
+  jobs.length = 0;
+  assert.equal(await sendReport({ recipient: "different@example.invalid" }), "replay");
+  await pool.execute("INSERT INTO egghead_ErasureSuppression VALUES (?,NOW())", [
+    await suppressionHmac(email, block),
+  ]);
+  assert.equal(await sendReport({ recipient: email }), "blocked");
+  assert.equal(await sendReport({ recipient: email, customer_id: contact }), "replay");
+  await pool.query("DELETE FROM egghead_ErasureSuppression");
+  await pool.query("UPDATE egghead_MarketingOptOut SET endedAt=NOW() WHERE kind='address'");
+  assert.equal(await sendReport({ recipient: email }), "replay");
+  assert.equal(jobs.length, 0);
+});
+void test("a newer release by Support leaves a late report with no job", async () => {
+  await visit();
+  jobs.length = 0;
+  await pool.query(
+    "UPDATE egghead_MarketingOptOut SET endedAt=NOW(3),endReason='release' WHERE kind='contact'",
+  );
+  assert.equal(await sendReport({ recipient: email, customer_id: contact }, 60), "superseded");
+  assert.equal(jobs.length, 0);
+  assert.equal((await rows()).length, 1);
+});
+
 void test("Yesterday’s report survives a lost job", async (t) => {
   const { writes } = provider(t);
   assert.equal(
@@ -365,7 +457,7 @@ void test("Yesterday’s report survives a lost job", async (t) => {
   await scan();
   const first = await rows();
   assert.equal(first.filter((r) => r.kind === "user" && r.source === "customerio-link").length, 1);
-  await scan();
+  assert.deepEqual((await recoveryPage(db, now, true)).ids, []);
   assert.deepEqual(await rows(), first);
   assert.deepEqual(writes, ["profile-A"]);
   await pool.query("UPDATE egghead_MarketingOptOut SET endedAt=NOW() WHERE kind<>'key'");
@@ -390,6 +482,53 @@ void test("conflicting reports never deliver or link", async (t) => {
   assert.deepEqual(reads, []);
 });
 
+void test("a deleted address is never sent with a report's other identifiers", async (t) => {
+  const { reads, writes } = provider(t);
+  await pool.execute("INSERT INTO egghead_ErasureSuppression VALUES (?, NOW())", [
+    await suppressionHmac(email, block),
+  ]);
+  assert.equal(await sendReport({ recipient: email, customer_id: contact }), "saved");
+  const [row] = await rows();
+  assert.ok(row);
+  assert.deepEqual(jobs, [{ name: "egghead/marketing.deliver", data: { refusalId: row.id } }]);
+  assert.equal(await deliverRefusal(db, job()), "blocked");
+  assert.ok(reads.every((url) => !url.includes("?email=")));
+  assert.deepEqual(writes, []);
+});
+
+void test("a contact copy and a provider row cannot replace a page press", async () => {
+  const row = { kind: "contact" as const, identifier: contact, refusedAt: new Date() };
+  await db.insert(stops).values([
+    { ...row, id: "copy", eventKey: "copy-event", source: "mail-page", originalId: "old" },
+    { ...row, id: "report", eventKey: "report-event", source: "customerio-webhook" },
+  ]);
+  await unsubscribe(db, contact, null);
+  const fresh = (await rows()).filter((r) => r.source === "mail-page" && !r.originalId);
+  assert.equal(fresh.length, 1);
+  assert.deepEqual(jobs, [
+    { name: "egghead/marketing.deliver", data: { refusalId: fresh[0]?.id } },
+  ]);
+});
+
+void test("a temporary snapshot failure keeps the settings until the next attempt", async (t) => {
+  const { writes } = provider(t);
+  const work = await visit();
+  const log = t.mock.method(console, "error", () => {});
+  await pool.query(
+    "CREATE TRIGGER temporary_failure BEFORE INSERT ON egghead_MarketingSavedChoice FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='private'",
+  );
+  try {
+    assert.equal(await deliverRefusal(db, work), "unconfirmed");
+    assert.deepEqual(writes, []);
+  } finally {
+    await pool.query("DROP TRIGGER temporary_failure");
+  }
+  assert.equal(await deliverRefusal(db, work), "delivered");
+  assert.equal((await snapshots())[0]?.refusalId, work.refusalId);
+  assert.deepEqual(writes, ["profile-A"]);
+  assert.equal(log.mock.callCount(), 0);
+});
+
 void test("a snapshot failure cannot prevent the stop and reveals only a local row", async (t) => {
   const { writes } = provider(t);
   const work = await visit();
@@ -398,7 +537,12 @@ void test("a snapshot failure cannot prevent the stop and reveals only a local r
     "CREATE TRIGGER fail_snapshot BEFORE INSERT ON egghead_MarketingSavedChoice FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='private'",
   );
   try {
-    assert.equal(await deliverRefusal(db, work), "delivered");
+    const first: number[] = [];
+    const run = await runDeliveryJob(work, async () => {
+      first.push(writes.length, log.mock.callCount());
+    });
+    assert.deepEqual(first, [0, 0]);
+    assert.equal(run.result, "delivered");
     assert.deepEqual(writes, ["profile-A"]);
     assert.deepEqual(await snapshots(), []);
     assert.deepEqual(
@@ -420,7 +564,9 @@ void test("an existing choice keeps its first pointer and the second event also 
   people[0].unsubscribed = false;
   people[0].attributes.cio_subscription_preferences = '{"topics":{"topic_6":false}}';
   await unsubscribe(db, contact, null);
-  assert.equal(await deliverRefusal(db, job(1)), "delivered");
+  const second = [job(1), job(2)].find((work) => work.refusalId !== first.refusalId);
+  assert.ok(second);
+  assert.equal(await deliverRefusal(db, second), "delivered");
   assert.deepEqual(await snapshots(), saved);
   assert.equal(
     new Set(
@@ -465,6 +611,139 @@ void test("a deletion block and a later address move prevent any mark or link", 
   assert.deepEqual(writes, []);
   assert.deepEqual(await snapshots(), []);
   assert.equal((await rows()).length, 1);
+});
+
+const today = "today@example.invalid";
+async function move(user: string, from: string, to: string) {
+  await pool.execute(
+    "INSERT INTO egghead_MemberEmailChange VALUES (UUID(),?,?,?,'done',DATE_ADD(NOW(3),INTERVAL 1 SECOND))",
+    [user, await suppressionHmac(from, block), await suppressionHmac(to, block)],
+  );
+}
+for (const route of ["same", "twice", "unrecorded", "stranger", "other owner", "wrong profile"]) {
+  void test("delivery of a member press after an address change: " + route, async (t) => {
+    const { writes, behavior, people } = provider(t, [
+      profile("current", "profile-contact", today),
+      profile("previous", "former", email),
+    ]);
+    await unsubscribe(db, contact, "member");
+    const member = (await rows()).find((r) => r.kind === "user");
+    assert.ok(member);
+    await pool.execute("UPDATE egghead_User SET email=? WHERE id='member'", [today]);
+    await pool.execute("INSERT INTO egghead_User VALUES ('next',?,'2021-01-01')", [email]);
+    if (route === "twice") {
+      await move("member", email, "between@example.invalid");
+      await move("member", "between@example.invalid", today);
+    } else if (route !== "unrecorded")
+      await move(route === "stranger" ? "next" : "member", email, today);
+    if (route === "other owner")
+      await saveMarketingOptOut(db, {
+        source: "operator-link",
+        eventId: "other",
+        refusedAt: new Date(),
+        userId: "next",
+        contactGuids: ["profile-contact"],
+      });
+    if (route === "wrong profile")
+      behavior.onRead = async () => {
+        if (people[0]) people[0].identifiers.email = email;
+      };
+    const safe = route === "same" || route === "twice";
+    assert.equal(
+      await deliverRefusal(db, { refusalId: member.id }),
+      safe ? "delivered" : "identity",
+    );
+    assert.deepEqual(writes, safe ? ["current"] : []);
+    assert.deepEqual(
+      (await rows()).filter((r) => r.kind === "address").map((r) => r.identifier),
+      [await suppressionHmac(email, key)],
+    );
+    assert.equal(people[1]?.unsubscribed, false);
+  });
+}
+
+void test("a profile linked through a different member's page press stays separate", async (t) => {
+  const { writes } = provider(t);
+  const prior = { eventKey: "earlier-page", refusedAt: new Date(0), endedAt: new Date(1) };
+  await db.insert(stops).values([
+    { ...prior, id: "member", source: "mail-page", kind: "user", identifier: "other" },
+    {
+      ...prior,
+      id: "address",
+      source: "mail-page",
+      kind: "address",
+      identifier: await suppressionHmac(today, key),
+    },
+    { ...prior, id: "link", source: "customerio-link", kind: "cio", identifier: "profile-A" },
+  ]);
+  assert.equal(await deliverRefusal(db, await visit()), "identity");
+  assert.deepEqual(writes, []);
+  assert.deepEqual(await snapshots(), []);
+});
+
+for (const owner of ["member", "different", "unknown"]) {
+  void test(
+    "a prior provider link to an old address requires the same locked owner: " + owner,
+    async (t) => {
+      const { writes } = provider(t);
+      const common = {
+        source: "customerio-link",
+        eventKey: "prior",
+        refusedAt: new Date(0),
+        endedAt: new Date(1),
+      };
+      await db.insert(stops).values([
+        { ...common, id: "link", kind: "cio", identifier: "profile-A" },
+        { ...common, id: "mail", kind: "address", identifier: await suppressionHmac(today, key) },
+      ]);
+      if (owner !== "unknown")
+        await db
+          .insert(stops)
+          .values({ ...common, id: "account", kind: "user", identifier: owner });
+      assert.equal(
+        await deliverRefusal(db, await visit()),
+        owner === "member" ? "delivered" : "identity",
+      );
+      assert.deepEqual(writes, owner === "member" ? ["profile-A"] : []);
+    },
+  );
+}
+
+for (const identity of ["contact", "profile", "address"]) {
+  void test("signup after a refusal does not link the later member: " + identity, async (t) => {
+    const { writes } = provider(t);
+    const report =
+      identity === "contact"
+        ? { customer_id: contact }
+        : identity === "profile"
+          ? { cio_id: "profile-A" }
+          : { recipient: email };
+    await sendReport(report, 60);
+    await pool.query("UPDATE egghead_User SET createdAt=NOW(3)");
+    const exact = identity !== "address";
+    assert.equal(await deliverRefusal(db, job()), exact ? "delivered" : "identity");
+    assert.deepEqual(writes, exact ? ["profile-A"] : []);
+    assert.ok((await rows()).every((r) => r.kind !== "user" && (!exact || r.kind !== "address")));
+  });
+}
+
+void test("a later move on a report needs its sealed original address and the member's own move", async (t) => {
+  const { writes, people } = provider(t);
+  await sendReport({ recipient: email, customer_id: contact });
+  const work = job();
+  assert.equal(await deliverRefusal(db, work), "delivered");
+  assert.ok(people[0]);
+  people[0].identifiers.email = today;
+  people[0].unsubscribed = false;
+  await pool.execute("UPDATE egghead_User SET email=? WHERE id='member'", [today]);
+  await move("member", "different@example.invalid", today);
+  assert.equal(await deliverRefusal(db, work), "identity");
+  await pool.query("DELETE FROM egghead_MemberEmailChange");
+  await move("member", email, today);
+  assert.equal(await deliverRefusal(db, { refusalId: work.refusalId }), "identity");
+  assert.equal(await deliverRefusal(db, work), "delivered");
+  assert.deepEqual(writes, ["profile-A", "profile-A"]);
+  assert.equal((await rows()).filter((r) => r.kind === "address").length, 1);
 });
 
 async function waitForLock(observer: mysql.PoolConnection, waiter: mysql.PoolConnection) {
@@ -539,7 +818,7 @@ void test("erasure waits for a saving writer and removes the saved choice before
     });
     behavior.onWrite = async () => removed;
     await observer.commit();
-    assert.equal(await saving, "ended");
+    assert.equal(await saving, "ended-after-mark");
     await removed;
     assert.equal(await deliverRefusal(db, work), "ended");
     assert.deepEqual(await snapshots(), []);
@@ -564,7 +843,10 @@ void test("recovery walks equal timestamps once and includes only original open 
   assert.ok(first.next);
   const next = await recoveryPage(db, Date.now(), false, first.next);
   assert.equal(next.next, null);
-  assert.deepEqual([...first.ids, ...next.ids].toSorted(), events.map((e) => e.id).toSorted());
+  assert.deepEqual(
+    [...first.ids, ...next.ids],
+    events.map((e) => e.id).toSorted((a, b) => (a < b ? -1 : 1)),
+  );
 });
 
 void test("the real job retries silent successes and raises one alarm by row", async (t) => {
@@ -606,6 +888,53 @@ void test("a retracted event cannot mark a profile on retry", async (t) => {
   assert.deepEqual(writes, ["profile-A"]);
 });
 
+void test("an end during a provider update raises an immediate alert that an ended retry cannot hide", async (t) => {
+  const { behavior, writes } = provider(t);
+  const work = await visit();
+  const log = t.mock.method(console, "error", () => {});
+  let slept = false;
+  behavior.onWrite = async () => {
+    await pool.execute(
+      "UPDATE egghead_MarketingOptOut SET endedAt=NOW(3),endReason='click' WHERE id=?",
+      [work.refusalId],
+    );
+  };
+  const run = await runDeliveryJob(work, async () => {
+    slept = true;
+  });
+  assert.equal(run.result, "ended-after-mark");
+  assert.equal(slept, false);
+  assert.equal(await delivered(work.refusalId), null);
+  assert.equal(await deliverRefusal(db, work), "ended");
+  assert.deepEqual(writes, ["profile-A"]);
+  assert.deepEqual(
+    log.mock.calls.map((c) => c.arguments),
+    [
+      [
+        "marketing_delivery count=1 alert=marketing-delivery-ended-after-mark row=" +
+          work.refusalId,
+      ],
+    ],
+  );
+});
+
+void test("an end during a mark is visible when the provider readback fails", async (t) => {
+  const { behavior } = provider(t);
+  const work = await visit();
+  const log = t.mock.method(console, "error", () => {});
+  behavior.onWrite = async () => {
+    await pool.execute("UPDATE egghead_MarketingOptOut SET endedAt=NOW(3) WHERE id=?", [
+      work.refusalId,
+    ]);
+    behavior.onRead = async () => {
+      throw new Error("provider unavailable");
+    };
+  };
+  assert.equal(await deliverRefusal(db, work), "ended-after-mark");
+  assert.equal(log.mock.callCount(), 1);
+  assert.equal(await delivered(work.refusalId), null);
+});
+
 void test("a recent end still leaves any earlier open stop to check", async () => {
   const now = Date.now();
   const previous = {
@@ -618,6 +947,7 @@ void test("a recent end still leaves any earlier open stop to check", async () =
     { ...previous, id: "earlier", eventKey: "first" },
     { ...previous, id: "ended", eventKey: "second", endedAt: new Date(now - 1000) },
   ]);
+  await pool.query("UPDATE egghead_MarketingOptOut SET deliveredAt=NOW(3) WHERE id='earlier'");
   assert.deepEqual((await recoveryPage(db, now, false)).ids, ["earlier"]);
 });
 void test("a failed immediate handoff is still recoverable after the visit commits", async (t) => {
@@ -668,4 +998,151 @@ void test("a missing marker prevents even a lookup", async (t) => {
   await pool.query("DELETE FROM egghead_MarketingOptOut WHERE kind='key'");
   assert.equal(await deliverRefusal(db, work), "unconfirmed");
   assert.deepEqual(reads, []);
+});
+
+const delivered = async (id: string) => {
+  const [found] = await pool.execute("SELECT deliveredAt FROM egghead_MarketingOptOut WHERE id=?", [
+    id,
+  ]);
+  return z.array(z.object({ deliveredAt: z.date().nullable() })).parse(found)[0]?.deliveredAt;
+};
+
+void test("both scans return only the new refusal among 200 completed ones", async () => {
+  const now = Date.now();
+  const row = {
+    source: "mail-page",
+    kind: "contact" as const,
+    identifier: contact,
+    refusedAt: new Date(now - 1000),
+  };
+  await db.insert(stops).values(
+    Array.from({ length: 200 }, (_, i) => ({
+      ...row,
+      id: "done-" + i,
+      eventKey: "event-" + i,
+    })),
+  );
+  await pool.query("UPDATE egghead_MarketingOptOut SET deliveredAt=NOW(3) WHERE kind='contact'");
+  await db.insert(stops).values({ ...row, id: "pending", eventKey: "current" });
+  assert.deepEqual(await recoveryPage(db, now, true), { ids: ["pending"], next: null });
+  assert.deepEqual(await recoveryPage(db, now, false), { ids: ["pending"], next: null });
+});
+
+void test("automatic recovery ends after seven days, without ending the refusal", async () => {
+  const work = await visit();
+  const [row] = await rows();
+  assert.ok(row);
+  const week = 7 * 86400000;
+  assert.deepEqual((await recoveryPage(db, row.refusedAt.getTime() + week - 1, true)).ids, [
+    work.refusalId,
+  ]);
+  assert.deepEqual((await recoveryPage(db, row.refusedAt.getTime() + week + 1, true)).ids, []);
+  assert.equal((await rows())[0]?.endedAt, null);
+});
+
+void test("every press rechecks all open page work even after delivery", async (t) => {
+  const { people, writes } = provider(t);
+  await unsubscribe(db, contact, "member");
+  const initial = [job(), job(1)] as const;
+  await mapInOrder(initial, async (work) => {
+    assert.equal(await deliverRefusal(db, work), "delivered");
+    assert.ok(await delivered(work.refusalId));
+  });
+  assert.deepEqual((await recoveryPage(db, Date.now(), true)).ids, []);
+  jobs.length = 0;
+  await unsubscribe(db, contact, "member");
+  const workIds = (await rows())
+    .filter((r) => r.source === "mail-page" && (r.kind === "user" || r.kind === "contact"))
+    .map((r) => r.id);
+  assert.equal(workIds.length, 4);
+  assert.deepEqual(
+    jobs.map((_, i) => job(i).refusalId),
+    workIds,
+  );
+  const added = workIds.filter((id) => !initial.some((work) => work.refusalId === id));
+  assert.deepEqual((await recoveryPage(db, Date.now(), true)).ids, added);
+  jobs.length = 0;
+  await unsubscribe(db, contact, "member");
+  assert.deepEqual(
+    jobs.map((_, i) => job(i).refusalId),
+    workIds,
+  );
+  assert.ok(people[0]);
+  people[0].unsubscribed = false;
+  assert.equal(await deliverRefusal(db, initial[0]), "delivered");
+  assert.deepEqual(writes, ["profile-A", "profile-A"]);
+});
+
+for (const failure of ["profile-A", "profile-B"]) {
+  void test(
+    "only the work row completes after every profile confirms, failure on " + failure,
+    async (t) => {
+      const { behavior } = provider(t, [profile(), profile("profile-B", "other")]);
+      await sendReport({ recipient: email });
+      const work = job();
+      behavior.onWrite = async (id) => {
+        assert.equal(await delivered(work.refusalId), null);
+        behavior.ignore = id === failure;
+      };
+      assert.equal(await deliverRefusal(db, work), "unconfirmed");
+      assert.equal(await delivered(work.refusalId), null);
+      assert.deepEqual((await recoveryPage(db, Date.now(), true)).ids, [work.refusalId]);
+      behavior.onWrite = async () => {
+        behavior.ignore = false;
+      };
+      assert.equal(await deliverRefusal(db, work), "delivered");
+      assert.ok(await delivered(work.refusalId));
+      const [marked] = await pool.query(
+        "SELECT id FROM egghead_MarketingOptOut WHERE deliveredAt IS NOT NULL",
+      );
+      assert.deepEqual(marked, [{ id: work.refusalId }]);
+    },
+  );
+}
+
+void test("only an empty member lookup at thirty minutes completes without an alert", async (t) => {
+  const { reads, writes } = provider(t, []);
+  await unsubscribe(db, contact, "member");
+  const member = (await rows()).find((r) => r.kind === "user");
+  const link = (await rows()).find((r) => r.kind === "contact");
+  assert.ok(member && link);
+  const log = t.mock.method(console, "error", () => {});
+  const info = t.mock.method(console, "info", () => {});
+  const first: unknown[] = [];
+  const run = await runDeliveryJob({ refusalId: member.id }, async () => {
+    first.push(await delivered(member.id));
+  });
+  assert.deepEqual(first, [null]);
+  assert.equal(run.result, "delivered");
+  assert.equal(reads.length, 4);
+  assert.ok(await delivered(member.id));
+  assert.equal(log.mock.callCount(), 0);
+  assert.deepEqual(
+    info.mock.calls.map((c) => c.arguments),
+    [["marketing_delivery missing_member_profile=1 row=" + member.id]],
+  );
+  const missing = await runDeliveryJob({ refusalId: link.id }, async () => {});
+  assert.equal(missing.result, "missing-contact");
+  assert.equal(await delivered(link.id), null);
+  assert.deepEqual(
+    log.mock.calls.map((c) => c.arguments),
+    [["marketing_delivery count=1 alert=marketing-delivery-missing-contact row=" + link.id]],
+  );
+  assert.deepEqual(writes, []);
+});
+
+void test("a disappeared profile on a member event still needs review", async (t) => {
+  const { behavior } = provider(t);
+  behavior.gone = true;
+  await unsubscribe(db, contact, "member");
+  const member = (await rows()).find((r) => r.kind === "user");
+  assert.ok(member);
+  const log = t.mock.method(console, "error", () => {});
+  const run = await runDeliveryJob({ refusalId: member.id }, async () => {});
+  assert.equal(run.result, "missing-profile");
+  assert.equal(await delivered(member.id), null);
+  assert.deepEqual(
+    log.mock.calls.map((c) => c.arguments),
+    [["marketing_delivery count=1 alert=marketing-delivery-missing-profile row=" + member.id]],
+  );
 });

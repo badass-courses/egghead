@@ -1,6 +1,6 @@
 import { deliveryEnabled, requestDelivery } from "./delivery-request";
 import { normalizeSuppressionEmail, suppressionHmac } from "@egghead/core/erasure-suppression";
-import { eq, inArray } from "drizzle-orm";
+import { eq, inArray, sql } from "drizzle-orm";
 import type { MySql2Database } from "drizzle-orm/mysql2";
 import { reportSources, type ProfileChoice } from "../coursebuilder/customer-io";
 import { marketingOptOut as stops } from "../db/marketing-opt-out";
@@ -35,6 +35,7 @@ type Row = typeof stops.$inferSelect;
 type Target = Pick<Row, "kind" | "identifier">;
 type Result =
   | "replay"
+  | "superseded"
   | "blocked"
   | "covered"
   | "conflict-recheck"
@@ -155,6 +156,10 @@ async function save(
   const prior = await previous([report.key]);
   if (prior.length) return replay(prior);
   const rows = await tx.select().from(stops).where(matches(scope)).orderBy(stops.id).for("update");
+  if (report.kind === "refusal" && report.direct && report.time !== null) {
+    const at = report.time * 1000;
+    if (rows.some((row) => row.endedAt && row.endedAt.getTime() > at)) return "superseded";
+  }
   const conflictKey = (target: Target) =>
     eventDigest("cio-conflict", report.key, target.kind, target.identifier);
   const recorded = new Set(
@@ -230,6 +235,36 @@ async function save(
   return conflict ? "conflict" : "saved";
 }
 
+// With only an address the first job is the only way to find a profile.
+// A retry must match the saved hash and cannot reopen an ended choice.
+async function reportDelivery(tx: Tx, result: Result, report: Refusal) {
+  if (!deliveryEnabled() || (result !== "saved" && result !== "replay")) return undefined;
+  const rows = await tx
+    .select({
+      id: stops.id,
+      kind: stops.kind,
+      identifier: stops.identifier,
+      source: stops.source,
+      originalId: stops.originalId,
+      endedAt: stops.endedAt,
+      delivered: sql<number>`deliveredAt IS NOT NULL`,
+    })
+    .from(stops)
+    .where(eq(stops.eventKey, report.key))
+    .orderBy(stops.id)
+    .for("update");
+  const originals = rows.filter((r) => !r.originalId);
+  const work = originals.find((r) => r.source === reportSources.refusal);
+  if (!work || work.delivered || originals.some((r) => r.endedAt)) return undefined;
+  const required = originals.every((r) => r.kind === "address");
+  if (result === "replay" && !required) return undefined;
+  const address = report.addresses[0];
+  const hash = address && (await suppressionHmac(address, marketingKey()));
+  const saved = originals.some((r) => r.kind === "address" && r.identifier === hash);
+  if (required && (!saved || !address || (await erased(tx, address)))) return undefined;
+  return { id: work.id, required, address: saved ? address : undefined };
+}
+
 export async function saveReport(
   db: Database,
   report: Refusal,
@@ -240,27 +275,20 @@ export async function saveReport(
     throw new Error("Reports unavailable");
   signal?.throwIfAborted();
   try {
-    const { result: outcome, id } = await db.transaction(
+    const { result: outcome, delivery: work } = await db.transaction(
       async (tx) => {
         const result = await save(tx, report, options, signal);
-        const [row] =
-          result === "saved" && deliveryEnabled()
-            ? await tx
-                .select({ id: stops.id })
-                .from(stops)
-                .where(eq(stops.eventKey, report.key))
-                .orderBy(stops.id)
-                .limit(1)
-                .for("update")
-            : [];
+        const delivery = await reportDelivery(tx, result, report);
         signal?.throwIfAborted();
-        return { result, id: row?.id };
+        return { result, delivery };
       },
       { isolationLevel: "read committed" },
     );
-    if (id) {
-      const send = requestDelivery(id, { key: report.key, address: report.addresses[0] });
-      if (options.afterCommit) options.afterCommit(send);
+    if (outcome === "superseded") console.info("marketing_report count=1 superseded");
+    if (work) {
+      const { id, address, required } = work;
+      const send = requestDelivery(id, { key: report.key, address, required });
+      if (options.afterCommit && !required) options.afterCommit(send);
       else await send;
     }
     return outcome;
