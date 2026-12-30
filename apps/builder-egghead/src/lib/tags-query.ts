@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto'
 import { revalidateTag, unstable_cache } from 'next/cache'
 import { db } from '@/db'
 import { tag as tagTable } from '@/db/schema'
-import { eq } from 'drizzle-orm'
+import { eq, isNull } from 'drizzle-orm'
 import { z } from 'zod'
 
 import {
@@ -96,11 +96,14 @@ async function readVerifiedTopics(parity: string) {
 	return [...ordered, ...additional]
 }
 
+/** The tags an author can choose from: every type, without the hidden ones. */
 export async function getTags(): Promise<EditorTag[]> {
 	const parity = localTagParity()
 	// Next can keep serving stale topics when background verification fails.
 	if (parity) return readVerifiedTopics(parity)
-	return editorTags.parse(await db.query.tag.findMany())
+	return editorTags.parse(
+		await db.query.tag.findMany({ where: isNull(tagTable.deletedAt) }),
+	)
 }
 
 const cachedRailsTags = unstable_cache(
@@ -155,6 +158,8 @@ async function readRailsTags(paused: boolean): Promise<EggheadTag[]> {
 	if (paused) return mergedTags
 
 	for (const checkTag of mergedTags) {
+		// Finds a hidden tag too. Left out here, each load would add it again under the
+		// id it still has.
 		const existingTag = await db.query.tag.findFirst({
 			where: eq(tagTable.id, checkTag.id),
 		})

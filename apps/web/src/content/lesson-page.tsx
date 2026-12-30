@@ -1,3 +1,4 @@
+import { StructuredData, lessonHead } from "./page-head";
 import { SkeletonBox } from "skullet/react";
 import { headers } from "next/headers";
 import { freeModeLessonAccess, isEggheadFreeMode } from "../free-mode";
@@ -37,6 +38,7 @@ import type { LessonForPage } from "./lesson";
 import { getLessonPlayback } from "./lesson-playback";
 import { MarkdownContent } from "./markdown-content";
 import { collectionPath } from "./routes";
+import { ViewCode } from "./view-code";
 
 function LessonVideoPlaceholder({
   accessState = "pending",
@@ -306,13 +308,30 @@ export async function LessonAccessExperience({
   );
 }
 
+/** Who teaches the lesson, and whether it's still current. Stands right under its title. */
+function LessonByline({ lesson }: { lesson: LessonForPage }) {
+  return (
+    <>
+      <InstructorNames instructors={lesson.instructors} />
+      {lesson.retired ? (
+        <p
+          className="justify-self-start rounded-xl border border-border-strong bg-surface px-4 py-3 text-sm font-bold text-foreground"
+          role="note"
+        >
+          ⚠️ This lesson is retired and might contain outdated information.
+        </p>
+      ) : null}
+    </>
+  );
+}
+
 export function CourseLessonDetails({
   header,
-  instructors,
+  lesson,
   navigation,
 }: {
   header: ReactNode;
-  instructors: LessonForPage["instructors"];
+  lesson: LessonForPage;
   navigation: ReactNode;
 }) {
   return (
@@ -320,7 +339,7 @@ export function CourseLessonDetails({
       {navigation}
       <div className="order-2 grid grid-cols-1 gap-3 min-[960px]:order-3 min-[960px]:col-span-2">
         {header}
-        <InstructorNames instructors={instructors} />
+        <LessonByline lesson={lesson} />
       </div>
     </>
   );
@@ -385,9 +404,10 @@ function LessonMain({
       <Stack gap="loose">
         <div className="grid grid-cols-1 gap-3">
           <SectionHeader description={lesson.description} eyebrow={eyebrow} title={lesson.title} />
-          <InstructorNames instructors={lesson.instructors} />
+          <LessonByline lesson={lesson} />
         </div>
         <Suspense fallback={<LessonAccessFallback lesson={lesson} />}>{accessComponent}</Suspense>
+        <ViewCode kind="lesson" links={lesson.codeLinks} />
         <MarkdownContent label="Lesson body">{lesson.body}</MarkdownContent>
         <Suspense>
           <LessonTranscriptSection lesson={lesson} />
@@ -408,6 +428,7 @@ export async function StandaloneLessonPageStatic({
 
   return (
     <Container as="main" size="narrow">
+      <StructuredData page={lessonHead(lesson)} />
       <LessonMain accessComponent={accessComponent} eyebrow="Lesson" lesson={lesson} />
     </Container>
   );
@@ -424,12 +445,13 @@ export async function CourseLessonPageStatic({
   factsComponent: ReactNode;
   player: ReactNode;
   progressComponent: ReactNode;
-  lesson: LessonForPage;
+  lesson: LessonForPage & { originalPath?: string };
 }) {
   "use cache";
 
   return (
     <Container as="main" size="wide" className="pt-4">
+      <StructuredData page={lessonHead(lesson, course)} />
       <MuxPlayerProvider>
         <Stack gap="loose">
           <CoursePlaybackProvider key={lesson.id} courseSlug={course.slug}>
@@ -455,7 +477,7 @@ export async function CourseLessonPageStatic({
                         }
                       />
                     }
-                    instructors={lesson.instructors}
+                    lesson={lesson}
                     navigation={
                       <CourseLessonNavigation activeLessonSlug={lesson.slug} course={course} />
                     }
@@ -477,6 +499,7 @@ export async function CourseLessonPageStatic({
           >
             {factsComponent}
           </Suspense>
+          <ViewCode kind="lesson" links={lesson.codeLinks} />
           <MarkdownContent label="Lesson body">{lesson.body}</MarkdownContent>
           <Suspense>
             <LessonTranscriptSection lesson={lesson} />

@@ -4,6 +4,13 @@ import { defineContract } from "../capability";
 const text = (min: number, max: number) =>
   Schema.String.pipe(Schema.minLength(min), Schema.maxLength(max));
 const id = text(1, 200);
+// MCP clients see the raw input. A maximum on that string would count the padding.
+const postTitle = Schema.Trim.pipe(Schema.minLength(2), Schema.maxLength(90)).annotations({
+  jsonSchema: {
+    type: "string",
+    description: "2 to 90 characters after trimming outer whitespace.",
+  },
+});
 const optionalText = (max: number) => Schema.optionalWith(text(0, max), { exact: true });
 
 export class ContentFailure extends Schema.TaggedError<ContentFailure>()("ContentFailure", {
@@ -66,7 +73,7 @@ export const DraftPost = Schema.Struct({
   }),
 });
 const UpdateFields = Schema.Struct({
-  title: Schema.optionalWith(text(2, 90), { exact: true }),
+  title: Schema.optionalWith(postTitle, { exact: true }),
   body: optionalText(200000),
   access: Schema.optionalWith(Schema.Literal("free", "pro"), { exact: true }),
   visibility: Schema.optionalWith(Schema.Literal("public", "private", "unlisted"), {
@@ -119,7 +126,7 @@ export const getPostContract = defineContract("get_post", {
   annotations: read,
 });
 const draftInput = Schema.Struct({
-  title: text(2, 90),
+  title: postTitle,
   body: text(0, 200000),
   postType: Schema.Literal("lesson", "article", "podcast", "course"),
   fields: DraftFields,
@@ -136,7 +143,7 @@ export const updateDraftContract = defineContract("update_draft", {
   description: "Edit a draft's title, body and allowed fields. Published posts cannot be edited.",
   input: Schema.Struct({
     id,
-    title: Schema.optionalWith(text(2, 90), { exact: true }),
+    title: Schema.optionalWith(postTitle, { exact: true }),
     body: optionalText(200000),
     fields: Schema.optionalWith(DraftFields, { exact: true }),
   }),
@@ -174,7 +181,7 @@ export const createPostContract = defineContract("create_post", {
     "Create a lesson, article, podcast or course as a draft. A repeated key returns the existing post with created=false.",
   input: Schema.Struct({
     idempotencyKey: id,
-    title: text(2, 90),
+    title: postTitle,
     body: optionalText(200000),
     postType: Schema.Literal("lesson", "article", "podcast", "course"),
     fields: Schema.optionalWith(DraftFields, { exact: true }),

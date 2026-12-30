@@ -104,6 +104,9 @@ const importedGrants = new Set([
   "rails_bare_pro_active",
   "rails_user_role",
   "rails_legacy_basic_role",
+  // Ours, not the import's: a second row for a course somebody had bought already, written
+  // when its copy was merged into another one. They did nothing for it.
+  "course_copy_merge",
 ]);
 
 // No clock: extant native activity is disqualifying even if ancient. The caller

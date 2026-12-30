@@ -29,6 +29,14 @@ const PRESS_HOLD_MS = 8 * 1000;
 const PRESS_SENT_MS = 2 * 60 * 1000;
 /** The email waits for that marker this long at most, then it goes anyway. */
 const PRESS_SENT_WAIT_MS = 2 * 1000;
+/** Postmark is asked at most this often to lift its hold on one address. An address that
+ * is really gone then bounces once a day, however often somebody types it. */
+const LIFT_WINDOW_MS = 24 * 60 * 60 * 1000;
+/** The email waits for this mark this long at most. */
+const LIFT_MARK_WAIT_MS = 2 * 1000;
+/** After a lift Postmark goes on refusing for a while, and people press again. A request
+ * within this time waits for that lift too. */
+const LIFT_JUST_ASKED_MS = 2 * 60 * 1000;
 /** Every press has names of its own, two if its email went, so its markers pile up until
  * the daily sweep. From this many on, no new press is marked, and only the limit on
  * emails counts. */
@@ -40,6 +48,11 @@ const deadlock = z.object({ code: z.literal("ER_LOCK_DEADLOCK") });
 const DEADLOCK_TRIES = 4;
 const DEADLOCK_PAUSE_MS = 25;
 const LAST_TRY_AFTER_MS = 500;
+
+/** Takes today's one lift for an address, and answers how to give it back, for when
+ * Postmark never answered. When it was taken before: "just-asked" within two minutes of
+ * that, and null later. */
+export type HoldLift = (email: string) => Promise<(() => Promise<void>) | "just-asked" | null>;
 
 /** One saved marker: the slot it holds and until when. */
 type SendMarker = { readonly identifier: string; readonly slot: string; readonly expires: Date };
@@ -101,6 +114,22 @@ async function takeSlot(...request: Parameters<typeof claimSlot>): Promise<SendM
   };
   return attempt(DEADLOCK_TRIES - 1);
 }
+/** An address's markers for one kind of mail. */
+async function readMarks(
+  client: Pick<AuthSqlPool, "execute">,
+  purpose: SendWindowPurpose,
+  email: string,
+) {
+  const key = process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
+  // Delivery refuses without the key too, so nothing could be sent.
+  if (!key) throw new SendWindowError();
+  const identifier = sendWindowIdentifier(purpose, await suppressionHmac(email, key));
+  const [rows] = await client.execute(
+    { sql: AUTH_QUERY_FINGERPRINTS.tokenByIdentifier, dateStrings: true },
+    [identifier],
+  );
+  return { identifier, marks: markRows.safeParse(rows) };
+}
 async function claimSlot(
   client: Pick<AuthSqlPool, "execute">,
   purpose: SendWindowPurpose,
@@ -114,20 +143,12 @@ async function claimSlot(
     readonly most?: number;
   },
 ): Promise<SendMarker | null> {
-  const key = process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
-  // Delivery refuses without the key too, so nothing could be sent.
-  if (!key) throw new SendWindowError();
-  const identifier = sendWindowIdentifier(purpose, await suppressionHmac(email, key));
-  const [rows] = await client.execute(
-    { sql: AUTH_QUERY_FINGERPRINTS.tokenByIdentifier, dateStrings: true },
-    [identifier],
-  );
+  const { identifier, marks } = await readMarks(client, purpose, email);
   // A marker that cannot be parsed goes to the conditional delete like an
   // expired one. The database compares its expiry: an expired row goes and
   // the send proceeds; an unexpired one stays, the insert below loses on the
   // key, and that slot is taken. That's safe: the address waits out at most
   // one window, and never gets more mail than the slots allow.
-  const marks = markRows.safeParse(rows);
   const marked = (slot: string, live: boolean) =>
     marks.success &&
     marks.data.some(
@@ -191,6 +212,10 @@ export async function reserveSend(
  * saved late and hold this one press for up to two minutes. If its email was refused as
  * well, a request the browser resends in that time sends none. Pressing again does.
  *
+ * `liftHold` is a limit of its own, and `giveBack` leaves it alone: an email that didn't go
+ * doesn't earn the address another lift. When its mark can't be saved, the lift goes ahead.
+ * The mark says when the lift was taken, because it always lasts a day.
+ *
  * `sent` has a time limit, because the email waits for it. The counting before it has none:
  * a slow database would then let through more emails than the limit allows.
  */
@@ -210,6 +235,18 @@ export function emailLimit(client: Pick<AuthSqlPool, "execute" | "within">) {
       ]);
     } catch {
       // The slot then frees itself when its marker expires.
+    }
+  };
+  /** Was the day's lift taken a moment ago? No when that can't be read. */
+  const liftJustAsked = async (email: string, now: Date) => {
+    const until = now.getTime() + LIFT_WINDOW_MS - LIFT_JUST_ASKED_MS;
+    try {
+      const { marks } = await client.within(LIFT_MARK_WAIT_MS, (own) =>
+        readMarks(own, "hold-lift-send", email),
+      );
+      return marks.success && marks.data.some(({ expires }) => expires.getTime() > until);
+    } catch {
+      return false;
     }
   };
   return {
@@ -271,6 +308,22 @@ export function emailLimit(client: Pick<AuthSqlPool, "execute" | "within">) {
         // A logging failure must not decide whether the email goes.
       }
       return !answer;
+    },
+    liftHold: async (email: string, now = new Date()): ReturnType<HoldLift> => {
+      const window = { slots: [SEND_TOKEN], ms: LIFT_WINDOW_MS };
+      let marker: SendMarker | null;
+      try {
+        marker = await client.within(LIFT_MARK_WAIT_MS, (own) =>
+          takeSlot(own, "hold-lift-send", email, now, window),
+        );
+      } catch {
+        return async () => {};
+      }
+      if (marker) {
+        const own = marker;
+        return () => release(own);
+      }
+      return (await liftJustAsked(email, now)) ? "just-asked" : null;
     },
     giveBack: async (): Promise<void> => {
       const [slots, name] = [taken, press?.marks ?? []];

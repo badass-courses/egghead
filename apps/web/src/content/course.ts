@@ -1,3 +1,4 @@
+import { headExcerpt } from "./head-excerpt";
 import type { RowDataPacket } from "mysql2";
 import { cacheLife, cacheTag } from "next/cache";
 import { instructorMatchKey } from "@egghead/core/instructor-encoding";
@@ -66,6 +67,7 @@ export type CourseForPage = {
   title: string;
   slug: string;
   description: string;
+  headDescription?: string;
   body: string | null;
   state: string | null;
   visibilityState: string | null;
@@ -341,6 +343,7 @@ export async function readCourseBySlug(
       title: stringField(fields, "title") ?? "Untitled course",
       slug: courseSlug,
       description: excerptField(fields),
+      headDescription: headExcerpt(fields),
       body: markdownField(fields),
       state: stringField(fields, "state"),
       visibilityState: stringField(fields, "visibilityState"),

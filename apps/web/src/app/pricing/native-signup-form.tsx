@@ -77,7 +77,7 @@ export function NativeSignupForm({
       <input
         aria-label="Email"
         autoComplete="email"
-        className="h-12 rounded-xl border border-border-strong bg-well px-3 text-lg shadow-well focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+        className="h-12 w-full min-w-0 rounded-xl border border-border-strong bg-well px-3 text-lg shadow-well focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
         id="native-signup-email"
         maxLength={254}
         onChange={(event) => setEmail(event.currentTarget.value)}

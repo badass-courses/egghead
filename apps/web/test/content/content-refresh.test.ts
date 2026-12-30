@@ -109,6 +109,7 @@ const NOT_CLEARED = {
     "ContentIndexPage",
     "CourseLessonPageStatic",
     "CoursePageStatic",
+    "drawCard",
     "LessonEmbedPageStatic",
     "MarkdownContent",
     "PodcastEpisodePageStatic",

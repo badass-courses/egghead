@@ -50,6 +50,7 @@ export type MemberBilling = Pick<
   MembershipBillingSummary,
   "cost" | "cancelAtPeriodEnd" | "running" | "pastDue" | "team"
 > & {
+  lastPayment?: { amount: string; paidAt: Date };
   billingInterval: string | null;
   renewsAt: Date | null;
   /** `cost` is the next invoice's total, which can have tax or a one-time item in
@@ -230,6 +231,7 @@ export async function getMembershipBillingSummary(
 
 async function membershipSummary(
   membership: StripeMembership,
+  includePdf = true,
 ): Promise<MembershipBillingSummary | null> {
   if (isHandedBack(membership.fields)) return null;
   const subscriptionItem = membership.stripeSubscription.items.data[0];
@@ -237,10 +239,12 @@ async function membershipSummary(
   const periodEnd = getStripeSubscriptionCurrentPeriodEnd(membership.stripeSubscription);
   if (!periodEnd || !Number.isFinite(periodEnd))
     return unreadable(membership.stripeSubscription.status);
-  const invoicePdfUrl = await getLatestInvoicePdfUrl(
-    membership.paymentsAdapter,
-    membership.stripeSubscription.latest_invoice,
-  );
+  const invoicePdfUrl = includePdf
+    ? await getLatestInvoicePdfUrl(
+        membership.paymentsAdapter,
+        membership.stripeSubscription.latest_invoice,
+      )
+    : null;
 
   let seatCents = price?.unit_amount ?? null;
   if (price?.billing_scheme === "tiered" && subscriptionItem?.quantity) {
@@ -349,6 +353,45 @@ async function oldPlanBeside(userId: string, newPlan: string): Promise<MemberBil
   }
 }
 
+/** Only called for a single plan after the native or imported ownership check.
+ * A new open invoice (or a failed renewal) is not proof of payment. */
+async function lastPayment(
+  payments: StripePaymentAdapter,
+  plan: StripeMembership["stripeSubscription"],
+): Promise<MemberBilling["lastPayment"]> {
+  try {
+    const customer = typeof plan.customer === "string" ? plan.customer : plan.customer.id;
+    // Stripe sorts by creation time. An earlier invoice can be paid later.
+    // Omit the amount if the history exceeds our bounded read.
+    const limit = 1000;
+    const invoices = await payments.stripe.invoices
+      .list({ customer, subscription: plan.id, status: "paid", limit: 100 })
+      .autoPagingToArray({ limit });
+    if (invoices.length === limit) return undefined;
+    let latest: MemberBilling["lastPayment"];
+    for (const invoice of invoices) {
+      const paid = invoice.status_transitions.paid_at;
+      if (
+        !paid ||
+        invoice.status !== "paid" ||
+        !Number.isSafeInteger(invoice.amount_paid) ||
+        invoice.amount_paid <= 0 ||
+        invoice.paid_out_of_band ||
+        invoice.customer !== customer ||
+        invoice.subscription !== plan.id
+      )
+        continue;
+      const paidAt = new Date(paid * 1000);
+      if (!Number.isFinite(paidAt.getTime()) || (latest && latest.paidAt >= paidAt)) continue;
+      latest = { amount: formatStripeAmount(invoice.amount_paid, invoice.currency), paidAt };
+    }
+    return latest;
+  } catch {
+    // Invoice history can be unavailable even when the plan is readable.
+    return undefined;
+  }
+}
+
 /** The member's running plan from the new site, else from the old one, which
  * Rails still bills; else the plan that ended here, if any. Null means there is no
  * plan. `unavailable` means there is one, or may be, and only Support can say: the
@@ -356,16 +399,29 @@ async function oldPlanBeside(userId: string, newPlan: string): Promise<MemberBil
  */
 export async function getMemberBilling(
   userId: string,
+  options: { includeLastPayment?: boolean } = {},
 ): Promise<MemberBilling | "unavailable" | null> {
   try {
     const membership = await getStripeMembershipForUser(userId);
-    const native = membership ? await membershipSummary(membership) : null;
+    const native = membership ? await membershipSummary(membership, false) : null;
     if (membership && native?.running) {
       const oldPlan = await oldPlanBeside(userId, membership.stripeSubscription.id);
-      return oldPlan ? { ...native, oldPlan } : native;
+      if (oldPlan) return { ...native, oldPlan };
+      const payment = options.includeLastPayment
+        ? await lastPayment(membership.paymentsAdapter, membership.stripeSubscription)
+        : undefined;
+      return payment ? { ...native, lastPayment: payment } : native;
     }
     const imported = await getImportedMembership(userId);
-    if (imported.state === "open") return await importedBilling(userId, imported);
+    if (imported.state === "open") {
+      const billing = await importedBilling(userId, imported);
+      const [plan] = imported.plans;
+      const payment =
+        billing && options.includeLastPayment && plan && imported.plans.length === 1
+          ? await lastPayment(imported.payments, plan)
+          : undefined;
+      return billing && payment ? { ...billing, lastPayment: payment } : billing;
+    }
     if (imported.state === "refused" || isBilledByRails(membership)) return "unavailable";
     return native;
   } catch (error) {

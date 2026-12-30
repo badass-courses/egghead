@@ -1,3 +1,4 @@
+import { sitePage, pageMetadata, StructuredData } from "../../content/page-head";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { connection } from "next/server";
@@ -5,23 +6,12 @@ import { WorkshopsSkeleton } from "./workshop-loading";
 import { Suspense } from "react";
 import { Container } from "@egghead/ui/container";
 import { SectionHeader } from "@egghead/ui/structure";
-import { SHARE_PICTURE } from "../../content/share-picture";
 import { listUpcomingWorkshops } from "../../workshops/catalog";
 
 const description = "Upcoming workshops with the people building the tools you use.";
 
-export const metadata: Metadata = {
-  title: "Workshops | egghead",
-  description,
-  alternates: { canonical: "https://egghead.io/workshops" },
-  openGraph: {
-    title: "Workshops",
-    description,
-    url: "https://egghead.io/workshops",
-    type: "website",
-    images: [SHARE_PICTURE],
-  },
-};
+const workshopIndex = sitePage("Workshops", description, "/workshops");
+export const metadata: Metadata = pageMetadata(workshopIndex);
 
 async function Workshops({ searchParams }: { searchParams: Promise<{ cursor?: string }> }) {
   await connection();
@@ -63,6 +53,7 @@ async function Workshops({ searchParams }: { searchParams: Promise<{ cursor?: st
 export default function WorkshopsPage(props: { searchParams: Promise<{ cursor?: string }> }) {
   return (
     <Container as="main" size="wide">
+      <StructuredData page={workshopIndex} />
       <SectionHeader title="Workshops" description={description} />
       <Suspense fallback={<WorkshopsSkeleton />}>
         <Workshops {...props} />

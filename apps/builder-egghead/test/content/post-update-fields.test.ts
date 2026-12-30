@@ -188,6 +188,16 @@ describe("updatePost keeps server-owned fields from the stored row (sec-20261214
   });
 });
 
+it("a save takes the spaces around an old title away, and the page keeps its address", async () => {
+  const fields = { ...ownPost.fields, title: "Its title ", slug: "its-first-address" };
+  mocks.getPost.mockResolvedValue({ ...ownPost, fields });
+  await saveFromClient({ id: "post_1", fields: { title: "Its title ", body: "new body" } });
+  expect(storedFields()).toMatchObject({ title: "Its title", slug: "its-first-address", body: "new body" });
+  mocks.updateFields.mockClear();
+  await expect(saveFromClient({ id: "post_1", fields: { title: "   " } })).rejects.toThrow("Invalid post update");
+  expect(mocks.updateFields).not.toHaveBeenCalled();
+});
+
 it("leaves the text in Rails alone when none was sent, and empties it when that was", async () => {
   await saveFromClient({ id: "post_1", fields: { title: "Renamed lesson" } });
   expect(mocks.updateEggheadLesson.mock.lastCall?.[0]).toMatchObject({ body: "old body" });

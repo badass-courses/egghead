@@ -9,7 +9,9 @@ import { setTimeout } from "node:timers/promises";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { markerRow } from "../apps/web/src/marketing/marker";
 import { z } from "zod";
+import { NATIVE_SIGNUP_INTENT_STATES } from "../apps/web/src/db/native-signup-intents";
 import { legacyIdentityHmac, legacyIdentityKey } from "../apps/web/src/signup/legacy-identity-hmac";
+import { identityTokenIdentifiers } from "../apps/web/src/signup/native-signup-identifiers";
 import { errorCode } from "./erasure-cb-evidence";
 import { runKeptFile } from "./erasure-cb-kept-file";
 import { openKeptFile } from "./erasure-cb-kept-file-model";
@@ -646,6 +648,8 @@ async function oldSite(
     alreadyDone: z.boolean().optional(),
     indexRows: z.number().optional(),
     feedTokens: z.number().optional(),
+    spentSignups: z.number().optional(),
+    spentLinks: z.number().optional(),
     refusals: z.number().optional(),
     otherAddresses: z.array(z.string()).optional(),
     indexRowsElsewhere: z.number().optional(),
@@ -1157,6 +1161,30 @@ async function lockWaited(w: World, table: string, triesLeft = 200): Promise<voi
   await lockWaited(w, table, triesLeft - 1);
 }
 
+/** Something changes after the run's last check, while it waits for the index's lock. */
+async function refusedUnderLock(
+  w: World,
+  f: Fixture,
+  apply: () => Promise<{ state: string }>,
+  change: () => Promise<unknown>,
+) {
+  const load = await fixtureConnect(f.env["ERASURE_CB_DATABASE_URL"] ?? "", "read-write");
+  try {
+    await load.beginTransaction();
+    await load.query("SELECT id FROM egghead_LegacyIdentityIndexLock WHERE id = 1 FOR UPDATE");
+    const applied = apply().then(
+      (done) => done.state,
+      (error: unknown) => errorCode(error),
+    );
+    await lockWaited(w, "egghead_LegacyIdentityIndexLock");
+    await change();
+    await load.commit();
+    assert.equal(await applied, "OLD_SITE_ROWS_CHANGED");
+  } finally {
+    await load.end();
+  }
+}
+
 const indexHash = async (email: string) =>
   legacyIdentityHmac(email, await legacyIdentityKey(INDEX_KEY));
 
@@ -1196,21 +1224,7 @@ void test("what changes while it runs is seen under the lock, or read back after
       ],
     ];
     await sequence(changes, async ([change, undo]) => {
-      const load = await fixtureConnect(f.env["ERASURE_CB_DATABASE_URL"] ?? "", "read-write");
-      try {
-        await load.beginTransaction();
-        await load.query("SELECT id FROM egghead_LegacyIdentityIndexLock WHERE id = 1 FOR UPDATE");
-        const applied = run.apply(planSha256).then(
-          (done) => done.state,
-          (error: unknown) => errorCode(error),
-        );
-        await lockWaited(w, "egghead_LegacyIdentityIndexLock");
-        await change();
-        await load.commit();
-        assert.equal(await applied, "OLD_SITE_ROWS_CHANGED");
-      } finally {
-        await load.end();
-      }
+      await refusedUnderLock(w, f, () => run.apply(planSha256), change);
       assert.deepEqual(await blocks(w), []);
       await undo();
     });
@@ -1406,6 +1420,146 @@ void test("a sign-up's link that has run out holds nobody", () =>
     assert.equal(await holds(), undefined);
     await w.db.query("UPDATE egghead_VerificationToken SET expires = NOW() + INTERVAL 1 HOUR");
     assert.deepEqual(await holds(), ["OLD_SITE_SIGNUP_STARTED", "OLD_SITE_OTHER_ADDRESS_HERE"]);
+  }));
+
+/** A sign-up as the daily clean-up leaves it once it has run out, and what else is set. */
+const signup = (w: World, hmac: string, more: Record<string, string | number> = {}) =>
+  w.db.query("INSERT INTO egghead_NativeSignupIntent SET ?", [
+    {
+      identityHmac: hmac,
+      intentId: `intent-${hmac.slice(0, 20)}`,
+      state: "started",
+      expiresAt: "2026-06-01 00:00:00",
+      ...more,
+    },
+  ]);
+const signupLink = (w: World, identifier: string, minutes: number) =>
+  w.db.query(
+    "INSERT INTO egghead_VerificationToken (identifier,token,expires) VALUES (?,'t',NOW() + INTERVAL ? MINUTE)",
+    [identifier, minutes],
+  );
+
+void test("only a sign-up that ran out unpaid holds nobody, at the address and at their others", () =>
+  inWorld(async (w, f) => {
+    const contact = "contact@example.invalid";
+    await w.listed(OLD_ONLY, "101");
+    await w.db.query(await migration("signup/migrations/0002-native-signup-intent"));
+    const file = await keep(w, f, [person("101", OLD_ONLY, { contacts: [contact] })]);
+    const holds = async () => (await (await oldSite(w, f, file)).dry()).holds;
+    const cases: Record<string, string | number>[] = [
+      ...NATIVE_SIGNUP_INTENT_STATES.filter((state) => state !== "started").map((state) => ({
+        state,
+      })),
+      { expiresAt: "2037-01-01 00:00:00" },
+      { attempt: 1 },
+      { attemptStartedAt: "2026-05-01 00:00:00" },
+      { attemptOrder: "{}" },
+      { sessionId: "cs_synthetic" },
+      { sessionExpiresAt: "2026-05-02 00:00:00" },
+      { userId: "somebody" },
+      // Its address is still there, so the daily clean-up hasn't seen that it ran out.
+      { email: "typed@example.invalid" },
+    ];
+    const addresses: [string, string][] = [
+      [OLD_ONLY, "OLD_SITE_SIGNUP_STARTED"],
+      [contact, "OLD_SITE_OTHER_ADDRESS_HERE"],
+    ];
+    await sequence(addresses, async ([email, reason]) => {
+      const hmac = await hash(email);
+      await signup(w, hmac);
+      assert.equal(await holds(), undefined, email);
+      await w.db.query("DELETE FROM egghead_NativeSignupIntent");
+      await sequence(cases, async (more) => {
+        await signup(w, hmac, more);
+        assert.deepEqual(await holds(), [reason], JSON.stringify(more));
+        await w.db.query("DELETE FROM egghead_NativeSignupIntent");
+      });
+    });
+  }));
+
+void test("a sign-up that ran out unpaid goes with them, as many rows as the plan says", () =>
+  inWorld(async (w, f) => {
+    const contact = "contact@example.invalid";
+    const [own, theirs, other] = await Promise.all(
+      [OLD_ONLY, contact, "other@example.invalid"].map(hash),
+    );
+    assert.ok(own && theirs && other);
+    await w.listed(OLD_ONLY, "101");
+    await w.db.query(await migration("signup/migrations/0002-native-signup-intent"));
+    const file = await keep(w, f, [person("101", OLD_ONLY, { contacts: [contact] })]);
+    const [first = "", second = ""] = identityTokenIdentifiers(own);
+    // Planned without any, one that is there under the lock isn't left behind in silence.
+    const none = await oldSite(w, f, file);
+    const without = await none.dry();
+    assert.deepEqual([without.spentSignups, without.spentLinks], [0, 0]);
+    const applyNone = () => none.apply(without.planSha256);
+    await refusedUnderLock(w, f, applyNone, () => signup(w, own));
+    await w.db.query("DELETE FROM egghead_NativeSignupIntent");
+    await refusedUnderLock(w, f, applyNone, () => signupLink(w, first, -1));
+    await w.db.query("DELETE FROM egghead_VerificationToken");
+    await sequence([own, theirs, other], async (hmac) => {
+      await signup(w, hmac);
+    });
+    const kept = [`signup-checkout:${theirs}`, `signup-checkout:${other}`];
+    await sequence([first, ...kept], async (identifier) => {
+      await signupLink(w, identifier, -1);
+    });
+    const left = async () =>
+      new Set(
+        (
+          await queryRows(
+            w.db,
+            "SELECT identityHmac AS id FROM egghead_NativeSignupIntent UNION ALL SELECT identifier FROM egghead_VerificationToken",
+          )
+        ).map((row) => row["id"]),
+      );
+    const before = await left();
+    assert.equal(before.size, 6);
+    const run = await oldSite(w, f, file);
+    const { planSha256, ...planned } = await run.dry();
+    assert.deepEqual([planned.spentSignups, planned.spentLinks], [1, 1]);
+    // One row more than was approved, of either kind, and one fewer.
+    await signupLink(w, second, -1);
+    await assert.rejects(run.apply(planSha256), { code: "PLAN_MISMATCH" });
+    await w.db.execute("DELETE FROM egghead_VerificationToken WHERE identifier = ?", [second]);
+    await w.db.execute("DELETE FROM egghead_NativeSignupIntent WHERE identityHmac = ?", [own]);
+    await assert.rejects(run.apply(planSha256), { code: "PLAN_MISMATCH" });
+    await signup(w, own);
+    assert.deepEqual(await left(), before);
+    assert.deepEqual(await blocks(w), []);
+    // Between the check and the lock: one more has run out, or somebody began again.
+    const changes: [() => Promise<unknown>, () => Promise<unknown>][] = [
+      [
+        () => signupLink(w, second, -1),
+        () => w.db.execute("DELETE FROM egghead_VerificationToken WHERE identifier = ?", [second]),
+      ],
+      [
+        () => w.db.execute("DELETE FROM egghead_NativeSignupIntent WHERE identityHmac = ?", [own]),
+        () => signup(w, own),
+      ],
+      [
+        () =>
+          w.db.execute(
+            "UPDATE egghead_NativeSignupIntent SET expiresAt = '2037-01-01' WHERE identityHmac = ?",
+            [own],
+          ),
+        () =>
+          w.db.execute(
+            "UPDATE egghead_NativeSignupIntent SET expiresAt = '2026-06-01' WHERE identityHmac = ?",
+            [own],
+          ),
+      ],
+    ];
+    await sequence(changes, async ([change, undo]) => {
+      await refusedUnderLock(w, f, () => run.apply(planSha256), change);
+      await undo();
+    });
+    const done = await run.apply(planSha256);
+    assert.deepEqual([done.state, done.spentSignups, done.spentLinks], ["deleted", 1, 1]);
+    // Only the address they wrote from is proved. The rest is the daily clean-up's.
+    assert.deepEqual(await left(), new Set([theirs, other, ...kept]));
+    await w.left({ people: [], rows: [], marks: ["101"] });
+    assert.equal((await run.apply(planSha256)).alreadyDone, true);
   }));
 
 void test("an id that very many refusals share is nobody's to delete by", () =>

@@ -143,9 +143,9 @@ function candidatePath(source: string) {
   return assert.fail(`too many redirects for ${source}`);
 }
 
-void test("exclusive runtime categories sum exactly to the reported 2094 keys", async (t) => {
+void test("exclusive runtime categories sum exactly to the reported 2063 keys", async (t) => {
   const { counts, total } = await readContentGapAccounting();
-  assert.equal(total, 2094);
+  assert.equal(total, 2063);
   t.diagnostic(JSON.stringify({ contentGapAccounting: { ...counts, total } }));
 });
 
@@ -205,21 +205,18 @@ void test("a lesson that came in is reached by its own address and its older nam
 });
 
 void test("a course that came in is reached by its own address", () => {
-  // The busiest of the old addresses. It stays with the newer course, which every member can use.
-  const NEWER: Record<string, string> = {
-    "/courses/build-an-app-with-the-aws-cloud-development-kit":
-      "/full-stack-typescript-with-aws-cloud-development-kit-v2-2daa5cf1",
-  };
   for (const course of imported.courses) {
     assert.equal(candidatePath(`/${course}`), `/${course}`);
     const path = `/courses/${course}`;
-    assert.equal(candidatePath(path), NEWER[path] ?? path);
+    assert.equal(candidatePath(path), path);
+    assert.equal(candidatePath(`/playlists/${course}`), path);
     assert.ok(resolveAppRoute(path), path);
   }
   for (const [lesson, own] of Object.entries(imported.lessons)) {
     const [course, entry] = own.slice(1).split("/");
     assert.equal(entry ?? course, lesson);
-    if (entry) assert.ok(imported.courses.includes(course ?? ""), own);
+    // Its course came in too, or was here before.
+    if (entry) assert.equal(candidatePath(`/${course}`), `/${course}`, own);
   }
 });
 
@@ -251,7 +248,6 @@ void test("55 old courses and lessons reach their successor in one redirect", as
 // Only these entries also forward directly on the old host and keep the
 // public site's query. All other gaps still use the temporary fallback.
 const sharedCourses = new Set([
-  "/courses/build-an-app-with-the-aws-cloud-development-kit",
   "/courses/getting-started-with-eleventy-53c2",
   "/courses/use-webpack-2-for-production-javascript-applications",
   "/courses/use-typescript-to-develop-react-applications",

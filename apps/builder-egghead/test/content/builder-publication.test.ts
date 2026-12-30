@@ -1103,6 +1103,30 @@ describe.each([
   });
 });
 
+describe.each(["the old mode", "the new mode"])("the address of a lesson's code, in %s,", (mode) => {
+  it("stays through every save, and is in each version", async () => {
+    if (mode === "the old mode") useRails();
+    const codeUrl = "https://codesandbox.io/s/example";
+    fields("lesson").body = "First";
+    // Somebody has the form open when the address comes in, and saves it afterwards.
+    const early = await getPost("lesson");
+    fields("lesson").codeUrl = codeUrl;
+    const now = await getPost("lesson");
+    expect(now?.fields.codeUrl).toBe(codeUrl);
+    for (const [body, post] of [["Second", early], ["Third", now]] as const) {
+      const form = { ...post?.fields, codeUrl: post?.fields.codeUrl ?? "", body };
+      await saveOnScreen(PostUpdateSchema.parse({ id: "lesson", fields: form }));
+      expect(fields("lesson")).toMatchObject({ body, codeUrl });
+    }
+    // Nobody can point it elsewhere with a save.
+    await api("save", { body: "Fourth", codeUrl: "https://elsewhere.example.test" });
+    expect(fields("lesson")).toMatchObject({ body: "Fourth", codeUrl });
+    expect(versions().slice(-3).map((version) => version.fields)).toEqual(
+      ["Second", "Third", "Fourth"].map((body) => expect.objectContaining({ body, codeUrl })),
+    );
+  });
+});
+
 describe("when search fails for one after a saved change", () => {
   /** The change fails for it at once. All others take a moment, longer than that. */
   function breaks(broken: string) {

@@ -89,6 +89,12 @@ function StaffLink({ url }: { url: string }) {
 		'. This link works once and expires in 15 minutes. If you didn’t request it, ignore this email.')
 }
 
+/** Postmark's number only. The rest of its answer can name the address. */
+function mailCode(response: unknown) {
+	const answer = z.object({ ErrorCode: z.number().int() }).safeParse(response)
+	return answer.success ? answer.data.ErrorCode : 'none'
+}
+
 /** NextAuth constructs this closure once per request. No link or verified
  * identity is shared across concurrent requests or carried in client state. */
 export function createStaffSignIn(adapter: Adapter): NextAuthConfig {
@@ -142,7 +148,11 @@ export function createStaffSignIn(adapter: Adapter): NextAuthConfig {
 					type: 'transactional',
 				})
 				// The transport can resolve with a provider error or a suppression.
-				if (!z.object({ ErrorCode: z.literal(0) }).safeParse(response).success) refuse()
+				const code = mailCode(response)
+				if (code !== 0) {
+					console.error('Builder staff sign-in mail was not accepted, ErrorCode', code)
+					refuse()
+				}
 				return input
 			},
 			async useVerificationToken({ identifier, token }) {

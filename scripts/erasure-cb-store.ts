@@ -72,8 +72,10 @@ export function deadlineTimeout(deadlineAt: number | undefined, code: string): n
 }
 /** The time on the database's clock, the one that dates its rows. */
 export async function databaseTime(db: Db): Promise<string> {
-  const [row] = await queryRows(db, "SELECT UTC_TIMESTAMP(3) AS now", [], 5000);
-  return typeof row?.["now"] === "string" ? row["now"] : refuse("DATABASE_TIME_UNREADABLE");
+  // Never `AS now`: PlanetScale reserves that word and refuses the statement, MySQL doesn't.
+  const [row] = await queryRows(db, "SELECT UTC_TIMESTAMP(3) AS databaseNow", [], 5000);
+  const at = row?.["databaseNow"];
+  return typeof at === "string" ? at : refuse("DATABASE_TIME_UNREADABLE");
 }
 export async function queryRows(
   db: Db,
