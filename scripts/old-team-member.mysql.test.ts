@@ -16,6 +16,7 @@ import { ACCESS_ENTITLEMENT_ROWS_SQL } from "../apps/web/src/access/evaluate";
 import { bridgeHash } from "../apps/web/src/access/access-bridge-model";
 import { oldTeamMarkSchema } from "../apps/web/src/access/old-team-mark";
 import { changedByHandPeople } from "../apps/web/src/access/rails-access-delta";
+import { newCursor, planSha256 } from "../apps/web/src/access/rails-access-delta-plan";
 import { readCbSnapshot } from "../apps/web/src/access/rails-access-delta-store";
 import * as tables from "../apps/web/src/db/schema";
 import {
@@ -27,11 +28,14 @@ import {
 import { LEGACY_INDEX_SEAL_ENV } from "../apps/web/src/signup/signup-route";
 import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
 import { renewalRecipient } from "../apps/web/src/subscriptions/renewal/recipient";
-import { railsExport } from "./access-delta-scenario.fixtures";
+import { analyzeDatabase, applyAndVerify } from "./access-delta-run";
+import { railsExport, receipt as importReceipt, type Line } from "./access-delta-scenario.fixtures";
+import { ids, member, subscription } from "./access-delta.fixtures";
 import { fixtureStatements } from "./fixtures/erasure-cb/schema";
 import type { ChangeDeps } from "./member-email-change";
 import { APPROVAL, printOldTeamMember, runOldTeamMember } from "./old-team-member";
 import {
+  OLD_SITE_NOTE,
   oldTeamReceiptSchema,
   OldTeamRefused,
   parsePlanText,
@@ -427,6 +431,12 @@ const refuses = (work: Promise<unknown>, ...codes: OldTeamRefusal[]) =>
     assert.equal(error.cause, undefined);
     return true;
   });
+const applied = (already = false) => ({
+  mode: "apply",
+  state: "done",
+  already,
+  note: OLD_SITE_NOTE,
+});
 const add = (fake: Fake, team: Team, email: string) => runOf(fake, team, { action: "add", email });
 const remove = (fake: Fake, team: Team, email: string) =>
   runOf(fake, team, { action: "remove", email });
@@ -448,7 +458,7 @@ void test("somebody without an account gets one, a seat, and everything the team
   assert.equal(plan.team.ownerEmail, team.owner.email);
   const { userId } = plan.person;
 
-  assert.deepEqual(await run.apply(), { mode: "apply", state: "done", already: false });
+  assert.deepEqual(await run.apply(), applied());
   assert.deepEqual(await opens(userId), TEAM);
   const row = await membershipOf(team, userId);
   assert.equal(row?.["role"], "member");
@@ -477,7 +487,7 @@ void test("somebody without an account gets one, a seat, and everything the team
 
   // Once more changes nothing, not even the mark.
   const done = await everything();
-  assert.deepEqual(await run.apply(), { mode: "apply", state: "done", already: true });
+  assert.deepEqual(await run.apply(), applied(true));
   assert.deepEqual(await everything(), done);
   await refuses(run.apply(connectTo(fake, undefined, "e".repeat(64))), "PLAN_MISMATCH");
 
@@ -673,6 +683,150 @@ void test("the import finds whoever this command changed, and nobody else", asyn
   assert.deepEqual(await held(), [team.mate.railsUserId, joined.railsUserId]);
   await (await runOf(fake, team, { undo: into.receipt })).apply();
   assert.deepEqual(await held(), [team.mate.railsUserId]);
+});
+
+// --- The access import, for real ----------------------------------------------------
+
+/** One import as its own command runs it: read, plan, apply, read again. */
+async function importFrom(lines: readonly Line[], people: readonly string[]) {
+  const nowMs = Date.now();
+  const source = railsExport(lines, nowMs, people, []);
+  const store = drizzle(db, { mode: "default", schema: tables });
+  const analysis = await analyzeDatabase(store, source, nowMs);
+  const { plan, changedByHand } = analysis;
+  // What stops the import's own command.
+  assert.deepEqual(importReceipt({ source, analysis }).gate.failures, []);
+  const { verify } = await applyAndVerify(
+    store,
+    source,
+    plan.ops,
+    newCursor(
+      {
+        exportSha256: source.sha256,
+        database: schema,
+        planSha256: planSha256(plan.ops),
+        ops: plan.ops,
+      },
+      new Date(nowMs).toISOString(),
+    ),
+    {
+      batchSize: 50,
+      analysisNowMs: nowMs,
+      now: () => new Date(),
+      saveCursor: () => Promise.resolve(),
+    },
+  );
+  assert.deepEqual([verify.remainingOps, verify.underGrantUsers], [0, 0]);
+  return changedByHand;
+}
+
+const BOSS = "302";
+const MATE = "301";
+const JOINER = "303";
+const RAILS_PEOPLE = [MATE, BOSS, JOINER];
+/** The team as the old site has it. It never hears of what the command does. */
+const onOldSite = (days: number, on: readonly string[]) =>
+  subscription(
+    "9501",
+    "7501",
+    "active",
+    4,
+    inDays(days).toISOString(),
+    on.map((who) => member(`85${who}`, who, { member: true, owner: who === BOSS })),
+  );
+const accountOf = (id: string) => ({
+  userId: ids.user(id),
+  email: `u${id}@example.test`,
+  railsUserId: id,
+});
+/** The team after a first import, with nothing else in the database. */
+async function importedTeam(fake: Fake) {
+  const base = await teamOf(fake, { paid: 4 });
+  await mapInOrder(
+    [
+      "egghead_Entitlement",
+      "egghead_OrganizationMembership",
+      "egghead_ErasureSuppression",
+      "GrantSubscriptionMap",
+    ],
+    (table) => db.query(`DELETE FROM ${table}`),
+  );
+  await importFrom([onOldSite(30, [MATE, BOSS])], RAILS_PEOPLE);
+  // From here on the plan's dates are the grant writer's.
+  await db.query(
+    "INSERT INTO GrantSubscriptionMap (stripeSubscriptionId, sourceId) VALUES (?, ?)",
+    [base.stripeId, "9501"],
+  );
+  const team: Team = {
+    ...base,
+    owner: accountOf(BOSS),
+    mate: accountOf(MATE),
+    organizationId: ids.org("7501"),
+    accountId: "7501",
+    sourceId: "9501",
+  };
+  assert.deepEqual(await opens(team.owner.userId), TEAM);
+  assert.deepEqual(await opens(team.mate.userId), TEAM);
+  return team;
+}
+/** The grant writer moves every open grant of the plan. */
+const writerSays = (days: number) =>
+  db.query(
+    "UPDATE egghead_Entitlement SET expiresAt = ? WHERE sourceId = '9501' AND deletedAt IS NULL",
+    [inDays(days)],
+  );
+/** The team's own grant still has the renewal's date after an import. */
+const teamRenewed = async () => {
+  const grant = await grantOf(ids.subOrgEntitlement("9501", "7501"));
+  assert.ok(z.date().parse(grant?.["expiresAt"]) > inDays(45));
+};
+
+void test("somebody taken off stays off, though the old site still has them on the team", async () => {
+  const fake = fakeStripe();
+  const team = await importedTeam(fake);
+  const out = await remove(fake, team, team.mate.email);
+  assert.deepEqual(await out.apply(), applied());
+  const left = await seatFields(team, team.mate.userId);
+  // The team renews, and the old site still lists both.
+  await writerSays(60);
+  const renewed = [onOldSite(60, [MATE, BOSS])];
+  assert.deepEqual(await importFrom(renewed, RAILS_PEOPLE), [MATE]);
+  assert.deepEqual(await opens(team.mate.userId), []);
+  assert.deepEqual(await seatFields(team, team.mate.userId), left);
+  assert.deepEqual(await opens(team.owner.userId), TEAM);
+  await teamRenewed();
+  // Without the mark the same import gives the access back. That's what an undo is for.
+  await db.query(
+    "UPDATE egghead_OrganizationMembership SET fields = JSON_REMOVE(fields, '$.oldTeamChange') WHERE userId = ?",
+    [team.mate.userId],
+  );
+  assert.deepEqual(await importFrom(renewed, RAILS_PEOPLE), []);
+  assert.deepEqual(await opens(team.mate.userId), TEAM);
+});
+
+void test("somebody put on stays on, though the old site doesn't have them on the team", async () => {
+  const fake = fakeStripe();
+  const team = await importedTeam(fake);
+  await inIndex(`u${JOINER}@example.test`, JOINER);
+  const known = await add(fake, team, `u${JOINER}@example.test`);
+  await known.apply();
+  const unknown = await add(fake, team, "never-there@example.invalid");
+  await unknown.apply();
+  const joined = [(await known.read()).person.userId, (await unknown.read()).person.userId];
+  const seats = await mapInOrder(joined, (userId) => seatFields(team, userId));
+  assert.equal(seats[0]?.["legacyRailsUserId"], JOINER);
+  // The team renews without them. Only the one the old site knows can be on a list of it.
+  await writerSays(60);
+  assert.deepEqual(await importFrom([onOldSite(60, [MATE, BOSS])], RAILS_PEOPLE), [JOINER]);
+  await mapInOrder(joined, async (userId) => assert.deepEqual(await opens(userId), TEAM));
+  await teamRenewed();
+  assert.deepEqual(await mapInOrder(joined, (userId) => seatFields(team, userId)), seats);
+  // The plan ends, for them too.
+  await writerSays(-1);
+  await importFrom([], RAILS_PEOPLE);
+  await mapInOrder([...joined, team.owner.userId], async (userId) =>
+    assert.deepEqual(await opens(userId), []),
+  );
 });
 
 // --- Refusals ------------------------------------------------------------------------------
@@ -935,7 +1089,7 @@ void test("a failure halfway leaves nothing behind, and the same command finishe
   );
   await assert.rejects(leaving.apply(failAt("'$.revokedReason'")), /synthetic failure/);
   assert.deepEqual(await everything(), before);
-  assert.deepEqual(await joining.apply(), { mode: "apply", state: "done", already: false });
+  assert.deepEqual(await joining.apply(), applied());
   // The team has one person more by now, and that is part of what was approved.
   await refuses(leaving.apply(), "PLAN_MISMATCH");
 });
@@ -951,7 +1105,7 @@ void test("no answer to the commit: the same command says which it was", async (
     throw new Error("synthetic lost");
   });
   await refuses(run.apply(lost), "COMMIT_UNKNOWN");
-  assert.deepEqual(await run.apply(), { mode: "apply", state: "done", already: false });
+  assert.deepEqual(await run.apply(), applied());
   // And here it had been saved.
   const second = await add(fake, team, "saved@example.invalid");
   const { userId } = (await second.read()).person;
@@ -962,7 +1116,7 @@ void test("no answer to the commit: the same command says which it was", async (
   });
   await refuses(second.apply(saved), "COMMIT_UNKNOWN");
   assert.deepEqual(await opens(userId), TEAM);
-  assert.deepEqual(await second.apply(), { mode: "apply", state: "done", already: true });
+  assert.deepEqual(await second.apply(), applied(true));
 });
 
 void test("only the approved plan, on the same database, within a day", async () => {
@@ -1017,6 +1171,7 @@ void test("the receipt is there before the first write, and holds what an undo n
   const receipt = oldTeamReceiptSchema.parse(JSON.parse(atFirstWrite));
   assert.deepEqual(receipt.plan, await run.read());
   assert.deepEqual(receipt.plan.before, { onTeam: true, mark: null });
+  assert.match(receipt.note, /old site doesn't know about this change/);
 });
 
 void test("the exit code, codes only, and what an apply needs", async () => {

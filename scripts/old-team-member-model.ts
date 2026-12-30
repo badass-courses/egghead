@@ -121,9 +121,13 @@ export function parsePlanText(text: string, expected: string | undefined): OldTe
 
 /** Written before anything changes. With it, an undo can put everything back. */
 export const RECEIPT_FORMAT = "egghead-old-team-member-receipt/v1";
+/** For whoever reads the receipt or the output, and would look at the old site next. */
+export const OLD_SITE_NOTE =
+  "The old site doesn't know about this change and shows the team without it. Look here, not there.";
 export const oldTeamReceiptSchema = z
   .strictObject({
     format: z.literal(RECEIPT_FORMAT),
+    note: z.literal(OLD_SITE_NOTE),
     planSha256: hash,
     request: oldTeamRequestSchema,
     plan: planSchema,

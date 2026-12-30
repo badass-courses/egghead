@@ -55,6 +55,7 @@ import {
   givesSeat,
   isDone,
   judge,
+  OLD_SITE_NOTE,
   oldTeamReceiptSchema,
   oldTeamRequestSchema,
   OldTeamRefused,
@@ -754,6 +755,7 @@ export async function runOldTeamMember(
       }
       const content = `${canonicalBridge({
         format: RECEIPT_FORMAT,
+        note: OLD_SITE_NOTE,
         planSha256: planSha256(plan),
         request,
         plan,
@@ -766,6 +768,8 @@ export async function runOldTeamMember(
     return {
       mode: "apply",
       ...(await applyChange(deps, { plan, request, receipt, saveRecord })),
+      // After an undo the old site is right again.
+      ...(receipt ? {} : { note: OLD_SITE_NOTE }),
     };
   } finally {
     // It fails when the connection is gone, and must not hide what happened.

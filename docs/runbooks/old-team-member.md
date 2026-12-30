@@ -38,9 +38,18 @@ It prints codes, hashes and numbers. It never prints an address, a name or a Str
 
 ## Do it here only
 
-**Don't make the same change on the old site too.** Once this script has changed somebody,
-the import leaves them alone in everything, also in what the old site changes later. If the
-change was made there already and hasn't arrived, wait for the next import instead.
+**The old site doesn't know about this change.** It goes on showing the team as it was:
+without somebody you added, and with somebody you took off. So Support looks here, not
+there. The receipt and the output say so, too.
+
+**Don't make the same change there.** Once this script has changed somebody, the import
+leaves them alone in everything, also in what the old site changes later. If the change was
+made there already and hasn't arrived, wait for the next import instead.
+
+As long as the old site runs, somebody can still change the same team there. That reaches
+everybody on it but those this script has changed. The old site counts its own seats, so it
+can also give away one that somebody added here is using. The team then has more people than
+it pays for, and this script refuses to add anybody else.
 
 **Don't run it while an import is running.** An import whose dry run came before the change
 refuses its plan and needs a new dry run.
