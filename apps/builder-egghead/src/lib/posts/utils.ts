@@ -23,16 +23,24 @@ function wasPublic(fields: Record<string, unknown>) {
  *
  * A new title changes the words and keeps the ending after the `~`. When that ending is
  * the post's id, egghead.io leads the old address to the new one (`renamed-post.ts` in
- * apps/web). Nothing does that for any other post, so its address stays as it is once
- * the post has been public.
+ * apps/web). It does so only for a post its lists may show. Nothing does that for an
+ * unlisted or private post, or for any other ending, so there the address stays as it is
+ * once the post has been published.
+ *
+ * `visibility` is the one the post has after this save.
  */
-export function updatePostSlug(post: WithAddress, newTitle: string): string {
+export function updatePostSlug(
+	post: WithAddress,
+	newTitle: string,
+	visibility = post.fields?.visibility,
+): string {
 	const fields = post.fields ?? {}
 	const slug = typeof fields.slug === 'string' ? fields.slug : ''
 	const title = typeof fields.title === 'string' ? fields.title : ''
 	if (slug && newTitle.trim() === title.trim()) return slug
 	const idEnding = /~([0-9a-z]{5})$/.exec(slug)?.[1]
-	if (slug && post.id !== `post_${idEnding}` && wasPublic(fields)) return slug
+	const found = post.id === `post_${idEnding}` && (visibility ?? 'public') === 'public'
+	if (slug && !found && wasPublic(fields)) return slug
 	return `${slugify(newTitle)}~${slug.split('~')[1] || guid()}`
 }
 

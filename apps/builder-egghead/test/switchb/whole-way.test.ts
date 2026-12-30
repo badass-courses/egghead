@@ -939,13 +939,15 @@ it.skipIf(!mysqlUrl)(
 		// A new title. Only an address nobody can have yet, or one whose ending is the
 		// post's id, follows it.
 		const PUBLIC_SINCE = '2026-01-01T00:00:00.000Z'
-		const titled = async (id: string, fields: object) => {
+		const titled = async (id: string, fields: object, sent: object = {}) => {
 			await pool.query(
 				"INSERT INTO egghead_ContentResource (id,type,createdById,fields) VALUES (?,'post',?,?)",
 				[id, author.id, JSON.stringify({ title: 'Old words', postType: 'article', ...fields })],
 			)
 			told.length = wires.later.length = 0
-			const answer = Post.parse(await mcp('update_post', { id, fields: { title: 'New words' } }))
+			const answer = Post.parse(await mcp('update_post', {
+				id, fields: { title: 'New words', ...sent },
+			}))
 			expect((await stored(id)).post?.fields).toMatchObject({
 				title: 'New words', slug: answer.fields.slug,
 			})
@@ -968,6 +970,14 @@ it.skipIf(!mysqlUrl)(
 		expect(inSearch('post_byhandlive')).toMatchObject({ title: 'New words', slug: 'old-words~h4nd1' })
 		expect(await titled('post_byhanddraft', { state: 'draft', slug: 'old-words~h4nd2' }))
 			.toBe('new-words~h4nd2')
+
+		// Only those who were given the address have it, and nothing leads them on.
+		const unlisted = { visibility: 'unlisted' }
+		expect(await titled('post_unl1a', { ...out, ...unlisted, slug: 'old-words~unl1a' }))
+			.toBe('old-words~unl1a')
+		expect(await titled('post_unl2a', { ...out, slug: 'old-words~unl2a' }, unlisted))
+			.toBe('old-words~unl2a')
+		expect(inSearch('post_unl2a')).toBeUndefined()
 
 		// Taken back through the tool, it keeps its address too.
 		await mcp('unpublish_post', { id: 'post_byhandlive' })
@@ -999,7 +1009,9 @@ it.skipIf(!mysqlUrl)(
 		expect((await stored('post_byhanddraft')).post?.fields).toMatchObject({
 			title: 'Newer words', state: 'published', slug: 'their-words~h4nd2',
 		})
-		for (const id of ['oldcourse', 'post_e1d1t', 'post_byhandlive', 'post_byhanddraft']) {
+		for (const id of [
+			'oldcourse', 'post_e1d1t', 'post_byhandlive', 'post_byhanddraft', 'post_unl1a', 'post_unl2a',
+		]) {
 			await pool.query('DELETE FROM egghead_ContentResource WHERE id=?', [id])
 			searched.entries.delete(entryId(id))
 		}

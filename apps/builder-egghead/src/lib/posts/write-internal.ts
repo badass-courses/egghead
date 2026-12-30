@@ -294,7 +294,7 @@ export async function writePostUpdateToDatabase(input: {
 							input.device?.version,
 						),
 						// From the locked row: it may have been published since we read it.
-						...(!keepTitle && { slug: updatePostSlug(row, sent.title) }),
+						...(!keepTitle && { slug: updatePostSlug(row, sent.title, sent.visibility) }),
 					}),
 				}
 			: undefined,

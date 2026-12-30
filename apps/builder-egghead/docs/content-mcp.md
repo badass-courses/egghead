@@ -90,7 +90,7 @@ content call update_post "$work/edit.json"
 
 When you create or edit a post or draft, the tool trims whitespace from both ends of any title you send. The title must then be 2–90 characters long. Trimming alone keeps the existing page address.
 
-A new title gives a draft a new address. Once a post has been public, its address stays the same whatever its new title is. The exception is a post made in the old editor, with an address like `/some-words~abcde` and the id `post_abcde`: its address follows the title, and egghead.io leads the old one to it.
+A new title gives a draft a new address. Once a post has been public, its address stays the same whatever its new title is. The exception is a post with `visibility` set to `public` that was made in the old editor, with an address like `/some-words~abcde` and the id `post_abcde`: its address follows the title, and egghead.io leads the old one to it. An unlisted or private post keeps its address.
 
 - `create_post` accepts `lesson`, `article`, `podcast` or `course`, a title, and optional `body`, `fields` and `videoResourceId`. Draft fields are `description`, `summary`, `image`, `ogImage`, `github` and `gitpod`.
 - `update_post` changes only supplied fields, including `title`, `body`, `access` and `visibility` (public, unlisted or private). Send the last read `version` alongside `id` to check for text changes. Use state-changing tools to publish or withdraw.

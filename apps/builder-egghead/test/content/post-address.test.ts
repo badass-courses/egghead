@@ -10,7 +10,8 @@ const under = (id: string, fields: object) =>
 describe("the address under a new title", () => {
   it.each([
     ["published", { state: "published" }],
-    ["published, unlisted", { state: "published", visibility: "unlisted" }],
+    ["published, with its visibility", { state: "published", visibility: "public" }],
+    ["published, without a visibility", { state: "published", visibility: null }],
     ["without a state, which egghead.io shows", {}],
     ["retired", { state: "retired" }],
     ["archived", { state: "archived" }],
@@ -26,6 +27,21 @@ describe("the address under a new title", () => {
     expect(slugUnder("post_abc12", "old-words~abc12-x")).toBe("old-words~abc12-x");
     // This one it finds under any words.
     expect(slugUnder("post_abc12", "old-words~abc12")).toBe("new-words~abc12");
+  });
+
+  it.each(["unlisted", "private"])("stays when no list may show the post: %s", (visibility) => {
+    const slug = "old-words~abc12";
+    const live = { state: "published", slug };
+    expect(under("post_abc12", { ...live, visibility })).toBe(slug);
+    expect(
+      under("post_abc12", { state: "draft", firstPublishedAt: "2026-01-01", slug, visibility }),
+    ).toBe(slug);
+    expect(under("post_abc12", { state: "draft", slug, visibility })).toBe("new-words~abc12");
+    // The same save can change who sees it.
+    const closed = { id: "post_abc12", fields: { title: "Old words", ...live, visibility } };
+    const open = { id: "post_abc12", fields: { title: "Old words", ...live } };
+    expect(updatePostSlug(closed, "New words", "public")).toBe("new-words~abc12");
+    expect(updatePostSlug(open, "New words", visibility)).toBe(slug);
   });
 
   it("follows the title of a draft that was never public", () => {
