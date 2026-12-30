@@ -7,6 +7,7 @@ import { parseReport } from "../../src/marketing/report";
 
 const api = vi.hoisted(() => ({
   save: vi.fn(),
+  recorded: vi.fn(),
   send: vi.fn(),
   db: vi.fn(),
   fetch: vi.fn(),
@@ -19,7 +20,10 @@ const api = vi.hoisted(() => ({
 }));
 vi.mock("next/server", () => ({ after: api.after }));
 vi.mock("../../src/db/adapter", () => ({ getEggheadDatabase: api.db }));
-vi.mock("../../src/marketing/report-save", () => ({ saveReport: api.save }));
+vi.mock("../../src/marketing/report-save", () => ({
+  saveReport: api.save,
+  recordedReport: api.recorded,
+}));
 vi.mock("../../src/inngest/client", () => ({
   inngest: {
     send: api.send,
@@ -258,6 +262,99 @@ function attributes(setting: unknown) {
   });
 }
 const off = { channels: { email: false } };
+const on = { channels: { email: true } };
+const unsubscribe = { ...base, metric: "unsubscribed" };
+
+async function runJob(sleep: () => void): Promise<unknown> {
+  const run: unknown = marketingPreferenceCheck;
+  if (typeof run !== "function") throw new Error("Missing worker");
+  const event = api.send.mock.calls[0]?.[0];
+  return run({ event, step: { run: (_name: string, work: () => unknown) => work(), sleep } });
+}
+
+it("waits once for a reported unsubscribe and saves the fresh refusal under the original key", async () => {
+  await POST(signed(unsubscribe));
+  await POST(signed(unsubscribe));
+  expect(api.send.mock.calls.map(([event]) => event.id)).toEqual([
+    key(unsubscribe),
+    key(unsubscribe),
+  ]);
+  api.fetch.mockResolvedValueOnce(attributes(on)).mockResolvedValueOnce(attributes(off));
+  const sleep = vi.fn(() => {
+    expect(api.fetch).toHaveBeenCalledOnce();
+    expect(api.save).not.toHaveBeenCalled();
+    expect(api.alarm).not.toHaveBeenCalled();
+  });
+  expect(await runJob(sleep)).toBe("saved");
+  expect(sleep).toHaveBeenCalledExactlyOnceWith(expect.any(String), "10m");
+  expect(api.fetch).toHaveBeenCalledTimes(2);
+  expect(api.save).toHaveBeenCalledExactlyOnceWith(
+    {},
+    expect.objectContaining({ key: key(unsubscribe), time: base.timestamp, kind: "preferences" }),
+  );
+  expect(api.alarm).not.toHaveBeenCalled();
+});
+
+it.each([false, true])(
+  "alerts once if both reads allow mail, briefly off during the wait %s",
+  async (brieflyOff) => {
+    const report = { ...unsubscribe, event_id: address };
+    await POST(signed(report));
+    let setting = on;
+    api.fetch.mockImplementation(async () => attributes(setting));
+    const sleep = vi.fn(async () => {
+      expect(api.alarm).not.toHaveBeenCalled();
+      if (brieflyOff) {
+        setting = off;
+        await Promise.resolve();
+        setting = on;
+      }
+    });
+    expect(await runJob(sleep)).toBe("unchanged");
+    expect(sleep).toHaveBeenCalledExactlyOnceWith(expect.any(String), "10m");
+    expect(api.fetch).toHaveBeenCalledTimes(2);
+    expect(api.save).not.toHaveBeenCalled();
+    expect(api.recorded).toHaveBeenCalledExactlyOnceWith({}, key(report));
+    expect(api.alarm).toHaveBeenCalledExactlyOnceWith(
+      "marketing_report count=1 alert=marketing-report-unsubscribe-unconfirmed event=" +
+        key(report),
+    );
+  },
+);
+
+it("reports conflicting identities once if both reads still allow mail", async () => {
+  await POST(signed(unsubscribe));
+  api.fetch.mockImplementation(async () =>
+    Response.json({ customer: { id: "other", cio_id: profile, attributes: {} } }),
+  );
+  expect(await runJob(vi.fn())).toBe("unchanged");
+  expect(api.fetch).toHaveBeenCalledTimes(2);
+  expect(api.save).not.toHaveBeenCalled();
+  expect(api.alarm).toHaveBeenCalledExactlyOnceWith(
+    "marketing_report count=1 alert=marketing-report-conflict event=test-notice",
+  );
+});
+
+it("does not wait if the profile already confirms the unsubscribe", async () => {
+  await POST(signed(unsubscribe));
+  api.fetch.mockResolvedValueOnce(attributes(off));
+  const sleep = vi.fn();
+  expect(await runJob(sleep)).toBe("saved");
+  expect(sleep).not.toHaveBeenCalled();
+  expect(api.save).toHaveBeenCalledOnce();
+  expect(api.alarm).not.toHaveBeenCalled();
+});
+
+it("checks the receiver switch again when the wait ends", async () => {
+  await POST(signed(unsubscribe));
+  api.fetch.mockResolvedValueOnce(attributes(on));
+  await expect(
+    runJob(() => vi.stubEnv("EGGHEAD_MARKETING_CIO_REPORTS", undefined)),
+  ).rejects.toThrow(/^Preference check failed$/);
+  expect(api.fetch).toHaveBeenCalledOnce();
+  expect(api.save).not.toHaveBeenCalled();
+});
+
 it.each([
   undefined,
   { channels: { email: true } },
@@ -315,11 +412,9 @@ it("waits after a recent click and reads again, without saving a now enabled cha
     .mockResolvedValueOnce(attributes({ channels: { email: true } }));
   api.save.mockResolvedValueOnce("recheck");
   await POST(signed(preferences));
-  const step = { run: (_name: string, work: () => unknown) => work(), sleep: vi.fn() };
-  const run: unknown = marketingPreferenceCheck;
-  if (typeof run !== "function") throw new Error("Missing worker");
-  await run({ event: api.send.mock.calls[0]?.[0], step });
-  expect(step.sleep).toHaveBeenCalledWith(expect.any(String), "10m");
+  const sleep = vi.fn();
+  await runJob(sleep);
+  expect(sleep).toHaveBeenCalledExactlyOnceWith(expect.any(String), "10m");
   expect(api.fetch).toHaveBeenCalledTimes(2);
   expect(api.save).toHaveBeenCalledOnce();
 });
@@ -390,7 +485,7 @@ it.each([base.timestamp, 1, null, "bad", Math.floor(Date.now() / 1000) + 60])(
     const event = api.send.mock.calls[1]?.[0];
     expect(event.data).not.toHaveProperty("delayed");
     api.fetch.mockResolvedValueOnce(attributes({ channels: { email: true } }));
-    expect(await checkPreference(event.data.payload)).toBe("unchanged");
+    expect(await checkPreference(event.data.payload)).toBe("awaiting-refusal");
     expect(api.fetch).toHaveBeenCalledOnce();
     expect(api.save).not.toHaveBeenCalled();
   },
@@ -401,16 +496,12 @@ it("reads a contact-only echo before deciding whether to wait for a restart", as
   api.save.mockResolvedValueOnce("recheck");
   expect((await POST(signed({ ...base, data: { customer_id: contact } }))).status).toBe(200);
   expect(api.save).not.toHaveBeenCalled();
-  const step = {
-    run: (_name: string, work: () => unknown) => work(),
-    sleep: vi.fn(async () => {
-      expect(api.fetch).toHaveBeenCalledOnce();
-    }),
-  };
-  const run: unknown = marketingPreferenceCheck;
-  if (typeof run !== "function") throw new Error("Missing worker");
-  expect(await run({ event: api.send.mock.calls[0]?.[0], step })).toBe("unchanged");
-  expect(step.sleep).toHaveBeenCalledWith(expect.any(String), "10m");
+  const sleep = vi.fn(() => {
+    expect(api.fetch).toHaveBeenCalledOnce();
+  });
+  expect(await runJob(sleep)).toBe("unchanged");
+  expect(api.alarm).not.toHaveBeenCalled();
+  expect(sleep).toHaveBeenCalledExactlyOnceWith(expect.any(String), "10m");
   expect(api.fetch).toHaveBeenCalledTimes(2);
   expect(api.save).toHaveBeenCalledExactlyOnceWith(
     {},
@@ -581,7 +672,11 @@ it.each(["", null, {}, { topics: {}, channels: {} }, "{}"])(
   async (setting) => {
     api.fetch.mockResolvedValueOnce(attributes(setting));
     await POST(signed(preferences));
-    expect(await checkPreference(api.send.mock.calls[0]?.[0].data.payload)).toBe("unchanged");
+    const sleep = vi.fn();
+    expect(await runJob(sleep)).toBe("unchanged");
+    expect(sleep).not.toHaveBeenCalled();
+    expect(api.fetch).toHaveBeenCalledOnce();
+    expect(api.alarm).not.toHaveBeenCalled();
     expect(api.db).not.toHaveBeenCalled();
     expect(api.info).not.toHaveBeenCalled();
   },
@@ -606,13 +701,11 @@ it.each([base, preferences])(
     );
     api.save.mockResolvedValue("recheck");
     expect((await POST(signed(input))).status).toBe(200);
-    const step = { run: (_name: string, work: () => unknown) => work(), sleep: vi.fn() };
-    const run: unknown = marketingPreferenceCheck;
-    if (typeof run !== "function") throw new Error("Missing worker");
+    const sleep = vi.fn();
     const event = api.send.mock.calls[0]?.[0];
-    const error: unknown = await run({ event, step }).catch((reason: unknown) => reason);
+    const error = await runJob(sleep).catch((reason: unknown) => reason);
     expect(error).toBeInstanceOf(Error);
-    expect(step.sleep).toHaveBeenCalledWith(expect.any(String), "10m");
+    expect(sleep).toHaveBeenCalledExactlyOnceWith(expect.any(String), "10m");
     expect(api.alarm).not.toHaveBeenCalled();
     await api.failure({ event: { data: { event } }, error });
     expect(api.alarm).toHaveBeenCalledExactlyOnceWith(

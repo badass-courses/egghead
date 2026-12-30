@@ -5,6 +5,7 @@ import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { drizzle } from "drizzle-orm/mysql2";
 import { ne } from "drizzle-orm";
 import mysql, { type PoolConnection, type RowDataPacket } from "mysql2/promise";
+import { closeEggheadDatabase } from "../apps/web/src/db/adapter";
 import { assertLocalDockerDatabaseUrl } from "../apps/web/src/db/local-docker";
 import { marketingOptOut as stops } from "../apps/web/src/db/marketing-opt-out";
 import { readPreference } from "../apps/web/src/coursebuilder/customer-io";
@@ -12,6 +13,7 @@ import { markerRow } from "../apps/web/src/marketing/marker";
 import { parseReport } from "../apps/web/src/marketing/report";
 import { saveReport } from "../apps/web/src/marketing/report-save";
 import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
+import { runPreferenceJob } from "../apps/web/test/content/marketing-preference-job";
 
 process.env["EGGHEAD_RUNTIME"] = "local";
 const url = process.env["MARKETING_MYSQL_URL"];
@@ -20,7 +22,9 @@ assert.equal(assertLocalDockerDatabaseUrl(url).database, "marketing_test");
 const setup = await mysql.createConnection(url);
 await setup.query("CREATE DATABASE marketing_reports_test");
 await setup.end();
-const pool = mysql.createPool(new URL("/marketing_reports_test", url).href);
+process.env["DATABASE_URL"] = new URL("/marketing_reports_test", url).href;
+const pool = mysql.createPool(process.env["DATABASE_URL"]);
+after(closeEggheadDatabase);
 const db = drizzle(pool);
 after(() => pool.end());
 const key = "synthetic-marketing";
@@ -182,6 +186,50 @@ function customer(id: string, cio_id: string, address: string, unsubscribed: boo
     unsubscribed,
   };
 }
+
+void test("the same delayed unsubscribe saves one refusal, even if mail is on again on replay", async (t) => {
+  const event = report();
+  let stopped = false;
+  const read = t.mock.method(globalThis, "fetch", async () =>
+    Response.json({ customer: customer(contact, "provider", email, stopped) }),
+  );
+  const alarm = t.mock.method(console, "error", () => {});
+  const deliver = (off: boolean) => {
+    stopped = false;
+    return runPreferenceJob(event, async () => {
+      stopped = off;
+    });
+  };
+  assert.equal((await deliver(true)).result, "saved");
+  const saved = await rows();
+  assert.deepEqual(
+    saved.map((row) => row.identifier),
+    [hash, "provider", contact],
+  );
+  assert.ok(saved.every((row) => row.eventKey === event.key && !row.endedAt));
+  assert.equal((await deliver(true)).result, "replay");
+  assert.equal((await deliver(false)).result, "replay");
+  assert.equal(read.mock.callCount(), 6);
+  assert.deepEqual(await rows(), saved);
+  assert.equal(alarm.mock.callCount(), 0);
+});
+
+void test("a click during the profile wait still has to be confirmed", async (t) => {
+  let stopped = false;
+  t.mock.method(globalThis, "fetch", async () =>
+    Response.json({ customer: customer(contact, "provider", email, stopped) }),
+  );
+  const run = await runPreferenceJob(report(data, now - 60), async () => {
+    await clicked("user", "member");
+    stopped = true;
+  });
+  assert.ok(run.error && typeof run.error === "object" && "message" in run.error);
+  assert.equal(run.error.message, "Restart not confirmed");
+  assert.deepEqual(
+    (await rows()).map((row) => row.id),
+    ["original"],
+  );
+});
 
 async function lookup(
   t: TestContext,
