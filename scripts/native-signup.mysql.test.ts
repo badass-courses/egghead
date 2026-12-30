@@ -1026,7 +1026,7 @@ void test("a click on a discounted link that lost its offer counts and emails a 
         }),
       ),
     );
-    assert.deepEqual(sent, []);
+    assert.equal(sent.length, 0);
 
     const buyer = "lost-offer@example.invalid";
     const first = await clickLost(buyer);
