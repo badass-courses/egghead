@@ -167,6 +167,21 @@ export const railsEvidenceSchema = z.object({
   erasureAuthoritySha256: z.string().regex(/^[a-f0-9]{64}$/),
   facts: z.array(z.object({ hmac: z.string().regex(/^[a-f0-9]{64}$/), evidence: railsFactSchema })),
 });
+/**
+ * Refuses evidence whose exporter didn't ask everything yet. These three came last, and
+ * the schema has them as optional so that older files can still be read. Without them a
+ * person holds for a reason that isn't true, and "nobody looked" reads like "nothing there".
+ */
+export function assertEverythingAsked(facts: z.infer<typeof railsEvidenceSchema>["facts"]) {
+  const older = facts.some(
+    ({ evidence }) =>
+      evidence.loginAtAddress === undefined ||
+      evidence.subscriptions.some(
+        (plan) => plan.stripeId === undefined || plan.paidUntil === undefined,
+      ),
+  );
+  if (older) refuse("RAILS_EVIDENCE_OUTDATED");
+}
 export type SourceProof = z.infer<typeof sourceProofSchema>;
 export const livenessColumns = {
   egghead_User: "updatedAt",

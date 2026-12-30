@@ -95,6 +95,8 @@ export type Candidate = {
   holdReason?: PreAxiomHold | "AUTHORITY_SOURCE_CONFLICT";
   blockers: string[];
   unprovenProfileRows?: string[];
+  /** Profiles whose saved choices may be this person's, and nothing settles it. */
+  unprovenSavedChoices?: string[];
   changes: Change[];
   /** Erased-Rails-id markers to record (index-key digests); omitted when none. */
   legacyIndexMarkers?: string[];
@@ -197,6 +199,7 @@ export const deleteTables = [
   "NativeSignupIntent",
   "MemberEmailChange",
   "MarketingOptOut",
+  "MarketingSavedChoice",
 ] as const;
 export const moneyTables = [
   "Purchase",
@@ -350,6 +353,16 @@ function strings(value: Cell | undefined): string[] {
     return [value];
   }
 }
+/**
+ * Whether the key is there exactly when the list of refusals is. The saved choices are
+ * only found through that list, so without it nobody could say whose they are.
+ */
+export const marketingListFits = (columns: readonly Column[], hasKey: boolean) => {
+  const has = (name: string) => columns.some((column) => column.table === `egghead_${name}`);
+  return has("MarketingOptOut") === hasKey && (hasKey || !has("MarketingSavedChoice"));
+};
+/** A refusal that somebody got by signing up at its address. It proves no ownership. */
+const copied = (row: Row) => row["kind"] === "user" && row["originalId"] !== null;
 const marketingProfileKey = (row: Row) => JSON.stringify([row["kind"], row["identifier"]]);
 
 /** Only direct member rows establish profile ownership. Copies neither
@@ -375,8 +388,12 @@ function marketingProfileOwners(stops: Row[]) {
     for (const member of members) linked.add(member);
     links.set(key, linked);
   }
-  return (row: Row) =>
-    verified.get(marketingProfileKey(row)) ?? owners.get(marketingProfileKey(row));
+  return {
+    of: (row: Row) =>
+      verified.get(marketingProfileKey(row)) ?? owners.get(marketingProfileKey(row)),
+    /** Only what an operator checked. It settles a profile that anything else disputes. */
+    checked: (row: Row) => verified.get(marketingProfileKey(row)),
+  };
 }
 
 export async function buildPlan(input: {
@@ -763,6 +780,8 @@ export async function buildPlan(input: {
     }
     const marketing = "egghead_MarketingOptOut";
     const stops = (snapshot[marketing] ?? []).filter((row) => row["kind"] !== "key");
+    const savedChoices = "egghead_MarketingSavedChoice";
+    const choices = snapshot[savedChoices] ?? [];
     const keepHashes = new Set<Row>();
     if (marketingKey) {
       const verified = addressByBlock.get(hmac);
@@ -795,7 +814,7 @@ export async function buildPlan(input: {
       const owners = marketingProfileOwners(stops);
       // Follow every occurrence of a profile tied to this person. A copy
       // made at signup alone says nothing about who owns a profile.
-      for (const row of stops) if (owners(row)?.has(id)) events.add(row["eventKey"]);
+      for (const row of stops) if (owners.of(row)?.has(id)) events.add(row["eventKey"]);
       const unproven: string[] = [];
       selected.set(
         marketing,
@@ -814,7 +833,7 @@ export async function buildPlan(input: {
             return false;
           }
           if (!events.has(row["eventKey"])) return false;
-          const linked = owners(row);
+          const linked = owners.of(row);
           if (linked?.size === 1) return linked.has(id);
           unproven.push(z.string().parse(row["id"]));
           return false;
@@ -822,7 +841,48 @@ export async function buildPlan(input: {
       );
       if (unproven.length) candidate.blockers.push("MARKETING_PROFILE_OWNERSHIP_UNPROVEN");
       candidate.unprovenProfileRows = unproven.toSorted();
-    } else if (stops.length) candidate.blockers.push("MARKETING_LIST_UNAVAILABLE");
+      // The choices a profile had before we stopped its mail. They name no person: only the
+      // refusal they were saved for and the profile say whose they are. Either is enough,
+      // unless the other one is somebody else's or nobody knows whose.
+      const own = new Set(selected.get(marketing));
+      // A mailbox can have been several members'. With another member in the event, only a
+      // refusal of their own says whose it is: not the mailbox's, not a copy that somebody
+      // got by signing up with it, and not a profile, which can have come in for either.
+      // A mailbox's refusal that has ended isn't copied any more, so nothing would name
+      // the member who had it.
+      const sure = (row: Row) =>
+        own.has(row) &&
+        ((row["kind"] === "user" && !copied(row)) || !otherMembers.has(row["eventKey"])) &&
+        (row["kind"] !== "address" || row["endedAt"] === null);
+      const copiedFrom = new Set([...own].filter(copied).map((row) => row["originalId"]));
+      const maybe = (row: Row) =>
+        own.has(row) ||
+        copiedFrom.has(row["id"] ?? null) ||
+        ((copied(row) || row["kind"] === "contact" || row["kind"] === "cio") &&
+          events.has(row["eventKey"]));
+      const unclear: string[] = [];
+      selected.set(
+        savedChoices,
+        choices.filter((row) => {
+          const profile = { kind: "cio", identifier: row["cioId"] ?? null };
+          const checked = owners.checked(profile);
+          if (checked && !checked.has(id)) return false;
+          if (checked?.size === 1) return true;
+          const about = stops.filter(
+            (stop) =>
+              stop["id"] === row["refusalId"] ||
+              (stop["kind"] === "cio" && stop["identifier"] === row["cioId"]),
+          );
+          if (!checked && !about.some(maybe)) return false;
+          if (!checked && about.every(sure)) return true;
+          unclear.push(z.string().parse(row["cioId"]));
+          return false;
+        }),
+      );
+      if (unclear.length) candidate.blockers.push("MARKETING_SAVED_CHOICE_UNPROVEN");
+      candidate.unprovenSavedChoices = unclear.toSorted();
+    } else if (stops.length || choices.length)
+      candidate.blockers.push("MARKETING_LIST_UNAVAILABLE");
     const sessions = rows(snapshot, "Session").filter(owns);
     // Session has no createdAt, so an extant session is unprovable historical
     // activity: preserve. A native subject's own sessions are deleted with it.

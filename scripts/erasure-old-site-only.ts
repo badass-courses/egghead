@@ -141,6 +141,8 @@ const planSchema = z.strictObject({
   spentSignups: z.number().int().nonnegative(),
   spentLinks: z.number().int().nonnegative(),
   refusals: z.number().int().nonnegative(),
+  /** Profiles whose choices were saved before their mail was stopped. */
+  savedChoices: z.number().int().nonnegative(),
 });
 type OldSitePlan = z.infer<typeof planSchema>;
 const planText = (plan: OldSitePlan) => `${JSON.stringify(planSchema.parse(plan))}\n`;
@@ -266,7 +268,7 @@ async function readHere(
         [listedAt, railsUserId ?? "0"],
       ),
     );
-  const refusals = await readRefusals(db, refusalsKey, email, lock && " FOR UPDATE");
+  const refusals = await readRefusals(db, columns, refusalsKey, email, lock && " FOR UPDATE");
   const own = listed.filter((row) => row.id === railsUserId);
   const atAddress = own.filter((row) => row.emailHmac === listedAt).length;
   return {
@@ -288,6 +290,7 @@ async function readHere(
     indexRowsElsewhere: own.length - atAddress,
     feedTokens: tokens.length,
     refusals: refusals.ids,
+    savedChoices: refusals.choices,
     refusalShared: refusals.shared,
   };
 }
@@ -525,6 +528,7 @@ async function deletePerson(input: {
       !now.listedAtAddress ||
       now.refusalShared ||
       now.refusals.length !== plan.refusals ||
+      now.savedChoices.length !== plan.savedChoices ||
       now.indexRows !== plan.indexRows ||
       now.feedTokens !== plan.feedTokens ||
       now.spentSignups !== plan.spentSignups ||
@@ -548,7 +552,7 @@ async function deletePerson(input: {
         plan.spentLinks,
         identifiers,
       );
-    await deleteRefusals(db, now.refusals);
+    await deleteRefusals(db, { ids: now.refusals, choices: now.savedChoices });
     await recordLegacyIndexErasure(
       db,
       access,
@@ -665,6 +669,7 @@ export async function runOldSiteOnly(
             newAccountHere: here.otherAccountHere,
             accountBoundToDeleted: here.accountBound,
             refusalsLeft: here.refusals.length,
+            savedChoicesLeft: here.savedChoices.length,
           }
         : null;
     };
@@ -707,9 +712,10 @@ export async function runOldSiteOnly(
       spentSignups: here.spentSignups,
       spentLinks: here.spentLinks,
       refusals: here.refusals.length,
+      savedChoices: here.savedChoices.length,
     } as const satisfies OldSitePlan;
     const planSha256 = shaOf(planText(drafted));
-    const { indexRows, feedTokens, spentSignups, spentLinks, refusals } = drafted;
+    const { indexRows, feedTokens, spentSignups, spentLinks, refusals, savedChoices } = drafted;
     const counts = {
       indexRows,
       indexRowsElsewhere: here.indexRowsElsewhere,
@@ -717,6 +723,7 @@ export async function runOldSiteOnly(
       spentSignups,
       spentLinks,
       refusals,
+      savedChoices,
       alsoContactOf: said.alsoContactOf,
       otherAddressesUnowned: said.otherAddressesUnowned,
       otherAddressesOfOthers: said.otherAddressesOfOthers,

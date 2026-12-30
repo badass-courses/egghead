@@ -38,6 +38,7 @@ import {
   withSubscriptionWriter,
   type Fixture,
 } from "./fixtures/erasure-cb/writers";
+import { sealEvidence } from "./fixtures/erasure-cb/rails-evidence";
 
 const subject = (id: string) => keyed(id, key).slice(0, 16);
 const entry = z.looseObject({
@@ -95,7 +96,7 @@ async function refreshEvidence(f: Fixture) {
   const hmacs = [...new Set([...found.matches.values()].map((match) => match.hmac))].toSorted();
   const template = f.evidence.facts[0];
   assert.ok(template);
-  const bytes = sealPlan(
+  const bytes = sealEvidence(
     {
       ...f.evidence,
       capturedAt: new Date().toISOString(),
@@ -103,7 +104,6 @@ async function refreshEvidence(f: Fixture) {
       facts: hmacs.map((hmac) => ({ hmac, evidence: template.evidence })),
     },
     key,
-    "rails-evidence",
   );
   await writeFile(f.railsPath, bytes);
   f.args[f.args.indexOf("--rails-sha") + 1] = sha(bytes);

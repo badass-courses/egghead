@@ -32,6 +32,7 @@ import {
 } from "../apps/web/src/signup/legacy-identity-load";
 import { LEGACY_INDEX_ROTATION_PURGE_SQL } from "./erasure-cb-legacy-index";
 import { emptyHttp, runCli, key, fixture, setup } from "./fixtures/erasure-cb/cli-fixture";
+import { sealEvidence } from "./fixtures/erasure-cb/rails-evidence";
 
 // --- The legacy identity index erasure policy (CB sign-up slice 1's index) ---
 // Index keys are synthetic 32-byte hex; neither equals the suppression key.
@@ -1262,10 +1263,9 @@ void test("record-index-suppression-key: proves the key with fresh Rails evidenc
     const evidence = railsEvidenceSchema.parse(
       openPlan(await readFile(f.railsPath, "utf8"), key, "rails-evidence"),
     );
-    const staleBytes = sealPlan(
+    const staleBytes = sealEvidence(
       { ...evidence, capturedAt: new Date(Date.now() - 20 * 60000).toISOString() },
       key,
-      "rails-evidence",
     );
     const stalePath = path.join(f.dir, "stale-rails.json");
     await writeFile(stalePath, staleBytes);
@@ -1613,7 +1613,7 @@ async function withNewerRailsAccount(f: IndexFixture, createdAt = "2024-01-01T00
   await addLegacyIndex(f);
   const [fact] = f.evidence.facts;
   assert.ok(fact);
-  const bytes = sealPlan(
+  const bytes = sealEvidence(
     {
       ...f.evidence,
       facts: [
@@ -1646,7 +1646,6 @@ async function withNewerRailsAccount(f: IndexFixture, createdAt = "2024-01-01T00
       ],
     },
     key,
-    "rails-evidence",
   );
   await writeFile(f.railsPath, bytes);
   f.args[f.args.indexOf("--rails-sha") + 1] = sha(bytes);
