@@ -131,6 +131,24 @@ function storage(data: Store) {
   const table = (key: Table) => data.get(key) ?? [];
   const find = (key: Table) => ({ findMany: ({ where }: Query) => table(key).filter(where) });
   const resource = (id: unknown) => table(contentResource).find((row) => row.id === id);
+  const pages = ({ where }: Query) =>
+    table(contentResource)
+      .filter(where)
+      .map((row) => ({
+        ...row,
+        createdBy: users.find((user) => user.id === row.createdById),
+        contributions: table(contentContributions)
+          .filter((credit) => credit.contentId === row.id && credit.active && !credit.deletedAt)
+          .map((credit) => ({
+            ...credit,
+            contributionType: { slug: credit.contributionTypeId },
+            user: users.find((user) => user.id === credit.userId),
+          })),
+        resources: table(contentResourceResource).filter((link) => link.resourceOfId === row.id),
+        tags: table(contentResourceTag)
+          .filter((link) => link.contentResourceId === row.id)
+          .map((link) => ({ ...link, tag: tags.find((tag) => tag.id === link.tagId) })),
+      }));
   return {
     query: {
       users: { findFirst: ({ where }: Query) => users.find(where) },
@@ -138,28 +156,7 @@ function storage(data: Store) {
         findFirst: ({ where }: Query) => [{ ...defaults, id: "author", slug: "author" }].find(where),
       },
       tag: { findFirst: ({ where }: Query) => tags.find(where) },
-      contentResource: {
-        ...find(contentResource),
-        findFirst: ({ where }: Query) => {
-          const row = table(contentResource).find(where);
-          if (!row) return undefined;
-          return {
-            ...row,
-            createdBy: users.find((user) => user.id === row.createdById),
-            contributions: table(contentContributions)
-              .filter((credit) => credit.contentId === row.id && credit.active && !credit.deletedAt)
-              .map((credit) => ({
-                ...credit,
-                contributionType: { slug: credit.contributionTypeId },
-                user: users.find((user) => user.id === credit.userId),
-              })),
-            resources: table(contentResourceResource).filter((link) => link.resourceOfId === row.id),
-            tags: table(contentResourceTag)
-              .filter((link) => link.contentResourceId === row.id)
-              .map((link) => ({ ...link, tag: tags.find((tag) => tag.id === link.tagId) })),
-          };
-        },
-      },
+      contentResource: { findMany: pages, findFirst: (query: Query) => pages(query)[0] },
       contentResourceResource: {
         findMany: ({ where }: Query) =>
           table(contentResourceResource)
@@ -188,6 +185,8 @@ function storage(data: Store) {
     },
     select: () => ({
       from: (key: Table) => ({
+        // Only the old index asks this way, for the length of a lesson's video.
+        innerJoin: () => ({ where: async () => [] }),
         where: (where: Predicate) => {
           const found = table(key).filter(where);
           return Object.assign(found, { for: () => found });
