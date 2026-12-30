@@ -22,6 +22,7 @@ import {
   removeTeamMember,
   prepareTeamSeatReduction,
 } from "./actions";
+import { TeamLearning } from "./learning";
 import { TeamInviteLink } from "./team-invite-link";
 
 // Server Actions inherit their page duration, including after() work.
@@ -29,12 +30,13 @@ export const maxDuration = 300;
 
 export const metadata: Metadata = {
   title: "Your team | egghead",
-  description: "Assign and manage seats on your egghead team membership.",
+  description: "Manage team seats, invite teammates and review learning activity.",
   robots: { index: false, follow: false },
 };
 
 type TeamSearchParams = {
   error?: string | string[];
+  view?: string | string[];
   notice?: string | string[];
 };
 
@@ -136,23 +138,39 @@ async function TeamContent({ searchParams }: { searchParams: Promise<TeamSearchP
     );
   }
 
-  const inviteToken = createTeamInviteToken(team.id);
-  const inviteUrl = new URL(`/team/invite/${inviteToken}`, getSiteUrl()).toString();
+  const learning = team.learningEnabled && firstParam(resolvedSearchParams.view) === "learning";
 
   return (
     <main>
       <Container as="div" className="gap-y-6 sm:gap-y-8" size="wide">
         <header className="overflow-hidden rounded-[1.75rem] border border-border-strong bg-surface-grad shadow-card-deep">
-          <div className="grid gap-7 p-5 sm:p-8 lg:grid-cols-[minmax(0,1fr)_18rem] lg:items-end">
+          <div className="grid gap-5 p-5 sm:grid-cols-[minmax(0,1fr)_17rem] sm:items-center sm:p-7">
             <div>
-              <p className="text-sm font-extrabold text-muted-foreground">Team membership</p>
+              <p className="text-sm font-extrabold text-muted-foreground">{team.productName}</p>
               <h1 className="mt-2 text-balance text-4xl font-black tracking-tight sm:text-5xl">
-                Learning works better together.
+                Your team
               </h1>
-              <p className="mt-3 max-w-2xl text-pretty font-semibold text-muted-foreground">
-                Assign seats for {team.productName}. Every teammate gets their own progress,
-                history, and full-library access.
-              </p>
+              {team.learningEnabled && (
+                <nav
+                  aria-label="Team views"
+                  className="mt-5 flex flex-wrap gap-5 text-sm font-extrabold"
+                >
+                  {[
+                    { href: "/team", label: "Roster & invites", current: !learning },
+                    { href: "/team?view=learning", label: "Learning", current: learning },
+                  ].map((item) => (
+                    <Link
+                      key={item.href}
+                      href={item.href}
+                      prefetch={false}
+                      aria-current={item.current ? "page" : undefined}
+                      className="border-b-4 border-transparent py-2 text-muted-foreground hover:text-foreground aria-[current=page]:border-yolk aria-[current=page]:text-foreground"
+                    >
+                      {item.label}
+                    </Link>
+                  ))}
+                </nav>
+              )}
             </div>
             <div className="rounded-2xl bg-well p-5 shadow-well">
               <div className="flex items-end justify-between gap-4">
@@ -199,187 +217,230 @@ async function TeamContent({ searchParams }: { searchParams: Promise<TeamSearchP
 
         {team.capacityReviewRequired ? (
           <p role="alert" className="rounded-xl border border-border-strong p-4">
-            {overCapacityCopy(team.capacityAccessKept).teamBanner}
+            {overCapacityCopy(team.capacityAccessKept).teamBanner}{" "}
+            <Link
+              className="underline"
+              href={learning ? "/team#seat-reduction" : "#seat-reduction"}
+            >
+              Review seats
+            </Link>
           </p>
         ) : null}
 
-        {team.members.length > 0 ? (
-          <form
-            action={prepareTeamSeatReduction}
-            className="grid gap-4 rounded-2xl border border-border-strong bg-surface-grad p-5 sm:p-6"
-          >
-            <input name="subscriptionId" type="hidden" value={team.id} />
-            <h2 className="text-xl font-black">Choose members before reducing seats</h2>
-            <p className="text-sm text-muted-foreground">
-              Select who will keep access, including yourself if needed. This saves your selection;
-              it does not change your billing.
-              {team.reductionSeats ? ` A selection for ${team.reductionSeats} seats is saved.` : ""}
-            </p>
-            <label className="grid gap-2" htmlFor="retained-seat-count">
-              <span className="text-sm font-extrabold">New seat count</span>
-              <input
-                aria-label="New seat count"
-                id="retained-seat-count"
-                name="seats"
-                type="number"
-                min={1}
-                max={team.totalSeats}
-                defaultValue={
-                  team.capacityReviewRequired ? team.totalSeats : Math.max(1, team.totalSeats - 1)
-                }
-                required
-                className="h-12 rounded-xl border border-border-strong bg-well px-4"
-                disabled={!writesAllowed}
-              />
-            </label>
-            <fieldset className="grid gap-2" disabled={!writesAllowed}>
-              <legend className="mb-2 text-sm font-extrabold">Members to retain</legend>
-              {team.members.map((member) => (
-                <label className="flex items-center gap-3" key={member.userId}>
-                  <input
-                    aria-label={`Retain ${member.name || member.email}`}
-                    name="retainedUserIds"
-                    type="checkbox"
-                    value={member.userId}
-                    defaultChecked={member.isOwner}
-                  />
-                  <span>
-                    {member.name || member.email}
-                    {member.isOwner ? " (you)" : ""}
-                  </span>
-                </label>
-              ))}
-            </fieldset>
-            <Button type="submit" disabled={!writesAllowed} variant="ghost">
-              Save retained members
-            </Button>
-            <p className="text-sm">
-              To change the number of seats you pay for, email{" "}
-              <a className="font-bold underline" href="mailto:support@egghead.io">
-                support@egghead.io
-              </a>
-              .
-            </p>
-          </form>
-        ) : null}
+        {learning ? (
+          <Suspense fallback={<output>Loading team activity…</output>}>
+            <TeamLearning team={team} />
+          </Suspense>
+        ) : (
+          <>
+            {!team.ownerHasSeat && team.availableSeats > 0 ? (
+              <section className="grid gap-5 rounded-2xl border border-yolk-shadow/40 bg-yolk-grad p-5 text-yolk-foreground shadow-card sm:grid-cols-[1fr_auto] sm:items-center sm:p-6">
+                <div>
+                  <h2 className="text-xl font-black">Claim a seat for yourself</h2>
+                  <p className="mt-1 text-sm font-semibold opacity-80">
+                    Team purchases keep every seat flexible, including yours.
+                  </p>
+                </div>
+                <form action={claimTeamSeat}>
+                  <NavAccountFollows />
+                  <input name="subscriptionId" type="hidden" value={team.id} />
+                  <Button disabled={!writesAllowed} type="submit" variant="navy">
+                    Claim my seat
+                  </Button>
+                </form>
+              </section>
+            ) : null}
 
-        {!team.ownerHasSeat ? (
-          <section className="grid gap-5 rounded-2xl border border-yolk-shadow/40 bg-yolk-grad p-5 text-yolk-foreground shadow-card sm:grid-cols-[1fr_auto] sm:items-center sm:p-6">
-            <div>
-              <h2 className="text-xl font-black">Claim a seat for yourself</h2>
-              <p className="mt-1 text-sm font-semibold opacity-80">
-                Team purchases keep every seat flexible, including yours.
-              </p>
-            </div>
-            <form action={claimTeamSeat}>
-              <NavAccountFollows />
-              <input name="subscriptionId" type="hidden" value={team.id} />
-              <Button disabled={!writesAllowed} type="submit" variant="navy">
-                Claim my seat
-              </Button>
-            </form>
-          </section>
-        ) : null}
+            <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_minmax(18rem,0.45fr)] lg:items-start">
+              <section className="rounded-2xl border border-border-strong bg-surface-grad shadow-card">
+                <div className="border-b border-border p-5 sm:p-6">
+                  <h2 className="text-2xl font-black tracking-tight">Your roster</h2>
+                  <p className="mt-1 text-sm text-muted-foreground">
+                    Assigned seats can sign in immediately with the email shown here.
+                  </p>
+                </div>
 
-        <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_minmax(18rem,0.45fr)] lg:items-start">
-          <section className="rounded-2xl border border-border-strong bg-surface-grad shadow-card">
-            <div className="border-b border-border p-5 sm:p-6">
-              <h2 className="text-2xl font-black tracking-tight">Your roster</h2>
-              <p className="mt-1 text-sm text-muted-foreground">
-                Assigned seats can sign in immediately with the email shown here.
-              </p>
-            </div>
-
-            {team.members.length > 0 ? (
-              <ul className="divide-y divide-border">
-                {team.members.map((member) => (
-                  <li className="flex items-center gap-4 p-4 sm:px-6" key={member.entitlementId}>
-                    <span className="grid size-11 shrink-0 place-items-center rounded-xl border border-border-strong bg-well font-black shadow-well">
-                      {memberInitial(member.name, member.email)}
-                    </span>
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <p className="truncate font-extrabold">{member.name || member.email}</p>
-                        {member.isOwner ? (
-                          <span className="rounded-full bg-sage-wash px-2 py-0.5 text-[10px] font-black uppercase tracking-wide text-sage-foreground">
-                            Owner
-                          </span>
+                {team.members.length > 0 ? (
+                  <ul className="divide-y divide-border">
+                    {team.members.map((member) => (
+                      <li
+                        className="flex items-center gap-4 p-4 sm:px-6"
+                        key={member.entitlementId}
+                      >
+                        <span className="grid size-11 shrink-0 place-items-center rounded-xl border border-border-strong bg-well font-black shadow-well">
+                          {memberInitial(member.name, member.email)}
+                        </span>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <p className="truncate font-extrabold">{member.name || member.email}</p>
+                            {member.isOwner ? (
+                              <span className="rounded-full bg-sage-wash px-2 py-0.5 text-[10px] font-black uppercase tracking-wide text-sage-foreground">
+                                Owner
+                              </span>
+                            ) : null}
+                          </div>
+                          {member.name ? (
+                            <p className="truncate text-sm text-muted-foreground">{member.email}</p>
+                          ) : null}
+                          <p className="mt-0.5 text-xs font-semibold text-muted-foreground">
+                            Joined {formatJoinDate(member.joinedAt)}
+                          </p>
+                        </div>
+                        {!member.isOwner ? (
+                          <form action={removeTeamMember}>
+                            <input name="subscriptionId" type="hidden" value={team.id} />
+                            <input name="userId" type="hidden" value={member.userId} />
+                            <Button
+                              disabled={!writesAllowed}
+                              size="sm"
+                              type="submit"
+                              variant="ghost"
+                            >
+                              Remove
+                            </Button>
+                          </form>
                         ) : null}
-                      </div>
-                      {member.name ? (
-                        <p className="truncate text-sm text-muted-foreground">{member.email}</p>
-                      ) : null}
-                      <p className="mt-0.5 text-xs font-semibold text-muted-foreground">
-                        Joined {formatJoinDate(member.joinedAt)}
-                      </p>
-                    </div>
-                    {!member.isOwner ? (
-                      <form action={removeTeamMember}>
-                        <input name="subscriptionId" type="hidden" value={team.id} />
-                        <input name="userId" type="hidden" value={member.userId} />
-                        <Button disabled={!writesAllowed} size="sm" type="submit" variant="ghost">
-                          Remove
-                        </Button>
-                      </form>
-                    ) : null}
-                  </li>
-                ))}
-              </ul>
-            ) : (
-              <p className="p-6 text-sm font-semibold text-muted-foreground">
-                No seats are assigned yet. Claim yours or invite a teammate to get started.
-              </p>
-            )}
-          </section>
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="p-6 text-sm font-semibold text-muted-foreground">
+                    No seats are assigned yet. Claim yours or invite a teammate to get started.
+                  </p>
+                )}
+              </section>
 
-          <aside className="grid content-start gap-6">
-            <section className="rounded-2xl border border-border-strong bg-surface-grad p-5 shadow-card sm:p-6">
-              <h2 className="text-xl font-black">Invite teammates</h2>
-              <p className="mt-1 text-sm text-muted-foreground">
-                Share this link. Each person signs in and accepts their own seat.
-              </p>
-              <TeamInviteLink
-                disabled={!writesAllowed || team.availableSeats === 0}
-                url={inviteUrl}
-              />
-
-              <form
-                action={inviteTeamMember}
-                className="mt-5 grid gap-3 border-t border-border pt-5"
+              <aside
+                className={
+                  team.availableSeats > 0
+                    ? "order-first grid content-start gap-6 lg:order-last"
+                    : "grid content-start gap-6"
+                }
               >
-                <input name="subscriptionId" type="hidden" value={team.id} />
-                <label className="grid gap-1.5" htmlFor="team-email">
-                  <span className="text-sm font-extrabold">Send to a specific email</span>
-                  <input
-                    aria-label="Teammate email address"
-                    autoComplete="email"
-                    className="h-12 rounded-xl border border-border-strong bg-well px-4 text-sm font-semibold shadow-well focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                <section className="rounded-2xl border border-border-strong bg-surface-grad p-5 shadow-card sm:p-6">
+                  <h2 className="text-xl font-black">Invite teammates</h2>
+                  <p className="mt-1 text-sm text-muted-foreground">
+                    Share this link. Each person signs in and accepts their own seat.
+                  </p>
+                  <TeamInviteLink
                     disabled={!writesAllowed || team.availableSeats === 0}
-                    id="team-email"
-                    name="email"
-                    placeholder="teammate@company.com"
-                    required
-                    type="email"
+                    url={new URL(
+                      `/team/invite/${createTeamInviteToken(team.id)}`,
+                      getSiteUrl(),
+                    ).toString()}
                   />
-                </label>
-                <Button
-                  className="w-full"
-                  disabled={!writesAllowed || team.availableSeats === 0}
-                  type="submit"
-                  variant="ghost"
-                >
-                  {team.availableSeats === 0 ? "Team is full" : "Email invite link"}
-                </Button>
-              </form>
 
-              {team.availableSeats === 0 ? (
-                <p className="mt-3 text-xs font-bold text-rust">
-                  Your team is full. Remove a teammate before sending another invite.
-                </p>
-              ) : null}
-            </section>
-          </aside>
-        </div>
+                  <form
+                    action={inviteTeamMember}
+                    className="mt-5 grid gap-3 border-t border-border pt-5"
+                  >
+                    <input name="subscriptionId" type="hidden" value={team.id} />
+                    <label className="grid gap-1.5" htmlFor="team-email">
+                      <span className="text-sm font-extrabold">Send to a specific email</span>
+                      <input
+                        aria-label="Teammate email address"
+                        autoComplete="email"
+                        className="h-12 rounded-xl border border-border-strong bg-well px-4 text-sm font-semibold shadow-well focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                        disabled={!writesAllowed || team.availableSeats === 0}
+                        id="team-email"
+                        name="email"
+                        placeholder="teammate@company.com"
+                        required
+                        type="email"
+                      />
+                    </label>
+                    <Button
+                      className="w-full"
+                      disabled={!writesAllowed || team.availableSeats === 0}
+                      type="submit"
+                      variant="ghost"
+                    >
+                      {team.availableSeats === 0 ? "Team is full" : "Email invite link"}
+                    </Button>
+                  </form>
+
+                  {team.availableSeats === 0 ? (
+                    <p className="mt-3 text-xs font-bold text-rust">
+                      Your team is full. Remove a teammate before sending another invite.
+                    </p>
+                  ) : null}
+                </section>
+              </aside>
+            </div>
+            {team.members.length > 0 ? (
+              <details
+                id="seat-reduction"
+                className="scroll-mt-28 rounded-2xl border border-border-strong bg-surface-grad p-5 sm:p-6"
+                open={
+                  team.capacityReviewRequired ||
+                  firstParam(resolvedSearchParams.error) === "invalid-selection"
+                }
+              >
+                <summary className="cursor-pointer text-xl font-black">
+                  Choose members before reducing seats
+                </summary>
+                <form action={prepareTeamSeatReduction} className="mt-5 grid gap-4">
+                  <input name="subscriptionId" type="hidden" value={team.id} />
+
+                  <p className="text-sm text-muted-foreground">
+                    Select who will keep access, including yourself if needed. This saves your
+                    selection; it does not change your billing.
+                    {team.reductionSeats
+                      ? ` A selection for ${team.reductionSeats} seats is saved.`
+                      : ""}
+                  </p>
+                  <label className="grid gap-2" htmlFor="retained-seat-count">
+                    <span className="text-sm font-extrabold">New seat count</span>
+                    <input
+                      aria-label="New seat count"
+                      id="retained-seat-count"
+                      name="seats"
+                      type="number"
+                      min={1}
+                      max={team.totalSeats}
+                      defaultValue={
+                        team.capacityReviewRequired
+                          ? team.totalSeats
+                          : Math.max(1, team.totalSeats - 1)
+                      }
+                      required
+                      className="h-12 rounded-xl border border-border-strong bg-well px-4"
+                      disabled={!writesAllowed}
+                    />
+                  </label>
+                  <fieldset className="grid gap-2" disabled={!writesAllowed}>
+                    <legend className="mb-2 text-sm font-extrabold">Members to retain</legend>
+                    {team.members.map((member) => (
+                      <label className="flex items-center gap-3" key={member.userId}>
+                        <input
+                          aria-label={`Retain ${member.name || member.email}`}
+                          name="retainedUserIds"
+                          type="checkbox"
+                          value={member.userId}
+                          defaultChecked={member.isOwner}
+                        />
+                        <span>
+                          {member.name || member.email}
+                          {member.isOwner ? " (you)" : ""}
+                        </span>
+                      </label>
+                    ))}
+                  </fieldset>
+                  <Button type="submit" disabled={!writesAllowed} variant="ghost">
+                    Save retained members
+                  </Button>
+                  <p className="text-sm">
+                    To change the number of seats you pay for, email{" "}
+                    <a className="font-bold underline" href="mailto:support@egghead.io">
+                      support@egghead.io
+                    </a>
+                    .
+                  </p>
+                </form>
+              </details>
+            ) : null}
+          </>
+        )}
       </Container>
     </main>
   );

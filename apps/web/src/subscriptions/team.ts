@@ -9,7 +9,12 @@ import {
   subscriptionGrantId,
 } from "./access";
 import { isTeamSubscription, teamSubscriptionFieldsSchema } from "./team-contracts";
-import { LEGACY_GRANT_READ_LIMIT, rowAvailableSeats, rowInviteState } from "./legacy-adoption";
+import {
+  LEGACY_GRANT_READ_LIMIT,
+  rowAvailableSeats,
+  rowGrantsAccess,
+  rowInviteState,
+} from "./legacy-adoption";
 import {
   subscriptionAvailableSeats,
   subscriptionStateSchema,
@@ -166,7 +171,7 @@ export async function getTeamInviteDetails(
 
 export async function getOwnedTeamSubscription(
   userId: string,
-): Promise<OwnedTeamSubscription | null> {
+): Promise<(OwnedTeamSubscription & { learningEnabled: boolean }) | null> {
   const adapter = getCourseBuilderAdapter();
   const db = getEggheadDatabase();
   const memberships = await adapter.getMembershipsForUser(userId);
@@ -292,16 +297,18 @@ export async function getOwnedTeamSubscription(
       );
   const usedSeats = state.success ? state.data.assignments.length : members.length;
 
+  const row = {
+    fields: ownedSubscription.fields,
+    rowStatus: ownedSubscription.status,
+    rowCreatedAt: ownedSubscription.createdAt,
+    grants: allSeatEntitlements,
+    now: Date.now(),
+  };
   return {
+    learningEnabled: rowGrantsAccess(row),
     availableSeats: state.success
-      ? subscriptionAvailableSeats(state.data, Date.now())
-      : rowAvailableSeats({
-          fields: ownedSubscription.fields,
-          rowStatus: ownedSubscription.status,
-          rowCreatedAt: ownedSubscription.createdAt,
-          grants: allSeatEntitlements,
-          now: Date.now(),
-        }),
+      ? subscriptionAvailableSeats(state.data, row.now)
+      : rowAvailableSeats(row),
     ...(state.success
       ? overCapacityFlags(state.data, Date.now())
       : { capacityReviewRequired: false, capacityAccessKept: false }),
