@@ -985,15 +985,85 @@ it("a statement the database ended is the last on a connection without a pool", 
   db.behaviour.errors.set("slow", RAN_OUT);
   const connection = await connectMysql(await optionsAtPlanetScale(db));
   await connection.beginTransaction();
-  expect(await failure(connection.query("UPDATE slow"))).toMatchObject({ errno: 1105 });
-  expect(await failure(connection.query("UPDATE behind"))).toBeInstanceOf(Error);
+  // Both at once, as a page does that reads several things.
+  const slow = failure(connection.query("UPDATE slow"));
+  const behind = failure(connection.query("UPDATE behind"));
+  expect(await slow).toMatchObject({ errno: 1105 });
+  expect(await behind).toBeInstanceOf(Error);
   expect(await failure(connection.query("COMMIT"))).toBeInstanceOf(Error);
   expect(await db.stillThere()).toBe(0);
-  // What every caller does in the end, and it doesn't hang.
-  await failure(connection.end());
+  // What every caller does in the end. An error from here would hide the real one.
+  expect(await failure(connection.end())).toBeNull();
   expect(db.statements).toEqual([SET_LIMIT, "START TRANSACTION", "UPDATE slow"]);
   cutLine("database", "DeadlineExceeded", "single");
   expect(warnings).toHaveBeenCalledTimes(1);
+});
+
+it("a caller's statement ends after 18 seconds if nothing comes after the login", async () => {
+  limitQueries();
+  const db = await database("greet");
+  db.behaviour.ignoreGoodbye = true;
+  db.behaviour.ignoreStatements = true;
+  const at = await optionsAtPlanetScale(db);
+  holdClocks();
+  const connection = await connectMysql(at);
+  let ended: unknown = null;
+  const asked = failure(connection.query("SELECT 'behind'")).then((error) => (ended = error));
+  await until(() => db.statements.length === 1);
+  await vi.advanceTimersByTimeAsync(QUERY_LIMITS.ours - 1);
+  await pause(50);
+  expect(ended).toBeNull();
+  await vi.advanceTimersByTimeAsync(1);
+  await Promise.race([asked, pause(3000)]);
+  expect(ended).toMatchObject({ code: "CONNECTION_CLOSED_HERE" });
+  // It waited behind our own, and was never sent.
+  expect(db.statements).toEqual([SET_LIMIT]);
+  expect(await failure(connection.end())).toBeNull();
+  cutLine("us", undefined, "single");
+  expect(warnings).toHaveBeenCalledTimes(1);
+  db.behaviour.ignoreGoodbye = false;
+});
+
+it.each([
+  ["no room", NO_ROOM],
+  ["its time ran out", RAN_OUT],
+  ["a transaction ended", TRANSACTION_ENDED],
+  ["given up", planetScaleSays("code = Canceled desc = context canceled")],
+  ["Vitess' own number", { code: 1317, message: "synthetic" }],
+])("no answer to our own statement takes the connection away: %s", async (_, says) => {
+  vi.resetModules();
+  const { connectMysql: connect } = await import("../../src/db/connect");
+  limitQueries();
+  const db = await database("greet");
+  db.behaviour.errors.set("SET query_timeout", says);
+  const at = await optionsAtPlanetScale(db);
+  await askOnce(at, "SELECT 'single'", connect);
+  const pool = createPool({ ...at, connectionLimit: 1 }, "test");
+  await pool.query("SELECT 'pool'");
+  await pool.end();
+  expect(db.connects()).toBe(2);
+  expect(db.statements).toEqual([SET_LIMIT, "SELECT 'single'", SET_LIMIT, "SELECT 'pool'"]);
+  expect(warnings.mock.calls).toEqual(
+    ["single", "test"].map((name) => [
+      `[egghead-db] warning=query-limit-refused {"pool":"${name}","errno":${says.code}}`,
+    ]),
+  );
+});
+
+it("one warning doesn't keep another from being said", async () => {
+  vi.resetModules();
+  vi.stubEnv("EGGHEAD_RUNTIME", "production");
+  const { connectMysql: connect } = await import("../../src/db/connect");
+  limitQueries();
+  const plain = await database("greet");
+  await askOnce(options(await plain.listen()), "SELECT 1", connect);
+  const db = await database("greet");
+  db.behaviour.errors.set("SET query_timeout", 1193);
+  await askOnce(await optionsAtPlanetScale(db), "SELECT 2", connect);
+  expect(warnings.mock.calls).toEqual([
+    ['[egghead-db] warning=query-limit-unknown-host {"pool":"single"}'],
+    ['[egghead-db] warning=query-limit-refused {"pool":"single","errno":1193}'],
+  ]);
 });
 
 it("without a word from the server a connection without a pool ends after 18 seconds", async () => {

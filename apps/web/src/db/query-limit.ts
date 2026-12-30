@@ -72,7 +72,7 @@ export const SAY_AGAIN_MS = 60_000;
  * kept. On a closed connection nothing can follow.
  */
 export function queryLimiter(pool: string) {
-  let warned = false;
+  const warned = new Set<string>();
   const said = new Map<string | undefined, number>();
   const saidLately = (word: string | undefined) => {
     const now = performance.now();
@@ -81,8 +81,8 @@ export function queryLimiter(pool: string) {
     return false;
   };
   const warnOnce = (name: string, detail: object) => {
-    if (!warned) console.warn(`[egghead-db] warning=${name} ${JSON.stringify(detail)}`);
-    warned = true;
+    if (!warned.has(name)) console.warn(`[egghead-db] warning=${name} ${JSON.stringify(detail)}`);
+    warned.add(name);
   };
   return (connection: Connection, planetScale: boolean) => {
     const limits = limitsInUse();
@@ -118,7 +118,20 @@ export function queryLimiter(pool: string) {
     heard();
     socket.on("data", heard);
     socket.once("close", () => clearTimeout(timer));
-    // Every statement goes through here, prepared ones and those of a transaction too.
+
+    if (planetScale) {
+      // First in line, before anybody else sends anything. And before the change below: whatever
+      // the answer is, it never closes the connection.
+      connection.query(`SET query_timeout = ${limits.database}`, (error) => {
+        // Never a reason to have no database. A connection that is lost says so itself.
+        if (error && !error.fatal) warnOnce("query-limit-refused", { pool, errno: error.errno });
+      });
+    } else if (getEnv("EGGHEAD_RUNTIME") === "production") {
+      // Plain MySQL doesn't know it. On the live site that would be a surprise.
+      warnOnce("query-limit-unknown-host", { pool });
+    }
+
+    // From now on every statement goes through here, prepared ones and those of a transaction too.
     Reflect.set(connection, "addCommand", (command: object) => {
       const onResult: unknown = Reflect.get(command, "onResult");
       if (typeof onResult === "function")
@@ -137,18 +150,6 @@ export function queryLimiter(pool: string) {
         });
       if (!waiting()) heard();
       return Reflect.apply(addCommand, connection, [command]);
-    });
-
-    // Plain MySQL doesn't know it. On the live site that would be a surprise.
-    if (!planetScale) {
-      if (getEnv("EGGHEAD_RUNTIME") === "production")
-        warnOnce("query-limit-unknown-host", { pool });
-      return;
-    }
-    // First in line, before anybody else sends anything.
-    connection.query(`SET query_timeout = ${limits.database}`, (error) => {
-      // Never a reason to have no database. A connection that is lost says so itself.
-      if (error && !error.fatal) warnOnce("query-limit-refused", { pool, errno: error.errno });
     });
   };
 }
