@@ -5,6 +5,7 @@ import { isErasureSentinelUser } from '@egghead/core/erasure-sentinel'
 import { normalizeSuppressionEmail } from '@egghead/core/erasure-suppression'
 import { and, eq, gt } from 'drizzle-orm'
 import type { NextAuthConfig } from 'next-auth'
+import { after } from 'next/server'
 import { createElement } from 'react'
 import { z } from 'zod'
 import { isSuppressedRecipient } from '@/coursebuilder/erasure-suppression'
@@ -135,22 +136,29 @@ export function createStaffSignIn(adapter: Adapter): NextAuthConfig {
 			async createVerificationToken(input) {
 				if (!bound || !pending || pending.identifier !== input.identifier ||
 					normalizeIdentifier(bound.email) !== input.identifier || !adapter.createVerificationToken) refuse()
-				const token = staffToken(input.token, bound.id)
-				await adapter.createVerificationToken({ ...input, token })
-				await currentStaff(bound.id)
-				const response: unknown = await sendAnEmail({
-					Component: StaffLink,
-					componentProps: { url: pending.url },
-					To: input.identifier,
-					Subject: 'Sign in to egghead Builder',
-					type: 'transactional',
+				const { url } = pending
+				const { id } = bound
+				const store = adapter.createVerificationToken
+				// Every address gets its answer first. Storing and sending come after.
+				after(async () => {
+					try {
+						await store({ ...input, token: staffToken(input.token, id) })
+						await currentStaff(id)
+						const response: unknown = await sendAnEmail({
+							Component: StaffLink,
+							componentProps: { url },
+							To: input.identifier,
+							Subject: 'Sign in to egghead Builder',
+							type: 'transactional',
+						})
+						// The transport can resolve with a provider error or a suppression.
+						const code = mailCode(response)
+						if (code !== 0) console.error('Builder staff sign-in mail was not accepted, ErrorCode', code)
+					} catch {
+						// The error can hold the address or the link.
+						console.error('Builder staff sign-in failed')
+					}
 				})
-				// The transport can resolve with a provider error or a suppression.
-				const code = mailCode(response)
-				if (code !== 0) {
-					console.error('Builder staff sign-in mail was not accepted, ErrorCode', code)
-					refuse()
-				}
 				return input
 			},
 			async useVerificationToken({ identifier, token }) {

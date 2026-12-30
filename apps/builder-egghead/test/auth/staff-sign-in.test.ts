@@ -20,6 +20,12 @@ const fixture = vi.hoisted(() => ({
 	store: vi.fn(),
 	remove: vi.fn(),
 	send: vi.fn(),
+	later: new Array<() => Promise<void>>(),
+}))
+
+vi.mock('next/server', async (load) => ({
+	...(await load<typeof import('next/server')>()),
+	after: (work: () => Promise<void>) => void fixture.later.push(work),
 }))
 
 vi.mock('@/db', () => ({
@@ -76,6 +82,7 @@ beforeEach(() => {
 	vi.stubEnv('COURSEBUILDER_URL', origin)
 	vi.stubEnv('EGGHEAD_BUILDER_STAFF_PAUSED', undefined)
 	vi.spyOn(console, 'error').mockImplementation(() => {})
+	fixture.later.length = 0
 	stored = null
 	session = null
 	delivered = ''
@@ -119,7 +126,7 @@ function cookies(response: Response) {
 }
 
 // Drive the actual route handlers, including Auth.js CSRF and link hashing.
-async function requestLink(callbackUrl = '/', address = email, headers: Record<string, string> = {}) {
+async function askForLink(callbackUrl = '/', address = email, headers: Record<string, string> = {}) {
 	const { GET, POST } = await import('@/server/auth')
 	const csrf = await GET(new NextRequest(origin + '/api/auth/csrf'))
 	const { csrfToken } = await csrf.json()
@@ -128,6 +135,17 @@ async function requestLink(callbackUrl = '/', address = email, headers: Record<s
 		headers: { cookie: cookies(csrf), 'content-type': 'application/x-www-form-urlencoded', ...headers },
 		body: new URLSearchParams({ email: address, csrfToken, callbackUrl }),
 	}))
+}
+
+/** What Next runs once the answer is out. */
+async function finish() {
+	for (const work of fixture.later.splice(0)) await work()
+}
+
+async function requestLink(...request: Parameters<typeof askForLink>) {
+	const response = await askForLink(...request)
+	await finish()
+	return response
 }
 
 async function redeem(url = delivered) {
@@ -180,32 +198,56 @@ it('offers the same support link for staff sign-in errors', async () => {
 	const html = renderToStaticMarkup(await login())
 	expect(html).toContain('role="alert"')
 	expect(html).not.toContain('Verification')
-	fixture.send.mockResolvedValue({ ErrorCode: 500 })
-	const failed = await requestLink()
-	const destination = new URL(failed.headers.get('location') ?? '', origin)
-	expect(destination.pathname).toBe('/login')
-	expect(destination.searchParams.has('error')).toBe(true)
-	fixture.searchParams.mockReturnValue(destination.searchParams)
-	expect(renderToStaticMarkup(await login())).toBe(html)
 	expect(html).toContain('href="mailto:support@egghead.io"')
 })
 
 it.each([
 	['a refused key', { ErrorCode: 10, Message: `No valid token for ${email}` }, 10],
 	['an inactive address', { ErrorCode: 406, Message: `${email} is inactive`, To: email }, 406],
-	['an address that must not get mail', { status: 'erased' }, 'none'],
+	['an answer without a number', { status: 'erased' }, 'none'],
 	['an answer it can’t read', { ErrorCode: `10 ${email}` }, 'none'],
 	['no answer', null, 'none'],
 ])('logs only Postmark’s number for %s', async (_, answer, code) => {
 	fixture.send.mockResolvedValue(answer)
-	const failed = await requestLink()
-	expect(failed.headers.get('location')).toContain('/login?error=')
-	// Auth.js says it twice.
+	await requestLink()
 	expect(vi.mocked(console.error).mock.calls).toEqual([
 		['Builder staff sign-in mail was not accepted, ErrorCode', code],
-		['Builder staff sign-in failed'],
-		['Builder staff sign-in failed'],
 	])
+})
+
+const troubles = {
+	'the mail is refused': () => fixture.send.mockResolvedValue({ ErrorCode: 406 }),
+	'the mail can’t be sent': () => fixture.send.mockRejectedValue(new Error(`No answer for ${email}`)),
+	'the link can’t be stored': () => fixture.store.mockRejectedValue(new Error(`No row for ${email}`)),
+}
+
+it.each(Object.entries(troubles))('gives every address the same answer when %s', async (_, trouble) => {
+	trouble()
+	const staff = await requestLink()
+	expect(console.error).toHaveBeenCalledOnce()
+	expect(JSON.stringify(vi.mocked(console.error).mock.calls)).not.toContain(email)
+	fixture.users.mockResolvedValue([])
+	const unknown = await requestLink()
+	const seen = (response: Response) => [response.status, response.headers.get('location'),
+		response.headers.getSetCookie().map((cookie) => cookie.split('=')[0])]
+	expect(seen(staff)).toEqual(seen(unknown))
+	expect(staff.headers.get('location')).toContain('/verify-request')
+})
+
+it('answers before it stores the link or sends the mail', async () => {
+	const response = await askForLink()
+	expect(response.headers.get('location')).toContain('/verify-request')
+	expect(fixture.store).not.toHaveBeenCalled()
+	expect(fixture.send).not.toHaveBeenCalled()
+	await finish()
+	expect(fixture.store).toHaveBeenCalledOnce()
+	expect(fixture.send).toHaveBeenCalledOnce()
+})
+
+it('sends nothing when the link can’t be stored', async () => {
+	troubles['the link can’t be stored']()
+	await requestLink()
+	expect(fixture.send).not.toHaveBeenCalled()
 })
 
 it('logs nothing when Postmark takes the mail', async () => {
