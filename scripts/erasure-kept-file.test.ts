@@ -12,6 +12,7 @@ import {
   contactOnly,
   keptFacts,
   keptRailsIds,
+  newestIn,
   openKeptFile,
   readKeptExport,
   sealKeptFile,
@@ -495,4 +496,31 @@ void test("an address is another old account's only if every account here at it 
   assert.equal(at(["a"], []), null);
   assert.equal(at([], []), null);
   assert.equal(accountsOfAnother([{ owner: "a" }, {}], [{ railsUserId: "102" }], others), null);
+});
+
+const bought = (createdAt: string | null) => ({
+  createdAt,
+  unrefunded: true,
+  own: true,
+  chargeId: null,
+});
+void test("the newest account and purchase are named, whoever they belong to", async () => {
+  const { people } = await readKeptExport(
+    exported([
+      person("1", "a@example.invalid", {
+        purchases: [bought("2026-08-02T00:00:00.000Z"), bought("2020-01-01T00:00:00.000Z")],
+      }),
+      person("2", "b@example.invalid", {
+        createdAt: "2026-08-01T00:00:00.000Z",
+        purchases: [bought(null)],
+      }),
+      person("3", "c@example.invalid", { createdAt: null }),
+    ]),
+    key,
+  );
+  assert.deepEqual(newestIn(people), {
+    newestAccountAt: "2026-08-01T00:00:00.000Z",
+    newestPurchaseAt: "2026-08-02T00:00:00.000Z",
+  });
+  assert.deepEqual(newestIn([]), { newestAccountAt: null, newestPurchaseAt: null });
 });

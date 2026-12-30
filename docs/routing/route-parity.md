@@ -32,10 +32,10 @@ These counts are asserted against `routeInventoryCounts()` by `route-parity.test
 
 | Class    | Rows | Meaning                                                                                                                   |
 | -------- | ---: | ------------------------------------------------------------------------------------------------------------------------- |
-| served   |   53 | A CourseBuilder route answers the same path. `/privacy`, `/faq` and `/code-of-conduct` were built from egghead-next copy. |
+| served   |   54 | A CourseBuilder route answers the same path. `/privacy`, `/faq` and `/code-of-conduct` were built from egghead-next copy. |
 | redirect |  115 | Moved to a CourseBuilder URL, or for old mail links to the same page on the old app.                                      |
 | retire   |   60 | 410 on purpose.                                                                                                           |
-| build    |   24 | No owner in CourseBuilder yet; see follow-ups.                                                                            |
+| build    |   23 | No owner in CourseBuilder yet; see follow-ups.                                                                            |
 
 ## Behavior to know before the flip
 
@@ -72,5 +72,4 @@ These counts are asserted against `routeInventoryCounts()` by `route-parity.test
 | downloads            |    2 | 4–6                | Member video and course downloads.                                                                |
 | workshop-reference   |    7 | 4–6                | Codex and Software Factory power-user reference pages sold with workshops.                        |
 | integration-webhooks |    3 | 1–2 plus decisions | Re-point or drop Mux, Deepgram and Transloadit callbacks (L10).                                   |
-| short-urls           |    1 | 2–3                | `/s/:id`; needs a Rails short-link export.                                                        |
 | static-pages         |    1 | 1–2                | `/write-for-egghead` uses form components.                                                        |

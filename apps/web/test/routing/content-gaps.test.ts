@@ -220,7 +220,7 @@ void test("a course that came in is reached by its own address", () => {
   }
 });
 
-void test("55 old courses and lessons reach their successor in one redirect", async () => {
+void test("86 old courses and lessons reach their successor in one redirect", async () => {
   const successors = z
     .record(z.string(), z.string())
     .parse(
@@ -229,7 +229,7 @@ void test("55 old courses and lessons reach their successor in one redirect", as
       ),
     );
   const pairs = Object.entries(successors);
-  assert.equal(pairs.length, 55);
+  assert.equal(pairs.length, 86);
   const sources = CONTENT_GAP_REDIRECTS.map(({ source }) => source);
   for (const [source, target] of pairs) {
     assert.equal(sources.filter((path) => path === source).length, 1, `${source} is listed once`);

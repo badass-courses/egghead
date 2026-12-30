@@ -80,6 +80,7 @@ const WEBHOOKS = new Set([
 ]);
 const KIT_EVENTS = /^\/(?:kcd_)?convertkit_events(?:\/|$)/;
 const OLD_MAIL = /^\/(?:mailkick\/subscriptions\/|unsubscribed$|confirm\/)/;
+const UNSUBSCRIBE = /^\/(?:mailkick\/subscriptions\/.|unsubscribed\/?$)/;
 const INVOICE = /^\/invoice(?:\/|$)/;
 // Requests for payment and quotes were agreed by hand, so a person answers.
 const OLD_OFFER = /^\/(?:ask$|pay\/|payment_requests\/|sales_quotes\/)/;
@@ -105,7 +106,7 @@ export function isLegacyGiftPath(path: string) {
 }
 
 type RailsHostRoute =
-  | { kind: "serve-feed"; path: string }
+  | { kind: "serve-feed" | "serve"; path: string }
   | { kind: "redirect"; location: string; status: 301 | 307 | 308 }
   | { kind: "retire"; reason: "member-feed" | "magic-link" | "legacy-api" | "saml" }
   | { kind: "retry-webhook" }
@@ -124,9 +125,7 @@ export function railsHostRoute(pathname: string): RailsHostRoute {
   if (INVOICE.test(path)) {
     return { kind: "redirect", location: `${EGGHEAD_ORIGIN}/invoices`, status: 307 };
   }
-  if (SHORT_LINK.test(path)) {
-    return { kind: "redirect", location: `${EGGHEAD_ORIGIN}/`, status: 307 };
-  }
+  if (SHORT_LINK.test(path)) return { kind: "serve", path };
   if (isLegacyGiftPath(path)) {
     return { kind: "redirect", location: `${EGGHEAD_ORIGIN}/gifts/claim`, status: 307 };
   }
@@ -153,6 +152,24 @@ export function railsHostRoute(pathname: string): RailsHostRoute {
   return target === null
     ? { kind: "unmapped" }
     : { kind: "redirect", location: `${EGGHEAD_ORIGIN}${target}`, status: 301 };
+}
+
+/**
+ * Where an unsubscribe link in an old mail leads once this site has a page for it.
+ * That page takes the contact and the topic. A "mailkick" link names nobody it could
+ * read, so the page tells the reader how to write to us.
+ *
+ * Somebody's address could stand in a value. Then the whole query goes: without one of
+ * two contacts the page would take the other, and without the topic it wouldn't ask.
+ */
+export function unsubscribeLocation(pathname: string, query: URLSearchParams): string | null {
+  if (!UNSUBSCRIBE.test(pathname)) return null;
+  const kept = new URLSearchParams();
+  if (pathname.startsWith("/unsubscribed"))
+    for (const name of ["cio_id", "from"])
+      for (const value of query.getAll(name)) kept.append(name, value);
+  const plain = [...kept.values()].every((value) => /^[A-Za-z0-9_-]+$/.test(value));
+  return `${EGGHEAD_ORIGIN}/unsubscribed${plain && kept.size > 0 ? `?${kept}` : ""}`;
 }
 
 function canonicalPath(path: string): string | null {

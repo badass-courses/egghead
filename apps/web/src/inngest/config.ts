@@ -1,5 +1,7 @@
 import { isReadOnlyBeta } from "../runtime";
 import { inngest } from "./client";
+import { marketingPreferenceCheck } from "./marketing-preferences";
+import { reportsEnabled } from "../marketing/report";
 import { grantConfigurationRecovery } from "./grant-configuration-recovery";
 import { nativeSignupRetention } from "./native-signup-retention";
 import { teamOverCapacitySweep } from "./over-capacity-sweep";
@@ -26,6 +28,7 @@ export const inngestConfig = {
         grantConfigurationRecovery,
         nativeSignupRetention,
         teamOverCapacitySweep,
+        ...(reportsEnabled() ? [marketingPreferenceCheck] : []),
         ...(localWorkshopPurchasesEnabled() ? [stripeWorkshopLocalPurchase] : []),
       ],
 };

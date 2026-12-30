@@ -37,9 +37,10 @@ of a key is an error. Never trim it. Keep verification off throughout the load.
 6. Import again to include changes since the first export. The mailing list
    owner corrects mismatched member IDs and compares each person and the
    totals against the approved sources. Repeat on activation
-   day. Both lists must be readable and nonempty. Only after a complete
-   comparison with zero unexplained differences does the release operator
-   set `EGGHEAD_MARKETING_LIST_VERIFIED=true`.
+   day. Both lists must be readable and nonempty. Keep
+   `EGGHEAD_MARKETING_LIST_VERIFIED` off until the comparison has zero
+   unexplained differences and every marketing send checks permission
+   for its own topic. A person can decline just one kind of mail.
 
 A missing or different marker stops marketing, new address changes, releases
 and erasure, including resumed erasure checks. A change or undo waiting on
@@ -165,6 +166,8 @@ Check the linked events and profile history with the list owner before retrying.
 Leave `EGGHEAD_MARKETING_PAGES` unset. By default `/unsubscribed` and
 `/confirmed` still redirect to the old site with the original query.
 The two new POST routes are closed.
+Old unsubscribe links on `app.egghead.io` lead to the contact page until
+this setting is on, then to `/unsubscribed`.
 
 **The pages alone cannot stop delivery at Customer.io.** Before enabling them,
 the provider integration must resolve each contact and signed-in member
@@ -199,3 +202,67 @@ after retry, and navigation after saving and undoing.
 ```sh
 TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx scripts/marketing-pages.browser.ts
 ```
+
+## Customer.io reports
+
+Leave `EGGHEAD_MARKETING_CIO_REPORTS` unset. This keeps
+`POST /api/marketing/cio` closed and the preference job unregistered.
+Read-only hosts always refuse it. This setting never opens the mail pages,
+changes a provider profile or enables sends.
+
+Before enabling, check the list switch, marker, erasure key and database
+permissions. Stop the old service's writes to Customer.io and drain pending
+writes first. Otherwise automated marks from past deletions can look like
+new choices. An earlier start requires a separate review path for those
+recipientless reports. This receiver has no such path yet.
+
+Use a separate reporting webhook with its own
+`CUSTOMERIO_WEBHOOK_SIGNING_KEY` and a read-only `CUSTOMERIO_APP_API_KEY`.
+Set `EGGHEAD_MARKETING_CIO_REPORTS=true`, verify that Inngest registered
+`marketing-preference-check`, then direct the second webhook here. Keep the
+old webhook running. Use a plain URL without query parameters. Verify the
+alerts below and compare both receivers by person before retiring either.
+To roll back, keep the old receiver, disable the new webhook at the sender,
+drain pending checks and unset the switch. A disabled webhook misses events.
+
+- A signature covers the timestamp header and the exact body. The sender
+  can retry for seven days. On `marketing-report-signature` (401), alert the
+  operator and list owner within an hour. Check the key and URL. Use the
+  first failure's deadline, even if later attempts give a later date.
+- A missing or blank metric counts as an unsubscribe. Save a contact ID,
+  a profile ID or a keyed address hash even if there is no member.
+  A recipient makes it a direct unsubscribe, even for an unknown address
+  or a late report that predates a click to resume. Store every usable
+  identifier. A retry of the same saved event never reopens it.
+- A report without a recipient may repeat our own mark. Queue a fresh
+  profile read for every such unsubscribe and every preference change,
+  regardless of timestamp. Acknowledge only after the job is accepted.
+- The receiver never assigns an account. When addresses, proven links or
+  profile IDs disagree, keep each identity in a separate event. A conflict
+  repeats the `marketing-report-conflict` alert on retry. If a restart
+  is pending, save only the refusals confirmed by other profiles' own
+  settings. Keep checking the pending choice. Review by event reference.
+  Never link those rows automatically or log the report body.
+- A report with no usable identity or an unhandled metric gets 200 and a
+  `marketing-report-identity` or `marketing-report-unknown` alert. A missing
+  profile also raises the identity alert. On `marketing-report-blocked`,
+  check the deletion record. Leave the address out of the list.
+- An unsaved refusal or failed job handoff gets 500 for retry. A committed
+  refusal needs no job for acknowledgement. The request budget is 3.5
+  seconds. Bodies over 256 KiB get 413 without an alert.
+- The job receives an encrypted lookup and a safe event reference. It
+  reads the current profile by contact ID, profile ID or address. A global
+  unsubscribe or a disabled email channel always counts as a refusal.
+  Turning off both Announcements (5) and Newsletter (6) also counts unless
+  the person explicitly enabled topic 7, 8 or 9. Only use stored choices.
+  Ignore computed defaults. A partial choice adds a count to the log.
+  Missing and empty choices alone change nothing. These checks never
+  restart mail. A refusal is covered only when every identifier already
+  has an open row.
+- After a click to resume, a provider flag may still reflect our last
+  write. The job waits ten minutes and checks again. Only confirmation
+  of that specific restart can settle it. This draft supplies no such
+  confirmation. If retries run out, review `marketing-restart-unconfirmed`
+  by event reference. Direct unsubscribes still count immediately.
+  For other job failures, check the reader and retry the event named by
+  `marketing-report-preference`.
