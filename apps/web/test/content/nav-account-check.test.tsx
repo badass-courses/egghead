@@ -655,11 +655,13 @@ it("a browser that lets us store nothing signs out all the same", async () => {
     }),
   );
   await memberAt("sign-out");
+  stopTheClock();
   send();
   request.mockResolvedValueOnce(nobody());
   home();
-  await answered();
-  expect(header()).toEqual(SIGNED_OUT);
+  expect(await after(5)).toEqual(SIGNED_OUT);
+  // The answer has settled it, so there's no later check either.
+  await nothingMore(2);
 });
 
 it("a sign-out in another tab shows here at once, without asking", async () => {
