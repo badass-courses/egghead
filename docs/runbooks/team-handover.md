@@ -97,15 +97,17 @@ asks once who has the plan. So nothing may change from 00:00 to 00:30.
 **On a day the old site sends notices, first see that its run has finished.** It asks who has
 a plan at the moment it gets to it. If its job is late and a team moves before that, both
 sites could write to the owner, or neither. The tool can't see this, so look before every
-run and every handback that starts after midnight Chicago time:
+run and every handback that starts after midnight Chicago time.
 
-- Its log has `subscription.renewal_batch_started` for that day.
-- The job (`AccountSubscriptionRenewalWorker`) is no longer running, waiting or due for a
-  retry in Sidekiq.
+**The proof is one line** in the log of the old site's worker for the `default` queue, from
+after 00:10 Chicago time that day:
 
-If one of the two is missing, wait. On days when only we send, there's nothing to look at:
-its log then has `subscription.renewal_batch_skipped`. The two settings that say whose day it
-is are in `apps/web/src/subscriptions/renewal/README.md`.
+- `"event":"job.completed"` with `"worker":"AccountSubscriptionRenewalWorker"`
+
+**Without that line, don't start.** Not for `subscription.renewal_batch_started` alone either:
+that one only says that it began. If there is `job.failed` for the same worker, it will be
+tried again, so wait for its `job.completed`. On days when only we send, the line comes too,
+right after `subscription.renewal_batch_skipped`.
 
 It also stays away from a team's own renewal: not within 24 hours of it.
 
