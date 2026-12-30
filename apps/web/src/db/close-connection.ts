@@ -6,8 +6,8 @@ import { Socket } from "node:net";
 /** How long the server may take to close after our goodbye. */
 export const GOODBYE_MS = 2000;
 
-const isConnection = (inner: unknown): inner is Connection =>
-  inner instanceof EventEmitter && "query" in inner && "destroy" in inner;
+/** No stricter than it has to be: a connection that isn't recognized here isn't closed for good. */
+const isConnection = (inner: unknown): inner is Connection => inner instanceof EventEmitter;
 
 /** The types leave out both the connection inside this one and its socket. */
 export function inside(connection: object) {
