@@ -1,5 +1,5 @@
 import Link from "next/link";
-import type { ReactNode } from "react";
+import type { ComponentProps, ReactNode } from "react";
 import { EggoMark } from "@egghead/ui/eggo-mark";
 import { isEggheadFreeMode } from "../free-mode";
 
@@ -35,6 +35,12 @@ const FOOTER_COLUMNS = [
   },
 ];
 
+/** The footer is on every page, and few people use its links. So none of them loads
+ * its page before a click. */
+function FooterLink(props: Omit<ComponentProps<typeof Link>, "prefetch">) {
+  return <Link {...props} prefetch={false} />;
+}
+
 function SocialKey({
   children,
   href,
@@ -64,10 +70,10 @@ export function SiteFooter() {
       <footer className="mx-auto max-w-[70rem] overflow-hidden rounded-2xl border bg-surface-grad shadow-card">
         <div className="grid gap-10 p-8 md:p-10 lg:grid-cols-[1.3fr_2fr]">
           <div className="space-y-4">
-            <Link className="press inline-flex items-center gap-2.5 rounded-xl" href="/">
+            <FooterLink className="press inline-flex items-center gap-2.5 rounded-xl" href="/">
               <EggoMark className="drop-shadow-[0_3px_4px_rgba(0,0,0,0.25)]" size={40} />
               <span className="text-2xl font-black tracking-tight">egghead</span>
-            </Link>
+            </FooterLink>
             <p className="rotate-[-1deg] font-hand text-2xl leading-none text-muted-foreground">
               learn by doing,
               <br />
@@ -125,15 +131,13 @@ export function SiteFooter() {
                 <span className="eyebrow block">{column.label}</span>
                 {column.links.map((link) =>
                   freeMode && link.href === "/pricing" ? null : (
-                    <Link
+                    <FooterLink
                       className="block rounded-md py-1 text-sm font-bold text-muted-foreground hover:text-foreground"
                       href={link.href}
                       key={link.href}
-                      // Made for each visitor, so nobody loads it before a click.
-                      prefetch={link.href === "/pricing" ? false : null}
                     >
                       {link.label}
-                    </Link>
+                    </FooterLink>
                   ),
                 )}
               </nav>
@@ -151,15 +155,15 @@ export function SiteFooter() {
             aria-label="Legal"
             className="flex items-center gap-4 text-xs font-bold text-muted-foreground"
           >
-            <Link className="hover:text-foreground" href="/privacy">
+            <FooterLink className="hover:text-foreground" href="/privacy">
               Terms
-            </Link>
-            <Link className="hover:text-foreground" href="/privacy">
+            </FooterLink>
+            <FooterLink className="hover:text-foreground" href="/privacy">
               Privacy
-            </Link>
-            <Link className="hover:text-foreground" href="/contact">
+            </FooterLink>
+            <FooterLink className="hover:text-foreground" href="/contact">
               Contact
-            </Link>
+            </FooterLink>
           </nav>
 
           <span className="ml-auto inline-flex items-center gap-1.5 rounded-full border border-border-strong bg-surface-grad px-3 py-1.5 text-[11px] font-extrabold text-muted-foreground shadow-btn-ghost">
