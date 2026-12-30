@@ -147,14 +147,16 @@ for (const missing of ["deleted member", "blank email"]) {
     if (missing === "blank email")
       await pool.execute("INSERT INTO egghead_User (id,email) VALUES (?, '')", [missing]);
     const saved = await unsubscribe(db, contact, missing);
-    assert.equal(saved.signedIn, false);
+    assert.deepEqual(saved, { view: "saved", signedIn: false });
+    assert.doesNotMatch(await mailPage(saved).text(), /<button|name="proof"/);
     assert.deepEqual(
       (await rows()).map((row) => row.kind),
       ["contact"],
     );
     await assert.rejects(offerConfirmation(db, missing));
-    await assert.rejects(confirm(db, proofOf(saved), missing));
-    assert.equal((await rows())[0]?.endedAt, null);
+    const other = await unsubscribe(db, "co_abcdefghijklm", null);
+    await assert.rejects(confirm(db, proofOf(other), missing));
+    assert.ok((await rows()).every((row) => !row.endedAt));
   });
 }
 

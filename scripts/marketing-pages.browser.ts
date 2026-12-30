@@ -70,6 +70,31 @@ const harness = `<!doctype html><meta charset="utf-8"><title>Mail page checks</t
     await wait(() => heading().startsWith("We couldn’t unsubscribe"), "no refusal page");
     check(doc().querySelector('a[href="mailto:support@egghead.io"]'), "missing Support link");
     report.textContent += "\\nPASS — refused form shows Support";
+
+    frame.src = link + "&slow-body";
+    await wait(() => button()?.innerText === "Try again", "400 should allow a retry");
+    button().focus();
+    button().click();
+    await wait(receipt, "retry after 400 failed");
+    check(doc().activeElement === doc().querySelector("h1"), "lost focus on retry");
+    report.textContent += "\\nPASS — 400, retry and keyboard focus";
+
+    const saved = doc();
+    frame.src = link;
+    await wait(() => doc() !== saved && receipt(), "no first save");
+    check(doc().activeElement !== doc().querySelector("h1"), "automatic focus");
+    const previous = doc();
+    const beforeReload = await (await fetch("/calls")).text();
+    frame.contentWindow.location.reload();
+    await wait(() => doc() !== previous && receipt(), "reload should save");
+    const beforeBack = beforeReload + ",stop";
+    await calls(beforeBack);
+    frame.src = "/away";
+    await wait(() => doc().location.pathname === "/away", "failed to leave");
+    frame.contentWindow.history.back();
+    await wait(() => question() && doc().readyState === "complete", "Back should ask after a save");
+    await calls(beforeBack);
+    report.textContent += "\\nPASS — reload saves, Back asks";
   } catch (error) {
     report.textContent += "\\nFAIL — " + error.message;
   }
@@ -77,6 +102,7 @@ const harness = `<!doctype html><meta charset="utf-8"><title>Mail page checks</t
 
 const calls: string[] = [];
 let fail = false;
+let slowBody = false;
 let refused = false;
 let slow = false;
 let release: (() => void) | undefined;
@@ -104,8 +130,12 @@ const server = createServer((req, res) => {
     case "/calls":
       res.end(calls.join(","));
       break;
+    case "/away":
+      res.end("Another page");
+      break;
     case "/unsubscribed":
       fail = url.searchParams.has("fail");
+      slowBody = url.searchParams.has("slow-body");
       refused = url.searchParams.has("refused");
       slow = url.searchParams.has("slow");
       void send(unsubscribePage(new Request(url)));
@@ -122,8 +152,9 @@ const server = createServer((req, res) => {
       break;
     case "/api/marketing/unsubscribe":
       calls.push(req.method === "POST" ? "stop" : "unexpected");
-      if (refused) {
-        void send(mailPage({ view: "missing" }, 403));
+      if (refused || slowBody) {
+        void send(mailPage({ view: "missing" }, refused ? 403 : 400));
+        slowBody = false;
         break;
       }
       void send(

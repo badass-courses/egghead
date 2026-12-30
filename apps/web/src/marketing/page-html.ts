@@ -69,7 +69,9 @@ function automatic(contact: string, nonce: string) {
     const question = result.firstElementChild;
     const form = question.querySelector("form");
     const retry = document.querySelector("#retry");
+    let askWhenRestored = false;
     function askOnReturn() {
+      askWhenRestored = true;
       history.replaceState(null, "", "/unsubscribed?cio_id=" +
         encodeURIComponent(form.elements.cio_id.value) + "&ask=1");
     }
@@ -77,7 +79,7 @@ function automatic(contact: string, nonce: string) {
       result.textContent = "";
       result.appendChild(node);
     }
-    async function save() {
+    async function save(afterClick) {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 10000);
       try {
@@ -90,9 +92,9 @@ function automatic(contact: string, nonce: string) {
         });
         const answer = new DOMParser().parseFromString(await response.text(),"text/html");
         const saved = answer.querySelector("section[data-choice]");
-        if (!saved || (!response.ok && response.status !== 400 && response.status !== 403))
-          throw new Error();
-        if (!response.ok) askOnReturn();
+        if (!saved || (!response.ok && response.status !== 403)) throw new Error();
+        if (response.ok) askWhenRestored = false;
+        else askOnReturn();
         result.textContent = "";
         while (saved.firstChild) result.appendChild(saved.firstChild);
         const undo = result.querySelector("form");
@@ -101,20 +103,28 @@ function automatic(contact: string, nonce: string) {
         show(retry.content.cloneNode(true));
         result.querySelector("form").addEventListener("submit", event => {
           event.preventDefault();
-          save();
+          save(true);
         });
         askOnReturn();
       } finally {
         clearTimeout(timer);
+        if (afterClick) {
+          const title = result.querySelector("h1");
+          title.tabIndex = -1;
+          title.focus();
+        }
       }
     }
     // A history entry restored from memory doesn't request the manual page.
     addEventListener("pageshow", event => {
-      if (event.persisted && location.search.includes("&ask=1")) show(question);
+      if (event.persisted && askWhenRestored) show(question);
     });
-    if (window.fetch && window.AbortController && window.URLSearchParams && retry.content) {
-      if (document.prerendering) document.addEventListener("prerenderingchange",save,{once:true});
-      else save();
+    const navigation = window.performance && typeof performance.getEntriesByType === "function"
+      && performance.getEntriesByType("navigation")[0];
+    if ((!navigation || navigation.type !== "back_forward")
+        && window.fetch && window.AbortController && window.URLSearchParams && retry.content) {
+      if (document.prerendering) document.addEventListener("prerenderingchange",() => save(false),{once:true});
+      else save(false);
     }
   </script>`;
 }

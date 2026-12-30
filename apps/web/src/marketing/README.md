@@ -183,8 +183,9 @@ topic that needs confirmation, the visitor clicks the button. The link names a
 contact. A signed-in account has its own event even if the link was
 forwarded. A ten-minute receipt in the form lets that visit take back just
 the choices it saved. A second visit invalidates the first receipt.
-Further reloads keep the same two open page refusals. After a failed save
-or an undo, Back returns to a form that waits for a click.
+Further reloads keep the same two open page refusals. When the browser
+reports a history visit, Back asks before saving again. A receipt restored
+from memory still works until used, expired or superseded.
 A signed-in member can also confirm their own choices on `/confirmed`.
 Other owners, unresolved profiles and deletion blocks need Support.
 If saving fails, check the count-only alarm and retry. To return to the
@@ -192,7 +193,8 @@ old pages, unset only the pages setting and keep processing saved choices.
 
 For the browser test, run the following command at the repository root and
 open the local URL it prints. The checks use simulated POST responses.
-They cover a blocked script, a slow logo, a refused form and navigation after retry and undo.
+They cover a blocked script, a slow logo, a refused form, keyboard focus
+after retry, and navigation after saving and undoing.
 
 ```sh
 TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx scripts/marketing-pages.browser.ts

@@ -179,7 +179,8 @@ export function unsubscribe(db: Database, contact: string, userId: string | null
     if (!recipient || (owner && !rows.some((r) => r.kind === "user")))
       throw new Error("Incomplete refusal");
     const result: SavedChoice = { view: "saved", signedIn: !!owner };
-    if (owner?.blocked || rows.some((r) => r.source !== source)) return result;
+    if ((userId && !owner) || owner?.blocked || rows.some((r) => r.source !== source))
+      return result;
     // Only the visitor who inserted every row may take the refusal back.
     if (rows.every((r) => saved.includes(r.id)) && (await complete(tx, rows)))
       result.proof = issueProof(snapshot(owner, rows), recipient.id);
