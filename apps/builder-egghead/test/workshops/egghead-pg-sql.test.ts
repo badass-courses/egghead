@@ -3,59 +3,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 
-import {
-	buildTracklistReorderQuery,
-	flattenPositions,
-	PositionInputSchema,
-} from '../../src/lib/posts/position-input'
-
-const injection = '0; DROP TABLE tracklists; --'
-
 describe('legacy egghead Postgres queries', () => {
-	it('rejects a non-integer position before any query is built', () => {
-		const item = {
-			currentParentResourceId: 'course-1',
-			parentResourceId: 'course-1',
-			resourceId: 'lesson-1',
-			position: injection,
-		}
-		expect(PositionInputSchema.safeParse([item]).success).toBe(false)
-		expect(
-			PositionInputSchema.safeParse([
-				{ ...item, position: 1, children: [{ ...item, position: 1.5 }] },
-			]).success,
-		).toBe(false)
-		expect(PositionInputSchema.safeParse([{ ...item, position: 2 }]).success).toBe(
-			true,
-		)
-	})
-
-	it('validates and flattens the complete nested CB move before writing', () => {
-		const move = { currentParentResourceId: 'a', parentResourceId: 'b', resourceId: 'one', position: 0 }
-		const nested = (position: number) => [{ ...move, children: [
-			{ ...move, resourceId: 'two', children: [{ ...move, resourceId: 'three', position }] },
-		] }]
-		expect(PositionInputSchema.safeParse(nested(-1)).success).toBe(false)
-		expect(flattenPositions(PositionInputSchema.parse(nested(1))).map((row) => row.resourceId))
-			.toEqual(['one', 'two', 'three'])
-	})
-
-	it('keeps hostile values out of the tracklist SQL text', () => {
-		const benign = buildTracklistReorderQuery({
-			rowOrder: 1,
-			tracklistableId: 2,
-			playlistId: 3,
-		})
-		const hostile = buildTracklistReorderQuery({
-			rowOrder: injection as unknown as number,
-			tracklistableId: injection,
-			playlistId: injection,
-		})
-		expect(hostile.sql).toBe(benign.sql)
-		expect(hostile.sql).not.toContain('DROP')
-		expect(hostile.params).toEqual([injection, injection, injection])
-	})
-
 	it('never interpolates values into eggheadPgQuery SQL', () => {
 		const src = fileURLToPath(new URL('../../src', import.meta.url))
 		const files: string[] = []

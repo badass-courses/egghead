@@ -38,21 +38,17 @@ afterEach(() => {
 })
 
 it('reprocesses a transcript through the shared event without the retired video mirror', async () => {
-	vi.doMock('@/server/auth', () => ({
-		getServerAuthSession: async () => ({
-			session: { user: { id: 'editor' } },
-			ability: getAbility({ user: {
-				id: 'editor',
-				roles: [{ id: 'role', name: 'contributor', active: true, description: null }],
-			} }),
-		}),
-	}))
-	const { reprocessTranscript } = await import('@/app/(content)/posts/[slug]/edit/actions')
+	const ability = getAbility({ user: {
+		id: 'editor',
+		roles: [{ id: 'role', name: 'contributor', active: true, description: null }],
+	} })
+	const { restartTranscript } = await import('@/lib/transcript-query')
+	const restart = () => restartTranscript(ability, 'video', 'editor')
 	fixture.parentOwner = 'other'
-	await expect(reprocessTranscript({ videoResourceId: 'video' })).rejects.toThrow('Unauthorized')
+	await expect(restart()).rejects.toMatchObject({ code: 'Unauthorized' })
 	expect(fixture.send).not.toHaveBeenCalled()
 	fixture.parentOwner = 'editor'
-	await reprocessTranscript({ videoResourceId: 'video' })
+	await restart()
 	expect(fixture.send).toHaveBeenCalledOnce()
 	expect(fixture.send).toHaveBeenCalledWith(
 		expect.objectContaining({
@@ -63,7 +59,7 @@ it('reprocesses a transcript through the shared event without the retired video 
 	const log = vi.spyOn(console, 'error').mockImplementation(() => {})
 	try {
 		fixture.send.mockRejectedValueOnce(new TypeError('local send failure'))
-		await expect(reprocessTranscript({ videoResourceId: 'video' })).rejects.toThrow(/did not confirm/i)
+		await expect(restart()).rejects.toThrow(/did not confirm/i)
 		expect(log.mock.calls).toEqual([[JSON.stringify({
 			event: 'transcript_restart_unconfirmed', cause: 'TypeError',
 		})]])
@@ -77,9 +73,6 @@ const blocked = [
 	['GET', '/api/auth/callback/staff'],
 	['POST', '/api/auth/signin/egghead'],
 	['GET', '/api/auth/callback/egghead'],
-	// These two go when the screens do.
-	['POST', '/posts/lesson/edit'],
-	['POST', '/api/trpc/users.updateProfile'],
 	['POST', '/activate'],
 	['POST', '/api/trpc/deviceVerification.verify'],
 	['POST', '/api/posts'],
@@ -112,7 +105,7 @@ it.each(['staff only', 'all editor writes'])(
 			for (const [method, path] of blocked) {
 				const request = new NextRequest(BUILDER_HOST + path, {
 					method,
-					headers: path.startsWith('/posts/')
+					headers: path === '/activate'
 						? { 'next-action': 'save' }
 						: { authorization: 'Bearer synthetic' },
 				})

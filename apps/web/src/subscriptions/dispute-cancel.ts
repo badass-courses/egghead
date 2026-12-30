@@ -67,7 +67,7 @@ export type AskBuilderToEnd = (input: {
 const subscriptionStatusSchema = z.object({ id: z.string().min(1), status: z.string().min(1) });
 
 /** Statuses Stripe can no longer cancel; the subscription grants nothing. */
-const TERMINAL = new Set(["canceled", "incomplete_expired"]);
+export const ENDED_PLAN_STATUSES = new Set(["canceled", "incomplete_expired"]);
 
 function isResourceMissing(error: unknown) {
   return safeErrorSummary(error).code === "resource_missing";
@@ -113,7 +113,8 @@ export async function cancelDisputedSubscription(
   // Nobody looked for the customer's other plans, so this one's status doesn't settle it.
   if (stripeCustomerId === null) notEnded();
   try {
-    if (TERMINAL.has(await currentStatus(stripe, stripeSubscriptionId))) return "already-canceled";
+    if (ENDED_PLAN_STATUSES.has(await currentStatus(stripe, stripeSubscriptionId)))
+      return "already-canceled";
   } catch (error) {
     if (isResourceMissing(error)) return "missing";
     return notRead("dispute-status-unread", error, { disputeId, stripeSubscriptionId });
@@ -129,7 +130,7 @@ export async function cancelDisputedSubscription(
   } catch {
     // Its answer can get lost after the plan has ended.
     const status = await currentStatus(stripe, stripeSubscriptionId).catch(() => null);
-    if (status !== null && TERMINAL.has(status)) return "already-canceled";
+    if (status !== null && ENDED_PLAN_STATUSES.has(status)) return "already-canceled";
     return notEnded();
   }
 }
@@ -266,7 +267,8 @@ export async function disputeCancelPlan(
         const subscription = subscriptionStatusSchema.safeParse(raw);
         if (subscription.success) {
           if (subscription.data.id === input.disputedSubscriptionId) disputedRaw = raw;
-          else if (!TERMINAL.has(subscription.data.status)) live.set(subscription.data.id, raw);
+          else if (!ENDED_PLAN_STATUSES.has(subscription.data.status))
+            live.set(subscription.data.id, raw);
           continue;
         }
         const named = listItemIdSchema.safeParse(raw);

@@ -139,6 +139,8 @@ const gateInputsSchema = z.object({
   acceptActiveWithoutAccess: z.string().nullable().default(null),
   /** sha256 of the accepted list of people on the block list, whom this plan leaves alone. */
   acceptBlockedPeople: z.string().nullable().default(null),
+  /** sha256 of the accepted list of changes that people changed by hand don't get. Older plans: null. */
+  acceptChangedByHand: z.string().nullable().default(null),
   /**
    * The mark of the key a person compared: really nobody in the export is on the block
    * list. Older plans: null.

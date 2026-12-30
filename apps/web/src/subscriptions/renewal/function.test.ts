@@ -128,6 +128,8 @@ describe("scheduled function guard and report branches", () => {
     // Rails sends again by now, but these runs still make up for our last day.
     ["the day after the last one", "2026-03-01", day],
     ["two days after the last one", "2026-03-01", "2026-03-07"],
+    // Rails never writes to people whose plan we own.
+    ["long after the last one", "2026-01-01", "2026-02-01"],
   ])("a day of ours without sending is an alarm: %s", async (_name, firstDay, untilDay) => {
     const errors = vi.spyOn(console, "error").mockImplementation(() => {});
     vi.spyOn(console, "info").mockImplementation(() => {});
@@ -141,28 +143,13 @@ describe("scheduled function guard and report branches", () => {
     ]);
     expect(never).not.toHaveBeenCalled();
   });
-  it.each([
-    ["before the first day", "2026-03-09", undefined],
-    ["once none of our days is left", "2026-03-01", "2026-03-06"],
-  ])("switched off is quiet while Rails sends: %s", async (_name, firstDay, untilDay) => {
+  it("switched off is quiet before the first day", async () => {
     const { input, never } = fixture();
     const report = vi.fn(async () => {});
-    const off = { ...input, enabled: () => false, timestamp, firstDay, untilDay, report };
+    const firstDay = "2026-03-09";
+    const off = { ...input, enabled: () => false, timestamp, firstDay, report };
     expect(await runScheduledRenewals(off)).toMatchObject({ status: "disabled", alerts: [] });
     expect(report).not.toHaveBeenCalled();
-    expect(never).not.toHaveBeenCalled();
-  });
-  it("reminds to switch sending off once none of our days is left", async () => {
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    vi.spyOn(console, "info").mockImplementation(() => {});
-    const { input, never } = fixture();
-    const over = { ...input, timestamp, firstDay: "2026-03-01", untilDay: "2026-03-06" };
-    expect(
-      await runScheduledRenewals({ ...over, report: async (output) => emitRenewalReport(output) }),
-    ).toMatchObject({ status: "handed-back" });
-    expect(warn.mock.calls).toEqual([
-      [expect.stringMatching(/^\[egghead-subscriptions\] warning=renewal-handed-back /)],
-    ]);
     expect(never).not.toHaveBeenCalled();
   });
   it.each([
@@ -195,7 +182,7 @@ describe("scheduled function guard and report branches", () => {
   it.each([
     ["2026-03-09", undefined, "disabled"],
     [day, undefined, "failed"],
-    ["2026-03-01", "2026-03-06", "disabled"],
+    ["2026-03-01", "2026-03-06", "failed"],
   ])("the job itself reads both days: %j until %j", async (firstDay, untilDay, status) => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     vi.spyOn(console, "info").mockImplementation(() => {});

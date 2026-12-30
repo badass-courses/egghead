@@ -22,6 +22,7 @@ import {
   type CarryPlans,
 } from "./bare-pro-carry";
 import type { BlockedPeople } from "./blocked-people";
+import { changedByHand, OLD_TEAM_MEMBER_SOURCE } from "./old-team-mark";
 import type { HandedOverTeam } from "./handed-over";
 import {
   NO_WRITER_PLAN_OPTIONS,
@@ -994,6 +995,45 @@ export function withoutPeople(
     backingGrants: kept(railsExport.backingGrants),
   };
 }
+
+/**
+ * People `pnpm old-team:member` put on an old team or took off one. Rails doesn't know
+ * of it, so the export says the opposite. Somebody the export shows as deleted in Rails
+ * isn't kept: Rails grants them nothing, and neither does the import.
+ */
+export function changedByHandPeople(
+  railsExport: Pick<RailsAccessExport, "users" | "orphanRailsUserIds">,
+  snapshot: Pick<CbSnapshot, "users" | "memberships" | "exportEmailKeys">,
+): ReadonlySet<string> {
+  const marked = snapshot.memberships.filter((row) => changedByHand(row.fields));
+  if (marked.length === 0) return new Set();
+  const accounts = new Set(marked.map((row) => row.userId));
+  const named = new Set(marked.map((row) => row.fields["legacyRailsUserId"]));
+  const linked = snapshot.users.flatMap((user) =>
+    accounts.has(user.id) ? [user.legacyRailsUserId] : [],
+  );
+  // The export has a line only for people Rails still gives something, so somebody who has
+  // nothing but this team can be missing from it. Their row or their account names them.
+  const everybody = new Set([
+    ...railsExport.users.map((user) => user.railsUserId),
+    ...[...named, ...linked].filter((id) => typeof id === "string"),
+  ]);
+  const theirs = [...ownAccounts(accountsOf(railsExport, snapshot, everybody), snapshot)].flatMap(
+    ([railsUserId, userIds]) =>
+      named.has(railsUserId) || [...userIds].some((userId) => accounts.has(userId))
+        ? [railsUserId]
+        : [],
+  );
+  const orphans = new Set(railsExport.orphanRailsUserIds);
+  return new Set(theirs.filter((railsUserId) => !orphans.has(railsUserId)));
+}
+
+/** Everybody the import leaves as they are, with every row and seat they have. */
+export const heldPeople = (
+  railsExport: Pick<RailsAccessExport, "users" | "orphanRailsUserIds">,
+  snapshot: Pick<CbSnapshot, "users" | "memberships" | "exportEmailKeys" | "blocked">,
+): ReadonlySet<string> =>
+  new Set([...snapshot.blocked.railsUserIds, ...changedByHandPeople(railsExport, snapshot)]);
 
 /** Identity outcomes a person must resolve: they fail the gate. */
 export function identityConflicts(identities: ReadonlyMap<string, IdentityOutcome>) {
@@ -2688,9 +2728,9 @@ function carryPlansOf(
 }
 
 /**
- * Plan the import. People on the block list (`snapshot.blocked`) are held: the plan
- * reads the export as if they weren't in it, and leaves every row and seat they
- * have here as it is.
+ * Plan the import. People on the block list (`snapshot.blocked`) are held, and so is
+ * whoever an operator put on an old team or took off one: the plan reads the export as if
+ * they weren't in it, and leaves every row and seat they have here as it is.
  */
 export function computeDeltaPlan(
   fullExport: RailsAccessExport,
@@ -2698,7 +2738,7 @@ export function computeDeltaPlan(
   nowMs: number,
   options: DeltaPlanOptions = {},
 ): DeltaPlan {
-  const blocked = new Set(snapshot.blocked.railsUserIds);
+  const blocked = heldPeople(fullExport, snapshot);
   const railsExport = withoutPeople(fullExport, blocked);
   const blockedCbUserIds = new Set(
     [...ownAccounts(accountsOf(fullExport, snapshot, blocked), snapshot).values()].flatMap(
@@ -2804,7 +2844,8 @@ export function computeDeltaPlan(
     listed: carryList.keys(),
     userIds: new Set(fullExport.users.map((user) => user.railsUserId)),
     orphanIds: orphanRailsUserIds,
-    blockedIds: blocked,
+    blockedIds: new Set(snapshot.blocked.railsUserIds),
+    changedByHandIds: changedByHandPeople(fullExport, snapshot),
     signedInLately: proHoldersSignedIn(railsExport.proHolders, nowMs, options.bareProActiveDays),
     plansOf: carryPlansOf(carryList, {
       snapshot,
@@ -3118,8 +3159,21 @@ export function computeDeltaPlan(
   // A Rails-sourced seat flag that Rails no longer backs would keep granting
   // through organization-level entitlements; clear it.
   let activeRailsSeatFlags = 0;
+  const railsIdByAccount = new Map(snapshot.users.map((user) => [user.id, user.legacyRailsUserId]));
   for (const membership of snapshot.memberships) {
     const source = membership.fields["source"];
+    // Put on the team by an operator. Rails may never have had them, so no hold names them,
+    // but the team's grant reaches them all the same. Somebody Rails deleted isn't kept,
+    // and a team that is billed here is out of this.
+    if (
+      source === OLD_TEAM_MEMBER_SOURCE &&
+      changedByHand(membership.fields) &&
+      membershipGrants(membership) &&
+      !inAdoptedTeam(membership.organizationId) &&
+      !isOrphan(membership.fields["legacyRailsUserId"]) &&
+      !isOrphan(railsIdByAccount.get(membership.userId))
+    )
+      heldMembershipIds.add(membership.id);
     if (typeof source !== "string" || !RAILS_MEMBERSHIP_SOURCES.has(source)) continue;
     if (!membershipGrants(membership)) continue;
     if (inAdoptedTeam(membership.organizationId)) {

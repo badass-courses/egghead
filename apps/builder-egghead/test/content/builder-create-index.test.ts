@@ -10,13 +10,8 @@ import {
 } from "../../src/db/schema";
 import { POST } from "../../src/app/api/posts/route";
 import { generateContentHash, PostSchema } from "../../src/lib/posts";
-import {
-  addTagToPost,
-  createPost,
-  removeTagFromPost,
-  setPrimaryTagToPost,
-  updatePostInstructor,
-} from "../../src/lib/posts/write";
+import { writePostInstructor } from "../../src/lib/posts/write-instructor";
+import { replaceCourseBuilderTags } from "../../src/lib/posts/write-internal";
 import {
   refreshPostInTypeSense,
   updatePostInTypeSense,
@@ -61,7 +56,6 @@ vi.mock("@/lib/egghead", () => ({
   writeLegacyTaggingsToEgghead: mocks.blocked,
 }));
 vi.mock("@/lib/posts/read", () => ({ getPost: mocks.blocked, getCoursesForPost: async () => [] }));
-vi.mock("@/lib/posts/write-internal", () => ({}));
 vi.mock("@/lib/typesense/client", () => ({
   createTypesenseClient: () => ({ collections: mocks.collections }),
   getTypesenseCollectionName: () => "lessons",
@@ -155,7 +149,7 @@ function storage(data: Store) {
       contributionTypes: {
         findFirst: ({ where }: Query) => [{ ...defaults, id: "author", slug: "author" }].find(where),
       },
-      tag: { findFirst: ({ where }: Query) => tags.find(where) },
+      tag: { findMany: ({ where }: Query) => tags.filter(where) },
       contentResource: { findMany: pages, findFirst: (query: Query) => pages(query)[0] },
       contentResourceResource: {
         findMany: ({ where }: Query) =>
@@ -194,9 +188,11 @@ function storage(data: Store) {
       }),
     }),
     insert: (key: Table) => ({
-      values: (value: Row) => {
+      values: (value: Row | Row[]) => {
         if (failWrite === key) throw new Error("insert failed");
-        table(key).push({ ...defaults, ...value });
+        for (const row of Array.isArray(value) ? value : [value]) {
+          table(key).push({ ...defaults, ...row });
+        }
       },
     }),
     update: (key: Table) => ({
@@ -349,25 +345,24 @@ describe("Builder creation", () => {
       const [created] = await Promise.all([api(input), signedCheckout()]);
       expect(created.status).toBe(201);
       const draft = PostSchema.parse(await created.json());
-      await addTagToPost(draft.id, "red");
+      await replaceCourseBuilderTags(draft.id, ["red"]);
       const snapshot = tables.map((table) => structuredClone(rows(table)));
       expect(usesCourseBuilderPosts()).toBe(true);
       for (const flag of switches) vi.stubEnv(flag, undefined);
       expect(usesCourseBuilderPosts()).toBe(false);
       // The classic profile lookup is available again. Never let the old
       // writer touch a CB-only post, even during a rollback.
-      mocks.profile.mockResolvedValueOnce(null).mockResolvedValueOnce(null);
+      mocks.profile.mockResolvedValueOnce(null);
       const [refused] = await Promise.all([
         api(input),
         paymentMatrix(),
-        expect(createPost(input)).rejects.toThrow("instructor profile"),
       ]);
       expect(refused.status).toBe(401);
-      expect(mocks.profile).toHaveBeenCalledTimes(2);
+      expect(mocks.profile).toHaveBeenCalledOnce();
       expect(tables.map(rows)).toEqual(snapshot);
       for (const flag of switches) vi.stubEnv(flag, "true");
       expect(usesCourseBuilderPosts()).toBe(true);
-      await Promise.all([removeTagFromPost(draft.id, "red"), signedCheckout()]);
+      await Promise.all([replaceCourseBuilderTags(draft.id, []), signedCheckout()]);
       expect(rows(contentResourceTag)).toHaveLength(0);
       expect(rows(contentResource)[0]?.id).toBe(draft.id);
     });
@@ -375,8 +370,7 @@ describe("Builder creation", () => {
 
   it("keeps the legacy profile gate and numeric index key by default", async () => {
     vi.stubEnv("BUILDER_CB_POSTS", undefined);
-    mocks.profile.mockResolvedValueOnce(null).mockResolvedValueOnce(null);
-    await expect(createPost(input)).rejects.toThrow("instructor profile");
+    mocks.profile.mockResolvedValueOnce(null);
     expect((await api(input)).status).toBe(401);
     mocks.legacyResource.mockResolvedValueOnce({ id: 123 });
     mocks.profile.mockResolvedValueOnce({ id: 9, full_name: "Test Author" });
@@ -386,7 +380,7 @@ describe("Builder creation", () => {
   });
 
   it.each(["lesson", "podcast", "article", "course"] as const)(
-    "creates %s through both paths with one version each",
+    "creates %s through the API with one version",
     async (postType) => {
       rows(contentResource).push({
         ...defaults,
@@ -395,47 +389,35 @@ describe("Builder creation", () => {
         createdById: "writer",
       });
       const data = { ...input, postType, videoResourceId: "video_1" };
-      const action = await createPost(data);
       const response = await api(data);
       expect(response.status).toBe(201);
-      const device = PostSchema.parse(await response.json());
-      expect(action.id).not.toBe(device.id);
-      for (const post of [action, device]) {
-        expect(post).toMatchObject({ createdById: "writer", fields: { state: "draft", postType } });
-        expect(post.fields.access).toBe("pro");
-        // Every mark. site-access.mysql.test.ts publishes a lesson that has them.
-        expect(rows(contentResource).find((row) => row.id === post.id)?.fields).toMatchObject({
-          accessState: "pro",
-          isProContent: true,
-          is_pro_content: true,
-          freeAccess: false,
-          free_forever: false,
-          freeForever: false,
-        });
-        expect(post.fields.eggheadLessonId).toBeUndefined();
-        expect(post.fields.eggheadPlaylistId).toBeUndefined();
-        expect(post.currentVersionId).toBe(`version~${generateContentHash(post)}`);
-        expect(rows(contentResourceVersion).filter((v) => v.resourceId === post.id)).toMatchObject([
-          { id: post.currentVersionId, versionNumber: 1, createdById: "writer" },
-        ]);
-        expect(rows(contentContributions)).toContainEqual(
-          expect.objectContaining({ contentId: post.id, userId: "writer", contributionTypeId: "author" }),
-        );
-        expect(rows(contentResourceResource)).toContainEqual(
-          expect.objectContaining({ resourceOfId: post.id, resourceId: "video_1" }),
-        );
-      }
-      expect(mocks.send).toHaveBeenCalledTimes(1);
-      expect(mocks.send).toHaveBeenCalledWith({ name: "post/created", data: { post: action } });
+      const post = PostSchema.parse(await response.json());
+      expect(post).toMatchObject({ createdById: "writer", fields: { state: "draft", postType } });
+      expect(post.fields.access).toBe("pro");
+      // Every mark. site-access.mysql.test.ts publishes a lesson that has them.
+      expect(rows(contentResource).find((row) => row.id === post.id)?.fields).toMatchObject({
+        accessState: "pro",
+        isProContent: true,
+        is_pro_content: true,
+        freeAccess: false,
+        free_forever: false,
+        freeForever: false,
+      });
+      expect(post.fields.eggheadLessonId).toBeUndefined();
+      expect(post.fields.eggheadPlaylistId).toBeUndefined();
+      expect(post.currentVersionId).toBe(`version~${generateContentHash(post)}`);
+      expect(rows(contentResourceVersion).filter((v) => v.resourceId === post.id)).toMatchObject([
+        { id: post.currentVersionId, versionNumber: 1, createdById: "writer" },
+      ]);
+      expect(rows(contentContributions)).toContainEqual(
+        expect.objectContaining({ contentId: post.id, userId: "writer", contributionTypeId: "author" }),
+      );
+      expect(rows(contentResourceResource)).toContainEqual(
+        expect.objectContaining({ resourceOfId: post.id, resourceId: "video_1" }),
+      );
+      expect(mocks.send).not.toHaveBeenCalled();
     },
   );
-
-  it.each(["", "    "])("creates a draft on retry with a blank video ID %j", async (videoResourceId) => {
-    const post = await createPost({ ...input, videoResourceId });
-    expect(post.fields.state).toBe("draft");
-    expect(rows(contentResourceResource)).toEqual([]);
-    expect(mocks.send).toHaveBeenCalledWith({ name: "post/created", data: { post } });
-  });
 
   it.each([
     ["", 400],
@@ -448,50 +430,26 @@ describe("Builder creation", () => {
   it("rejects forged identity, foreign video, revoked author and missing permission", async () => {
     rows(contentResource).push({ ...defaults, type: "videoResource", id: "theirs", createdById: "next" });
     const forged = { ...input, createdById: "next" };
-    await expect(createPost(forged)).rejects.toThrow();
     expect((await api(forged)).status).toBe(400);
     const foreign = { ...input, videoResourceId: "theirs" };
-    await expect(createPost(foreign)).rejects.toThrow("Unauthorized");
     expect((await api(foreign)).status).toBe(403);
     signIn("revoked");
     expect((await api(input)).status).toBe(403);
-    await expect(createPost(input)).rejects.toThrow("Ineligible");
     signIn("writer", "learner");
     expect((await api(input)).status).toBe(401);
-    await expect(createPost(input)).rejects.toThrow("Unauthorized");
     expect(rows(contentResource)).toHaveLength(1);
     expect(mocks.send).not.toHaveBeenCalled();
   });
 
   it("rolls back all rows and skips the event on version failure", async () => {
     failWrite = contentResourceVersion;
-    await expect(createPost(input)).rejects.toThrow("insert failed");
     expect((await api(input)).status).toBe(500);
     for (const table of tables) expect(rows(table)).toEqual([]);
     expect(mocks.send).not.toHaveBeenCalled();
   });
 
-  it("blocks a contributor from reassigning their own CB post before opening a transaction", async () => {
-    vi.stubEnv("BUILDER_CB_POSTS", "true");
-    const post = await createPost(input);
-    rows(contentContributions).push({
-      ...defaults,
-      id: "coauthor",
-      userId: "guest",
-      contentId: post.id,
-      contributionTypeId: "author",
-    });
-    const resources = structuredClone(rows(contentResource));
-    const credits = structuredClone(rows(contentContributions));
-    const transaction = vi.spyOn(database, "transaction");
-    await expect(updatePostInstructor(post.id, "next")).rejects.toThrow("Unauthorized");
-    expect(transaction).not.toHaveBeenCalled();
-    expect(rows(contentResource)).toStrictEqual(resources);
-    expect(rows(contentContributions)).toStrictEqual(credits);
-  });
-
   it("reassigns only the owner credit and rolls back if the owner update fails", async () => {
-    const post = await createPost(input);
+    const post = PostSchema.parse(await (await api(input)).json());
     const editor = {
       id: "edit",
       userId: "writer",
@@ -502,12 +460,12 @@ describe("Builder creation", () => {
     const coauthor = { ...editor, id: "co", userId: "guest", contributionTypeId: "author" };
     rows(contentContributions).push(editor, coauthor);
     signIn("staff", "admin");
-    await expect(updatePostInstructor(post.id, "revoked")).rejects.toThrow("Ineligible");
+    await expect(writePostInstructor(post.id, "revoked")).rejects.toThrow("Ineligible");
     failWrite = contentResource;
-    await expect(updatePostInstructor(post.id, "next")).rejects.toThrow("update failed");
+    await expect(writePostInstructor(post.id, "next")).rejects.toThrow("update failed");
     expect(rows(contentContributions)[0]?.userId).toBe("writer");
     failWrite = undefined;
-    await updatePostInstructor(post.id, "next");
+    await writePostInstructor(post.id, "next");
     expect(rows(contentResource)[0]?.createdById).toBe("next");
     expect(rows(contentContributions)).toEqual([
       expect.objectContaining({ userId: "next" }),
@@ -533,44 +491,30 @@ describe("Builder creation", () => {
     const kept = () => rows(contentContributions).map(({ userId }) => userId);
     // "writer" made the row. The record says that somebody else taught it.
     start(credit("a", "guest", "instructor"));
-    await updatePostInstructor("post_stable", "next");
+    await writePostInstructor("post_stable", "next");
     expect(rows(contentContributions)).toEqual([credit("a", "next", "instructor")]);
     // Several, and one of them imported: nobody can tell which one to replace.
     start(credit("a", "guest"), credit("b", "next", "instructor"));
-    await expect(updatePostInstructor("post_stable", "next")).rejects.toThrow("several teachers");
+    await expect(writePostInstructor("post_stable", "next")).rejects.toThrow("several teachers");
     expect(kept()).toEqual(["guest", "next"]);
     expect(rows(contentResource)[0]?.createdById).toBe("writer");
     // Coauthors.
     start(credit("a", "guest"), credit("b", "revoked"));
-    await updatePostInstructor("post_stable", "next");
+    await writePostInstructor("post_stable", "next");
     expect(kept()).toEqual(["guest", "revoked", "next"]);
     // Someone who was a coauthor already takes over from the owner, and has one record.
     start(credit("a", "writer"), credit("b", "next"), credit("c", "guest"));
-    await updatePostInstructor("post_stable", "next");
+    await writePostInstructor("post_stable", "next");
     expect(kept()).toEqual(["next", "guest"]);
     // Chosen again: nothing to hand over.
-    await updatePostInstructor("post_stable", "next");
+    await writePostInstructor("post_stable", "next");
     expect(kept()).toEqual(["next", "guest"]);
     start(credit("a", "guest"), credit("b", "next"));
-    await updatePostInstructor("post_stable", "next");
+    await writePostInstructor("post_stable", "next");
     expect(kept()).toEqual(["guest", "next"]);
     expect(rows(contentResource)[0]?.createdById).toBe("next");
   });
 
-  it("keeps the primary tag attached from the first add to the last removal", async () => {
-    const { id } = await createPost(input);
-    const primary = () => rows(contentResource)[0]?.fields;
-    await addTagToPost(id, "red");
-    expect(primary()).toMatchObject({ primaryTagId: "red" });
-    await expect(setPrimaryTagToPost(id, "blue")).rejects.toThrow("not attached");
-    await addTagToPost(id, "blue");
-    await setPrimaryTagToPost(id, "blue");
-    await removeTagFromPost(id, "blue");
-    expect(primary()).toMatchObject({ primaryTagId: "red" });
-    await removeTagFromPost(id, "red");
-    expect(primary()).toMatchObject({ primaryTagId: null });
-    expect(rows(contentResourceTag)).toEqual([]);
-  });
 });
 
 describe("staged search writes", () => {
@@ -751,10 +695,10 @@ describe("staged search writes", () => {
       published_at_timestamp: now.getTime(),
       parentResources: [{ id: parent.id, path: "/course" }],
     });
-    await addTagToPost(post.id, "red");
+    await replaceCourseBuilderTags(post.id, ["red"]);
     expect(documents.get(post.id)).toMatchObject({ _tags: ["red"], primaryTagId: "red" });
     signIn("staff", "admin");
-    await updatePostInstructor(post.id, "next");
+    await writePostInstructor(post.id, "next");
     expect(documents.get(post.id)?.instructorNames).toEqual(["Next Author"]);
     const currentParent = rows(contentResource).find((row) => row.id === parent.id);
     if (!currentParent) throw new Error("Missing parent fixture");
@@ -860,7 +804,7 @@ describe("staged search writes", () => {
     "indexes and hides a native %s with no numeric key",
     async (postType) => {
       enableIndex();
-      const post = await createPost({ ...input, postType });
+      const post = PostSchema.parse(await (await api({ ...input, postType })).json());
       const row = rows(contentResource)[0];
       if (!row) throw new Error("Missing fixture");
       row.fields = { ...post.fields, state: "published", podcastShowSlug: "show" };
@@ -961,10 +905,9 @@ describe("staged search writes", () => {
     const post = published();
     enableIndex();
     vi.stubEnv("BUILDER_POST_CREATION_PAUSED", "true");
-    await expect(createPost(input)).rejects.toThrow("paused");
     expect((await api(input)).status).toBe(503);
     signIn("staff", "admin");
-    await expect(updatePostInstructor(post.id, "next")).rejects.toThrow("paused");
+    await expect(writePostInstructor(post.id, "next")).rejects.toThrow("paused");
     expect(rows(contentResource)).toMatchObject([{ createdById: "writer" }]);
     expect(mocks.send).not.toHaveBeenCalled();
     await refreshPostInTypeSense(post.id);

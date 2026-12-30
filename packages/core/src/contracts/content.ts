@@ -330,3 +330,11 @@ export const setCourseLessonsContract = defineContract("set_course_lessons", {
   output: Schema.Struct({ ...outline, removedLessonIds: Schema.Array(id) }),
   annotations: { ...write, destructive: true },
 });
+export const deleteEmptySectionContract = defineContract("delete_empty_section", {
+  ...common,
+  description:
+    "Remove one empty, unshared section. Send the course id, sectionId and the full order from get_course as lastKnown. Move any lessons with set_course_lessons first.",
+  input: Schema.Struct({ id, sectionId: id, lastKnown: CourseOrder }),
+  output: setCourseLessonsContract.output,
+  annotations: { ...write, destructive: true },
+});

@@ -1,20 +1,16 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { respondToInvite } from '../../src/app/(user)/invites/[inviteId]/respond-to-invite'
 import { POST } from '../../src/app/(user)/invites/respond/route'
-import { inviteInstructor } from '../../src/app/admin/instructors/invite/actions'
 import { decideAccess } from '../../src/server/access-policy'
 
 const mocks = vi.hoisted(() => ({
 	find: vi.fn(),
 	lookup: vi.fn(),
 	suppressed: vi.fn(),
-	admin: vi.fn(),
 	write: vi.fn(),
 	where: vi.fn(),
 	send: vi.fn(),
 }))
 vi.mock('server-only', () => ({}))
-vi.mock('@/server/require-editor', () => ({ requireAdmin: mocks.admin }))
 vi.mock('@/coursebuilder/erasure-suppression', () => ({ isSuppressedRecipient: mocks.suppressed }))
 vi.mock('@/db', () => ({
 	db: {
@@ -61,7 +57,6 @@ beforeEach(() => {
 	vi.resetAllMocks()
 	vi.stubEnv('EGGHEAD_BUILDER_CB_JOBS', undefined)
 	vi.stubEnv('EGGHEAD_BUILDER_INSTRUCTOR_INVITES', undefined)
-	mocks.admin.mockResolvedValue({ userId: 'admin' })
 	mocks.find.mockResolvedValue(fresh)
 	mocks.write.mockReturnValue({ where: mocks.where })
 	mocks.where.mockResolvedValue({ rowsAffected: 1 })
@@ -69,28 +64,6 @@ beforeEach(() => {
 afterEach(() => {
 	vi.unstubAllGlobals()
 	vi.unstubAllEnvs()
-})
-
-it('submits both signed-out forms to the handler and navigates only on success', async () => {
-	const assign = vi.fn()
-	vi.stubGlobal('window', { location: { assign } })
-	vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
-		expect(url).toBe(path)
-		expect(init.method).toBe('POST')
-		expect(init.mode).toBe('same-origin')
-		expect(init.redirect).toBe('error')
-		const headers = new Headers(init.headers)
-		headers.set('origin', origin)
-		return POST(new Request(origin + url, { ...init, headers }))
-	})
-	await expect(respondToInvite(inviteId, profile)).rejects.toThrow('Invitation unavailable')
-	expect(assign).not.toHaveBeenCalled()
-	await respondToInvite(inviteId, first)
-	expect(assign).toHaveBeenLastCalledWith('/invites/' + inviteId + '/onboarding')
-	mocks.find.mockResolvedValue({ ...fresh, inviteState: 'VERIFIED', acceptedEmail: inviteEmail })
-	await respondToInvite(inviteId, profile)
-	expect(assign).toHaveBeenLastCalledWith('/invites/' + inviteId + '/onboarding/completed')
-	expect(mocks.send).toHaveBeenCalledTimes(1)
 })
 
 it('allows a signed-out invitee to accept once and submit a profile only for the verified address', async () => {
@@ -178,13 +151,8 @@ it('returns a form error for a malformed profile image before reading an invite'
 	expect(mocks.send).not.toHaveBeenCalled()
 })
 
-it('keeps admin initiation available by default, then refuses both forms and initiation while paused', async () => {
-	await inviteInstructor(inviteEmail)
-	expect(mocks.admin).toHaveBeenCalledOnce()
-	expect(mocks.send).toHaveBeenCalledOnce()
-	mocks.send.mockClear()
+it('refuses both steps while invitations are paused', async () => {
 	vi.stubEnv('EGGHEAD_BUILDER_CB_JOBS', 'true')
-	await expect(inviteInstructor(inviteEmail)).rejects.toThrow('paused')
 	for (const input of [first, profile]) {
 		const response = await post(input)
 		expect(response.status).toBe(503)

@@ -133,6 +133,7 @@ jobs:
               "scripts/old-site-billing*" \
               "scripts/private-scratch.ts" \
               "scripts/member-email-change*" \
+              "scripts/old-team-member*" \
               "scripts/team-administrator-change*" \
               "apps/web/src/feeds/**" \
               "apps/web/src/app/?slug?/**" \

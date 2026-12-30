@@ -1,6 +1,6 @@
 import 'server-only'
 
-import { revalidatePath, revalidateTag } from 'next/cache'
+import { revalidateTag } from 'next/cache'
 import { courseBuilderAdapter, db } from '@/db'
 import {
 	contentContributions,
@@ -81,12 +81,10 @@ export function requireStagedIndex() {
 		throw new Error('Post indexing paused')
 }
 
-export function invalidatePosts(ids: Iterable<string>, slugs: string[] = []) {
+export function invalidatePosts(ids: Iterable<string>) {
 	revalidateTag('posts', 'max')
 	revalidateTag('egghead-content', 'max')
 	for (const id of ids) revalidateTag(id, 'max')
-	revalidatePath('/posts', 'layout')
-	for (const slug of new Set(slugs)) revalidatePath(`/${slug}`)
 }
 
 export class UnknownTag extends Error {
@@ -301,7 +299,7 @@ export async function writePostUpdateToDatabase(input: {
 
 	if (changes) input.device?.reportAccess?.(changes)
 	if (local)
-		return finishCourseBuilderUpdate(currentPost, postSlug, action, !!input.device)
+		return finishCourseBuilderUpdate(currentPost, action, !!input.device)
 
 	refreshWeb([currentPost.id], [currentPost.fields.slug])
 	const updatedPost = await getPost(currentPost.id)
@@ -352,13 +350,12 @@ export class PostUpdateIncomplete extends Error {
 
 async function finishCourseBuilderUpdate(
 	current: Post,
-	slug: string,
 	action: PostAction,
 	device: boolean,
 ) {
 	const { id } = current
 	try {
-		invalidatePosts([id], [current.fields.slug, slug])
+		invalidatePosts([id])
 		refreshWeb([id], [current.fields.slug])
 		const post = await getPost(id, { initializeVersion: false })
 		if (!post) {
@@ -621,7 +618,6 @@ export async function deletePostFromDatabase(
 		await deleteCourseBuilderResource(
 			id,
 			'post',
-			post.fields.slug,
 			device && { ...device, ownerId: post.createdById },
 		)
 		return true
@@ -666,7 +662,6 @@ type DeviceDelete = {
 export async function deleteCourseBuilderResource(
 	id: string,
 	type: 'post' | 'section',
-	slug?: string,
 	device?: DeviceDelete & { ownerId: string },
 ) {
 	requireStagedIndex()
@@ -710,7 +705,7 @@ export async function deleteCourseBuilderResource(
 	})
 	if (changes) device?.reportAccess?.(changes)
 	try {
-		invalidatePosts([id], slug ? [slug] : [])
+		invalidatePosts([id])
 		refreshWeb([id])
 		let courses: Awaited<ReturnType<typeof linkedCourses>> = new Map()
 		await eachInTurn([

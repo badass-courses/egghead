@@ -17,7 +17,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock("server-only", () => ({}));
 vi.mock("next/cache", () => ({ revalidatePath: vi.fn(), revalidateTag: vi.fn() }));
 vi.mock("@/server/auth", () => ({ getServerAuthSession: mocks.session }));
-vi.mock("@/server/require-editor", () => ({ requireCanManageResource: vi.fn() }));
+vi.mock("@/server/ability-for-request", () => ({ getUserAbilityForRequest: mocks.session }));
 vi.mock("@/inngest/inngest.server", () => ({ inngest: { send: vi.fn() } }));
 vi.mock("@/db/eggheadPostgres", () => ({ eggheadPgQuery: vi.fn() }));
 vi.mock("@/db", () => ({
@@ -47,7 +47,8 @@ vi.mock("@/lib/typesense/post", () => ({ upsertPostToTypeSense: vi.fn() }));
 vi.mock("@coursebuilder/video-processing/mux", () => ({ getMuxAsset: vi.fn(async () => null) }));
 vi.mock("@/lib/posts/read", () => ({ getPost: mocks.getPost }));
 import { PostUpdateSchema, type PostUpdate } from "../../src/lib/posts";
-import { updatePost } from "../../src/lib/posts/write";
+import { NextRequest } from "next/server";
+import { PUT } from "@/app/api/posts/route";
 
 const role = (name: string) => ({
   id: name,
@@ -60,7 +61,7 @@ const role = (name: string) => ({
 });
 const signIn = (id: string, roleName: string) => {
   const user = { id, roles: [role(roleName)] };
-  mocks.session.mockResolvedValue({ session: { user }, ability: getAbility({ user }) });
+  mocks.session.mockResolvedValue({ user, ability: getAbility({ user }) });
 };
 
 const STORED_LESSON_ID = 123;
@@ -105,10 +106,15 @@ const videoRow = (id: string, createdById: string) => ({
   fields: { state: "ready" },
 });
 
-// The form posts whatever it holds; a hostile client adds more. Build the
-// raw body, then hand it to the action the way the network would.
-const saveFromClient = (body: Record<string, unknown>) =>
-  Promise.resolve(Reflect.apply(updatePost, undefined, [body, "save"]));
+async function saveFromClient(body: object, action = "save") {
+  const response = await PUT(new NextRequest("https://builder.test/api/posts?action=" + action, {
+    method: "PUT",
+    body: JSON.stringify(body),
+  }));
+  if (response.status === 400) throw new Error("Invalid post update");
+  expect(response.status).toBe(200);
+  return response.json();
+}
 
 const edit = (fields: Record<string, unknown>, extra: Record<string, unknown> = {}) => ({
   id: "post_1",
@@ -131,7 +137,7 @@ beforeEach(() => {
 
 afterEach(() => { vi.unstubAllEnvs(); });
 
-describe("updatePost keeps server-owned fields from the stored row (sec-20261214-041)", () => {
+describe("PUT keeps server-owned fields from the stored row (sec-20261214-041)", () => {
   it("ignores a planted eggheadLessonId: it isn't stored, no egghead write targets the foreign lesson", async () => {
     await saveFromClient(edit({ eggheadLessonId: FOREIGN_LESSON_ID }));
 
@@ -209,13 +215,13 @@ it("leaves the text in Rails alone when none was sent, and empties it when that 
 
 it("keeps the default Rails publication clock and version mirror", async () => {
   const input = PostUpdateSchema.parse(edit({ state: "published" }));
-  await updatePost(input, "publish");
+  await saveFromClient(input, "publish");
   expect(mocks.published).toHaveBeenCalledWith(STORED_LESSON_ID, expect.any(String));
   expect(mocks.copyVersion).toHaveBeenCalledWith({
     eggheadLessonId: STORED_LESSON_ID,
     eggheadUserId: 77,
     versionNote: "Post metadata updated",
   });
-  await updatePost(input, "unpublish");
+  await saveFromClient(input, "unpublish");
   expect(mocks.cleared).toHaveBeenCalledWith(STORED_LESSON_ID);
 });

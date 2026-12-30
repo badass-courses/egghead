@@ -93,6 +93,23 @@ const PUBLIC_FILES = new Set([
 	'/stack.png',
 ])
 
+// Only these former pages get the fixed notice. Returning a notice is
+// different from granting access to a route under one of these paths.
+export function isEditorBookmark(path: string) {
+	if (/^\/[^/]+$/.test(path)) {
+		// The old /[post] matched any slug. Never look it up.
+		return !PUBLIC_FILES.has(path) &&
+			!['/login', '/check-your-email', '/privacy', '/activate', '/robots.txt',
+				'/api', '/oauth', '/trpc', '/_next'].includes(path)
+	}
+	return /^\/posts\/(new|[^/]+\/edit(\/transcript)?)$/.test(path) ||
+		/^\/prompts\/[^/]+(\/edit)?$/.test(path) ||
+		path === '/events/new' ||
+		/^\/admin\/(events(\/[^/]+\/edit)?|tags|instructors(\/invite)?)$/.test(path) ||
+		/^\/profile\/(account\/)?[^/]+$/.test(path) ||
+		(path !== '/invites/respond' && /^\/invites\/[^/]+(\/onboarding(\/completed)?)?$/.test(path))
+}
+
 export function decideAccess(pathname: string, requester: Requester): Access {
 	const isEditor = requester.signedIn && isEditorRole(requester.roles)
 

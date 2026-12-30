@@ -39,7 +39,6 @@ vi.mock("@coursebuilder/server/create-inngest-middleware", async (original) => {
 });
 
 await import("@/inngest/inngest.server");
-const { noAssistant } = await import("@/components/resource-form/no-assistant");
 const { builderCoreFunctions, LIVE_UPDATE_ONLY_FUNCTION_IDS } = await import(
   "@/inngest/core-functions"
 );
@@ -199,10 +198,7 @@ describe("the builder has no live-update client", () => {
 
   it("opens no socket and reads no address", () => {
     expect(matching(/partysocket|y-partykit|use-socket|useSocket|PARTY_?KIT_/)).toEqual([]);
-    expect(matching(/\b(hostUrl|partykitUrl)\b/)).toEqual([
-      "components/resource-form/no-assistant.ts",
-    ]);
-    expect(noAssistant.hostUrl).toBe("");
+    expect(matching(/\b(hostUrl|partykitUrl)\b/)).toEqual([]);
     expect(matching(/\bPartykitProvider|\bOpenAIProvider/)).toEqual([]);
   });
 

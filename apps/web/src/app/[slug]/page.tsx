@@ -5,6 +5,7 @@ import { notFound, permanentRedirect } from "next/navigation";
 import { getCourseBySlug, getCourseStaticParams } from "../../content/course";
 import { CoursePageStatic } from "../../content/course-page";
 import { CourseProgressCurriculumExperience } from "../../content/course-progress-experience";
+import { redirectRenamedPost } from "../../content/former-name-redirect";
 import { getLessonBySlug, getStandaloneLessonStaticParams } from "../../content/lesson";
 import { LessonAccessExperience, StandaloneLessonPageStatic } from "../../content/lesson-page";
 import { getPodcastShowBySlug, getPodcastShowStaticParams } from "../../content/podcast";
@@ -114,6 +115,8 @@ export default async function RootContentPage({ params }: RootContentPageProps) 
       />
     );
   }
+
+  await redirectRenamedPost(slug, `/${slug}`);
 
   return notFound();
 }
