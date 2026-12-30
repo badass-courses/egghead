@@ -10,6 +10,7 @@ import { marketingOptOut as stops } from "../apps/web/src/db/marketing-opt-out";
 import { markerRow } from "../apps/web/src/marketing/marker";
 import { saveMarketingOptOut } from "../apps/web/src/marketing/opt-out";
 import { confirm, offerConfirmation, unsubscribe } from "../apps/web/src/marketing/page-choices";
+import { mailPage } from "../apps/web/src/marketing/page-html";
 
 process.env["EGGHEAD_RUNTIME"] = "local";
 const url = process.env["MARKETING_MYSQL_URL"];
@@ -109,16 +110,62 @@ void test("a forwarded link saves two separate events, both bound to this visit"
   assert.ok((await rows()).every((r) => r.endedAt));
 });
 
-void test("an older contact refusal survives anonymous and signed-in visits and account confirmation", async () => {
+async function expectUnsubscribedWithoutUndo(userId: string | null) {
+  const choice = await unsubscribe(db, contact, userId);
+  const html = await mailPage(choice).text();
+  assert.ok(
+    html.includes(
+      "<h1>You’ve been unsubscribed from egghead’s newsletters, announcements and offers.</h1>",
+    ),
+  );
+  assert.ok(
+    html.includes(
+      'If this was a mistake, please email <a href="mailto:support@egghead.io">support@egghead.io</a>.',
+    ),
+  );
+  assert.equal(html.includes("That’s for the account you’re signed in with"), userId !== null);
+  assert.doesNotMatch(html, /<button|name="proof"|get our emails again/);
+  assert.deepEqual(choice, { view: "saved", signedIn: userId !== null });
+}
+
+void test("signed out with an older refusal sees the unsubscribe receipt without undo", async () => {
   await saveMarketingOptOut(db, { ...old, contactGuids: [contact] });
-  assert.deepEqual(await unsubscribe(db, contact, null), { view: "support" });
-  const offered = await unsubscribe(db, contact, user);
-  assert.equal(offered.view, "ask");
-  assert.equal(await confirm(db, proofOf(offered), user), true);
+  const before = await rows();
+  await expectUnsubscribedWithoutUndo(null);
+  assert.deepEqual(await rows(), before);
+});
+
+void test("signed in with an older contact refusal sees both unsubscribed without undo", async () => {
+  await saveMarketingOptOut(db, { ...old, contactGuids: [contact] });
+  await expectUnsubscribedWithoutUndo(user);
+  assert.deepEqual(
+    (await rows())
+      .filter((r) => !r.endedAt)
+      .map((r) => r.kind)
+      .toSorted(),
+    ["address", "contact", "user"],
+  );
+  // A separate account confirmation cannot change the contact's earlier choice.
+  assert.equal(await confirm(db, proofOf(await offerConfirmation(db, user)), user), true);
   assert.deepEqual(
     (await rows()).filter((r) => !r.endedAt).map((r) => r.kind),
     ["contact"],
   );
+});
+
+void test("a blocked address sees the unsubscribe receipt without undo", async () => {
+  await pool.execute("INSERT INTO egghead_ErasureSuppression VALUES (?,NULL)", [
+    await suppressionHmac(email, blockKey),
+  ]);
+  await expectUnsubscribedWithoutUndo(user);
+  assert.deepEqual(
+    (await rows())
+      .filter((r) => !r.endedAt)
+      .map((r) => r.kind)
+      .toSorted(),
+    ["contact", "user"],
+  );
+  assert.deepEqual(await offerConfirmation(db, user), { view: "support" });
 });
 
 void test("an account can confirm its own earlier choice only after a click for that snapshot", async () => {

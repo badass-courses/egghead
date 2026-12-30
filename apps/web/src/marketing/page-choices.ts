@@ -21,7 +21,8 @@ type Tx = Pick<MySql2Database, "select" | "update" | "insert" | "execute">;
 type Database = { transaction<T>(work: (tx: Tx) => Promise<T>): Promise<T> };
 type Row = typeof stops.$inferSelect;
 type Owner = { id: string; email: string; address: string; blocked: boolean };
-export type Choice = { view: "saved" | "ask" | "support"; proof?: string; signedIn?: boolean };
+type SavedChoice = { view: "saved"; signedIn: boolean; proof?: string };
+export type Choice = SavedChoice | { view: "ask" | "support"; proof?: string };
 const support: Choice = { view: "support" };
 const source = "mail-page";
 
@@ -110,8 +111,8 @@ async function accountChoice(tx: Tx, owner: Owner | null): Promise<Choice> {
 export const offerConfirmation = (db: Database, userId: string) =>
   withList(db, userId, accountChoice);
 
-export function unsubscribe(db: Database, contact: string, userId: string | null): Promise<Choice> {
-  return withList<Choice>(db, userId, async (tx, owner) => {
+export function unsubscribe(db: Database, contact: string, userId: string | null) {
+  return withList<SavedChoice>(db, userId, async (tx, owner) => {
     const before = await current(tx, owner, contact);
     const saved: string[] = [];
     const refusedAt = new Date();
@@ -153,9 +154,8 @@ export function unsubscribe(db: Database, contact: string, userId: string | null
     const recipient = rows.find((r) => r.kind === "contact");
     if (!recipient || (owner && !rows.some((r) => r.kind === "user")))
       throw new Error("Incomplete refusal");
-    const result: Choice = { view: "saved", signedIn: !!owner };
-    if (owner?.blocked) return support;
-    if (rows.some((r) => r.source !== source)) return accountChoice(tx, owner);
+    const result: SavedChoice = { view: "saved", signedIn: !!owner };
+    if (owner?.blocked || rows.some((r) => r.source !== source)) return result;
     // Only the visitor who inserted every row may take the refusal back.
     if (rows.every((r) => saved.includes(r.id)) && (await complete(tx, rows)))
       result.proof = issueProof(snapshot(owner, rows), recipient.id);
