@@ -40,6 +40,7 @@ import {
   OldTeamRefused,
   parsePlanText,
   planText,
+  TEAM_FULL_NOTE,
   type OldTeamRefusal,
   type OldTeamRequest,
 } from "./old-team-member-model";
@@ -570,6 +571,7 @@ void test("two people for the last seat: one gets it", async () => {
   const lost = results.find((result) => result.status === "rejected");
   assert.ok(lost?.reason instanceof OldTeamRefused);
   assert.deepEqual(lost.reason.codes, ["TEAM_FULL"]);
+  assert.deepEqual(lost.reason.seats, { paid: 2, taken: 2 });
   const [one, two] = [await opens(first.userId), await opens(second.userId)];
   assert.deepEqual([...one, ...two], TEAM);
 });
@@ -1180,7 +1182,26 @@ void test("the exit code, codes only, and what an apply needs", async () => {
   const run = await add(fake, team, "printed@example.invalid");
   const dry = run.argv.slice(0, run.argv.indexOf("--apply"));
   assert.equal(await printOldTeamMember(dry, connectTo(fake)), 1);
-  assert.match(printed.at(-1) ?? "", /"refusals":\["TEAM_FULL"\]/);
+  const full = { seats: { paid: 1, taken: 1 }, note: TEAM_FULL_NOTE };
+  assert.deepEqual(JSON.parse(printed.at(-1) ?? ""), {
+    mode: "dry-run",
+    refusals: ["TEAM_FULL"],
+    planSha256: null,
+    ...full,
+  });
+  // After the dry run the old site gave away more seats than the team pays for.
+  const late = await teamOf(fake, { paid: 2 });
+  const approved = await add(fake, late, "late@example.invalid");
+  await seat(late, await person(), { onTeam: true });
+  await seat(late, await person(), { onTeam: true });
+  assert.equal(await printOldTeamMember(approved.argv, connectTo(fake)), 1);
+  assert.deepEqual(JSON.parse(printed.at(-1) ?? ""), {
+    event: "old_team_member_refused",
+    codes: ["TEAM_FULL"],
+    seats: { paid: 2, taken: 3 },
+    note: TEAM_FULL_NOTE,
+  });
+  assert.match(TEAM_FULL_NOTE, /old site may have given away a seat/);
   assert.equal(await printOldTeamMember(["--plan", "x"], connectTo(fake)), 1);
   assert.ok(printed.some((line) => line.includes('"codes":["INPUT_INVALID"]')));
   const broken = printOldTeamMember(dry, () => Promise.reject(outage()));

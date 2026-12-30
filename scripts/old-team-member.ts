@@ -67,6 +67,7 @@ import {
   refuse,
   requestSha256,
   sameAddress,
+  whyFull,
   type OldTeamPlan,
   type OldTeamReceipt,
   type OldTeamRequest,
@@ -453,6 +454,11 @@ const draft = (
     newMembershipId: newMembershipId(team.organizationId, person.userId),
   });
 
+const seatsOf = ({ team }: Facts, stripe: StripeFacts) => ({
+  paid: stripe.paid,
+  taken: team.taken,
+});
+
 /** Read everything and judge it. Writes nothing. */
 async function assess(
   deps: ChangeDeps,
@@ -470,6 +476,7 @@ async function assess(
     return {
       facts,
       stripe,
+      seats: seatsOf(facts, stripe),
       refusals: judge({ request, receipt, stripe }, facts.team, facts.person),
     };
   } finally {
@@ -588,7 +595,7 @@ async function change(
     await drizzle(deps.db, { mode: "default", schema }).transaction(async (tx) => {
       const facts = await readFacts(deps, request, receipt, stripe, who, true);
       const refusals = judge({ request, receipt, stripe }, facts.team, facts.person);
-      if (refusals.length > 0) refuse(...refusals);
+      if (refusals.length > 0) throw new OldTeamRefused(refusals, seatsOf(facts, stripe));
       if (planText(draft(deps, request, receipt, facts, stripe, plan.createdAt)) !== planText(plan))
         refuse("PLAN_MISMATCH");
       if (plan.person.createsAccount) {
@@ -654,7 +661,7 @@ async function applyChange(
     await input.saveRecord();
     return { state, already: true };
   }
-  const { refusals, stripe } = await assess(
+  const { refusals, stripe, seats } = await assess(
     deps,
     request,
     receipt,
@@ -662,7 +669,7 @@ async function applyChange(
       ? { email: request.email, newUserId: plan.person.userId }
       : { userId: plan.person.userId },
   );
-  if (refusals.length > 0) refuse(...refusals);
+  if (refusals.length > 0) throw new OldTeamRefused(refusals, seats);
   if (!(Date.now() - Date.parse(plan.createdAt) <= PLAN_MAX_AGE_MS)) refuse("PLAN_EXPIRED");
   await input.saveRecord();
   await change(deps, plan, request, receipt, stripe);
@@ -734,7 +741,7 @@ export async function runOldTeamMember(
   });
   try {
     if (!plan) {
-      const { facts, refusals, stripe } = await assess(
+      const { facts, refusals, stripe, seats } = await assess(
         deps,
         request,
         receipt,
@@ -742,7 +749,8 @@ export async function runOldTeamMember(
           ? { userId: receipt.plan.person.userId }
           : { email: request.email, newUserId: randomUUID() },
       );
-      if (refusals.length > 0) return { mode: "dry-run", refusals, planSha256: null };
+      if (refusals.length > 0)
+        return { mode: "dry-run", refusals, planSha256: null, ...whyFull(refusals, seats) };
       const drafted = draft(deps, request, receipt, facts, stripe, new Date().toISOString());
       await usable(writeBridgePrivate(planPath, planText(drafted)));
       return report(drafted);
@@ -789,7 +797,10 @@ export async function printOldTeamMember(
     // Codes only: a driver or Stripe message can quote an address.
     const known = error instanceof OldTeamRefused || error instanceof EmailChangeRefused;
     const codes: readonly string[] = known ? error.codes : ["UNEXPECTED_FAILURE"];
-    console.error(JSON.stringify({ event: "old_team_member_refused", codes }));
+    const seats = error instanceof OldTeamRefused ? error.seats : null;
+    console.error(
+      JSON.stringify({ event: "old_team_member_refused", codes, ...whyFull(codes, seats) }),
+    );
     if (codes.includes("INPUT_INVALID")) console.error(HELP);
     return 1;
   }

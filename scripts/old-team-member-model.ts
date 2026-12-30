@@ -38,14 +38,24 @@ export type OldTeamRefusal =
   | "COMMIT_UNKNOWN"
   | "TRY_AGAIN";
 
+/** Paid for by Stripe today, and taken before this change. */
+export type Seats = { readonly paid: number; readonly taken: number };
+
 export class OldTeamRefused extends Error {
   readonly codes: readonly OldTeamRefusal[];
-  constructor(codes: readonly OldTeamRefusal[]) {
+  readonly seats: Seats | null;
+  constructor(codes: readonly OldTeamRefusal[], seats: Seats | null = null) {
     super(`old_team_member_refused: ${codes.join(",")}`);
     this.name = "OldTeamRefused";
     this.codes = codes;
+    this.seats = seats;
   }
 }
+/** Why a team is full that had room when somebody last looked. */
+export const TEAM_FULL_NOTE =
+  "Every seat the team pays for is taken. The old site may have given away a seat in the meantime.";
+export const whyFull = (codes: readonly string[], seats: Seats | null) =>
+  codes.includes("TEAM_FULL") && seats ? { seats, note: TEAM_FULL_NOTE } : {};
 export function refuse(...codes: OldTeamRefusal[]): never {
   throw new OldTeamRefused(codes);
 }
