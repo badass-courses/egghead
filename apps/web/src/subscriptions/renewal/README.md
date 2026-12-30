@@ -80,6 +80,10 @@ been deployed again. This is what happens when only one side has the new value:
 | Rails                 | **nobody sends** | both send        |
 | web                   | both send        | **nobody sends** |
 
+In Rails each service has settings of its own, and the notice is decided in the worker for
+the `default` queue. So set the days there and read them back there. Set only on Rails'
+web service, they do nothing, which is the row "web" above.
+
 Nothing here can see what the other side has. When time runs short, move the day, don't
 hurry.
 
@@ -260,7 +264,10 @@ The dry run does not consult the journal and is not a definitive send list.
    write down why it's right. Review suppressed and unknown owners too.
 5. Land PR 105 and reprove generic refusal. Set EGGHEAD_RENEWAL_FIRST_DAY to the same day
    here and in Rails, and read both back (see "Whose day it is"). The new journal cannot
-   deduplicate an old Rails send; do not backdate the day.
+   deduplicate an old Rails send; do not backdate the day. In the night before the first
+   day, look for `subscription.renewal_batch_started` in Rails' log. If that last run fails
+   and is tried again after the next midnight, Rails is already silent, and we never look
+   back before our first day.
 6. Only egghead-web production can send. With separate approval, turn off Stripe’s
    upcoming-renewal email and enable EGGHEAD_RENEWAL_SEND_ENABLED=true in the same
    step. Verify SEND_EMAILS=true. Checkout stays open.
