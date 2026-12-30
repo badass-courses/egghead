@@ -165,6 +165,8 @@ Check the linked events and profile history with the list owner before retrying.
 Leave `EGGHEAD_MARKETING_PAGES` unset. By default `/unsubscribed` and
 `/confirmed` still redirect to the old site with the original query.
 The two new POST routes are closed.
+Old unsubscribe links on `app.egghead.io` lead to the contact page until
+this setting is on, then to `/unsubscribed`.
 
 **The pages alone cannot stop delivery at Customer.io.** Before enabling them,
 the provider integration must resolve each contact and signed-in member
