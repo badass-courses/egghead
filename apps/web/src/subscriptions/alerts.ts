@@ -154,7 +154,7 @@ function stringField(value: object, key: string) {
  * never logged.
  */
 export const KNOWN_FIXED_ERROR_MESSAGES: ReadonlySet<string> = new Set([
-  "A plan wasn't ended after a dispute. Check the dispute in Stripe. If the money is still gone, follow the dispute steps in CHECKOUT.md for all the customer's egghead plans.",
+  "A plan wasn't ended after a dispute. First check in Stripe that the disputed payment was for egghead and that the money is still gone. Then follow the dispute steps in CHECKOUT.md for all the customer's egghead plans, except ones bought after the money was taken.",
   "A customer's billing records could not be read",
   "A customer on record is missing at Stripe",
   // Receipt delivery, journal and handler
@@ -166,6 +166,7 @@ export const KNOWN_FIXED_ERROR_MESSAGES: ReadonlySet<string> = new Set([
   "Receipt provider refused the request; claim released",
   // Renewal delivery, journal and handler
   "Renewal attempt unavailable",
+  "Renewal suppression lookup unavailable",
   "Renewal Postmark key missing",
   "Renewal provider acceptance unproved",
   "Renewal journal claim unavailable",

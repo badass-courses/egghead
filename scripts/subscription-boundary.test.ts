@@ -680,6 +680,8 @@ const resolvedSignal =
     subscription: string | null,
     type:
       | "charge.refunded"
+      | "charge.dispute.created"
+      | "charge.dispute.funds_withdrawn"
       | "invoice.payment_failed"
       | "invoice.payment_succeeded" = "charge.refunded",
   ) =>
@@ -764,6 +766,59 @@ await test("only CB-owned billing signals are published; unmatched ones leave a 
   assert.equal(infos.join("\n").includes("@"), false, "receipts carry Stripe ids only");
   assert.match(log, /skipped reason=not-owner/);
   assert.equal(log.includes("@"), false, "receipts carry Stripe ids only");
+});
+
+await test("a dispute on a plan Rails still bills is published once its money is withdrawn", async (t) => {
+  const { dispatchBillingSignal } = await import("../apps/web/src/subscriptions/webhook");
+  const info = t.mock.method(console, "info", () => {});
+  const warn = t.mock.method(console, "warn", () => {});
+  const error = t.mock.method(console, "error", () => {});
+  const published: unknown[] = [];
+  const dispatch = (
+    type: "charge.dispute.created" | "charge.dispute.funds_withdrawn",
+    subscription: string | null,
+  ) =>
+    dispatchBillingSignal(
+      {},
+      {
+        resolve: resolvedSignal(subscription, type),
+        route: routedDeletion("rails"),
+        publish: async (event) => {
+          published.push(event);
+        },
+      },
+    );
+  assert.equal(await dispatch("charge.dispute.created", "sub_1"), "not-owner");
+  assert.deepEqual([warn.mock.callCount(), info.mock.callCount()], [1, 0]);
+  // A payment without a plan has nothing to end. Support finds it in the log.
+  assert.equal(await dispatch("charge.dispute.funds_withdrawn", null), "unmatched");
+  assert.deepEqual([published, info.mock.callCount()], [[], 1]);
+  assert.match(
+    String(info.mock.calls[0]?.arguments[0]),
+    /receipt=unmatched-refund-or-dispute .*"stripeCustomerId":"cus_1".*"owner":"rails"/,
+  );
+  assert.equal(await dispatch("charge.dispute.funds_withdrawn", "sub_1"), "old-plan-dispute");
+  assert.deepEqual(published, [
+    {
+      name: "egghead/stripe-billing-signal",
+      data: {
+        stripeEvent: {
+          id: "evt_signal",
+          created: 500,
+          data: { object: { id: "sub_1", customer: "cus_1" } },
+        },
+        routing: await routedDeletion("rails")(),
+        signal: { type: "charge.dispute.funds_withdrawn", objectId: "ch_1" },
+      },
+    },
+  ]);
+  assert.match(
+    String(info.mock.calls[1]?.arguments[0]),
+    /receipt=billing-signal-receipt .*"owner":"rails"/,
+  );
+  // Neither dispute was skipped, and neither raised an alarm.
+  assert.equal(warn.mock.callCount(), 1);
+  assert.equal(error.mock.callCount(), 0);
 });
 
 await test("the receipt for a plan Rails still bills goes out here from the agreed moment on", async (t) => {

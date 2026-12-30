@@ -32,7 +32,7 @@ export const EggheadTagSchema = z.object({
 
 export type EggheadTag = z.infer<typeof EggheadTagSchema>
 
-// The pre-cutover editor lists every tag type. Writes and frozen reads stay topic-only.
+// The editor lists every tag type. New ones and `/api/tags` are topics only.
 export const EditorTagSchema = EggheadTagSchema.extend({ type: z.string() })
 export type EditorTag = z.infer<typeof EditorTagSchema>
 

@@ -36,7 +36,11 @@ The report contains the reference, reason and time. A reference only locates a r
 
 When a dispute's money is withdrawn, every running egghead plan of that customer
 ends at once: no refund, no credit, no final invoice, no email. Plans of other
-sites run on. Customers Rails still bills are left to Rails.
+sites run on.
+
+This goes for customers Rails still bills, too. Rails ends their plans itself as long as
+it hears about disputes, so both act on the same one. Whoever comes second finds the plan
+over, and nothing happens twice. In our log `owner` says `rails` for them.
 
 Web finds the plans. Builder ends them, one signed request for each, after it has
 checked the dispute in Stripe itself. Its answers, its log line and the Stripe
@@ -57,11 +61,16 @@ asks builder again until a person does.
   The alert names the disputed plan. `warning=dispute-plan-not-ended` names each plan
   an attempt failed for, also one that ended on a later try, so look at its status
   now. `warning=dispute-plan-unread` and `-status-unread` say why Stripe couldn't be
-  read.
+  read. It can also come for a payment to another site, if Stripe no longer has the plan it
+  was for. Builder refuses then (`not-egghead`), and there is nothing to end.
 - **`alert=dispute-cancel-writes-blocked`:** the dispute came while membership changes
   were off. It counts as handled, so nothing tries again, and nobody has looked at whose
-  payment it was. Follow the steps by hand below. If it has only an event id, the
-  customer may be one that Rails still bills; then Rails handles it.
+  payment it was. Follow the steps by hand below, for a customer Rails still bills as
+  well (`owner` says which, if we knew). A plan that Rails has ended by then needs nothing
+  more.
+- `receipt=unmatched-refund-or-dispute` with `owner: rails`: the disputed payment wasn't for
+  a plan, so we ended nothing. Many of these are payments to our other sites. Rails decides
+  about them for as long as it runs.
 - `alert=dispute-cancel-disputed-unresolved`, `-siblings-skipped` or
   `-siblings-unlisted`: we couldn't tell whose plan it is, or list the others.
   Check the customer's plans in Stripe.

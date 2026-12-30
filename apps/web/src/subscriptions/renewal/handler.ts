@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { FixedMessageError } from "../alerts";
+import { FixedMessageError, safeFixedErrorMessage } from "../alerts";
 import type { RenewalJournal, TerminalState } from "./journal";
 import { renewalCandidate, type RenewalCandidate } from "./policy";
 import type { RenewalRecipient } from "./recipient";
@@ -20,6 +20,8 @@ export interface RenewalReadDeps {
 export interface RenewalDeps extends RenewalReadDeps {
   enabled(): boolean;
   journal: RenewalJournal;
+  /** Throws when the block list gives no answer about this person and plan. */
+  confirmBlockListReadable(recipient: RenewalRecipient, candidate: RenewalCandidate): Promise<void>;
   send(
     recipient: RenewalRecipient,
     candidate: RenewalCandidate,
@@ -95,6 +97,13 @@ async function attemptRenewalChecked(deps: RenewalDeps, planned: RenewalCandidat
     return report("owner-mismatch");
   const recipient = await deps.recipient(actual.subscriptionId, actual.customerId);
   if (!recipient) return report("owner-mismatch");
+  // Before the claim: without an answer there is no row yet, so the step can try again.
+  try {
+    await deps.confirmBlockListReadable(recipient, actual);
+  } catch (error) {
+    report("blocklist-unreadable");
+    throw error;
+  }
   if (!(await deps.journal.claim(actual))) {
     const state = await deps.journal.state(actual);
     const neighbor = state === null ? await deps.journal.nearby(actual) : null;
@@ -110,7 +119,10 @@ async function attemptRenewalChecked(deps: RenewalDeps, planned: RenewalCandidat
   let outcome: TerminalState;
   try {
     outcome = (await deps.send(recipient, actual)).status;
-  } catch {
+  } catch (error) {
+    // The reason, next to the outcome: here no mail left.
+    if (safeFixedErrorMessage(error) === "Renewal suppression lookup unavailable")
+      report("blocklist-unreadable");
     // Any network failure may have accepted mail. Never retry this subscription/period.
     outcome = "ambiguous";
   }

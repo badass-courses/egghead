@@ -4,12 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Tag } from '@/lib/tags'
 import { getAbility } from '@/ability'
 import { GET } from '@/app/api/tags/route'
-import {
-	createTag,
-	getEditorTags,
-	getTags,
-	verifyFrozenTagParity,
-} from '@/lib/tags-query'
+import { createTag, getTags } from '@/lib/tags-query'
 import { getCachedEggheadInstructors, getInstructorByline } from '@/lib/users'
 import { tagsRouter } from '@/trpc/api/routers/tags'
 import { usersRouter } from '@/trpc/api/routers/users'
@@ -86,37 +81,23 @@ const topic = (id: number): Tag => ({
 })
 const added = topic(8)
 const previous = topic(3)
-const frozen = [added, previous]
-const stale = topic(9)
-const native = { ...topic(42), id: 'tag_1767225600000_abc123xyz' }
+const listed = [added, previous]
+/** As they go over the wire. */
+const sent = (tags: Tag[]) => JSON.parse(JSON.stringify(tags))
 const api = () => GET(new Request('https://example.test/api/tags'))
-
-function enableLocalTags() {
-	vi.stubEnv('EGGHEAD_BUILDER_LOCAL_TAGS', 'true')
-	vi.stubEnv('EGGHEAD_BUILDER_CLASSIC_EDITOR_FROZEN', 'true')
-	vi.stubEnv(
-		'EGGHEAD_BUILDER_TAG_PARITY',
-		verifyFrozenTagParity(frozen, [previous, added]),
-	)
-}
 
 beforeEach(() => {
 	vi.resetAllMocks()
 	h.cache.clear()
 	for (const flag of [
-		'LOCAL_TAGS',
-		'CLASSIC_EDITOR_FROZEN',
-		'TAG_PARITY',
 		'TAG_WRITES_PAUSED',
 		'LOCAL_PROFILES',
 		'PROFILE_WRITES_PAUSED',
 	]) {
 		vi.stubEnv('EGGHEAD_BUILDER_' + flag, undefined)
 	}
-	if (process.env.SWITCHB_REHEARSAL) {
-		enableLocalTags()
-		vi.stubEnv('EGGHEAD_BUILDER_LOCAL_PROFILES', 'true')
-	} else vi.stubGlobal('fetch', h.fetch)
+	if (process.env.SWITCHB_REHEARSAL) vi.stubEnv('EGGHEAD_BUILDER_LOCAL_PROFILES', 'true')
+	else vi.stubGlobal('fetch', h.fetch)
 	h.fetch.mockRejectedValue(new Error('Rails HTTP blocked'))
 	h.pg.mockRejectedValue(new Error('Rails Postgres blocked'))
 	h.account.mockRejectedValue(new Error('No provider account'))
@@ -126,27 +107,26 @@ afterEach(() => {
 	vi.unstubAllGlobals()
 })
 
-describe('topic cutover', () => {
+describe('tags', () => {
 	if (process.env.SWITCHB_REHEARSAL) {
-		it('rollback: restores legacy selectors and verifies cold CB reads after restart', async () => {
+		it('rollback: the tag list stays our own, and profiles read cold after a restart', async () => {
 			const { switches } = await import('../switchb/modes')
 			const { paymentMatrix } = await import('../switchb/payments')
-			const { localTagParity } = await import('@/lib/tags-query')
 			const { localProfilesEnabled } = await import('@/lib/users')
-			h.list.mockResolvedValue([previous, added])
+			h.list.mockResolvedValue(listed)
 			h.user.mockResolvedValue(author)
-			expect(await getEditorTags()).toEqual(frozen)
 			expect(await getInstructorByline('author')).toBe('Author')
 			for (const flag of switches) vi.stubEnv(flag, undefined)
-			expect(localTagParity()).toBeUndefined()
 			expect(localProfilesEnabled()).toBe(false)
+			expect(await getTags()).toEqual(listed)
+			expect(await (await api()).json()).toEqual(sent(listed))
 			await paymentMatrix()
 			for (const flag of switches) vi.stubEnv(flag, 'true')
 			h.cache.clear()
 			vi.resetModules()
 			const tags = await import('@/lib/tags-query')
 			const profiles = await import('@/lib/users')
-			expect(await tags.getEditorTags()).toEqual(frozen)
+			expect(await tags.getTags()).toEqual(listed)
 			expect(await profiles.getInstructorByline('author')).toBe('Author')
 			expect(h.insert).not.toHaveBeenCalled()
 			expect(h.update).not.toHaveBeenCalled()
@@ -154,135 +134,39 @@ describe('topic cutover', () => {
 		})
 	}
 
-	it('reads all tag types except hidden tags before cutover', async () => {
+	it('offers every type in the editor and only topics to a program, without the hidden ones', async () => {
 		const category = { ...topic(5), type: 'category' }
-		h.list.mockResolvedValue([previous, category])
-		h.fetch.mockResolvedValue(Response.json([]))
-		h.pg.mockResolvedValue({ rows: [] })
-		expect(await getEditorTags()).toEqual([previous, category])
-		expect(await getTags()).toEqual([previous, category])
-		expect(h.list).toHaveBeenCalledTimes(2)
-		for (const [query] of h.list.mock.calls)
-			expect(new MySqlDialect().sqlToQuery(query.where)).toMatchObject({
-				sql: expect.stringMatching(/^`\w+_Tag`\.`deletedAt` is null$/),
-				params: [],
-			})
-	})
-
-	it.each(['unset', 'before freeze', 'no parity'])(
-		'keeps the Rails-only topic visible (%s)',
-		async (mode) => {
-			if (mode !== 'unset') vi.stubEnv('EGGHEAD_BUILDER_LOCAL_TAGS', 'true')
-			if (mode === 'before freeze')
-				vi.stubEnv(
-					'EGGHEAD_BUILDER_TAG_PARITY',
-					verifyFrozenTagParity([previous], [previous]),
-				)
-			if (mode === 'no parity')
-				vi.stubEnv('EGGHEAD_BUILDER_CLASSIC_EDITOR_FROZEN', 'true')
-			const local = [previous]
-			h.list.mockResolvedValue(local)
-			h.fetch.mockResolvedValue(Response.json([{ id: 8, ...added.fields }]))
-			h.pg.mockResolvedValue({
-				rows: [{ id: 8, url: null, popularity_order: 8, updated_at: timestamp }],
-			})
-			h.insert.mockReturnValue({ values: (row: Tag) => local.push(row) })
-			expect((await getEditorTags()).map((tag) => tag.id)).toEqual([
-				previous.id,
-				added.id,
-			])
-			expect(await (await api()).json()).toEqual(JSON.parse(JSON.stringify([added])))
-			expect(h.fetch).toHaveBeenCalledWith('https://app.egghead.io/api/v1/tags')
-			expect(h.pg).toHaveBeenCalledTimes(1)
-			expect(h.insert).toHaveBeenCalledTimes(1)
-		},
-	)
-
-	it('offers only local tags while writes are paused even when Rails lists a new topic', async () => {
-		vi.stubEnv('EGGHEAD_BUILDER_TAG_WRITES_PAUSED', 'true')
-		h.list.mockResolvedValue([previous, native])
-		h.fetch.mockResolvedValue(Response.json([{ id: 8, ...added.fields }]))
-		h.pg.mockResolvedValue({
-			rows: [{ id: 8, url: null, popularity_order: 8, updated_at: timestamp }],
-		})
-		expect(await (await api()).json()).toEqual(JSON.parse(JSON.stringify([added])))
-		expect(await getEditorTags()).toEqual([previous, native])
-		expect(h.insert).not.toHaveBeenCalled()
-	})
-
-	it('refuses missing, relabeled, reimaged or reranked topics before activation', () => {
-		expect(() => verifyFrozenTagParity(frozen, [previous])).toThrow('missing')
-		for (const patch of [{ label: null }, { image_url: null }, { popularity_order: 1 }]) {
-			const changed = { ...added, fields: { ...added.fields, ...patch } }
-			expect(() => verifyFrozenTagParity(frozen, [changed, previous])).toThrow('differ')
-		}
-	})
-
-	it('rejects extra Rails imports but allows native Builder topics at activation', () => {
-		expect(() => verifyFrozenTagParity(frozen, [...frozen, stale])).toThrow('outside')
-		expect(verifyFrozenTagParity(frozen, [native, ...frozen])).toEqual(
-			verifyFrozenTagParity(frozen, frozen),
+		h.list.mockResolvedValueOnce([...listed, category]).mockResolvedValueOnce(listed)
+		expect(await getTags()).toEqual([...listed, category])
+		const answer = await api()
+		expect(answer.headers.get('cache-control')).toBe('no-store')
+		expect(await answer.json()).toEqual(sent(listed))
+		const [all, topicsOnly] = h.list.mock.calls.map(([query]) =>
+			new MySqlDialect().sqlToQuery(query.where),
 		)
-	})
-
-	it.each(['createdAt', 'updatedAt'] as const)('compares %s as an instant', async (field) => {
-		const changed = [{ ...added, [field]: new Date(timestamp.getTime() + 1) }, previous]
-		expect(() => verifyFrozenTagParity(frozen, changed)).toThrow('differ')
-		enableLocalTags()
-		h.list
-			.mockResolvedValueOnce([
-				{ ...added, [field]: '2025-12-31T16:00:00-08:00' },
-				previous,
-			])
-			.mockResolvedValue(changed)
-		expect(await getEditorTags()).toEqual(frozen)
-		await expect(api()).rejects.toThrow('Frozen topic fields differ')
-	})
-
-	it.each([
-		{ change: 'stale Rails', current: [...frozen, stale], error: 'outside' },
-		{ change: 'deleted', current: [previous], error: 'Frozen topic missing' },
-		{
-			change: 'relabeled',
-			current: [{ ...added, fields: { ...added.fields, label: 'Changed' } }, previous],
-			error: 'Frozen topic fields differ',
-		},
-	])('rejects a $change frozen topic even after a successful read', async ({ current, error }) => {
-		enableLocalTags()
-		h.list.mockResolvedValueOnce(frozen).mockResolvedValue(current)
-		expect(await getEditorTags()).toEqual(frozen)
-		// Verified reads must bypass Next's stale-while-revalidate cache entirely.
-		expect(h.cache.size).toBe(0)
-		for (const read of [getTags, getEditorTags, api]) {
-			await expect(read()).rejects.toThrow(error)
-		}
-		await expect(createTag(topic(42))).rejects.toThrow(error)
+		expect(all).toMatchObject({
+			sql: expect.stringMatching(/^`\w+_Tag`\.`deletedAt` is null$/),
+			params: [],
+		})
+		expect(topicsOnly).toMatchObject({
+			sql: expect.stringMatching(/^\(`\w+_Tag`\.`type` = \? and `\w+_Tag`\.`deletedAt` is null\)$/),
+			params: ['topic'],
+		})
 		expect(h.fetch).not.toHaveBeenCalled()
 		expect(h.pg).not.toHaveBeenCalled()
 		expect(h.insert).not.toHaveBeenCalled()
 	})
 
-	it('preserves frozen order on every read and shows new topics immediately', async () => {
-		enableLocalTags()
-		const local = [previous, added]
-		h.list.mockResolvedValue(local)
-		for (const read of [getTags, getEditorTags, api]) {
-			for (let i = 0; i < 2; i++) {
-				const result = await read()
-				if (result instanceof Response) {
-					expect(result.headers.get('cache-control')).toBe('no-store')
-					expect(await result.json()).toEqual(JSON.parse(JSON.stringify(frozen)))
-				} else expect(result).toEqual(frozen)
-			}
-		}
-		expect(h.list).toHaveBeenCalledTimes(6)
-		expect(h.insert).not.toHaveBeenCalled()
+	it('shows a new or renamed tag on the next read, without asking Rails', async () => {
+		const local = [...listed]
+		h.list.mockImplementation(async () => local)
 		h.insert.mockReturnValue({ values: (row: Tag) => local.push(row) })
 		const created = await createTag(topic(42))
-		expect(verifyFrozenTagParity(frozen, local)).toEqual(
-			process.env.EGGHEAD_BUILDER_TAG_PARITY,
-		)
-		expect(await getEditorTags()).toEqual([...frozen, created])
+		expect(await getTags()).toEqual([...listed, created])
+		const renamed = { ...added, fields: { ...added.fields, label: 'Renamed' } }
+		local[0] = renamed
+		expect(await getTags()).toEqual([renamed, previous, created])
+		expect(await (await api()).json()).toEqual(sent([renamed, previous, created]))
 		expect(h.insert).toHaveBeenCalledTimes(1)
 		expect(h.fetch).not.toHaveBeenCalled()
 		expect(h.pg).not.toHaveBeenCalled()
@@ -496,8 +380,7 @@ describe('Builder profiles', () => {
 	)
 
 	it('pauses each writer independently while keeping reads available', async () => {
-		enableLocalTags()
-		h.list.mockResolvedValue(frozen)
+		h.list.mockResolvedValue(listed)
 		const admin = await caller('admin', 'admin')
 		vi.stubEnv('EGGHEAD_BUILDER_PROFILE_WRITES_PAUSED', 'true')
 		await expect(admin.updateProfile(profile)).rejects.toThrow('paused')
@@ -513,7 +396,7 @@ describe('Builder profiles', () => {
 		h.update.mockReturnValue({ set: () => ({ where: vi.fn() }) })
 		await admin.updateInstructorAccount(slack)
 		expect(h.update).toHaveBeenCalledTimes(1)
-		expect(await getEditorTags()).toEqual(frozen)
+		expect(await getTags()).toEqual(listed)
 		expect(await getInstructorByline('author')).toBe('Author')
 	})
 })
