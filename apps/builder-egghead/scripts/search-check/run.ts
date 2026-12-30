@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { closeSync, fsyncSync, openSync, readFileSync, statSync, writeSync } from 'node:fs'
 import { dirname } from 'node:path'
+import { setTimeout as wait } from 'node:timers/promises'
 import { isDeepStrictEqual } from 'node:util'
 import { and, asc, eq, inArray, isNull, sql } from 'drizzle-orm'
 import { z } from 'zod'
@@ -354,20 +355,30 @@ export async function write(collection: Collection, changes: Change[], wayBack: 
 	return result
 }
 
+/**
+ * How long to wait before each read after a write, 20 seconds in all. Several servers
+ * answer behind one address, and a write gets to each of them at its own time.
+ */
+const READ_AFTER_MS = [0, 200, 500, 1000, 2000, 3000, 4000, 5000, 5000]
+
+/** Writes once, and reads until everything has been seen as written. */
 async function writePart(collection: Collection, ours: Change[]) {
-	const ids = ours.map(({ id }) => id)
-	if (!ids.length) return
+	if (!ours.length) return
 	const gone = ours.filter(({ after }) => !after).map(({ id }) => id)
 	const put = ours.flatMap(({ after }) => after ?? [])
 	if (put.length) await collection.documents().import(put, { action: 'upsert' })
 	if (gone.length) await collection.documents().delete({ filter_by: filterFor([{ ids: gone }]) })
 
-	const then = await entriesNow(collection, ids)
-	const lost = ours.filter(({ id, after }) => !isSame(then.get(id), after))
-	if (lost.length)
-		throw new SearchCheckError(
-			`${lost.length} entries aren't as written. Look before you go on: ${lost.map(({ id }) => id).join(', ')}.`,
-		)
+	let open = ours
+	for (const ms of READ_AFTER_MS) {
+		await wait(ms)
+		const now = await entriesNow(collection, open.map(({ id }) => id))
+		open = open.filter(({ id, after }) => !isSame(now.get(id), after))
+		if (!open.length) return
+	}
+	throw new SearchCheckError(
+		`${open.length} entries aren't as written, also after 20 seconds. Look before you go on: ${open.map(({ id }) => id).join(', ')}.`,
+	)
 }
 
 const maybe = z.string().nullable()
