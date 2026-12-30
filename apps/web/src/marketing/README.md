@@ -145,6 +145,11 @@ The receipt counts held people under `MARKETING_PROFILE_OWNERSHIP_UNPROVEN`.
 For each row counted in `unprovenMarketingProfileRows`, verify ownership
 before retrying. A signup copy alone proves no ownership. Check standalone
 IDs too. The site has no independent directory of them.
+`MARKETING_SAVED_CHOICE_UNPROVEN` holds a person whose saved choices may be
+somebody else's. The refusal they were saved for and the profile point to
+different people, or nobody has claimed the profile. `unprovenSavedChoices`
+counts the profiles. Link each to its proven owner as below. That settles it,
+whoever the owner is.
 A widely shared ID can stop erasure with `MARKETING_PROFILE_READ_LIMIT`.
 Check the linked events and profile history with the list owner before retrying.
 

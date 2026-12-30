@@ -1,14 +1,17 @@
 // Refusals of marketing mail (egghead_MarketingOptOut) for somebody who only ever had an
-// account on the old site. They have no member id here, so only their address leads to
-// them. The links are the ones the erasure pass follows (apps/web/src/marketing/README.md).
+// account on the old site, and the choices saved before we stopped their mail
+// (egghead_MarketingSavedChoice). They have no member id here, so only their address leads
+// to the refusals, and only the refusals to the choices. The links are the ones the erasure
+// pass follows (apps/web/src/marketing/README.md).
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { z } from "zod";
 import { markerMatches, markerSql } from "../apps/web/src/marketing/marker";
 import { refuse } from "./erasure-cb-evidence";
-import type { Column } from "./erasure-cb-model";
+import { marketingListFits, type Column } from "./erasure-cb-model";
 import { queryRows, type Db } from "./erasure-cb-store";
 
 const TABLE = "egghead_MarketingOptOut";
+const CHOICES = "egghead_MarketingSavedChoice";
 /** One person has a handful. More than this is an id that many share. */
 const MOST = 100;
 const rowSchema = z.object({
@@ -19,6 +22,8 @@ const rowSchema = z.object({
   originalId: z.string().nullable(),
 });
 type Refusal = z.infer<typeof rowSchema>;
+const choiceSchema = z.object({ cioId: z.string(), refusalId: z.string() });
+type Choice = z.infer<typeof choiceSchema>;
 
 const among = (column: string, values: readonly string[]) =>
   `${column} IN (${values.map(() => "?").join(", ")})`;
@@ -28,8 +33,7 @@ export function refusalKey(columns: readonly Column[], env: NodeJS.ProcessEnv, k
   const own =
     env["EGGHEAD_MARKETING_OPT_OUT"] === "true" ? env["EGGHEAD_MARKETING_HMAC_KEY"] : undefined;
   const usable = own !== undefined && own !== "" && own === own.trim() && own !== key;
-  if (columns.some((column) => column.table === TABLE) !== usable)
-    refuse("MARKETING_LIST_UNAVAILABLE");
+  if (!marketingListFits(columns, usable)) refuse("MARKETING_LIST_UNAVAILABLE");
   return usable ? own : null;
 }
 
@@ -43,17 +47,24 @@ export async function assertRefusalKey(db: Db, key: string | null, lock: "" | " 
 }
 
 /**
- * Every refusal that hangs together with this address, and whether anybody else's does
- * too: a member's, another address's, a second profile's of one kind, or one id that too
- * many share. Then a person has to say whose is whose.
+ * Every refusal and every saved choice that hangs together with this address, and whether
+ * anybody else's does too: a member's, another address's, a second profile's of one kind,
+ * or one id that too many share. Then a person has to say whose is whose.
  */
 export async function readRefusals(
   db: Db,
+  columns: readonly Column[],
   key: string | null,
   email: string,
   lock: "" | " FOR UPDATE" = "",
-): Promise<{ readonly ids: readonly string[]; readonly shared: boolean }> {
-  if (key === null) return { ids: [], shared: false };
+): Promise<{
+  readonly ids: readonly string[];
+  /** The profiles whose saved choices these are. */
+  readonly choices: readonly string[];
+  readonly shared: boolean;
+}> {
+  if (key === null) return { ids: [], choices: [], shared: false };
+  const hasChoices = columns.some((column) => column.table === CHOICES);
   const address = await suppressionHmac(email, key);
   const found = new Map<string, Refusal>();
   // A row of kind `key` is the list's own marker, and nobody's refusal.
@@ -71,9 +82,34 @@ export async function readRefusals(
     for (const row of added) found.set(row.id, row);
     return added;
   };
+  const choices = new Map<string, Choice>();
+  const readChoices = async (rows: readonly Refusal[]) => {
+    if (!hasChoices) return [];
+    const refusals = rows.map((row) => row.id);
+    const profiles = rows.filter((row) => row.kind === "cio").map((row) => row.identifier);
+    // One at a time, so that each is found by its own index and locks only that.
+    const byRefusal = await queryRows(
+      db,
+      `SELECT cioId, refusalId FROM ${CHOICES} WHERE ${among("refusalId", refusals)} ORDER BY cioId LIMIT ${MOST + 1}${lock}`,
+      refusals,
+    );
+    const byProfile = profiles.length
+      ? await queryRows(
+          db,
+          `SELECT cioId, refusalId FROM ${CHOICES} WHERE ${among("cioId", profiles)} ORDER BY cioId${lock}`,
+          profiles,
+        )
+      : [];
+    const added = z
+      .array(choiceSchema)
+      .parse([...byRefusal, ...byProfile])
+      .filter((row) => !choices.has(row.cioId));
+    for (const row of added) choices.set(row.cioId, row);
+    return added;
+  };
   const asked = new Set<string>();
   const follow = async (rows: readonly Refusal[]): Promise<void> => {
-    if (!rows.length || found.size > MOST) return;
+    if (!rows.length || found.size > MOST || choices.size > MOST) return;
     const ids = rows.map((row) => row.id);
     const events = rows.map((row) => row.eventKey);
     const originals = rows.flatMap((row) => row.originalId ?? []);
@@ -97,15 +133,27 @@ export async function readRefusals(
       await before;
       next.push(...(await read(where, values)));
     }, Promise.resolve());
+    // The list can say more about a choice's profile and about the refusal it was saved for.
+    await (
+      await readChoices(rows)
+    ).reduce(async (before, choice) => {
+      await before;
+      next.push(...(await read("id = ?", [choice.refusalId])));
+      next.push(...(await read("kind = 'cio' AND identifier = ?", [choice.cioId])));
+    }, Promise.resolve());
     await follow(next);
   };
   await follow(await read("kind = 'address' AND identifier = ?", [address]));
   const all = [...found.values()];
   /** One person has one profile in each of our lists. */
   const profilesOf = (kind: string) =>
-    new Set(all.filter((row) => row.kind === kind).map((row) => row.identifier)).size;
+    new Set([
+      ...all.filter((row) => row.kind === kind).map((row) => row.identifier),
+      ...(kind === "cio" ? choices.keys() : []),
+    ]).size;
   return {
     ids: all.map((row) => row.id).toSorted(),
+    choices: [...choices.keys()].toSorted(),
     shared:
       all.length > MOST ||
       profilesOf("cio") > 1 ||
@@ -117,15 +165,19 @@ export async function readRefusals(
 }
 
 /** Deletes exactly these. The block list has the address from then on. */
-export async function deleteRefusals(db: Db, ids: readonly string[]) {
-  if (!ids.length) return;
-  const [result] = await db.execute(
-    {
-      sql: `DELETE FROM ${TABLE} WHERE ${among("id", ids)}`,
-      timeout: 5000,
-    },
-    [...ids],
-  );
-  if (z.object({ affectedRows: z.number() }).parse(result).affectedRows !== ids.length)
-    refuse("OLD_SITE_ROWS_CHANGED");
+export async function deleteRefusals(
+  db: Db,
+  { ids, choices }: { readonly ids: readonly string[]; readonly choices: readonly string[] },
+) {
+  const exactly = async (table: string, column: string, values: readonly string[]) => {
+    if (!values.length) return;
+    const [result] = await db.execute(
+      { sql: `DELETE FROM ${table} WHERE ${among(column, values)}`, timeout: 5000 },
+      [...values],
+    );
+    if (z.object({ affectedRows: z.number() }).parse(result).affectedRows !== values.length)
+      refuse("OLD_SITE_ROWS_CHANGED");
+  };
+  await exactly(CHOICES, "cioId", choices);
+  await exactly(TABLE, "id", ids);
 }

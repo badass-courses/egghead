@@ -6,10 +6,11 @@ import path from "node:path";
 import { test } from "node:test";
 import { z } from "zod";
 import { ErasureError } from "./erasure-cb-evidence";
-import { sealPlan, type CliDependencies } from "./erasure-cb-pass";
+import { type CliDependencies } from "./erasure-cb-pass";
 import { sha } from "./erasure-cb-model";
 import { emit, fixture, key, runCli } from "./fixtures/erasure-cb/cli-fixture";
 import { usersNamed, type Fixture } from "./fixtures/erasure-cb/writers";
+import { sealEvidence } from "./fixtures/erasure-cb/rails-evidence";
 
 const DAY = 86400000;
 const now = Date.now();
@@ -54,7 +55,7 @@ async function payer(f: Fixture) {
   const [fact] = f.evidence.facts;
   assert.ok(fact);
   fact.evidence.erasureAt = new Date(ERASED).toISOString();
-  const bytes = sealPlan(f.evidence, key, "rails-evidence");
+  const bytes = sealEvidence(f.evidence, key);
   await writeFile(f.railsPath, bytes);
   f.args[f.args.indexOf("--rails-sha") + 1] = sha(bytes);
   return {

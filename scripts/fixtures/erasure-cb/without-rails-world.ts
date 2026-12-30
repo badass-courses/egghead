@@ -14,7 +14,7 @@ import {
   legacyIdentityKeyFingerprint,
   legacyRailsIdMarker,
 } from "../../../apps/web/src/signup/legacy-identity-hmac";
-import { sealPlan, type CliDependencies } from "../../erasure-cb-pass";
+import { type CliDependencies } from "../../erasure-cb-pass";
 import {
   appendNativeSuppressions,
   canonicalNativeRequests,
@@ -27,6 +27,7 @@ import { schemaSql } from "../../erasure-cb-reads";
 import { sequence } from "../../erasure-cb-sequence";
 import { judgeSeal, readSealFacts, type SealBaseline } from "../../legacy-identity-seal";
 import { emptyHttp, fixture, key, runCli, type setup } from "./cli-fixture";
+import { sealEvidence } from "./rails-evidence";
 
 export const INDEX_KEY = { EGGHEAD_LEGACY_IDENTITY_HMAC_KEY: "a1".repeat(32) };
 export const MARKETING_KEY = "synthetic-marketing";
@@ -177,7 +178,7 @@ export async function world(f: Fixture) {
       rails.map(async ([email, evidence]) => ({ hmac: await hash(email), evidence })),
     );
     const hmacs = facts.map((fact) => fact.hmac).toSorted();
-    const evidence = sealPlan(
+    const evidence = sealEvidence(
       {
         ...f.evidence,
         capturedAt: new Date().toISOString(),
@@ -185,7 +186,6 @@ export async function world(f: Fixture) {
         facts,
       },
       key,
-      "rails-evidence",
     );
     await pinned(asked, evidence);
   };

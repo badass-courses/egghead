@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import mysql from "mysql2/promise";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
-import { runCli as productionRunCli, sealPlan, type CliDependencies } from "../../erasure-cb-pass";
+import { runCli as productionRunCli, type CliDependencies } from "../../erasure-cb-pass";
 import { keyed, sha } from "../../erasure-cb-model";
 import { inventory, identifier } from "../../erasure-cb-store";
 import { schemaSql } from "../../erasure-cb-reads";
@@ -16,6 +16,7 @@ import { sequence } from "../../erasure-cb-sequence";
 import { fixtureStatements } from "./schema";
 import { fixtureConnect as connect } from "./connection";
 import { guardFixture } from "./guard-repo";
+import { sealEvidence } from "./rails-evidence";
 
 export async function runCli(argv: string[], env: NodeJS.ProcessEnv, deps: CliDependencies = {}) {
   return productionRunCli(argv, env, { connect, repoDir: (await guardFixture()).dir, ...deps });
@@ -207,7 +208,7 @@ export async function setup() {
     ],
   };
   const railsPath = path.join(dir, "rails.sealed");
-  const railsBytes = sealPlan(evidence, key, "rails-evidence");
+  const railsBytes = sealEvidence(evidence, key);
   await writeFile(railsPath, railsBytes);
   const args = [
     "--source-proof",

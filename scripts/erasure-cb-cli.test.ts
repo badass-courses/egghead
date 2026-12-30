@@ -85,6 +85,7 @@ import {
   emit,
   setup,
 } from "./fixtures/erasure-cb/cli-fixture";
+import { sealEvidence } from "./fixtures/erasure-cb/rails-evidence";
 
 void test("heavy ContentResource discovery keeps every payload with smaller bounded pages", async () =>
   fixture(async (f) => {
@@ -585,7 +586,7 @@ async function subjectFixture(f: Awaited<ReturnType<typeof setup>>) {
     facts: hmacs.map((hmac) => ({ hmac, evidence: f.evidence.facts[0]?.evidence })),
   };
   const setEvidence = async (selected: boolean, claimedOnly = false) => {
-    const bytes = sealPlan(
+    const bytes = sealEvidence(
       {
         ...fullEvidence,
         ...(selected
@@ -598,7 +599,6 @@ async function subjectFixture(f: Awaited<ReturnType<typeof setup>>) {
           : {}),
       },
       key,
-      "rails-evidence",
     );
     await writeFile(f.railsPath, bytes);
     f.args[f.args.indexOf("--rails-sha") + 1] = sha(bytes);
@@ -680,7 +680,7 @@ void test("subject filtered and unfiltered plans preserve shared provider and re
             openPlan(await readFile(f.railsPath, "utf8"), key, "rails-evidence"),
           );
           const peer = await suppressionHmac("second@example.invalid", key);
-          const bytes = sealPlan(
+          const bytes = sealEvidence(
             {
               ...full,
               facts: full.facts.map((row) =>
@@ -695,7 +695,6 @@ void test("subject filtered and unfiltered plans preserve shared provider and re
               ),
             },
             key,
-            "rails-evidence",
           );
           await writeFile(f.railsPath, bytes);
           f.args[f.args.indexOf("--rails-sha") + 1] = sha(bytes);
@@ -943,7 +942,7 @@ void test("subject full fact set refusals leave no handoffs, and readback reject
               : mode === "extra"
                 ? [...full.facts, { ...first, hmac: sha("extra-subject") }]
                 : [...full.facts, first];
-          const bytes = sealPlan({ ...full, facts }, key, "rails-evidence");
+          const bytes = sealEvidence({ ...full, facts }, key);
           await writeFile(f.railsPath, bytes);
           const argv = [...f.args];
           argv[argv.indexOf("--rails-sha") + 1] = sha(bytes);
@@ -1020,7 +1019,7 @@ void test("subject r2 filtered guard matrix", async (t) => {
             const current = railsEvidenceSchema.parse(
               openPlan(await readFile(f.railsPath, "utf8"), key, "rails-evidence"),
             );
-            const bytes = sealPlan(
+            const bytes = sealEvidence(
               {
                 ...current,
                 facts: current.facts.map((row) =>
@@ -1028,7 +1027,6 @@ void test("subject r2 filtered guard matrix", async (t) => {
                 ),
               },
               key,
-              "rails-evidence",
             );
             await writeFile(f.railsPath, bytes);
             f.args[f.args.indexOf("--rails-sha") + 1] = sha(bytes);
@@ -1196,7 +1194,7 @@ void test("subject filter refuses unread clockless peers even for a clocked targ
       '{"legacyRailsUserId":"17"}',
     ]);
     const clockless = (await clocklessFixture()).facts;
-    const bytes = sealPlan(
+    const bytes = sealEvidence(
       {
         ...full,
         facts: full.facts.map((row) =>
@@ -1204,7 +1202,6 @@ void test("subject filter refuses unread clockless peers even for a clocked targ
         ),
       },
       key,
-      "rails-evidence",
     );
     await writeFile(f.railsPath, bytes);
     f.args[f.args.indexOf("--rails-sha") + 1] = sha(bytes);
@@ -1506,7 +1503,7 @@ void test("preaxiom r4 native plan to apply refuses incomplete closure and batch
           { hmac: f.hmac, railsId: "17" },
           { hmac: peerHmac, railsId: "18" },
         ];
-        const bytes = sealPlan(
+        const bytes = sealEvidence(
           {
             ...f.evidence,
             capturedAt: new Date().toISOString(),
@@ -1526,7 +1523,6 @@ void test("preaxiom r4 native plan to apply refuses incomplete closure and batch
             })),
           },
           key,
-          "rails-evidence",
         );
         await writeFile(f.railsPath, bytes);
         f.args[f.args.indexOf("--rails-sha") + 1] = sha(bytes);
@@ -2155,7 +2151,7 @@ async function refreshEvidence(f: Awaited<ReturnType<typeof setup>>, erasureAt?:
   const template = f.evidence.facts[0];
   assert.ok(template);
   const evidence = { ...template.evidence, ...(erasureAt === undefined ? {} : { erasureAt }) };
-  const bytes = sealPlan(
+  const bytes = sealEvidence(
     {
       ...f.evidence,
       capturedAt: new Date().toISOString(),
@@ -2163,7 +2159,6 @@ async function refreshEvidence(f: Awaited<ReturnType<typeof setup>>, erasureAt?:
       facts: hmacs.map((hmac) => ({ hmac, evidence })),
     },
     key,
-    "rails-evidence",
   );
   await writeFile(f.railsPath, bytes);
   f.args[f.args.indexOf("--rails-sha") + 1] = sha(bytes);
@@ -2174,6 +2169,7 @@ const receiptData = async (file: string) =>
       expectedDeleteCount: z.number(),
       blockerCounts: z.record(z.string(), z.number()),
       unprovenMarketingProfileRows: z.number().optional(),
+      unprovenSavedChoices: z.number().optional(),
       paidChargesAfterErasure: z.number(),
       unfinishedEmailChanges: z.number(),
       groups: z.record(z.string(), z.number()),
@@ -2944,7 +2940,7 @@ void test("held Stripe changes are journaled, not fatal; held CB rows remain unc
         },
       ],
     };
-    const bytes = sealPlan(evidence, key, "rails-evidence");
+    const bytes = sealEvidence(evidence, key);
     await writeFile(f.railsPath, bytes);
     f.args[f.args.indexOf("--rails-sha") + 1] = sha(bytes);
     let phase: "dry" | "apply" = "dry";
@@ -3005,7 +3001,7 @@ void test("sentinel collision and incomplete Rails billing coverage refuse witho
       ...row,
       evidence: { ...row.evidence, coverage: "partial" },
     }));
-    const sealed = sealPlan({ ...f.evidence, facts }, key, "rails-evidence");
+    const sealed = sealEvidence({ ...f.evidence, facts }, key);
     await writeFile(f.railsPath, sealed);
     const argv = [...f.args];
     argv[argv.indexOf("--rails-sha") + 1] = sha(sealed);
@@ -3020,7 +3016,7 @@ void test("unknown erasure time is a held fourth group with aggregate activity f
       hmac: row.hmac,
       evidence: { ...row.evidence, erasureAt: null },
     }));
-    const bytes = sealPlan({ ...f.evidence, facts }, key, "rails-evidence");
+    const bytes = sealEvidence({ ...f.evidence, facts }, key);
     await writeFile(f.railsPath, bytes);
     const argv = [...f.args];
     argv[argv.indexOf("--rails-sha") + 1] = sha(bytes);
@@ -3078,7 +3074,7 @@ void test("Rails-only provider references reach merchant event review; unknown J
       hmac: row.hmac,
       evidence: { ...row.evidence, customerIds: ["cus_fromRails"] },
     }));
-    const bytes = sealPlan({ ...f.evidence, facts }, key, "rails-evidence");
+    const bytes = sealEvidence({ ...f.evidence, facts }, key);
     await writeFile(f.railsPath, bytes);
     f.args[f.args.indexOf("--rails-sha") + 1] = sha(bytes);
     assert.equal(
@@ -4284,7 +4280,7 @@ void test("all eight named writer tables are retained, maps preserve provider/so
     await f.db.execute(
       "INSERT INTO SubscriptionReceiptClaim(invoiceId,state) VALUES ('in_retained','erased')",
     );
-    const evidence = sealPlan(
+    const evidence = sealEvidence(
       {
         ...f.evidence,
         facts: f.evidence.facts.map((row) => ({
@@ -4293,7 +4289,6 @@ void test("all eight named writer tables are retained, maps preserve provider/so
         })),
       },
       key,
-      "rails-evidence",
     );
     await writeFile(f.railsPath, evidence);
     f.args[f.args.indexOf("--rails-sha") + 1] = sha(evidence);
@@ -4774,7 +4769,7 @@ void test("CLI direct-request exception filtered run still refuses unread pre-Ax
       openPlan(await readFile(f.railsPath, "utf8"), key, "rails-evidence"),
     );
     const clockless = (await clocklessFixture()).facts;
-    const updated = sealPlan(
+    const updated = sealEvidence(
       {
         ...rails,
         facts: rails.facts.map((row) =>
@@ -4782,7 +4777,6 @@ void test("CLI direct-request exception filtered run still refuses unread pre-Ax
         ),
       },
       key,
-      "rails-evidence",
     );
     await writeFile(f.railsPath, updated);
     f.args[f.args.indexOf("--rails-sha") + 1] = sha(updated);
@@ -6432,7 +6426,7 @@ async function nativeTarget(f: Awaited<ReturnType<typeof setup>>) {
     "cb_native_request",
     f.hmac,
   ]);
-  const bytes = sealPlan(
+  const bytes = sealEvidence(
     {
       ...f.evidence,
       facts: [
@@ -6453,7 +6447,6 @@ async function nativeTarget(f: Awaited<ReturnType<typeof setup>>) {
       ],
     },
     key,
-    "rails-evidence",
   );
   await writeFile(f.railsPath, bytes);
   f.args[f.args.indexOf("--rails-sha") + 1] = sha(bytes);
@@ -7234,7 +7227,7 @@ void test("CLI native request under a subject filter: a selected native subject 
       authorityConflict: false,
       custodyUnresolvedUpperBound: false,
     };
-    const bytes = sealPlan(
+    const bytes = sealEvidence(
       {
         ...f.evidence,
         candidateSha256: sha(JSON.stringify({ version: 2, hmacs: scoped.hmacs }) + "\n"),
@@ -7244,7 +7237,6 @@ void test("CLI native request under a subject filter: a selected native subject 
         })),
       },
       key,
-      "rails-evidence",
     );
     await writeFile(f.railsPath, bytes);
     f.args[f.args.indexOf("--rails-sha") + 1] = sha(bytes);
@@ -7896,5 +7888,293 @@ void test("marketing erasure leaves the other member's address intact when only 
     assert.deepEqual(
       await queryRows(f.db, "SELECT id FROM egghead_MarketingOptOut WHERE kind='cio'"),
       [],
+    );
+  }));
+
+/** The list of refusals and the choices saved before a profile's mail was stopped. */
+async function savedChoicesTarget(f: Awaited<ReturnType<typeof setup>>) {
+  await marketingTarget(f);
+  const sql = await readFile(
+    new URL("./fixtures/erasure-cb/marketing-delivery.sql", import.meta.url),
+    "utf8",
+  );
+  const statements = sql.replace(/^--.*$/gm, "").split(";");
+  await sequence(
+    statements.filter((statement) => statement.trim()),
+    async (statement) => {
+      await f.db.query(statement);
+    },
+  );
+  await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
+}
+type RefusalSeed = readonly [
+  id: string,
+  event: string,
+  kind: string,
+  identifier: string,
+  source?: string,
+  originalId?: string,
+];
+const seedRefusals = (f: Awaited<ReturnType<typeof setup>>, seeds: readonly RefusalSeed[]) =>
+  f.db.query(
+    "INSERT INTO egghead_MarketingOptOut (id,eventKey,kind,identifier,source,refusedAt,originalId) VALUES ?",
+    [
+      seeds.map(([id, event, kind, value, source = "test", originalId = null]) => [
+        id,
+        event,
+        kind,
+        value,
+        source,
+        "2020-01-01",
+        originalId,
+      ]),
+    ],
+  );
+const seedChoices = (
+  f: Awaited<ReturnType<typeof setup>>,
+  seeds: readonly (readonly [cioId: string, refusalId: string])[],
+  choices: object = { topics: { topic_5: true }, email: false },
+) =>
+  f.db.query("INSERT INTO egghead_MarketingSavedChoice (cioId,choices,readAt,refusalId) VALUES ?", [
+    seeds.map(([cioId, refusalId]) => [
+      cioId,
+      JSON.stringify(choices),
+      "2020-01-01 00:00:00.123",
+      refusalId,
+    ]),
+  ]);
+const savedProfiles = async (f: Awaited<ReturnType<typeof setup>>) =>
+  (await queryRows(f.db, "SELECT cioId FROM egghead_MarketingSavedChoice ORDER BY cioId")).map(
+    (row) => row["cioId"],
+  );
+const plannedChoices = async (file: string) =>
+  z
+    .object({ tables: z.record(z.string(), z.object({ delete: z.number() })) })
+    .parse(JSON.parse(await readFile(file, "utf8"))).tables["egghead_MarketingSavedChoice"]
+    ?.delete ?? 0;
+
+void test("saved marketing choices go with the person, by the refusal or the profile, and nobody else's do", async () =>
+  fixture(async (f) => {
+    await savedChoicesTarget(f);
+    const address = await suppressionHmac("erase@example.invalid", "synthetic-marketing");
+    await seedRefusals(f, [
+      ["member", "one", "user", "target"],
+      ["profile", "one", "cio", "Known"],
+      ["contact-member", "two", "user", "target"],
+      ["contact", "two", "contact", "guid"],
+      ["mailbox", "three", "address", address],
+      ["other", "four", "user", "other"],
+      ["other-profile", "four", "cio", "known"],
+    ]);
+    await seedChoices(f, [
+      // By the member's own refusal, with no line about the profile. Two of one refusal.
+      ["by-member", "member"],
+      ["by-member-too", "member"],
+      ["by-contact", "contact"],
+      ["by-mailbox", "mailbox"],
+      // By the profile: the refusal it was saved for isn't there any more.
+      ["Known", "gone"],
+      // Somebody else's. One differs only in upper and lower case.
+      ["known", "other-profile"],
+      ["theirs", "other"],
+      ["nobody-knows", "gone-too"],
+    ]);
+    const others = () =>
+      queryRows(
+        f.db,
+        "SELECT cioId, CAST(choices AS CHAR) AS choices, readAt, refusalId FROM egghead_MarketingSavedChoice WHERE cioId IN ('known','theirs','nobody-knows') ORDER BY cioId",
+      );
+    const before = await others();
+    assert.equal(before.length, 3);
+    await f.dry();
+    const receipt = await receiptData(f.out);
+    assert.equal(receipt.unprovenSavedChoices, 0);
+    assert.equal(await plannedChoices(f.out), 5);
+    assert.doesNotMatch(await readFile(f.out, "utf8"), /by-member|Known|topic_5/);
+    const apply = await f.applyArgs();
+    assert.equal(await runCli(apply.argv, f.env, { http: emptyHttp, emit: f.emit }), 0);
+    assert.deepEqual(await savedProfiles(f), ["known", "nobody-knows", "theirs"]);
+    assert.deepEqual(await others(), before);
+    assert.deepEqual(
+      await queryRows(f.db, "SELECT id FROM egghead_MarketingOptOut WHERE kind<>'key' ORDER BY id"),
+      [{ id: "other" }, { id: "other-profile" }],
+    );
+    // A second run finds nobody, so there is nothing more to delete.
+    const again = path.join(f.dir, "again.json");
+    assert.equal(
+      await runCli([...f.args.slice(0, 4), "--out", again], f.env, {
+        http: emptyHttp,
+        emit: f.emit,
+      }),
+      2,
+    );
+    const { hmacs } = z
+      .object({ hmacs: z.array(z.string()) })
+      .parse(JSON.parse(await readFile(`${again}.candidates.json`, "utf8")));
+    assert.deepEqual(hmacs, []);
+    assert.deepEqual(await others(), before);
+  }));
+
+const disputedLink = (owner: string): RefusalSeed[] => [
+  ["link-1", "link", "user", owner, "operator-link"],
+  ["link-2", "link", "cio", "disputed", "operator-link"],
+];
+void test("a saved choice that may be somebody else's holds the person until an operator links the profile", async () =>
+  fixture(async (f) => {
+    await savedChoicesTarget(f);
+    const address = await suppressionHmac("erase@example.invalid", "synthetic-marketing");
+    const mine: RefusalSeed = ["mine", "mine", "user", "target"];
+    const theirs: RefusalSeed = ["theirs", "theirs", "user", "other"];
+    const cases: [string, RefusalSeed[], string][] = [
+      ["my refusal, their profile", [mine, theirs, ["cio", "theirs", "cio", "disputed"]], "mine"],
+      ["their refusal, my profile", [mine, theirs, ["cio", "mine", "cio", "disputed"]], "theirs"],
+      ["my refusal, a profile nobody claims", [mine, ["cio", "alone", "cio", "disputed"]], "mine"],
+      [
+        "a mailbox that was another member's too",
+        [
+          ["box", "box", "address", address],
+          ["copy", "box", "user", "other", "test", "box"],
+        ],
+        "box",
+      ],
+    ];
+    const dry = async (name: string, expected: number) => {
+      const out = path.join(f.dir, `${name}.json`);
+      assert.equal(
+        await runCli([...f.args, "--out", out], f.env, { http: emptyHttp, emit: f.emit }),
+        expected,
+        name,
+      );
+      return { ...(await receiptData(out)), planned: await plannedChoices(out) };
+    };
+    const code = "MARKETING_SAVED_CHOICE_UNPROVEN";
+    await sequence([...cases.entries()], async ([n, [name, seeds, refusal]]) => {
+      await f.db.query("DELETE FROM egghead_MarketingOptOut WHERE kind<>'key'");
+      await f.db.query("DELETE FROM egghead_MarketingSavedChoice");
+      await seedRefusals(f, seeds);
+      await seedChoices(f, [["disputed", refusal]]);
+      const held = await dry(`held-${n}`, 3);
+      assert.deepEqual(held.targets[0]?.blockers, [code], name);
+      assert.equal(held.blockerCounts[code], 1, name);
+      assert.equal(held.unprovenSavedChoices, 1, name);
+      assert.equal(held.planned, 0, name);
+      assert.doesNotMatch(await readFile(path.join(f.dir, `held-${n}.json`), "utf8"), /disputed/);
+      await seedRefusals(f, disputedLink("other"));
+      const notMine = await dry(`other-${n}`, 0);
+      assert.deepEqual([notMine.unprovenSavedChoices, notMine.planned], [0, 0], name);
+      await f.db.query("DELETE FROM egghead_MarketingOptOut WHERE eventKey='link'");
+      await seedRefusals(f, disputedLink("target"));
+      const settled = await dry(`target-${n}`, 0);
+      assert.deepEqual([settled.unprovenSavedChoices, settled.planned], [0, 1], name);
+    });
+    // Two operators' links that disagree settle nothing.
+    await seedRefusals(f, [
+      ["link-3", "clash", "user", "other", "operator-link"],
+      ["link-4", "clash", "cio", "disputed", "operator-link"],
+    ]);
+    const clash = await dry("clash", 3);
+    assert.ok(clash.targets[0]?.blockers.includes(code));
+    assert.equal(clash.unprovenSavedChoices, 1);
+  }));
+
+const dryTo = async (f: Awaited<ReturnType<typeof setup>>, out: string) =>
+  assert.equal(
+    await runCli([...f.args, "--out", out], f.env, { http: emptyHttp, emit: f.emit }),
+    0,
+  );
+
+void test("a choice saved while the person is being deleted stops it, and a late save finds no refusal", async () =>
+  fixture(async (f) => {
+    await savedChoicesTarget(f);
+    await seedRefusals(f, [["mine", "mine", "user", "target"]]);
+    await seedChoices(f, [["first", "mine"]]);
+    const here = async () =>
+      (await queryRows(f.db, "SELECT id FROM egghead_User WHERE id='target'")).length;
+    // After the plan, and after the last read under the lock.
+    const late: [string, (add: () => Promise<unknown>) => CliDependencies][] = [
+      ["planned", (add) => ({ beforeTransaction: async () => void (await add()) })],
+      ["locked", (add) => ({ beforeMutations: async () => void (await add()) })],
+    ];
+    await sequence(late, async ([name, when]) => {
+      const out = path.join(f.dir, `${name}.json`);
+      await dryTo(f, out);
+      const { argv } = await f.applyArgs(out);
+      const deps = when(() => seedChoices(f, [[name, "mine"]]));
+      argv[argv.lastIndexOf("--out") + 1] = path.join(f.dir, `${name}.jsonl`);
+      const code = await runCli(argv, f.env, { http: emptyHttp, emit: f.emit, ...deps });
+      assert.notEqual(code, 0, name);
+      assert.equal(await here(), 1, name);
+      assert.deepEqual(await savedProfiles(f), ["first", name].toSorted(), name);
+      await f.db.query("DELETE FROM egghead_MarketingSavedChoice WHERE cioId <> 'first'");
+    });
+    // A delivery that saves as it should: it locks the refusal first, and that waits.
+    const writer = await connect(f.env["ERASURE_CB_DATABASE_URL"] ?? "", "read-write");
+    try {
+      const out = path.join(f.dir, "clean.json");
+      await dryTo(f, out);
+      const { argv } = await f.applyArgs(out);
+      argv[argv.lastIndexOf("--out") + 1] = path.join(f.dir, "clean.jsonl");
+      const save = async () => {
+        await writer.beginTransaction();
+        const refusal = await queryRows(
+          writer,
+          "SELECT id FROM egghead_MarketingOptOut WHERE id='mine' FOR UPDATE",
+        );
+        if (refusal.length)
+          await writer.query(
+            "INSERT INTO egghead_MarketingSavedChoice (cioId,choices,readAt,refusalId) VALUES ('retry','{}',NOW(3),'mine')",
+          );
+        await writer.commit();
+        return refusal.length;
+      };
+      let saving: Promise<number> | undefined;
+      const code = await runCli(argv, f.env, {
+        http: emptyHttp,
+        emit: f.emit,
+        beforeMutations: async () => {
+          saving = save();
+          await Promise.race([
+            saving.then(() => assert.fail("the save did not wait")),
+            new Promise((resolve) => setTimeout(resolve, 200)),
+          ]);
+        },
+      });
+      assert.equal(code, 0);
+      assert.equal(await saving, 0);
+    } finally {
+      await writer.end();
+    }
+    assert.equal(await here(), 0);
+    assert.deepEqual(await savedProfiles(f), []);
+  }));
+
+void test("saved marketing choices without the list, or with an address in them, are never passed over", async () =>
+  fixture(async (f) => {
+    await savedChoicesTarget(f);
+    await seedRefusals(f, [["mine", "mine", "user", "target"]]);
+    await seedChoices(f, [["profile", "gone"]], { note: "erase@example.invalid" });
+    assert.equal(
+      await runCli([...f.args, "--out", f.out], f.env, { http: emptyHttp, emit: f.emit }),
+      3,
+    );
+    assert.ok(
+      (await receiptData(f.out)).targets[0]?.blockers.includes(
+        "UNMAPPED_PAYLOAD_COLUMN:egghead_MarketingSavedChoice.choices",
+      ),
+    );
+    await f.db.query("DROP TABLE egghead_MarketingOptOut");
+    await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
+    const without = {
+      ...f.env,
+      EGGHEAD_MARKETING_HMAC_KEY: undefined,
+      EGGHEAD_MARKETING_OPT_OUT: undefined,
+    };
+    await assert.rejects(
+      runCli([...f.args, "--out", path.join(f.dir, "without.json")], without, {
+        http: emptyHttp,
+        emit: f.emit,
+      }),
+      (error: unknown) =>
+        error instanceof ErasureError && error.code === "MARKETING_LIST_UNAVAILABLE",
     );
   }));

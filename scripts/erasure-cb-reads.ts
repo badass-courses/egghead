@@ -5,6 +5,7 @@ import { z } from "zod";
 import { performance } from "node:perf_hooks";
 import {
   isOwnedTable,
+  marketingListFits,
   retainedWriterPolicies,
   policyTables,
   moneyTables,
@@ -570,8 +571,7 @@ export async function targeted(input: {
   await read("egghead_User", "id", [id]);
   const marketing = "egghead_MarketingOptOut";
   const { marketingKey } = input;
-  if (columns.some((c) => c.table === marketing) !== Boolean(marketingKey))
-    refuse("MARKETING_LIST_UNAVAILABLE");
+  if (!marketingListFits(columns, Boolean(marketingKey))) refuse("MARKETING_LIST_UNAVAILABLE");
   if (marketingKey) {
     if (
       lock &&
@@ -593,6 +593,7 @@ export async function targeted(input: {
     );
     await read(marketing, "identifier", [id, ...hashes]);
     const found = data[marketing] ?? [];
+    const savedChoices = "egghead_MarketingSavedChoice";
     // Expand just the newly discovered rows. Every read uses the same
     // primary-key checks and locks as the initial lookup.
     const expand = async (offset: number, round: number): Promise<void> => {
@@ -620,6 +621,29 @@ export async function targeted(input: {
         marketing,
         "identifier",
         profiles.map((row) => row["identifier"] ?? null),
+      );
+      // The choices saved for these refusals and profiles, and everything the list has
+      // about each: another refusal can say that a profile is somebody else's.
+      await read(
+        savedChoices,
+        "refusalId",
+        next.map((row) => row["id"] ?? null),
+      );
+      await read(
+        savedChoices,
+        "cioId",
+        next.filter((row) => row["kind"] === "cio").map((row) => row["identifier"] ?? null),
+      );
+      const choices = data[savedChoices] ?? [];
+      await read(
+        marketing,
+        "id",
+        choices.map((row) => row["refusalId"] ?? null),
+      );
+      await read(
+        marketing,
+        "identifier",
+        choices.map((row) => row["cioId"] ?? null),
       );
       return expand(end, round + 1);
     };

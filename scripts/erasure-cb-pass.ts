@@ -54,6 +54,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import {
   buildPlan,
+  marketingListFits,
   candidateCommitment,
   mergePlans,
   resolveHolds,
@@ -110,6 +111,7 @@ import { assertNativeSignupErased } from "./erasure-cb-native-signup";
 import {
   backupSchema,
   sourceProofSchema,
+  assertEverythingAsked,
   railsEvidenceSchema,
   checkSource,
   checkBackup,
@@ -720,6 +722,9 @@ export async function runCli(
   const railsFile = railsBytes
     ? railsEvidenceSchema.parse(openPlan(railsBytes, key, "rails-evidence"))
     : null;
+  // Every run that decides about people. The other two only read a finished plan, or take
+  // the file as proof of the key.
+  if (railsFile && !args["readback-only"] && !recordKey) assertEverythingAsked(railsFile.facts);
   if (pinned && railsFile?.erasureAuthoritySha256 !== pinned.erasureAuthoritySha256)
     refuse("ERASURE_AUTHORITY_CHANGED");
   if (railsFile) {
@@ -835,10 +840,7 @@ export async function runCli(
   };
   try {
     const columns = await inventory(db);
-    if (
-      columns.some((column) => column.table === "egghead_MarketingOptOut") !== Boolean(marketingKey)
-    )
-      refuse("MARKETING_LIST_UNAVAILABLE");
+    if (!marketingListFits(columns, Boolean(marketingKey))) refuse("MARKETING_LIST_UNAVAILABLE");
     if (marketingKey && !markerMatches(await queryRows(db, markerSql), marketingKey))
       refuse("MARKETING_LIST_UNAVAILABLE");
     // Index key custody before any read: refuses with a fixed code, never skips.
@@ -1395,6 +1397,9 @@ export async function runCli(
       ? {
           unprovenMarketingProfileRows: new Set(
             plan.candidates.flatMap((c) => c.unprovenProfileRows ?? []),
+          ).size,
+          unprovenSavedChoices: new Set(
+            plan.candidates.flatMap((c) => c.unprovenSavedChoices ?? []),
           ).size,
         }
       : {};

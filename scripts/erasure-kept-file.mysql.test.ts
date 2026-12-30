@@ -22,7 +22,7 @@ import {
   parseNativeRequests,
   type NativeRequest,
 } from "./erasure-cb-native-request";
-import { sealPlan, type CliDependencies } from "./erasure-cb-pass";
+import { type CliDependencies } from "./erasure-cb-pass";
 import { sequence } from "./erasure-cb-sequence";
 import { queryRows } from "./erasure-cb-store";
 import { printOldSiteOnly, runOldSiteOnly } from "./erasure-old-site-only";
@@ -38,6 +38,7 @@ import {
   railsAccount,
   type World,
 } from "./fixtures/erasure-cb/without-rails-world";
+import { sealEvidence } from "./fixtures/erasure-cb/rails-evidence";
 
 type Fixture = Awaited<ReturnType<typeof setup>>;
 type Pinned = { readonly path: string; readonly sha: string };
@@ -107,7 +108,7 @@ async function keep(
   const exported = await save(f, rows.map((row) => `${JSON.stringify(row)}\n`).join(""));
   const last = await save(
     f,
-    sealPlan({ ...f.evidence, capturedAt: TAKEN, facts: deletions }, key, "rails-evidence"),
+    sealEvidence({ ...f.evidence, capturedAt: TAKEN, facts: deletions }, key),
   );
   const out = path.join(f.dir, `kept-${files++}`);
   const built = z
@@ -1413,6 +1414,123 @@ void test("their refusals of marketing mail go with them, unless one is somebody
     assert.deepEqual(later.parse(await apply()), { ...finished, refusalsLeft: 0 });
     await refused("own-7", "7", "address", address);
     assert.deepEqual(later.parse(await apply()), { ...finished, refusalsLeft: 1 });
+  }));
+
+void test("the choices saved before their mail was stopped go with the refusals, unless they may be somebody else's", () =>
+  inWorld(async (w, f) => {
+    const listKey = "synthetic-marketing-key";
+    const list = { EGGHEAD_MARKETING_OPT_OUT: "true", EGGHEAD_MARKETING_HMAC_KEY: listKey };
+    const address = await suppressionHmac(OLD_ONLY, listKey);
+    await w.listed(OLD_ONLY, "101");
+    await w.db.query(await migration("marketing/migrations/0001-marketing-opt-out"));
+    const delivery = await readFile(
+      new URL("./fixtures/erasure-cb/marketing-delivery.sql", import.meta.url),
+      "utf8",
+    );
+    await sequence(
+      delivery
+        .replace(/^--.*$/gm, "")
+        .split(";")
+        .filter((statement) => statement.trim()),
+      async (statement) => {
+        await w.db.query(statement);
+      },
+    );
+    const marker = markerRow(listKey);
+    await w.db.query("INSERT INTO egghead_MarketingOptOut SET ?", [marker]);
+    const refused = (id: string, event: string, kind: string, identifier: string) =>
+      w.db.execute(
+        "INSERT INTO egghead_MarketingOptOut (id,eventKey,kind,identifier,source,refusedAt) VALUES (?,?,?,?,'synthetic','2024-01-01')",
+        [id, event.repeat(64), kind, identifier],
+      );
+    const saved = (cioId: string, refusalId: string) =>
+      w.db.execute(
+        "INSERT INTO egghead_MarketingSavedChoice (cioId,choices,readAt,refusalId) VALUES (?,'{\"topics\":{\"topic_5\":true}}','2024-01-01',?)",
+        [cioId, refusalId],
+      );
+    const unsaved = (cioId: string) =>
+      w.db.execute("DELETE FROM egghead_MarketingSavedChoice WHERE cioId = ?", [cioId]);
+    const left = async () => ({
+      refusals: (await queryRows(w.db, "SELECT id FROM egghead_MarketingOptOut ORDER BY id")).map(
+        (row) => row["id"],
+      ),
+      choices: (
+        await queryRows(w.db, "SELECT cioId FROM egghead_MarketingSavedChoice ORDER BY cioId")
+      ).map((row) => row["cioId"]),
+    });
+    const file = await keep(w, f, [person("101", OLD_ONLY)]);
+    const again = async () => {
+      const { argv, env } = await oldSite(w, f, file);
+      return (more: string[]) =>
+        runOldSiteOnly(
+          [...argv, ...more],
+          { ...env, ...list },
+          { connect: fixtureConnect, http: emptyHttp },
+        );
+    };
+    // Their address, their contact, and a member's own refusal with that member's profile.
+    await refused("own-1", "a", "address", address);
+    await refused("own-2", "a", "contact", "guid-1");
+    await refused("zz-1", "b", "user", "a-member");
+    await refused("zz-2", "b", "cio", "Profile-1");
+    await saved("Profile-1", "zz-1");
+    await saved("profile-2", "nobody-knows");
+    // Found through the contact alone: nothing in the list names the profile.
+    await saved("profile-1", "own-2");
+    const holds = async () =>
+      z.object({ holds: z.array(z.string()) }).parse(await (await again())([])).holds;
+    const shared = ["OLD_SITE_REFUSAL_SHARED"];
+    // A second profile at the same refusal: one of the two can be somebody else's.
+    await saved("profile-3", "own-1");
+    assert.deepEqual(await holds(), shared);
+    await unsaved("profile-3");
+    // The list says that the profile is a member's.
+    await refused("link-1", "c", "cio", "profile-1");
+    await refused("link-2", "c", "user", "a-member");
+    assert.deepEqual(await holds(), shared);
+    await w.db.query("DELETE FROM egghead_MarketingOptOut WHERE id = 'link-1'");
+    // The profile is theirs, and the choice was saved for that member's refusal.
+    await unsaved("profile-1");
+    await refused("own-3", "a", "cio", "profile-1");
+    await saved("profile-1", "link-2");
+    assert.deepEqual(await holds(), shared);
+    await w.db.query("DELETE FROM egghead_MarketingOptOut WHERE id = 'link-2'");
+    // That refusal is gone, and the profile is still theirs.
+    const run = await again();
+    const ready = z.object({
+      state: z.literal("ready"),
+      planSha256: z.string(),
+      refusals: z.number(),
+      savedChoices: z.number(),
+    });
+    const planned = ready.parse(await run([]));
+    assert.deepEqual([planned.refusals, planned.savedChoices], [3, 1]);
+    const apply = () => run(["--apply", "--expect-plan", planned.planSha256]);
+    // Gone since the plan, then gone or changed under the lock.
+    await unsaved("profile-1");
+    await assert.rejects(apply(), { code: "PLAN_MISMATCH" });
+    await saved("profile-1", "own-2");
+    const changes: [() => Promise<unknown>, () => Promise<unknown>][] = [
+      [() => unsaved("profile-1"), () => saved("profile-1", "own-2")],
+      [() => saved("profile-3", "own-1"), () => unsaved("profile-3")],
+      [
+        () => refused("link-3", "a", "user", "a-member"),
+        () => w.db.query("DELETE FROM egghead_MarketingOptOut WHERE id = 'link-3'"),
+      ],
+    ];
+    await sequence(changes, async ([change, undo]) => {
+      await refusedUnderLock(w, f, apply, change);
+      assert.deepEqual(await blocks(w), []);
+      await undo();
+    });
+    const done = z.object({ state: z.string(), savedChoicesLeft: z.number() });
+    assert.deepEqual(done.parse(await apply()), { state: "deleted", savedChoicesLeft: 0 });
+    assert.deepEqual(await left(), {
+      refusals: [marker.id, "zz-1", "zz-2"].toSorted(),
+      choices: ["Profile-1", "profile-2"],
+    });
+    await w.left({ people: [], rows: [], marks: ["101"] });
+    assert.deepEqual(done.parse(await apply()), { state: "deleted", savedChoicesLeft: 0 });
   }));
 
 void test("a sign-up's link that has run out holds nobody", () =>

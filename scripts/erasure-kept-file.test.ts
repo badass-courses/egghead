@@ -93,6 +93,7 @@ const deletion = (more: object = {}): z.input<typeof railsFactSchema> => ({
   coverage: "complete",
   railsUserCount: 1,
   resolvedRailsUserId: "201",
+  loginAtAddress: false,
   preAxiomReadComplete: true,
   ...more,
 });
@@ -223,8 +224,29 @@ void test("an open deletion goes in only if Rails was read in full for it", asyn
       }),
     ),
   );
+  // Nor if the exporter didn't ask everything yet.
+  const over = { createdAt: "2020-01-01T00:00:00.000Z", live: true };
+  const older = [
+    { loginAtAddress: undefined },
+    { subscriptions: [{ ...over, stripeId: null }] },
+    { subscriptions: [{ ...over, paidUntil: null }] },
+  ];
+  await Promise.all(
+    older.map((more) =>
+      assert.rejects(kept([], [{ hmac, evidence: deletion(more) }]), {
+        code: "RAILS_EVIDENCE_OUTDATED",
+      }),
+    ),
+  );
+  const asked = { subscriptions: [{ ...over, stripeId: null, paidUntil: null }] };
+  assert.equal((await kept([], [{ hmac, evidence: deletion(asked) }])).deletions.length, 1);
   // Whoever isn't deleted is in the export, so their last evidence doesn't matter.
-  const alive = { erasureAt: null, authoritySource: undefined, preAxiomReadComplete: undefined };
+  const alive = {
+    erasureAt: null,
+    authoritySource: undefined,
+    preAxiomReadComplete: undefined,
+    loginAtAddress: undefined,
+  };
   assert.deepEqual((await kept([], [{ hmac, evidence: deletion(alive) }])).deletions, []);
 });
 
