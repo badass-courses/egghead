@@ -3,17 +3,20 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { mockDb, resetMocks } from '../../test/mocks/db'
 import {
+	EditPostSchema,
 	generateContentHash,
 	NewPostSchema,
 	PostSchema,
 	PostUpdateSchema,
 	updatePostSlug,
 } from './posts'
+import { ClientPostUpdateSchema } from './posts/client-update'
 import {
 	createNewPostVersion,
 	getLatestVersionNumber,
 } from './posts-version-query'
 
+vi.mock('server-only', () => ({}))
 vi.mock('@/db', () => ({
 	db: mockDb,
 }))
@@ -51,8 +54,9 @@ describe('Post Schemas', () => {
 			)
 		})
 
-		it('rejects an empty title', () => {
+		it('rejects an empty title, and one of only spaces', () => {
 			expect(NewPostSchema.safeParse({ title: '' }).success).toBe(false)
+			expect(NewPostSchema.safeParse({ title: '   ' }).success).toBe(false)
 		})
 	})
 
@@ -66,6 +70,40 @@ describe('Post Schemas', () => {
 				}).success,
 			).toBe(true)
 		})
+	})
+})
+
+describe('the spaces around a title', () => {
+	const read = {
+		'a new post': (title: string) => NewPostSchema.safeParse({ title }).data?.title,
+		'an update': (title: string) =>
+			PostUpdateSchema.safeParse({ id: '123', fields: { title } }).data?.fields
+				.title,
+		'the editor': (title: string) =>
+			EditPostSchema.safeParse({
+				...basePost,
+				fields: { ...basePost.fields, title },
+			}).data?.fields.title,
+		'what a client sends': (title: string) =>
+			ClientPostUpdateSchema.safeParse({ id: '123', fields: { title } }).data
+				?.fields.title,
+	}
+	it.each(Object.entries(read))('go, and do not count: %s', (_what, titleOf) => {
+		expect(titleOf('  My  title \n')).toBe('My  title')
+		expect(titleOf(` ${'a'.repeat(90)} `)).toBe('a'.repeat(90))
+		expect(titleOf('a'.repeat(91))).toBeUndefined()
+		expect(titleOf('   ')).toBeUndefined()
+		expect(titleOf(' a ')).toBeUndefined()
+	})
+
+	it('do not move the page to another address', () => {
+		const old = PostSchema.parse({
+			...basePost,
+			fields: { ...basePost.fields, title: 'Test Post ', slug: 'its-first-address' },
+		})
+		expect(updatePostSlug(old, 'Test Post')).toBe('its-first-address')
+		expect(updatePostSlug(basePost, ' Test Post')).toBe('test-post~123')
+		expect(updatePostSlug(old, 'Test Posts')).toMatch(/^test-posts~/)
 	})
 })
 

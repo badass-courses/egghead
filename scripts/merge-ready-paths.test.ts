@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { z } from "zod";
@@ -9,6 +10,7 @@ import {
   dependencyNames,
   directImports,
   globPattern,
+  includeList,
   isDatabaseSuite,
   launchedTests,
   localImports,
@@ -16,6 +18,8 @@ import {
   NOT_RUN,
   packageImports,
   quietSkips,
+  repoFiles,
+  repoTests,
   ROOT,
   runCommands,
   simpleCommands,
@@ -152,6 +156,7 @@ void test("every test file is run by `pnpm check` or a test workflow", () => {
     "apps/web/src/inngest/new.test.ts",
     "scripts/new.test.ts",
     "packages/ui/test/new.test.tsx",
+    "tools/new.test.ts",
   ];
   assert.deepEqual(testsNobodyRuns(made), made);
   // And it reads what `pnpm check` runs, through a package's own script, a config's globs, a
@@ -177,6 +182,113 @@ void test("every test file is run by `pnpm check` or a test workflow", () => {
   assert.ok(
     without("pnpm routing:parity-contract").includes("apps/web/test/routing/rails-host.test.ts"),
   );
+});
+
+void test("a file named to vitest counts as run only when the config includes it", () => {
+  const files = (command: string) => workflowFiles("given.yml", { workflow: steps(command) });
+  const auth = "pnpm --filter @egghead/web exec vitest run --config vitest.auth.config.ts";
+  // The list has files of its own, and none of `test/content`.
+  assert.throws(
+    () => files(`${auth} test/content/lesson-access.test.ts`),
+    /test\/content\/lesson-access\.test\.ts: vitest won't run it, because apps\/web\/vitest\.auth\.config\.ts/,
+  );
+  assert.throws(() => files(`${auth} test/content`), /test\/content: vitest won't run it/);
+  // Of a folder, only what is on the list.
+  const inAuth = files(`${auth} test/auth`);
+  assert.ok(inAuth.includes("apps/web/test/auth/github-callback.test.ts"));
+  assert.ok(!inAuth.includes("apps/web/test/auth/native-signup-start-wired.test.ts"));
+  assert.deepEqual(inAuth, files(auth));
+  // Without a list, vitest runs what is called a test.
+  const web = "pnpm --filter @egghead/web exec vitest run";
+  assert.throws(() => files(`${web} test/auth/login-only-canary.mysql.ts`), /vitest won't run it/);
+  assert.ok(
+    files(`${web} test/content/lesson-access.test.ts`).includes(
+      "apps/web/test/content/lesson-access.test.ts",
+    ),
+  );
+});
+
+/** What a made-up config lists, and the one it builds on. */
+const listOf = (config: string, base = "") =>
+  includeList("apps/x/vitest.some.config.ts", (file) =>
+    file === "apps/x/vitest.config.ts" ? base : config,
+  );
+const included = (...lines: string[]) => `test: {\n  include: [\n${lines.join("\n")}\n  ],\n}`;
+void test("a vitest run that leaves files out again fails, rather than counting them as run", () => {
+  const web = "pnpm --filter @egghead/web exec vitest run";
+  for (const flags of ["--exclude src/a.test.ts", "--exclude=src/a.test.ts", "-t name"])
+    assert.throws(
+      () => workflowFiles("given.yml", { workflow: steps(`${web} ${flags} test/content`) }),
+      /can't read: vitest run -/,
+      flags,
+    );
+  assert.deepEqual(listOf(included('"src/**/*.test.ts",', "'test/a.test.ts',")), [
+    "src/**/*.test.ts",
+    "test/a.test.ts",
+  ]);
+  assert.equal(listOf("test: {}"), undefined);
+  // What is commented out isn't on the list.
+  assert.deepEqual(
+    listOf(
+      included(
+        '// "a/**/*.test.ts",',
+        '/* "b/**/*.test.ts", */',
+        '"c/**/*.test.ts", // "d.test.ts"',
+      ),
+    ),
+    ["c/**/*.test.ts"],
+  );
+  assert.throws(() => listOf(included('// "a.test.ts",')), /can't read its include list/);
+  // An exclude, in the config or in the one it builds on.
+  const some = included('"src/**/*.test.ts",');
+  assert.throws(() => listOf(`exclude: ["src/slow/**"],\n${some}`), /can't read `exclude`/);
+  const built = `import base from "./vitest.config";\n${some}`;
+  assert.deepEqual(listOf(built, "test: {}"), ["src/**/*.test.ts"]);
+  assert.throws(
+    () => listOf(built, 'exclude: ["src/slow/**"]'),
+    /apps\/x\/vitest\.config\.ts: can't read `exclude`/,
+  );
+});
+
+void test("a test file that quotes another one's path doesn't run it", () => {
+  // This file quotes "vitest" and many test files.
+  assert.deepEqual(launchedTests("scripts/merge-ready-paths.test.ts"), []);
+});
+
+void test("it lists the repository's files, new ones and new folders too, without what git ignores", () => {
+  const root = mkdtempSync(path.join(tmpdir(), "repo-files-"));
+  const put = (file: string, text = "") => {
+    mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+    writeFileSync(path.join(root, file), text);
+  };
+  try {
+    put(".gitignore", "out/\n");
+    put("tools/new.test.ts");
+    put("apps/web/a b.test.ts");
+    put("node_modules/x/x.test.js");
+    put("packages/x/dist/x.test.js");
+    // Without git, as in the gate's copy: by the names of the folders.
+    const plain = [".gitignore", "apps/web/a b.test.ts", "tools/new.test.ts"];
+    assert.deepEqual(repoFiles(root).toSorted(), plain);
+    assert.deepEqual(repoTests(repoFiles(root)), ["apps/web/a b.test.ts", "tools/new.test.ts"]);
+    if (!hasGit) return;
+    put(".gitignore", "out/\nnode_modules\n");
+    put("out/x.test.js");
+    put("gone.test.ts");
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: root });
+    git("init", "-q");
+    git("add", "gone.test.ts", "tools/new.test.ts");
+    rmSync(path.join(root, "gone.test.ts"));
+    assert.deepEqual(repoFiles(root).toSorted(), [
+      ".gitignore",
+      "apps/web/a b.test.ts",
+      // Nobody said to ignore it, so it could be committed.
+      "packages/x/dist/x.test.js",
+      "tools/new.test.ts",
+    ]);
+  } finally {
+    rmSync(root, { recursive: true });
+  }
 });
 
 void test("a test with a skip guard is run by db-tests or builder-schema, or says why not", () => {
