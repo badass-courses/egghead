@@ -342,7 +342,12 @@ failure after forwarding returns 503 so Stripe can retry. Where membership write
 blocked, the app skips native handling. The app resolves the subscription from the signed
 payload or the related charge and invoice and routes the event by ownership.
 
-- Rails-owned: acknowledged, nothing published.
+- Rails-owned: acknowledged, nothing published. Two exceptions: the receipt for a paid
+  invoice, once it's ours (`src/subscriptions/receipt/README.md`), and a dispute whose money
+  is withdrawn. That one is published like a CB-owned signal, and the billing function ends
+  the customer's egghead plans. It writes no local row; access ends with each plan's own
+  `customer.subscription.deleted`. If the disputed payment wasn't for a plan, a receipt says so
+  and nothing is published.
 - CB-owned with a subscription: published as `egghead/stripe-billing-signal`, shaped like a
   subscription event, so the billing function re-reads that subscription's live Stripe state and
   reconciles it under the same per-subscription concurrency key. Dunning reaches access through
