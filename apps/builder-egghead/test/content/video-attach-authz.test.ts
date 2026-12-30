@@ -494,6 +494,7 @@ describe("fresh uploads belong to the uploader, and uploads check their parent (
       const first = await upload();
       expect(first.videoResourceId).toEqual(expect.any(String));
       expect(await upload()).toEqual(first);
+      expect(sentUploadEvents().slice(-2).map(uploadedId)).toEqual([first.videoResourceId, first.videoResourceId]);
       expect((await uploadThroughRoute("post_b", "intro.mp4", "same")).status).toBe(403);
       const otherKey = await upload("post_a", "another");
       const otherFile = await upload("post_a", "same", "https://files.test/next.mp4");
