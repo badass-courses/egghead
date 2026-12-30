@@ -145,6 +145,10 @@ an hour ahead. This is what happens when only one side has the new value:
 | Rails                 | **nobody sends** | both send        |
 | web                   | both send        | **nobody sends** |
 
+In Rails each service has settings of its own, and the receipt is decided in the worker
+for the `critical` queue. So set the moments there and read them back there. Set only on
+Rails' web service, they do nothing, which is the row "web" above.
+
 Nothing here can see what the other side has. When time runs short, move the moment, don't
 hurry. Set the moments in production only.
 
