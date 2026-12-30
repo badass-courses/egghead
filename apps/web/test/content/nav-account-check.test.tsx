@@ -139,6 +139,20 @@ const UNKNOWN = { account: "Account", pricing: false };
 const SIGNED_OUT = { account: "Sign in", pricing: true };
 const FAILED_FIRST = { account: "Sign in", pricing: false };
 
+/** What this tab stored, in order. Null is for taking it away again. */
+const stored: [string, string | null][] = [];
+const localStorage = {
+  setItem: (key: string, value: string) => {
+    stored.push([key, value]);
+  },
+  removeItem: (key: string) => {
+    stored.push([key, null]);
+  },
+};
+/** The browser tells a tab what another one stored. */
+const heard = (key: string | null, newValue: string | null) =>
+  window.dispatchEvent(Object.assign(new Event("storage"), { key, newValue }));
+
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ["Date"] });
   hooks.kept.slots.length = 0;
@@ -150,7 +164,8 @@ beforeEach(() => {
   page.router.refresh.mockReset();
   request.mockReset().mockRejectedValue(new Error("Not expected"));
   vi.stubGlobal("React", React);
-  vi.stubGlobal("window", new EventTarget());
+  stored.length = 0;
+  vi.stubGlobal("window", Object.assign(new EventTarget(), { localStorage }));
   vi.stubGlobal("fetch", request);
 });
 afterEach(() => {
@@ -551,6 +566,149 @@ it("a second press starts over, with one later check for both", async () => {
   await after(LATER);
   expect(header()).toEqual(SIGNED_OUT);
   await nothingMore(4);
+});
+
+it("a new name that is through doesn't settle a sign-out that is still open", async () => {
+  await memberAt("sign-out");
+  stopTheClock();
+  send();
+  // The page is left while the session is still there.
+  request.mockResolvedValueOnce(member());
+  home();
+  expect(await after(5)).toEqual(MEMBER);
+  page.form.is = "name";
+  header();
+  send();
+  request.mockResolvedValueOnce(member()).mockResolvedValueOnce(nobody());
+  page.form.pending = false;
+  header();
+  // This answer still has the name, so the later check has to come.
+  expect(await after(5)).toEqual(MEMBER);
+  expect(vi.getTimerCount()).toBe(1);
+  expect(await after(LATER)).toEqual(SIGNED_OUT);
+  await nothingMore(4);
+});
+
+it("a settled change is over: a check that fails after it is like any other", async () => {
+  await memberAt("name");
+  stopTheClock();
+  send();
+  request.mockResolvedValueOnce(member());
+  page.form.pending = false;
+  header();
+  await after(5);
+  await after(MINUTE);
+  request.mockImplementationOnce(failing);
+  window.dispatchEvent(new Event("focus"));
+  await after(5);
+  // It has used up the minute, and nothing asks again by itself.
+  window.dispatchEvent(new Event("focus"));
+  await nothingMore(3);
+});
+
+const KEY = "egghead-signed-out";
+
+it("tells the other tabs once the server says that nobody is signed in, and keeps nothing", async () => {
+  await memberAt("sign-out");
+  stopTheClock();
+  send();
+  request.mockResolvedValueOnce(member()).mockResolvedValueOnce(nobody());
+  home();
+  await after(5);
+  // Still signed in, so there's nothing to tell yet.
+  expect(stored).toEqual([]);
+  await after(LATER);
+  expect(stored).toEqual([
+    [KEY, expect.stringMatching(/^\d+$/)],
+    [KEY, null],
+  ]);
+  await after(MINUTE);
+  request.mockResolvedValueOnce(nobody());
+  window.dispatchEvent(new Event("focus"));
+  await after(5);
+  expect(stored).toHaveLength(2);
+});
+
+it.each([
+  ["a new name", "name", member],
+  ["a new name, and nobody is signed in any more", "name", nobody],
+  ["a sign-out that didn't get through", "sign-out", member],
+] as const)("tells the other tabs nothing about %s", async (_what, form, answer) => {
+  await memberAt(form);
+  stopTheClock();
+  send();
+  request.mockImplementation(async () => answer());
+  page.form.pending = false;
+  header();
+  await after(5);
+  await after(LATER);
+  expect(stored).toEqual([]);
+});
+
+it("a browser that lets us store nothing signs out all the same", async () => {
+  vi.stubGlobal(
+    "window",
+    Object.defineProperty(new EventTarget(), "localStorage", {
+      get: () => {
+        throw new DOMException("Blocked", "SecurityError");
+      },
+    }),
+  );
+  await memberAt("sign-out");
+  send();
+  request.mockResolvedValueOnce(nobody());
+  home();
+  await answered();
+  expect(header()).toEqual(SIGNED_OUT);
+});
+
+it("a sign-out in another tab shows here at once, without asking", async () => {
+  expect(await settled(member)).toEqual(MEMBER);
+  // Not for anything else that's stored, nor when the value goes again.
+  heard("another-key", "1");
+  heard(KEY, null);
+  heard(null, null);
+  expect(header()).toEqual(MEMBER);
+  heard(KEY, "1");
+  expect(header()).toEqual(SIGNED_OUT);
+  expect(request).toHaveBeenCalledOnce();
+  // This tab passes nothing on, and its next check comes a minute after the last.
+  expect(stored).toEqual([]);
+  later();
+  expect(await settled(member)).toEqual(MEMBER);
+});
+
+it("an answer from before the other tab's sign-out can't bring the name back", async () => {
+  await settled(member);
+  later();
+  let answer: ((response: Response) => void) | undefined;
+  request.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+  window.dispatchEvent(new Event("focus"));
+  heard(KEY, "1");
+  answer?.(member());
+  await answered();
+  expect(header()).toEqual(SIGNED_OUT);
+  expect(request).toHaveBeenCalledTimes(2);
+});
+
+it("a sign-out in another tab ends this tab's own later check", async () => {
+  await memberAt("sign-out");
+  stopTheClock();
+  send();
+  request.mockResolvedValueOnce(member());
+  home();
+  expect(await after(5)).toEqual(MEMBER);
+  expect(vi.getTimerCount()).toBe(1);
+  heard(KEY, "1");
+  expect(header()).toEqual(SIGNED_OUT);
+  await nothingMore(2);
+});
+
+it("a header that is gone hears nothing from other tabs", async () => {
+  await settled(member);
+  const removed = vi.spyOn(window, "removeEventListener");
+  for (const effect of hooks.kept.effects.splice(0)) effect.stop?.();
+  expect(removed.mock.calls.map(([name]) => name)).toContain("storage");
 });
 
 it("a new name is there at once, and the old one stays until then", async () => {

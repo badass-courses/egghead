@@ -57,6 +57,26 @@ export function navAccountChanged(change: NavAccountChange) {
   for (const listener of changeListeners) listener(change);
 }
 
+const SIGNED_OUT_KEY = "egghead-signed-out";
+/** Somebody signed out here, and the server has said so. The browser tells every other tab
+ * of this site about the value, not this one. Then it goes, so nothing stays stored. A
+ * browser that doesn't let us store it only means that the others find out by themselves. */
+export function tellOtherTabsSignedOut() {
+  try {
+    window.localStorage.setItem(SIGNED_OUT_KEY, String(Date.now()));
+    window.localStorage.removeItem(SIGNED_OUT_KEY);
+  } catch {
+    // Best effort.
+  }
+}
+export function onSignedOutInAnotherTab(listener: () => void) {
+  const heard = (event: StorageEvent) => {
+    if (event.key === SIGNED_OUT_KEY && event.newValue !== null) listener();
+  };
+  window.addEventListener("storage", heard);
+  return () => window.removeEventListener("storage", heard);
+}
+
 /** How long after an answer that settles nothing the nav asks once more. */
 export const NAV_ACCOUNT_LATER_MS = 5_000;
 
