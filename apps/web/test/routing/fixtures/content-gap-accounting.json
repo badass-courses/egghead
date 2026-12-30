@@ -1,16 +1,13 @@
 {
-  "parentCourseSources": [
-    "/lessons/node-js-finding-and-installing-packages-in-your-node-application-using-npm",
-    "/lessons/node-js-managing-memory-and-garbage-collection-in-node-js"
-  ],
+  "parentCourseSources": [],
   "expected": {
-    "exactPage": 375,
-    "parentCourse": 2,
-    "topicSearch": 1183,
-    "instructorSearch": 68,
+    "exactPage": 406,
+    "parentCourse": 0,
+    "topicSearch": 1165,
+    "instructorSearch": 67,
     "nativeIndex": 2,
     "closedMembership": 1,
-    "home": 432
+    "home": 422
   },
   "total": 2063
 }

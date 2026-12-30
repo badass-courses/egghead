@@ -31,6 +31,16 @@ const seatFields = (railsUserId: string, owner: boolean) => ({
   hasAccountOwnerRole: owner,
 });
 
+/** What `pnpm old-team:member` writes for somebody who was never on the team. */
+const ourSeat = (railsUserId: string | null) => ({
+  source: "old_team_member",
+  legacyRailsAccountId: ACCOUNT_ID,
+  ...(railsUserId === null ? {} : { legacyRailsUserId: railsUserId }),
+  hasAccountMemberRole: true,
+  hasAccountOwnerRole: false,
+  oldTeamChange: { state: "added" },
+});
+
 async function seat(f: Fixture, userId: string, railsUserId: string, role: "owner" | "member") {
   await f.db.execute(
     "INSERT INTO egghead_OrganizationMembership (id,organizationId,userId,invitedById,role,fields,createdAt) VALUES (?,?,?,?,?,?,'2021-01-01 00:00:00')",
@@ -154,6 +164,29 @@ void test("in someone else's organization: only this person's membership goes, a
     );
     assert.deepEqual([await organizationRow(f), await memberRows(f), await grantRows(f)], before);
   }));
+
+void test("somebody we put on an old team ourselves leaves it, with or without a Rails account", async () => {
+  await sequence([null, RAILS_ID], async (railsUserId) =>
+    fixture(async (f) => {
+      await importedAccount(f, "member");
+      await seat(f, "someone", "18", "owner");
+      await grant(f, { id: "org-grant", userId: null, ends: "past" });
+      await f.db.execute("UPDATE egghead_Entitlement SET expiresAt=NULL WHERE id='org-grant'");
+      if (railsUserId === null)
+        await f.db.execute("UPDATE egghead_User SET fields='{}' WHERE id='target'");
+      await f.db.execute(
+        "UPDATE egghead_OrganizationMembership SET fields=? WHERE id='seat_target'",
+        [JSON.stringify(ourSeat(railsUserId))],
+      );
+      const before = [await organizationRow(f), await memberRows(f), await grantRows(f)];
+      await f.dry();
+      assert.equal(await apply(f), 0);
+      assert.equal(await usersNamed(f, "target"), 0);
+      assert.equal(await count(f, "SELECT COUNT(*) AS n FROM egghead_OrganizationMembership"), 1);
+      assert.deepEqual([await organizationRow(f), await memberRows(f), await grantRows(f)], before);
+    }),
+  );
+});
 
 void test("an owner with other people in the organization is held", async () =>
   fixture(async (f) => {
@@ -289,7 +322,18 @@ void test("only the import's own marks, with nothing hanging on it, let someone 
     }),
     "shared",
   );
+  const ours = (railsUserId: string | null, change = {}) => ({
+    seat: { role: "member", fields: JSON.stringify({ ...ourSeat(railsUserId), ...change }) },
+    others: [other],
+  });
+  assert.equal(look({ ...ours(null), railsUserId: null }), "shared");
+  assert.equal(look(ours(null)), "shared");
+  assert.equal(look(ours(RAILS_ID)), "shared");
   const held: [string, Parameters<typeof look>[0]][] = [
+    ["our seat for another Rails id", ours("18")],
+    ["our seat for a Rails id, on an account without one", { ...ours("18"), railsUserId: null }],
+    ["our seat for another account", ours(null, { legacyRailsAccountId: "9002" })],
+    ["our seat with an owner mark", ours(null, { hasAccountOwnerRole: true })],
     ["no Rails id", { railsUserId: null }],
     ["another Rails id on the membership", { marks: { legacyRailsUserId: "18" } }],
     ["another account id on the membership", { marks: { legacyRailsAccountId: "9002" } }],

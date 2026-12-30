@@ -105,6 +105,48 @@ them ended. If no new run starts, cancel by hand.
 The same person can't buy again on their own after a dispute ("Buying again after
 a plan bought here has ended").
 
+### The daily try
+
+`egghead-dispute-path-check` runs at 8:15 in the morning, Los Angeles time. It asks builder
+to end a plan that ended long ago, exactly as after a real dispute, because a broken key
+would otherwise go unnoticed until the next one. It first reads the plan in Stripe itself and
+asks nothing unless the plan is over, so it can't end one that runs.
+
+`EGGHEAD_DISPUTE_PATH_CHECK` names what it asks about: `dp_…,cus_…,sub_…`, a dispute the
+bank decided for the member (`lost` in Stripe), its customer and the plan. Without it the job
+does nothing and logs nothing. If that person's account is deleted, name another one. The
+deletion itself never reads this setting.
+
+- **`receipt=dispute-path-check`:** builder answered that the plan is over. Both sides have
+  the same signing key, and builder's Stripe key can read the dispute, its invoice and the
+  plan.
+- **`alert=dispute-path-check`:** until it's fixed, assume that a real dispute ends no plan.
+  Then the steps by hand above apply to every dispute. `reason` says where it stopped:
+  - `builder-refused`: four tries, no usable answer. Look at builder's `[dispute] No plan
+ended` line. If its reason is `dispute`, `money`, `charge`, `plan` or `not-egghead`, the
+    ids in the setting may simply be wrong, and the way itself fine. Without a line, look at
+    `SUBSCRIPTION_BUILDER_HMAC_KEY` on both sides and at `EGGHEAD_MEMBERSHIP_ADAPTER` on
+    builder. It can also be web's identity token from Vercel, or the network.
+  - `writes-blocked`: membership changes are off on web (`EGGHEAD_SUBSCRIPTION_WRITER_ENABLED`),
+    so nobody asked builder, and a real dispute ends no plan either. During a planned pause
+    this comes every morning, and it's true then too.
+  - `plan-unread`: web couldn't read the plan in Stripe, or the id is wrong.
+  - `web-not-ready`: web's own membership settings are incomplete.
+  - `setting-malformed`, `plan-not-over` or `money-returned`: the setting names the wrong
+    thing, and the way itself may be fine. Put in other ids.
+  - `cancelled`: builder ended a plan. That must never happen. Look at that plan first.
+  - `unknown`: the run failed in some other way. Look at it in Inngest.
+- **Neither line in a day is a fault too:** the setting is gone, or Inngest doesn't start the
+  job. The job can't report that itself, so something outside it has to watch for the receipt.
+
+**It doesn't prove that a real dispute arrives.** Neither Stripe's message nor web's own
+search through the customer's plans is tried.
+
+**It doesn't prove that builder may end a plan.** Nothing is cancelled, so a key without that
+right passes. Nor does it read customers or products while the plan's product is in our
+catalogue. Look up those three rights in Stripe's dashboard: Subscriptions write, Customers
+and Products read.
+
 ## Local proof
 
 Run `pnpm check` and `pnpm subscription:mysql-test` from the app repository. The second command requires a disposable UTC MySQL database in `SUBSCRIPTION_MYSQL_URL`, applies the local schema and uses the existing erasure suppression fixture. It exercises signed deliveries, the published CourseBuilder transport, the app’s handlers and the lesson access query. Stripe network calls and Inngest delivery use fixtures. See [subscription behaviors](../../tests/behaviors/subscriptions.md) for database requirements.

@@ -133,6 +133,7 @@ jobs:
               "scripts/old-site-billing*" \
               "scripts/private-scratch.ts" \
               "scripts/member-email-change*" \
+              "scripts/old-team-member*" \
               "scripts/team-administrator-change*" \
               "apps/web/src/feeds/**" \
               "apps/web/src/app/?slug?/**" \
@@ -147,6 +148,7 @@ jobs:
               "scripts/feeds-mysql-test.ts" \
               "scripts/grant-fill-map*" \
               "scripts/mysql-schema-load.ts" \
+              "scripts/old-addresses.ts" \
               ".github/workflows/db-tests.yml" \
               "package.json" \
               "pnpm-lock.yaml" \
