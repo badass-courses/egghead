@@ -52,7 +52,7 @@ function targets(input: Identity, address?: string) {
   return entries;
 }
 
-const matches = (entries: Target[]) =>
+export const matches = (entries: Target[]) =>
   or(
     ...entries.map(({ kind, identifier }) =>
       and(eq(stops.kind, kind), eq(stops.identifier, identifier)),
@@ -112,12 +112,12 @@ export async function maySendMarketing(person: MarketingPerson) {
 
 const memberFields = { id: users.id, email: users.email, createdAt: users.createdAt };
 
-async function lockMember(tx: Transaction, id: string) {
+export async function lockMember(tx: Transaction, id: string) {
   const [member] = await tx.select(memberFields).from(users).where(eq(users.id, id)).for("update");
   return member?.id === id ? member : undefined;
 }
 
-async function erased(tx: Transaction, email: string, batch?: ImportContext) {
+export async function erased(tx: Transaction, email: string, batch?: ImportContext) {
   const hash = await suppressionHmac(email, blockKey());
   if (batch?.snapshot) return batch.snapshot.blocks.has(hash);
   const query = tx
@@ -321,7 +321,7 @@ export async function saveMarketingOptOut(db: MySql2Database, input: Refusal) {
   await attempt(3);
 }
 
-async function prepareRefusal(tx: Transaction, input: Refusal, batch?: ImportContext) {
+export async function prepareRefusal(tx: Transaction, input: Refusal, batch?: ImportContext) {
   if (!input.eventId.trim() || !/^[a-zA-Z0-9_-]{1,64}$/.test(input.source))
     throw new Error("Invalid marketing event");
   const eventKey = eventDigest(input.source, input.eventId);
@@ -348,20 +348,20 @@ export async function writeRefusal(
   action: Awaited<ReturnType<typeof prepareRefusal>>,
 ) {
   const { pending, source, eventKey, refusedAt } = action;
-  if (!pending.length) return;
+  if (!pending.length) return [];
+  const rows = pending.map(({ kind, identifier }) => ({
+    kind,
+    identifier,
+    id: randomUUID(),
+    source,
+    eventKey,
+    refusedAt,
+  }));
   await tx
     .insert(stops)
-    .values(
-      pending.map(({ kind, identifier }) => ({
-        kind,
-        identifier,
-        id: randomUUID(),
-        source,
-        eventKey,
-        refusedAt,
-      })),
-    )
+    .values(rows)
     .onDuplicateKeyUpdate({ set: { id: sql`id` } });
+  return rows.map((row) => row.id);
 }
 
 /** One attempt. The caller owns the transaction and retries it as a whole. */

@@ -159,3 +159,30 @@ Check the linked events and profile history with the list owner before retrying.
 3. Run a new erasure dry run and review its counts before approval. The pass
    follows the direct link, keeps other members' copies and retains address
    hashes without a verified deletion block.
+
+## Mail links
+
+Leave `EGGHEAD_MARKETING_PAGES` unset. By default `/unsubscribed` and
+`/confirmed` still redirect to the old site with the original query.
+The two new POST routes are closed.
+
+**The pages alone cannot stop delivery at Customer.io.** Before enabling them,
+the provider integration must resolve each contact and signed-in member
+separately, record delivery work with the choice and start it immediately.
+Retry failed updates until readback confirms the change. Recheck ownership,
+deletion blocks and newer choices before each attempt. Recover missed work
+hourly and compare the lists nightly. Prove the stop and the return to mail
+with test recipients before the release operator sets
+`EGGHEAD_MARKETING_PAGES=true`. The site needs permission to read and update
+the list as well as insert rows. This setting requires the existing list
+switch and keys. It never enables marketing sends.
+
+The ordinary link posts after load. A topic that needs confirmation waits
+for a button, as do all visitors without JavaScript. The link names a
+contact. A signed-in account has its own event even if the link was
+forwarded. A ten-minute receipt in the form lets that visit take back just
+the choices it saved. A second visit cannot recover the receipt.
+A signed-in member can also confirm their own choices on `/confirmed`.
+Other owners, unresolved profiles and deletion blocks need Support.
+If saving fails, check the count-only alarm and retry. To return to the
+old pages, unset only the pages setting and keep processing saved choices.

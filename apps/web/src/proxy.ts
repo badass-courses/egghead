@@ -24,6 +24,24 @@ export function proxy(request: NextRequest) {
     const pathname = request.nextUrl.pathname;
     const oldMail = oldMailDestination(pathname, request.nextUrl.search);
     if (oldMail) {
+      if (
+        process.env["EGGHEAD_MARKETING_PAGES"] === "true" &&
+        (request.method === "GET" || request.method === "HEAD")
+      ) {
+        // A native form needs Origin. Only the origin may leave this page.
+        const headers = {
+          ...PRIVATE_HEADERS,
+          "referrer-policy": "strict-origin",
+          "x-robots-tag": "noindex, nofollow",
+        };
+        const page = new URL(oldMail).pathname;
+        return page === pathname
+          ? NextResponse.next({ headers })
+          : NextResponse.redirect(new URL(page + request.nextUrl.search, EGGHEAD_ORIGIN), {
+              status: 307,
+              headers,
+            });
+      }
       return request.method === "GET" || request.method === "HEAD"
         ? NextResponse.redirect(oldMail, {
             status: 307,
