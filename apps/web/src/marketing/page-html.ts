@@ -5,7 +5,7 @@ import { pageStyle } from "./page-style";
 type Action = { contact: string } | { proof: string };
 export type Page =
   | Choice
-  | { view: "auto" | "topic"; contact: string }
+  | { view: "auto" | "manual" | "topic"; contact: string }
   | { view: "missing" | "confirmed" }
   | { view: "retry"; action: Action };
 const support = '<a href="mailto:support@egghead.io">support@egghead.io</a>';
@@ -26,8 +26,8 @@ function form(action: Action, label: string, inline = false) {
 function content(page: Page): string {
   switch (page.view) {
     case "auto":
-      return `<div data-auto hidden><h1>Unsubscribing you…</h1></div>
-        <noscript>${topicHeading}${form(page, "Unsubscribe")}</noscript>`;
+    case "manual":
+      return `<div class="question">${topicHeading}${form(page, "Unsubscribe")}</div>`;
     case "saved":
       return `<h1>You’ve been unsubscribed from egghead’s newsletters, announcements and offers.</h1>
         <p>${receipts}</p>
@@ -65,35 +65,57 @@ function content(page: Page): string {
 function automatic(contact: string, nonce: string) {
   return `<template id="retry">${content({ view: "retry", action: { contact } })}</template>
   <script nonce="${nonce}">
-    document.querySelector("[data-auto]").hidden = false;
+    const result = document.querySelector("section");
+    const question = result.firstElementChild;
+    const form = question.querySelector("form");
+    const retry = document.querySelector("#retry");
+    function askOnReturn() {
+      history.replaceState(null, "", "/unsubscribed?cio_id=" +
+        encodeURIComponent(form.elements.cio_id.value) + "&ask=1");
+    }
+    function show(node) {
+      result.textContent = "";
+      result.appendChild(node);
+    }
     async function save() {
-      const result = document.querySelector("section");
-      const form = document.querySelector("#retry").content.querySelector("form");
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 10000);
       try {
+        const heading = document.createElement("h1");
+        heading.textContent = "Unsubscribing you…";
+        show(heading);
         const response = await fetch(form.getAttribute("action"), {
           method:"POST", body:new URLSearchParams(new FormData(form)),
-          signal:controller.signal, redirect:"error"
+          signal:controller.signal, redirect:"error", keepalive:true
         });
         const answer = new DOMParser().parseFromString(await response.text(),"text/html");
         const saved = answer.querySelector("section[data-choice]");
-        if (!response.ok || !saved) throw new Error();
-        result.replaceChildren(...saved.childNodes);
-        // Going back from confirmation must not automatically opt out again.
-        result.querySelector("form")?.addEventListener("submit", () => {
-          history.replaceState(null, "", "/confirmed");
+        if (!saved || (!response.ok && response.status !== 400 && response.status !== 403))
+          throw new Error();
+        if (!response.ok) askOnReturn();
+        result.textContent = "";
+        while (saved.firstChild) result.appendChild(saved.firstChild);
+        const undo = result.querySelector("form");
+        if (undo) undo.addEventListener("submit", askOnReturn);
+      } catch (error) {
+        show(retry.content.cloneNode(true));
+        result.querySelector("form").addEventListener("submit", event => {
+          event.preventDefault();
+          save();
         });
-      } catch {
-        result.replaceChildren(document.querySelector("#retry").content);
+        askOnReturn();
       } finally {
         clearTimeout(timer);
       }
     }
-    addEventListener("load", () => {
+    // A history entry restored from memory doesn't request the manual page.
+    addEventListener("pageshow", event => {
+      if (event.persisted && location.search.includes("&ask=1")) show(question);
+    });
+    if (window.fetch && window.AbortController && window.URLSearchParams && retry.content) {
       if (document.prerendering) document.addEventListener("prerenderingchange",save,{once:true});
       else save();
-    }, {once:true});
+    }
   </script>`;
 }
 

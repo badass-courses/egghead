@@ -1,0 +1,147 @@
+// Run locally and open the printed URL. Real documents and navigation, fake saves.
+import { createServer } from "node:http";
+import { mailPage } from "../apps/web/src/marketing/page-html";
+import { unsubscribePage } from "../apps/web/src/marketing/page-routes";
+
+process.env["EGGHEAD_RUNTIME"] = "local";
+process.env["EGGHEAD_MARKETING_PAGES"] = "true";
+const contact = "co_123456789abcd";
+const harness = `<!doctype html><meta charset="utf-8"><title>Mail page checks</title>
+<pre>Running…</pre><iframe width="390" height="700"></iframe>
+<script type="module">
+  const report = document.querySelector("pre");
+  const frame = document.querySelector("iframe");
+  const doc = () => frame.contentDocument;
+  const heading = () => doc().querySelector("h1")?.textContent || "";
+  const question = () => heading().startsWith("Do you want to stop");
+  const button = () => doc().querySelector("button");
+  const receipt = () => heading().startsWith("You’ve been unsubscribed");
+  function check(ok, message) { if (!ok) throw new Error(message); }
+  async function wait(test, message) {
+    const until = Date.now() + 5000;
+    while (!test()) {
+      check(Date.now() < until, message);
+      await new Promise(resolve => setTimeout(resolve, 30));
+    }
+  }
+  async function calls(expected) {
+    const actual = await (await fetch("/calls")).text();
+    check(actual === expected, "Expected [" + expected + "], saw [" + actual + "]");
+  }
+  async function undoAndGoBack(expected) {
+    await wait(receipt, "no receipt");
+    button().click();
+    await wait(() => heading().startsWith("You’ll get"), "undo failed");
+    frame.contentWindow.history.back();
+    await wait(question, "Back should ask before saving");
+    const previous = doc();
+    frame.contentWindow.location.reload();
+    await wait(() => doc() !== previous && doc().readyState === "complete" && question(), "reload should ask");
+    await calls(expected);
+  }
+  try {
+    const link = "/unsubscribed?cio_id=${contact}";
+    frame.src = link + "&blocked";
+    await wait(() => question() && doc().readyState === "complete", "no fallback");
+    check(doc().querySelector("h1").offsetHeight > 0, "no visible heading");
+    check(button().innerText === "Unsubscribe" && button().offsetWidth > 0, "no button");
+    await calls("");
+    button().click();
+    await wait(receipt, "manual save failed");
+    await calls("stop");
+    report.textContent = "PASS — blocked script and manual save";
+
+    frame.src = link + "&slow";
+    await wait(() => doc().location.search.includes("slow") && receipt(), "save waited for logo");
+    check(!doc().querySelector("img").complete, "expected a pending image");
+    await fetch("/release");
+    await wait(() => doc().readyState === "complete", "logo did not finish");
+    await undoAndGoBack("stop,stop,undo");
+    report.textContent += "\\nPASS — pending logo, undo, Back and reload";
+
+    frame.src = link + "&fail";
+    await wait(() => button()?.innerText === "Try again", "no retry");
+    check(frame.contentWindow.location.search.includes("ask=1"), "automatic retry in history");
+    button().click();
+    await undoAndGoBack("stop,stop,undo,stop,stop,undo");
+    report.textContent += "\\nPASS — retry, undo, Back and reload";
+
+    frame.src = link + "&refused";
+    await wait(() => heading().startsWith("We couldn’t unsubscribe"), "no refusal page");
+    check(doc().querySelector('a[href="mailto:support@egghead.io"]'), "missing Support link");
+    report.textContent += "\\nPASS — refused form shows Support";
+  } catch (error) {
+    report.textContent += "\\nFAIL — " + error.message;
+  }
+</script>`;
+
+const calls: string[] = [];
+let fail = false;
+let refused = false;
+let slow = false;
+let release: (() => void) | undefined;
+const server = createServer((req, res) => {
+  const url = new URL(req.url ?? "/", "http://127.0.0.1");
+  const send = async (page: Response) => {
+    // Only the test fixture can be embedded by the same-origin test runner.
+    const headers = Object.fromEntries(page.headers);
+    let policy = (headers["content-security-policy"] ?? "").replace(
+      "frame-ancestors 'none'",
+      "frame-ancestors 'self'",
+    );
+    if (url.searchParams.has("blocked"))
+      policy = policy.replace(/script-src [^;]+/, "script-src 'none'");
+    headers["content-security-policy"] = policy;
+    res.writeHead(page.status, headers).end(await page.text());
+  };
+  res.setHeader("Cache-Control", "no-store");
+  switch (url.pathname) {
+    case "/":
+      calls.length = 0;
+      res.setHeader("Content-Type", "text/html; charset=utf-8");
+      res.end(harness);
+      break;
+    case "/calls":
+      res.end(calls.join(","));
+      break;
+    case "/unsubscribed":
+      fail = url.searchParams.has("fail");
+      refused = url.searchParams.has("refused");
+      slow = url.searchParams.has("slow");
+      void send(unsubscribePage(new Request(url)));
+      break;
+    case "/images/eggo.svg":
+      if (slow) release = () => res.end();
+      else res.end();
+      break;
+    case "/release":
+      release?.();
+      release = undefined;
+      slow = false;
+      res.end();
+      break;
+    case "/api/marketing/unsubscribe":
+      calls.push(req.method === "POST" ? "stop" : "unexpected");
+      if (refused) {
+        void send(mailPage({ view: "missing" }, 403));
+        break;
+      }
+      void send(
+        fail
+          ? mailPage({ view: "retry", action: { contact } }, 500)
+          : mailPage({ view: "saved", signedIn: false, proof: "synthetic.signature" }),
+      );
+      fail = false;
+      break;
+    case "/api/marketing/confirm":
+      calls.push(req.method === "POST" ? "undo" : "unexpected");
+      void send(mailPage({ view: "confirmed" }));
+      break;
+    default:
+      res.writeHead(404).end();
+  }
+});
+server.listen(0, "127.0.0.1", () => {
+  const address = server.address();
+  if (address && typeof address !== "string") console.log("http://127.0.0.1:" + address.port);
+});

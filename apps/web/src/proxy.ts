@@ -1,6 +1,7 @@
 import { NextResponse, type NextRequest } from "next/server";
 
 import { retiredMemberFeed } from "./feeds/retired";
+import { mailPagesEnabled } from "./marketing/page-enabled";
 import {
   contentForward,
   contentGapDestination,
@@ -24,10 +25,7 @@ export function proxy(request: NextRequest) {
     const pathname = request.nextUrl.pathname;
     const oldMail = oldMailDestination(pathname, request.nextUrl.search);
     if (oldMail) {
-      if (
-        process.env["EGGHEAD_MARKETING_PAGES"] === "true" &&
-        (request.method === "GET" || request.method === "HEAD")
-      ) {
+      if (mailPagesEnabled() && (request.method === "GET" || request.method === "HEAD")) {
         // A native form needs Origin. Only the origin may leave this page.
         const headers = {
           ...PRIVATE_HEADERS,

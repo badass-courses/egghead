@@ -28,6 +28,6 @@ button:hover { filter:brightness(1.06) }
 button:active { transform:translateY(2px) }
 :focus-visible { outline:3px solid var(--ink); outline-offset:4px }
 @media (max-width:32rem) { body {font-size:1rem} main {gap:1.5rem;padding-bottom:3rem} .letter {width:6.25rem} }
-noscript h1 { margin-bottom:1.5rem }
+.question h1 { margin-bottom:1.5rem }
 p span { white-space:nowrap }
 `;

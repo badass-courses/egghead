@@ -1176,6 +1176,7 @@ void describe("links to a workshop invoice", () => {
 
 void test("mail pages stay on the old site until opted in, then serve private pages here", () => {
   const before = process.env["EGGHEAD_MARKETING_PAGES"];
+  const runtime = process.env["EGGHEAD_RUNTIME"];
   try {
     const query = "?from=one&from=two&&x=%2f+";
     for (const page of OLD_MAIL_PAGES) {
@@ -1185,6 +1186,12 @@ void test("mail pages stay on the old site until opted in, then serve private pa
         "https://beta.egghead.io" + page + query,
       );
       process.env["EGGHEAD_MARKETING_PAGES"] = "true";
+      process.env["EGGHEAD_RUNTIME"] = "beta";
+      assert.equal(
+        askOldMail(page + query).headers.get("location"),
+        "https://beta.egghead.io" + page + query,
+      );
+      process.env["EGGHEAD_RUNTIME"] = "local";
       for (const method of ["GET", "HEAD"]) {
         const answer = askOldMail(page + query, method);
         assert.equal(answer.headers.get("x-middleware-next"), "1");
@@ -1201,5 +1208,7 @@ void test("mail pages stay on the old site until opted in, then serve private pa
   } finally {
     if (before === undefined) delete process.env["EGGHEAD_MARKETING_PAGES"];
     else process.env["EGGHEAD_MARKETING_PAGES"] = before;
+    if (runtime === undefined) delete process.env["EGGHEAD_RUNTIME"];
+    else process.env["EGGHEAD_RUNTIME"] = runtime;
   }
 });

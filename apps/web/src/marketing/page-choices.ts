@@ -29,6 +29,7 @@ const source = "mail-page";
 async function withList<T>(
   db: Database,
   userId: string | null,
+  operation: "unsubscribe" | "confirm",
   work: (tx: Tx, owner: Owner | null) => Promise<T>,
   retries = 3,
 ): Promise<T> {
@@ -38,7 +39,10 @@ async function withList<T>(
       await checkMarker(tx, marketingKey(), true);
       if (!userId) return work(tx, null);
       const member = await lockMember(tx, userId);
-      if (!member?.email) throw new Error("Account unavailable");
+      if (!member?.email?.trim()) {
+        if (operation === "unsubscribe") return work(tx, null);
+        throw new Error("Account unavailable");
+      }
       return work(tx, {
         id: member.id,
         email: member.email,
@@ -48,7 +52,8 @@ async function withList<T>(
     });
   } catch (error) {
     const safe = marketingError(error);
-    if (safe.errno === 1213 && retries > 0) return withList(db, userId, work, retries - 1);
+    if (safe.errno === 1213 && retries > 0)
+      return withList(db, userId, operation, work, retries - 1);
     throw safe;
   }
 }
@@ -109,13 +114,29 @@ async function accountChoice(tx: Tx, owner: Owner | null): Promise<Choice> {
 }
 
 export const offerConfirmation = (db: Database, userId: string) =>
-  withList(db, userId, accountChoice);
+  withList(db, userId, "confirm", accountChoice);
+
+// A single page refusal may still have a valid undo in a different tab.
+// A second event invalidates that receipt. Further reloads need no more rows.
+function singlePageRefusal(rows: Row[], kind: "contact" | "user") {
+  const matching = rows.filter((row) => row.kind === kind);
+  return matching.length === 1 && matching[0]?.source === source ? matching[0] : null;
+}
 
 export function unsubscribe(db: Database, contact: string, userId: string | null) {
-  return withList<SavedChoice>(db, userId, async (tx, owner) => {
+  return withList<SavedChoice>(db, userId, "unsubscribe", async (tx, owner) => {
     const before = await current(tx, owner, contact);
     const saved: string[] = [];
     const refusedAt = new Date();
+    const saveContact = async (eventId: string) => {
+      const action = await prepareRefusal(tx, {
+        source,
+        eventId,
+        refusedAt,
+        contactGuids: [contact],
+      });
+      saved.push(...(await writeRefusal(tx, action)));
+    };
     // The link may have been forwarded. Never join these people in an event.
     if (!before.some((r) => r.kind === "contact")) {
       // Competing first visits must also agree on one event at READ COMMITTED.
@@ -131,16 +152,11 @@ export function unsubscribe(db: Database, contact: string, userId: string | null
           contact,
           JSON.stringify(history.map((row) => row.id)),
         );
-        const action = await prepareRefusal(tx, {
-          source,
-          eventId,
-          refusedAt,
-          contactGuids: [contact],
-        });
-        saved.push(...(await writeRefusal(tx, action)));
+        await saveContact(eventId);
       }
     }
-    if (owner && !before.some((r) => r.kind === "user")) {
+    // The member lock serializes account choices, even across different links.
+    if (owner && (!before.some((r) => r.kind === "user") || singlePageRefusal(before, "user"))) {
       const action = await prepareRefusal(tx, {
         source,
         eventId: randomUUID(),
@@ -150,7 +166,15 @@ export function unsubscribe(db: Database, contact: string, userId: string | null
       });
       saved.push(...(await writeRefusal(tx, action)));
     }
-    const rows = await current(tx, owner, contact);
+    let rows = await current(tx, owner, contact);
+    // A competing first insert can win the unique key. Check actual row ids.
+    const earlier = singlePageRefusal(rows, "contact");
+    if (earlier && !saved.includes(earlier.id)) {
+      await saveContact(randomUUID());
+      rows = await current(tx, owner, contact);
+      if (!rows.some((r) => r.kind === "contact" && saved.includes(r.id)))
+        throw new Error("Incomplete refusal");
+    }
     const recipient = rows.find((r) => r.kind === "contact");
     if (!recipient || (owner && !rows.some((r) => r.kind === "user")))
       throw new Error("Incomplete refusal");
@@ -171,7 +195,7 @@ export async function confirm(
 ) {
   const ticket = readProof(proof, now);
   if (!ticket || (!ticket.contactRow && !userId)) return false;
-  return withList(db, userId, async (tx, owner) => {
+  return withList(db, userId, "confirm", async (tx, owner) => {
     if (owner?.blocked) return false;
     const endingKey = eventDigest("page-click", ticket.nonce);
     let contact = null;

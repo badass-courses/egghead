@@ -4,7 +4,7 @@ import { after, beforeEach, test } from "node:test";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { drizzle } from "drizzle-orm/mysql2";
 import { sql } from "drizzle-orm";
-import mysql from "mysql2/promise";
+import mysql, { type PoolConnection } from "mysql2/promise";
 import { assertLocalDockerDatabaseUrl } from "../apps/web/src/db/local-docker";
 import { marketingOptOut as stops } from "../apps/web/src/db/marketing-opt-out";
 import { markerRow } from "../apps/web/src/marketing/marker";
@@ -68,10 +68,9 @@ function proofOf(result: { proof?: string }) {
   return result.proof;
 }
 
-void test("a new contact gets one undo, a repeat visit gets support, and a repeated click succeeds", async () => {
+void test("only the current visit can undo the choice and a repeated click succeeds", async () => {
   const first = await unsubscribe(db, contact, null);
   const proof = proofOf(first);
-  assert.deepEqual(await unsubscribe(db, contact, null), { view: "saved", signedIn: false });
   assert.equal((await rows()).length, 1);
   assert.equal(await confirm(db, proof + "x", null), false);
   assert.equal(await confirm(db, proof, null, Date.now() + 600_001), false);
@@ -87,14 +86,77 @@ void test("a new contact gets one undo, a repeat visit gets support, and a repea
   assert.equal((await rows()).filter((r) => !r.endedAt).length, 1);
 });
 
-void test("two connections opening one link save once and only one receives the proof", async () => {
-  const results = await Promise.all([
-    unsubscribe(db, contact, null),
-    unsubscribe(db, contact, null),
-  ]);
-  assert.equal(results.filter((r) => r.proof).length, 1);
-  assert.equal((await rows()).length, 1);
+async function waitForLock(holder: PoolConnection, waiter: PoolConnection) {
+  const deadline = Date.now() + 5000;
+  async function observe(): Promise<void> {
+    const [waiting] = await holder.execute(
+      "SELECT 1 FROM information_schema.innodb_trx WHERE trx_mysql_thread_id=? AND trx_state='LOCK WAIT'",
+      [waiter.threadId],
+    );
+    if (Array.isArray(waiting) && waiting.length) return;
+    if (Date.now() > deadline) assert.fail("Expected a competing lock");
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    return observe();
+  }
+  await observe();
+}
+
+async function competing(work: (first: PoolConnection, second: PoolConnection) => Promise<void>) {
+  const first = await pool.getConnection();
+  const second = await pool.getConnection();
+  try {
+    await first.query("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED");
+    await second.query("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED");
+    await work(first, second);
+  } finally {
+    first.destroy();
+    second.destroy();
+  }
+}
+
+void test("an overlapping visit invalidates the first receipt and reloads stop at two refusals", async () => {
+  await competing(async (a, b) => {
+    let later: ReturnType<typeof unsubscribe> | undefined;
+    const proof = await drizzle(a).transaction(async (tx) => {
+      const first = proofOf(await unsubscribe(tx, contact, null));
+      later = unsubscribe(drizzle(b), contact, null);
+      await waitForLock(a, b);
+      return first;
+    });
+    assert.deepEqual(await later, { view: "saved", signedIn: false });
+    assert.equal(await confirm(db, proof, null), false);
+    await expectUnsubscribedWithoutUndo(null);
+    assert.equal((await rows()).filter((r) => !r.endedAt).length, 2);
+  });
 });
+
+void test("a second link for the same member invalidates the first undo even for a different contact", async () => {
+  const proof = proofOf(await unsubscribe(db, contact, user));
+  const second = "co_abcdefghijklm";
+  assert.deepEqual(await unsubscribe(db, second, user), { view: "saved", signedIn: true });
+  assert.equal(await confirm(db, proof, user), false);
+  await unsubscribe(db, second, user);
+  const open = (await rows()).filter((row) => !row.endedAt);
+  assert.equal(open.filter((row) => row.kind === "user").length, 2);
+  assert.equal(open.filter((row) => row.kind === "address").length, 2);
+  assert.equal(open.filter((row) => row.identifier === second).length, 2);
+});
+
+for (const missing of ["deleted member", "blank email"]) {
+  void test(`a session with a ${missing} saves only the contact and cannot confirm`, async () => {
+    if (missing === "blank email")
+      await pool.execute("INSERT INTO egghead_User (id,email) VALUES (?, '')", [missing]);
+    const saved = await unsubscribe(db, contact, missing);
+    assert.equal(saved.signedIn, false);
+    assert.deepEqual(
+      (await rows()).map((row) => row.kind),
+      ["contact"],
+    );
+    await assert.rejects(offerConfirmation(db, missing));
+    await assert.rejects(confirm(db, proofOf(saved), missing));
+    assert.equal((await rows())[0]?.endedAt, null);
+  });
+}
 
 void test("a forwarded link saves two separate events, both bound to this visit", async () => {
   const first = await unsubscribe(db, contact, user);
@@ -183,20 +245,33 @@ void test("an account can confirm its own earlier choice only after a click for 
 
 void test("a new refusal on a second connection wins over the earlier undo", async () => {
   const proof = proofOf(await unsubscribe(db, contact, user));
-  const writer = await pool.getConnection();
-  try {
-    await writer.beginTransaction();
-    await writer.execute(
-      "INSERT INTO egghead_MarketingOptOut(id,eventKey,kind,identifier,source,refusedAt) VALUES(UUID(),'other','contact',?,'other',NOW())",
-      [contact],
-    );
-    const clicking = confirm(db, proof, user);
-    await writer.commit();
+  await competing(async (a, b) => {
+    let clicking: Promise<boolean> | undefined;
+    await drizzle(a).transaction(async (tx) => {
+      await tx.execute(
+        sql`INSERT INTO egghead_MarketingOptOut(id,eventKey,kind,identifier,source,refusedAt) VALUES(UUID(),'other','contact',${contact},'other',NOW())`,
+      );
+      clicking = confirm(drizzle(b), proof, user);
+      await waitForLock(a, b);
+    });
     assert.equal(await clicking, false);
     assert.ok((await rows()).every((r) => !r.endedAt));
-  } finally {
-    writer.release();
-  }
+  });
+});
+
+void test("a refusal waiting for confirmation to commit remains open afterwards", async () => {
+  const proof = proofOf(await unsubscribe(db, contact, null));
+  await competing(async (a, b) => {
+    let later: ReturnType<typeof unsubscribe> | undefined;
+    await drizzle(a).transaction(async (tx) => {
+      assert.equal(await confirm(tx, proof, null), true);
+      later = unsubscribe(drizzle(b), contact, null);
+      await waitForLock(a, b);
+    });
+    assert.equal((await later)?.view, "saved");
+    assert.equal(await confirm(db, proof, null), false);
+    assert.equal((await rows()).filter((r) => !r.endedAt).length, 1);
+  });
 });
 
 void test("a lifted deletion block still prevents confirmation, even when added after the page opened", async () => {
@@ -233,13 +308,13 @@ void test("a changed address or a different list key stops the click", async () 
   await pool.execute("UPDATE egghead_User SET email=? WHERE id=?", ["moved@example.invalid", user]);
   try {
     assert.equal(await confirm(db, proof, user), false);
-    process.env["EGGHEAD_MARKETING_HMAC_KEY"] = "another-key";
-    assert.equal(await confirm(db, proof, user), false);
-    await assert.rejects(unsubscribe(db, contact, user));
-    assert.ok((await rows()).every((r) => !r.endedAt));
   } finally {
     await pool.execute("UPDATE egghead_User SET email=? WHERE id=?", [email, user]);
   }
+  process.env["EGGHEAD_MARKETING_HMAC_KEY"] = "another-key";
+  assert.equal(await confirm(db, proof, user), false);
+  await assert.rejects(unsubscribe(db, contact, user));
+  assert.ok((await rows()).every((r) => !r.endedAt));
 });
 
 void test("if the account insert fails the contact is rolled back too", async () => {

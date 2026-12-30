@@ -3,6 +3,7 @@ import { GET as openLink } from "../../src/app/unsubscribed/route";
 import { GET as openConfirmation } from "../../src/app/confirmed/route";
 import { POST as stop } from "../../src/app/api/marketing/unsubscribe/route";
 import { POST as yes } from "../../src/app/api/marketing/confirm/route";
+import { noteSessionReadFailed } from "../../src/coursebuilder/session-read";
 
 const api = vi.hoisted(() => ({
   unsubscribe: vi.fn(),
@@ -46,14 +47,15 @@ it.each([contact, "co_0123456789abcdef1234"])(
   async (id) => {
     const page = await visit("cio_id=" + id).text();
     expect(page).toContain(
-      "<noscript><h1>Do you want to stop our newsletters, announcements and offers?</h1>",
+      "<h1>Do you want to stop our newsletters, announcements and offers?</h1>",
     );
+    expect(page).not.toMatch(/<noscript|replaceChildren|\?\.|addEventListener\("load"/);
     expect(page).toContain('action="/api/marketing/unsubscribe"');
     expect(page).toContain('value="' + id + '"');
     expect(page).toContain("Unsubscribing you…");
     expect(page).toContain('aria-live="polite"');
     expect(page).toContain("controller.abort(), 10000");
-    expect(page).toContain('addEventListener("load"');
+    expect(page).toContain("prerenderingchange");
     expect(page).not.toContain("You’ve been unsubscribed");
     expect(api.database).not.toHaveBeenCalled();
     const answer = await stop(send("cio_id", id));
@@ -76,10 +78,18 @@ it("only the three topic links need a click, including mixed case and repeated l
   );
   await Promise.all(
     ["", "all", "<invalid>"].map(async (from) => {
-      expect(await visit("cio_id=" + contact + "&from=" + from).text()).toContain("data-auto");
+      expect(await visit("cio_id=" + contact + "&from=" + from).text()).toContain(
+        "Unsubscribing you…",
+      );
     }),
   );
   expect(api.unsubscribe).not.toHaveBeenCalled();
+});
+it("the address kept in history always asks before saving again", async () => {
+  const html = await visit("cio_id=" + contact + "&ask=1").text();
+  expect(html).toContain("Do you want to stop");
+  expect(html).toContain('action="/api/marketing/unsubscribe"');
+  expect(html).not.toContain("<script");
 });
 it("missing and malformed contacts never use a cookie, and log only lengths", async () => {
   const warning = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -117,12 +127,19 @@ it("neither a query nor an unsigned click can confirm a contact", async () => {
 it("refuses other origins, read-only hosts and the off switch before reading a session", async () => {
   await Promise.all(
     ["", "null", "https://other.example", "https://egghead.io.example"].map(async (from) => {
-      expect((await stop(send("cio_id", contact, from))).status).toBe(403);
-      expect((await yes(send("proof", proof, from))).status).toBe(403);
+      const no = await stop(send("cio_id", contact, from));
+      const again = await yes(send("proof", proof, from));
+      expect(no.status).toBe(403);
+      expect(again.status).toBe(403);
+      expect(await no.text()).toContain("mailto:support@egghead.io");
+      expect(await again.text()).toContain("mailto:support@egghead.io");
     }),
   );
   vi.stubEnv("EGGHEAD_RUNTIME", "beta");
-  expect((await stop(send("cio_id", contact))).ok).toBe(false);
+  expect(visit("cio_id=" + contact).status).toBe(404);
+  expect((await openConfirmation(new Request(origin + "/confirmed"))).status).toBe(404);
+  expect((await stop(send("cio_id", contact))).status).toBe(404);
+  expect((await yes(send("proof", proof))).status).toBe(404);
   vi.stubEnv("EGGHEAD_RUNTIME", "local");
   vi.stubEnv("EGGHEAD_MARKETING_PAGES", undefined);
   expect((await stop(send("cio_id", contact))).status).toBe(404);
@@ -160,8 +177,17 @@ it("a signed-in visitor sees both recipients and can only undo with the proof fr
 });
 
 it("oversize forms and failed session reads never save a partial choice", async () => {
-  expect((await stop(send("cio_id", "a".repeat(2049)))).status).toBe(400);
+  const large = "a".repeat(2049);
+  const answers = await Promise.all([stop(send("cio_id", large)), yes(send("proof", large))]);
+  expect(answers.map((answer) => answer.status)).toEqual([400, 400]);
+  for (const html of await Promise.all(answers.map((answer) => answer.text())))
+    expect(html).toContain("mailto:support@egghead.io");
   vi.spyOn(console, "error").mockImplementation(() => {});
+  api.session.mockImplementationOnce(() => {
+    noteSessionReadFailed();
+    return null;
+  });
+  expect((await stop(send("cio_id", contact))).status).toBe(500);
   api.session.mockRejectedValue(new Error("private session error"));
   expect((await stop(send("cio_id", contact))).status).toBe(500);
   expect(api.unsubscribe).not.toHaveBeenCalled();

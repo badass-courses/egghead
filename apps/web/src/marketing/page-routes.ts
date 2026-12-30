@@ -1,12 +1,12 @@
 import { watchSessionRead } from "../coursebuilder/session-read";
 import { getEggheadDatabase } from "../db/adapter";
-import { getEggheadRuntime, isReadOnlyBeta } from "../runtime";
+import { getEggheadRuntime } from "../runtime";
 import { EGGHEAD_ORIGIN } from "../routing/rails-host";
 import { confirm, offerConfirmation, unsubscribe } from "./page-choices";
+import { mailPagesEnabled } from "./page-enabled";
 import { mailPage, privateHeaders } from "./page-html";
 
-const enabled = () => process.env["EGGHEAD_MARKETING_PAGES"] === "true" && !isReadOnlyBeta();
-const refuse = (status: number) => new Response(null, { status, headers: privateHeaders });
+const closed = () => new Response(null, { status: 404, headers: privateHeaders });
 const topics = new Set(["onboarding", "course_completions", "5day_cursor_workshop"]);
 
 function contactFrom(params: URLSearchParams) {
@@ -27,17 +27,18 @@ async function member() {
 
 export function unsubscribePage(request: Request) {
   const query = new URL(request.url).searchParams;
-  if (!enabled()) return refuse(404);
+  if (!mailPagesEnabled()) return closed();
   const contact = contactFrom(query);
   if (!contact) return mailPage({ view: "missing" });
   const ask = query.getAll("from").some((list) => topics.has(list.toLowerCase()));
-  return mailPage({ view: ask ? "topic" : "auto", contact });
+  if (ask) return mailPage({ view: "topic", contact });
+  return mailPage({ view: query.get("ask") === "1" ? "manual" : "auto", contact });
 }
 
 export async function confirmationPage(request: Request) {
   // Only the current account can authorize its choices. Ignore unsigned link ids.
   const url = new URL(request.url);
-  if (!enabled() || url.pathname !== "/confirmed") return refuse(404);
+  if (!mailPagesEnabled() || url.pathname !== "/confirmed") return closed();
   try {
     const userId = await member();
     return mailPage(
@@ -68,7 +69,9 @@ async function fields(request: Request) {
 }
 
 export async function mailPost(request: Request, operation: "confirm" | "unsubscribe") {
-  if (!enabled()) return refuse(404);
+  if (!mailPagesEnabled()) return closed();
+  const refuse = (status: number) =>
+    mailPage({ view: operation === "unsubscribe" ? "missing" : "support" }, status);
   const origin =
     getEggheadRuntime() === "local" ? process.env["NEXT_PUBLIC_APP_URL"] : EGGHEAD_ORIGIN;
   if (!origin || request.headers.get("origin") !== origin || new URL(request.url).origin !== origin)
