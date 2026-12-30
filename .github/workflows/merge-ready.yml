@@ -130,6 +130,7 @@ jobs:
               "scripts/erasure-writer-schema-guard.ts" \
               "scripts/old-site-billing*" \
               "scripts/private-scratch.ts" \
+              "scripts/member-access*" \
               "scripts/member-email-change*" \
               "scripts/old-team-member*" \
               "scripts/team-administrator-change*" \
