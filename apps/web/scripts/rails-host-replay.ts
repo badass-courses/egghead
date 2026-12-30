@@ -7,7 +7,6 @@ import { parseArgs } from "node:util";
 import { NextRequest } from "next/server";
 
 import { proxy } from "../src/proxy";
-import { isLegacyShortLinkPath } from "../src/routing/legacy-short-links";
 import { RAILS_HOST, railsHostRoute } from "../src/routing/rails-host";
 
 const help = `pnpm exec tsx apps/web/scripts/rails-host-replay.ts FILE [--check-origin URL]
@@ -26,8 +25,7 @@ It follows up to three same-origin redirects and drops their queries.
 The last path of each chain appears in followedRedirects.
 Only /profile may ask for sign-in directly.
 Other login redirects and HTTP 401 responses fail. The tool never signs in.
-Short links need a separate check at the edge.
-Exit 2 for any "no rule", "retry" or "not checked" row, even if targets also fail.
+Exit 2 for any "no rule" or "retry" row, even if targets also fail.
 Exit 1 for invalid input, offline runs or failed target checks.
 Exit 0 only when the checked run passes.`;
 
@@ -39,7 +37,6 @@ function reportPath(path: string) {
 
 export function describeResponse(path: string, response: Response) {
   const { status } = response;
-  if (isLegacyShortLinkPath(path)) return { kind: "not checked", status } as const;
   if (status === 503) return { kind: "retry", status } as const;
   const target = response.headers.get("location");
   if (status >= 300 && status < 400 && target) return { kind: "redirect", status, target } as const;
@@ -178,9 +175,7 @@ export async function replay(input: string, origin?: string) {
     .toSorted((a, b) => b.requests - a.requests);
   const targets = new Set(rows.flatMap((row) => ("target" in row ? [row.target] : [])));
   const { failedTargets, signInRequired, followedRedirects } = await checkTargets(origin, targets);
-  const needsReview = rows.some(
-    ({ kind }) => kind === "no rule" || kind === "retry" || kind === "not checked",
-  );
+  const needsReview = rows.some(({ kind }) => kind === "no rule" || kind === "retry");
   const complete = origin !== undefined && !needsReview && failedTargets.length === 0;
   const checkedTargets = origin === undefined ? 0 : targets.size;
   return {
