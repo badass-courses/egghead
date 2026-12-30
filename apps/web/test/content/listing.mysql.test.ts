@@ -23,6 +23,7 @@ import { getEggheadSitemapEntriesUncached } from "../../src/content/sitemap";
 import { readFeedCourse, readInstructorFeed, readProFeedLessons } from "../../src/feeds/content";
 import { courseFeedChannel } from "../../src/feeds/feeds";
 import { articleCanonicalPathForLegacySlug } from "../../src/routing/article-alias";
+import imported from "../routing/fixtures/content-gap-imported.json";
 
 const testUrl = process.env["LISTING_MYSQL_TEST_URL"];
 let db: mysql.Connection;
@@ -61,6 +62,13 @@ const codeOf = async (slug: string) =>
 const mine = (ids: readonly string[]) =>
   ids.flatMap((id) => id.match(/(?:open|quiet)-[a-z]+/g)?.at(-1) ?? []).toSorted();
 const open = (...names: string[]) => names.map((name) => `open-${name}`).toSorted();
+/** A row of its own name, by nobody in particular. */
+const named = (slug: string, type: string, fields: object) => [
+  slug,
+  type,
+  "x",
+  JSON.stringify({ slug, title: slug, ...fields }),
+];
 const picture = (who: string) => `https://avatars.githubusercontent.com/${who}.png`;
 
 async function plan(sql: string, params: string[]) {
@@ -435,6 +443,72 @@ describe.skipIf(!testUrl)("archive plans and public listing parity", () => {
         expect(feed.map(({ slug }) => slug)).toContain("open-lesson");
       } finally {
         await db.query("ROLLBACK TO SAVEPOINT inside");
+      }
+    });
+
+    it("keeps the older courses' lessons out of the sitemap, and opens each in its course", async () => {
+      // The other lessons came into courses that were here before. Those are open to find.
+      const older = new Set(imported.courses);
+      const inCourse = Object.entries(imported.lessons).flatMap(([lesson, address]) => {
+        const [course = ""] = address.slice(1).split("/");
+        return older.has(course) ? [{ lesson, course, address }] : [];
+      });
+      expect(inCourse).toHaveLength(116);
+      const none: string[] = [];
+      const listed = async () => {
+        const ours = new Set(inCourse.flatMap(({ lesson, address }) => [address, `/${lesson}`]));
+        return (await inSitemap()).filter((path) => ours.has(path)).toSorted();
+      };
+      await db.query("SAVEPOINT older");
+      try {
+        await db.query(
+          "INSERT INTO egghead_ContentResource (id, type, createdById, fields) VALUES ?",
+          [
+            [
+              ...imported.courses.map((slug) => named(slug, "course", { visibility: "unlisted" })),
+              ...inCourse.map(({ lesson }, i) =>
+                named(lesson, "lesson", {
+                  state: "retired",
+                  visibility: "pro",
+                  isProContent: i % 8 !== 0,
+                  freeAccess: i % 8 === 0,
+                }),
+              ),
+            ],
+          ],
+        );
+        await db.query(
+          "INSERT INTO egghead_ContentResourceResource (resourceOfId, resourceId, position) VALUES ?",
+          [inCourse.map(({ lesson, course }, i) => [course, lesson, i])],
+        );
+        // The hidden course alone doesn't do it. Each lesson has to say so itself.
+        expect(await listed()).toEqual(inCourse.map(({ address }) => address).toSorted());
+        await db.query(
+          "UPDATE egghead_ContentResource SET fields = JSON_SET(fields, '$.visibility', 'unlisted') WHERE id IN (?)",
+          [inCourse.map(({ lesson }) => lesson)],
+        );
+        expect(await listed()).toEqual(none);
+        const sitemap = await inSitemap();
+        for (const course of imported.courses) expect(sitemap).not.toContain(`/${course}`);
+
+        await Promise.all(
+          inCourse.map(async ({ lesson, address }) => {
+            const opened = { id: lesson, canonicalPath: address, unlisted: true };
+            expect(await getLessonBySlug(lesson)).toMatchObject(opened);
+            expect(await getLessonById(lesson)).toMatchObject(opened);
+          }),
+        );
+        const inside = await Promise.all(
+          imported.courses.map(async (slug) => (await getCourseBySlug(slug))?.lessons ?? []),
+        );
+        expect(
+          inside
+            .flat()
+            .map(({ canonicalPath }) => canonicalPath)
+            .toSorted(),
+        ).toEqual(inCourse.map(({ address }) => address).toSorted());
+      } finally {
+        await db.query("ROLLBACK TO SAVEPOINT older");
       }
     });
 

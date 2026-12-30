@@ -1,17 +1,16 @@
 {
   "parentCourseSources": [
-    "/lessons/gatsby-overview-of-gatsby-site-example-project",
     "/lessons/node-js-finding-and-installing-packages-in-your-node-application-using-npm",
     "/lessons/node-js-managing-memory-and-garbage-collection-in-node-js"
   ],
   "expected": {
     "exactPage": 376,
-    "parentCourse": 3,
-    "topicSearch": 1320,
-    "instructorSearch": 70,
+    "parentCourse": 2,
+    "topicSearch": 1219,
+    "instructorSearch": 69,
     "nativeIndex": 2,
     "closedMembership": 1,
-    "home": 561
+    "home": 552
   },
-  "total": 2333
+  "total": 2221
 }
