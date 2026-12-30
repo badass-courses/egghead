@@ -48,6 +48,7 @@ export async function recoveryPage(
           eq(prior.eventKey, stops.eventKey),
           eq(prior.source, stops.source),
           isNull(prior.originalId),
+          isNull(prior.endedAt),
           lt(prior.id, stops.id),
         ),
       );

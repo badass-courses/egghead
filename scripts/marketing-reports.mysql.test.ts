@@ -125,6 +125,48 @@ void test("a later click takes precedence over an older direct report", async (t
     [["marketing_report count=1 superseded"]],
   );
 });
+void test("a later click on a conflicting contact leaves the other address refused, even on replay", async () => {
+  await clicked();
+  await db.insert(stops).values({
+    id: "other-address",
+    kind: "address",
+    identifier: "other-hash",
+    source: "customerio-link",
+    eventKey: "original",
+    refusedAt: new Date(0),
+  });
+  const event = report({ recipient: email, customer_id: contact }, now - 60);
+  assert.equal(await saveReport(db, event), "conflict");
+  assert.equal(await saveReport(db, event), "conflict");
+  const saved = (await rows()).filter((r) => r.source === "customerio-conflict");
+  assert.deepEqual(
+    saved.map((r) => [r.kind, r.identifier]),
+    [["address", hash]],
+  );
+});
+
+void test("a late direct notice keeps the profile when only its address was released", async () => {
+  await db.insert(stops).values({
+    id: "release",
+    kind: "address",
+    identifier: hash,
+    source: "mail-page",
+    eventKey: "released",
+    refusedAt: new Date(0),
+    endedAt: click,
+    endReason: "release",
+  });
+  assert.equal(
+    await saveReport(db, report({ recipient: email }, now - 60, "address-only")),
+    "superseded",
+  );
+  assert.equal(await saveReport(db, report({ ...data, recipient: email }, now - 60)), "saved");
+  assert.deepEqual(
+    (await rows()).filter((r) => !r.endedAt).map((r) => r.kind),
+    ["cio", "contact"],
+  );
+});
+
 void test("a later end on the contact also covers unfamiliar and malformed recipients", async () => {
   await clicked();
   await mapInOrder(["unknown@example.invalid", "malformed"], async (recipient) => {

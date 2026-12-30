@@ -171,10 +171,20 @@ export async function unsubscribe(
       }
     }
     // The member lock serializes account choices, even across different links.
-    if (
-      owner &&
-      (!before.some((r) => r.kind === "user" && covers(r)) || singlePageRefusal(before, "user"))
-    ) {
+    const coveredMember = before.some(
+      (r) =>
+        r.kind === "user" &&
+        covers(r) &&
+        (!delivery ||
+          before.some(
+            (a) =>
+              a.kind === "address" &&
+              a.identifier === owner?.address &&
+              a.eventKey === r.eventKey &&
+              covers(a),
+          )),
+    );
+    if (owner && (!coveredMember || singlePageRefusal(before, "user"))) {
       const action = await prepareRefusal(tx, {
         source,
         eventId: randomUUID(),

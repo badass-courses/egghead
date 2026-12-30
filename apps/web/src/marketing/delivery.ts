@@ -2,7 +2,7 @@ import {
   normalizeSuppressionEmail as normalize,
   suppressionHmac,
 } from "@egghead/core/erasure-suppression";
-import { and, eq, gte, inArray, or, sql } from "drizzle-orm";
+import { and, desc, eq, gt, gte, inArray, or, sql } from "drizzle-orm";
 import type { MySql2Database } from "drizzle-orm/mysql2";
 import {
   deliveryProfile,
@@ -18,7 +18,13 @@ import {
 import { memberEmailChanges as changes } from "../db/member-email-changes";
 import { users } from "../db/schema";
 import { mapInOrder } from "../subscriptions/grants/in-order";
-import { deliveryAlert, deliveryEnabled, type Delivery } from "./delivery-request";
+import {
+  deliveryAlert,
+  deliveryEnabled,
+  endsDelivery,
+  releasedAddress,
+  type Delivery,
+} from "./delivery-request";
 import { openLookup } from "./job-lookup";
 import { checkMarker } from "./marker";
 import { blockKey, erased, marketingKey, matches, writeRefusal } from "./opt-out";
@@ -40,11 +46,22 @@ const value = (rows: Row[], kind: Row["kind"]) => rows.find((r) => r.kind === ki
 async function readEvent(db: Database, { refusalId, lookup }: Delivery) {
   await checkMarker(db, marketingKey());
   blockKey();
-  const [row] = await db.select().from(stops).where(eq(stops.id, refusalId));
-  if (!row || row.endedAt || !original(row)) return null;
-  const rows = await db.select().from(stops).where(eq(stops.eventKey, row.eventKey));
-  if (rows.some((r) => r.endedAt && !r.originalId)) return null;
+  const [requested] = await db.select().from(stops).where(eq(stops.id, refusalId));
+  if (!requested || !original(requested)) return "ended";
+  const rows = await db
+    .select()
+    .from(stops)
+    .where(eq(stops.eventKey, requested.eventKey))
+    .orderBy(stops.id);
+  if (rows.some(endsDelivery)) return null;
   const active = rows.filter((r) => !r.originalId);
+  // A job queued before a release can name the old address row. Recovery
+  // and a queued job must agree on the first remaining work row.
+  const row = releasedAddress(requested)
+    ? active.find((r) => r.source === requested.source && !r.endedAt)
+    : requested;
+  if (!row) return "ended";
+  const released = active.some(releasedAddress);
   const user = value(active, "user");
   const address = value(active, "address");
   const contact = value(active, "contact");
@@ -54,7 +71,9 @@ async function readEvent(db: Database, { refusalId, lookup }: Delivery) {
     .map((r) => r.identifier);
   let email = "";
   let previousBlock: string | undefined;
-  if (lookup) {
+  // Never search by a released address. For a known member its hash can
+  // still prove the recorded move, before using the member's current email.
+  if (lookup && (!released || user)) {
     try {
       email = openLookup("marketing-address-" + refusalId + row.eventKey, lookup);
     } catch {
@@ -80,10 +99,13 @@ async function readEvent(db: Database, { refusalId, lookup }: Delivery) {
   );
   if (
     user &&
-    (!address || (await erased(db, email)) || (moved && row.source !== page && !previousBlock))
+    (!address ||
+      (released && !moved) ||
+      (await erased(db, email)) ||
+      (moved && row.source !== page && !previousBlock))
   )
     return "identity";
-  return { row, contact, profile, email, pinned, address, user, moved, previousBlock };
+  return { row, contact, profile, email, pinned, address, user, moved, previousBlock, released };
 }
 
 type Event = Exclude<Awaited<ReturnType<typeof readEvent>>, string | null>;
@@ -119,10 +141,20 @@ async function validMoves(tx: Tx, event: Event, block: string, ownerId: string |
         gte(changes.createdAt, event.row.refusedAt),
       ),
     )
+    .orderBy(desc(changes.createdAt))
     .for("update");
-  if (!event.moved) return !moves.length;
+  const latest = moves[0];
+  if (!latest) return !event.moved;
   if (!event.user || event.user !== ownerId || moves.some((m) => m.userId !== ownerId))
     return false;
+  if (!event.moved) {
+    // An undo records its own move back. A tied, contradictory move is
+    // not proof that the mailbox belongs to this member again.
+    return (
+      latest.createdAt > event.row.refusedAt &&
+      moves.every((m) => m.createdAt < latest.createdAt || m.newHmac === block)
+    );
+  }
   return moves.some(
     (m) =>
       m.createdAt > event.row.refusedAt &&
@@ -140,7 +172,8 @@ async function guard(db: Database, event: Event, check: Check) {
   const address = await suppressionHmac(email, marketingKey());
   const block = await suppressionHmac(email, blockKey());
   if (event.user && normalize(email) !== normalize(event.email)) return "identity";
-  if (event.address && !event.moved && event.address !== address) return "identity";
+  if (event.address && !event.moved && !event.released && event.address !== address)
+    return "identity";
   return db.transaction(
     async (tx) => {
       if (!deliveryEnabled()) return "inactive";
@@ -167,10 +200,18 @@ async function guard(db: Database, event: Event, check: Check) {
       )
         return "identity";
       if (await erased(tx, email)) return "blocked";
-      if (!(await validMoves(tx, event, block, owner?.id))) return "identity";
+      const contactOnly =
+        row.source === page &&
+        !event.user &&
+        !event.address &&
+        event.contact &&
+        event.contact === person?.contact.toLowerCase();
+      if (!contactOnly && !(await validMoves(tx, event, block, owner?.id))) return "identity";
       const [current] = await tx.select().from(stops).where(eq(stops.id, row.id)).for("update");
+      if (current && releasedAddress(current)) return "changed";
       if (!current || current.endedAt) return "ended";
       if (current.eventKey !== row.eventKey) return "changed";
+      if (await erased(tx, email)) return "blocked";
       const locked = await tx
         .select()
         .from(stops)
@@ -187,9 +228,11 @@ async function guard(db: Database, event: Event, check: Check) {
             r.source === row.source &&
             r.refusedAt.getTime() === row.refusedAt.getTime(),
         ) ||
-        locked.some((r) => !r.originalId && r.endedAt)
+        locked.some(endsDelivery)
       )
         return "ended";
+      if (locked.some((r) => !r.originalId && releasedAddress(r)) !== event.released)
+        return "changed";
       if (event.moved) {
         const own = locked.filter(
           (r) => !r.originalId && (row.source !== page || r.source === page),
@@ -202,7 +245,9 @@ async function guard(db: Database, event: Event, check: Check) {
           (r) =>
             !r.originalId &&
             ((r.kind === "user" && r.identifier !== owner?.id) ||
-              (r.kind === "address" && r.identifier !== (event.moved ? event.address : address)) ||
+              (r.kind === "address" &&
+                !releasedAddress(r) &&
+                r.identifier !== (event.moved ? event.address : address)) ||
               (r.kind === "cio" &&
                 (!person || ((original(r) || event.contact) && r.identifier !== person.cioId))) ||
               (r.kind === "contact" && r.identifier !== person?.contact.toLowerCase())),
@@ -210,6 +255,7 @@ async function guard(db: Database, event: Event, check: Check) {
       )
         return "identity";
       if (phase === "absent") {
+        if (event.moved) return "missing-profile";
         if (row.kind !== "user" || !owner || row.source !== page) return "identity";
         await complete(tx, row);
         return "current";
@@ -261,12 +307,29 @@ async function guard(db: Database, event: Event, check: Check) {
         row.source === reportSources.refusal &&
         owner &&
         !newer &&
-        !event.moved
+        !event.moved &&
+        !event.released
       ) {
-        pending.push(
-          { kind: "address", identifier: address },
-          { kind: "user", identifier: owner.id },
-        );
+        // A late report can retain the contact but omit an address that
+        // Support has since released. Never link it back on readback.
+        const [released] = await tx
+          .select({ id: stops.id })
+          .from(stops)
+          .where(
+            and(
+              eq(stops.kind, "address"),
+              eq(stops.identifier, address),
+              eq(stops.endReason, "release"),
+              gt(stops.endedAt, row.refusedAt),
+            ),
+          )
+          .limit(1)
+          .for("update");
+        if (!released)
+          pending.push(
+            { kind: "address", identifier: address },
+            { kind: "user", identifier: owner.id },
+          );
       }
       await writeRefusal(tx, {
         eventKey: row.eventKey,
@@ -342,7 +405,7 @@ async function deliverOne(
     // Check for a concurrent end before a retry can hide it.
     if (sent) {
       const rows = await db.select().from(stops).where(eq(stops.eventKey, event.row.eventKey));
-      if (!rows.some((r) => r.id === event.row.id) || rows.some((r) => !r.originalId && r.endedAt))
+      if (!rows.some((r) => r.id === event.row.id) || rows.some(endsDelivery))
         return "ended-after-mark";
     }
     return "unconfirmed";
@@ -352,11 +415,35 @@ async function deliverOne(
   return final === "current" ? "delivered" : final;
 }
 
+// Preparation commits a profile link before a possible mark. If the
+// refusal ended before completion, even a later retry must flag that race.
+async function ended(db: Database, id: string) {
+  const [row] = await db
+    .select({ eventKey: stops.eventKey, delivered: sql<number>`deliveredAt IS NOT NULL` })
+    .from(stops)
+    .where(eq(stops.id, id));
+  if (!row || row.delivered) return "ended";
+  const [link] = await db
+    .select({ id: stops.id })
+    .from(stops)
+    .where(
+      and(
+        eq(stops.eventKey, row.eventKey),
+        eq(stops.kind, "cio"),
+        eq(stops.source, reportSources.link),
+      ),
+    )
+    .limit(1);
+  if (!link) return "ended";
+  deliveryAlert("ended-after-mark", id);
+  return "ended-after-mark";
+}
+
 export async function deliverRefusal(db: Database, request: Delivery, last = false) {
   try {
     if (!deliveryEnabled()) return "inactive";
     const event = await readEvent(db, request);
-    if (!event) return "ended";
+    if (!event) return await ended(db, request.refusalId);
     if (typeof event === "string") return event;
     const { contact, profile, email, pinned } = event;
     const match = contact ? await deliveryProfile(contact, "contact") : null;
@@ -364,12 +451,28 @@ export async function deliverRefusal(db: Database, request: Delivery, last = fal
     const ids = new Set(pinned);
     if (profile) ids.add(profile);
     if (match) ids.add(match.cioId);
-    if (!match && email && (!profile || contact))
+    if (!match && email && (!profile || contact)) {
+      // Support can release the mailbox while the contact lookup is in flight.
+      if (event.address && !event.moved) {
+        const [mailbox] = await db
+          .select({ ended: stops.endedAt })
+          .from(stops)
+          .where(
+            and(
+              eq(stops.eventKey, event.row.eventKey),
+              eq(stops.kind, "address"),
+              eq(stops.identifier, event.address),
+            ),
+          );
+        if (!mailbox || mailbox.ended) return "changed";
+      }
       for (const id of await deliveryProfilesByEmail(email)) ids.add(id);
+    }
     // Only an empty search for the signed-in reader can settle this way.
     // A known profile that disappeared after a write still needs review.
     if (!ids.size && last && email && event.row.kind === "user") {
       const result = await guard(db, event, { person: null, phase: "absent" });
+      if (result === "ended") return await ended(db, event.row.id);
       if (result !== "current") return result;
       console.info("marketing_delivery missing_member_profile=1 row=" + event.row.id);
       return "delivered";
@@ -391,6 +494,7 @@ export async function deliverRefusal(db: Database, request: Delivery, last = fal
       deliveryAlert("ended-after-mark", event.row.id);
       return "ended-after-mark";
     }
+    if (results.includes("ended")) return await ended(db, event.row.id);
     if (results.includes("changed")) return "changed";
     return results.find((result) => result !== "delivered") ?? "delivered";
   } catch {

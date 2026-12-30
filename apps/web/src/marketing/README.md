@@ -252,14 +252,19 @@ and thirty minutes. Never create, unblock or rename a profile.
 
 Set `deliveredAt` on the work row under lock once every profile confirms.
 A new refusal starts with an empty timestamp. A repeat press checks all
-open page events again, even after delivery. When the signed-in member's
-address still has no profile at thirty minutes, record completion and log
-the outcome. A missing link contact or a vanished profile needs review.
+open page events again, even after delivery. Save a fresh event if none
+of the member’s open page events covers the current address. A release
+ends only the old address row. Never search by that address after release.
+When the signed-in member's unchanged address still has no profile at
+thirty minutes, record completion and log the outcome. Review a missing
+link contact, a vanished profile or an empty search after a move.
 
 Every five minutes check pending starts from the last six hours. Also
 check open refusals affected by a recent end, even if already delivered.
 Hourly, retry pending page and report events from the last seven days.
-Older refusals stay in the list and in the nightly comparison.
+Older refusals stay in the list. `marketing:compare` checks the provider
+export against our list. Separately check our open refusals against the
+provider for missing stops, including refusals over seven days old.
 Watch for `marketing-recovery` or three hours without an hourly completion.
 Review `marketing-delivery-` alerts by local row ID. For an unconfirmed
 stop, verify the provider record and the current refusal before repair.
@@ -310,8 +315,10 @@ drain pending checks and unset the switch. A disabled webhook misses events.
 - A missing or blank metric counts as an unsubscribe. Save a contact ID,
   a profile ID or a keyed address hash even if there is no member.
   A recipient and a reliable time make it a direct unsubscribe, even
-  for an unknown address. If a matching choice ended later by click or
-  Support, count the report as `superseded` and leave the choice alone.
+  for an unknown address. A later click to resume mail supersedes a
+  consistent report. A later mailbox release supersedes only that address.
+  When identities conflict, leave out only those with a later end, save
+  the other refusals separately and raise the conflict alert.
   Without a reliable time, check the current profile first. A retry of
   the same saved event never reopens it.
 - A report without a recipient may repeat our own mark. Queue a fresh

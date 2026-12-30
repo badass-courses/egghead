@@ -1,4 +1,9 @@
-import { deliveryEnabled, requestDelivery } from "./delivery-request";
+import {
+  deliveryEnabled,
+  endsDelivery,
+  releasedAddress,
+  requestDelivery,
+} from "./delivery-request";
 import { normalizeSuppressionEmail, suppressionHmac } from "@egghead/core/erasure-suppression";
 import { eq, inArray, sql } from "drizzle-orm";
 import type { MySql2Database } from "drizzle-orm/mysql2";
@@ -156,10 +161,6 @@ async function save(
   const prior = await previous([report.key]);
   if (prior.length) return replay(prior);
   const rows = await tx.select().from(stops).where(matches(scope)).orderBy(stops.id).for("update");
-  if (report.kind === "refusal" && report.direct && report.time !== null) {
-    const at = report.time * 1000;
-    if (rows.some((row) => row.endedAt && row.endedAt.getTime() > at)) return "superseded";
-  }
   const conflictKey = (target: Target) =>
     eventDigest("cio-conflict", report.key, target.kind, target.identifier);
   const recorded = new Set(
@@ -175,6 +176,15 @@ async function save(
     (await linkedElsewhere(tx, targets, rows));
   let pending = false;
   let ready = remaining;
+  if (report.kind === "refusal" && report.direct && report.time !== null) {
+    const at = report.time * 1000;
+    const later = rows.filter((r) => r.endedAt && r.endedAt.getTime() > at);
+    // One person's click cannot override a different person's refusal.
+    // A release applies only to the mailbox, even on a consistent report.
+    if (!conflict && later.some((r) => !releasedAddress(r))) return "superseded";
+    ready = remaining.filter((target) => !later.some((r) => sameTarget(r, target)));
+    if (!conflict && !ready.length) return "superseded";
+  }
   if (report.kind === "preferences") {
     if (
       !conflict &&
@@ -247,6 +257,7 @@ async function reportDelivery(tx: Tx, result: Result, report: Refusal) {
       source: stops.source,
       originalId: stops.originalId,
       endedAt: stops.endedAt,
+      endReason: stops.endReason,
       delivered: sql<number>`deliveredAt IS NOT NULL`,
     })
     .from(stops)
@@ -254,13 +265,13 @@ async function reportDelivery(tx: Tx, result: Result, report: Refusal) {
     .orderBy(stops.id)
     .for("update");
   const originals = rows.filter((r) => !r.originalId);
-  const work = originals.find((r) => r.source === reportSources.refusal);
-  if (!work || work.delivered || originals.some((r) => r.endedAt)) return undefined;
+  const work = originals.find((r) => r.source === reportSources.refusal && !r.endedAt);
+  if (!work || work.delivered || originals.some(endsDelivery)) return undefined;
   const required = originals.every((r) => r.kind === "address");
   if (result === "replay" && !required) return undefined;
   const address = report.addresses[0];
   const hash = address && (await suppressionHmac(address, marketingKey()));
-  const saved = originals.some((r) => r.kind === "address" && r.identifier === hash);
+  const saved = originals.some((r) => !r.endedAt && r.kind === "address" && r.identifier === hash);
   if (required && (!saved || !address || (await erased(tx, address)))) return undefined;
   return { id: work.id, required, address: saved ? address : undefined };
 }
