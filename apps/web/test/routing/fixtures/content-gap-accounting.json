@@ -6,11 +6,11 @@
   "expected": {
     "exactPage": 375,
     "parentCourse": 2,
-    "topicSearch": 1190,
+    "topicSearch": 1183,
     "instructorSearch": 68,
     "nativeIndex": 2,
     "closedMembership": 1,
-    "home": 551
+    "home": 432
   },
-  "total": 2189
+  "total": 2063
 }
