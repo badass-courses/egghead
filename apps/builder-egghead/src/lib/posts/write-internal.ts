@@ -273,7 +273,7 @@ export async function writePostUpdateToDatabase(input: {
 		currentPost.id,
 		{
 			...patch,
-			...(!keepTitle && { slug: postSlug }),
+			...(!local && { slug: postSlug }),
 			...(chosenAccess && accessMarks(chosenAccess)),
 		},
 		local
@@ -283,8 +283,8 @@ export async function writePostUpdateToDatabase(input: {
 					videoResourceId: input.device?.videoResourceId,
 					publishing: action === 'publish',
 					checkCourseAccess: !!input.device?.reportAccess,
-					publicationFields: (row) =>
-						publicationFields(
+					publicationFields: (row) => ({
+						...publicationFields(
 							row,
 							currentPost,
 							sent.visibility,
@@ -293,6 +293,9 @@ export async function writePostUpdateToDatabase(input: {
 							input.device?.draftOnly,
 							input.device?.version,
 						),
+						// From the locked row: it may have been published since we read it.
+						...(!keepTitle && { slug: updatePostSlug(row, sent.title) }),
+					}),
 				}
 			: undefined,
 	)

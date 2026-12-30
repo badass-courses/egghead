@@ -879,7 +879,11 @@ it.skipIf(!mysqlUrl)(
 		expect(inSearch(apiLesson.id)).not.toMatchObject({ title: 'Updated lesson' })
 		const savedVersions = (await stored(apiLesson.id)).versions
 		await mcp('update_post', { id: apiLesson.id })
-		expect(inSearch(apiLesson.id)).toMatchObject({ title: 'Updated lesson' })
+		// It has been public, and nothing finds a hand-made post by its ending.
+		expect(inSearch(apiLesson.id)).toMatchObject({
+			title: 'Updated lesson', slug: apiLesson.fields.slug,
+		})
+		expect((await stored(apiLesson.id)).post?.fields.slug).toBe(apiLesson.fields.slug)
 		expect((await stored(apiLesson.id)).versions).toEqual(savedVersions)
 
 		// A video that's still processing cannot stop a correction or taking a page down.
@@ -931,6 +935,63 @@ it.skipIf(!mysqlUrl)(
 		expect((await stored('padded')).post?.fields).toMatchObject({
 			title: 'Title with padding', slug: oldSlug, body: 'Another edit',
 		})
+
+		// A new title. Only an address nobody can have yet, or one whose ending is the
+		// post's id, follows it.
+		const PUBLIC_SINCE = '2026-01-01T00:00:00.000Z'
+		const titled = async (id: string, fields: object) => {
+			await pool.query(
+				"INSERT INTO egghead_ContentResource (id,type,createdById,fields) VALUES (?,'post',?,?)",
+				[id, author.id, JSON.stringify({ title: 'Old words', postType: 'article', ...fields })],
+			)
+			told.length = wires.later.length = 0
+			const answer = Post.parse(await mcp('update_post', { id, fields: { title: 'New words' } }))
+			expect((await stored(id)).post?.fields).toMatchObject({
+				title: 'New words', slug: answer.fields.slug,
+			})
+			const page = await mcp('get_post', { id })
+			expect(page.url).toBe('https://egghead.io/' + answer.fields.slug)
+			await Promise.all(wires.later)
+			expect(told.at(-1)).toMatchObject({
+				ids: [id], slugs: expect.arrayContaining([answer.fields.slug]),
+			})
+			return answer.fields.slug
+		}
+		const out = { state: 'published', publishedAt: PUBLIC_SINCE }
+		expect(await titled('oldcourse', { ...out, postType: 'course', slug: 'old-course' }))
+			.toBe('old-course')
+		expect(inSearch('oldcourse')).toMatchObject({ title: 'New words', slug: 'old-course' })
+		expect(await titled('post_e1d1t', { ...out, slug: 'old-words~e1d1t' })).toBe('new-words~e1d1t')
+		expect(inSearch('post_e1d1t')).toMatchObject({ slug: 'new-words~e1d1t' })
+		expect(await titled('post_byhandlive', { ...out, slug: 'old-words~h4nd1' }))
+			.toBe('old-words~h4nd1')
+		expect(inSearch('post_byhandlive')).toMatchObject({ title: 'New words', slug: 'old-words~h4nd1' })
+		expect(await titled('post_byhanddraft', { state: 'draft', slug: 'old-words~h4nd2' }))
+			.toBe('new-words~h4nd2')
+
+		// The same through the tool alone: a draft, published, renamed, taken back, renamed.
+		await mcp('unpublish_post', { id: 'post_byhandlive' })
+		await mcp('update_post', { id: 'post_byhandlive', fields: { title: 'Newer words' } })
+		expect((await stored('post_byhandlive')).post?.fields).toMatchObject({
+			title: 'Newer words', state: 'draft', firstPublishedAt: PUBLIC_SINCE, slug: 'old-words~h4nd1',
+		})
+		await mcp('update_draft', { id: 'post_byhandlive', title: 'Newest words' })
+		expect((await stored('post_byhandlive')).post?.fields.slug).toBe('old-words~h4nd1')
+
+		// Published by somebody else between our reading and our saving.
+		wires.beforeLock.mockImplementationOnce(async () => {
+			await pool.query(
+				"UPDATE egghead_ContentResource SET fields=JSON_SET(fields,'$.state','published') WHERE id='post_byhanddraft'",
+			)
+		})
+		await mcp('update_post', { id: 'post_byhanddraft', fields: { title: 'Newer words' } })
+		expect((await stored('post_byhanddraft')).post?.fields).toMatchObject({
+			title: 'Newer words', state: 'published', slug: 'new-words~h4nd2',
+		})
+		for (const id of ['oldcourse', 'post_e1d1t', 'post_byhandlive', 'post_byhanddraft']) {
+			await pool.query('DELETE FROM egghead_ContentResource WHERE id=?', [id])
+			searched.entries.delete(entryId(id))
+		}
 
 		const articleInput = {
 			title: 'An article',

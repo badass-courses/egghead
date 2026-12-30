@@ -4,26 +4,36 @@ import slugify from '@sindresorhus/slugify'
 
 import { Post } from './types'
 
+/** As stored, or as `getPost` returns it. */
+type WithAddress = { id: string; fields?: Record<string, unknown> | null }
+
 /**
- * Updates a post's slug based on a new title
- *
- * If the title has changed, generates a new slug using the new title while preserving
- * the unique identifier part of the existing slug (or generating a new one if needed).
- * Spaces around a title don't change it: a save takes them away, and the page keeps its
- * address.
- *
- * @param currentPost - The current post object
- * @param newTitle - The new title for the post
- * @returns The updated slug string
+ * Published now, or at some time before. Without a state, egghead.io shows a post as
+ * published. The two older dates are on posts from before `firstPublishedAt`.
  */
-export function updatePostSlug(currentPost: Post, newTitle: string): string {
-	if (newTitle.trim() !== currentPost.fields.title.trim()) {
-		const currentSlug = currentPost?.fields?.slug || ''
-		const splitSlug = currentSlug.split('~')
-		const uniqueId = splitSlug[1] || guid()
-		return `${slugify(newTitle)}~${uniqueId}`
-	}
-	return currentPost.fields.slug || `${slugify(newTitle)}~${guid()}`
+function wasPublic(fields: Record<string, unknown>) {
+	return (
+		fields.state !== 'draft' ||
+		Boolean(fields.firstPublishedAt ?? fields.publishedAt ?? fields.published_at)
+	)
+}
+
+/**
+ * The address a post has under this title. Spaces around a title don't change it.
+ *
+ * A new title changes the words and keeps the ending after the `~`. When that ending is
+ * the post's id, egghead.io leads the old address to the new one (`renamed-post.ts` in
+ * apps/web). Nothing does that for any other post, so its address stays as it is once
+ * the post has been public.
+ */
+export function updatePostSlug(post: WithAddress, newTitle: string): string {
+	const fields = post.fields ?? {}
+	const slug = typeof fields.slug === 'string' ? fields.slug : ''
+	const title = typeof fields.title === 'string' ? fields.title : ''
+	if (slug && newTitle.trim() === title.trim()) return slug
+	const idEnding = /~([0-9a-z]{5})$/.exec(slug)?.[1]
+	if (slug && post.id !== `post_${idEnding}` && wasPublic(fields)) return slug
+	return `${slugify(newTitle)}~${slug.split('~')[1] || guid()}`
 }
 
 type VersionFields = Pick<Post['fields'], 'title' | 'body' | 'description' | 'slug'>
