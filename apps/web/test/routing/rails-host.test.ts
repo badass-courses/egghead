@@ -1166,3 +1166,42 @@ void describe("links to a workshop invoice", () => {
     );
   });
 });
+
+void test("mail pages stay on the old site until opted in, then serve private pages here", () => {
+  const before = process.env["EGGHEAD_MARKETING_PAGES"];
+  const runtime = process.env["EGGHEAD_RUNTIME"];
+  try {
+    const query = "?from=one&from=two&&x=%2f+";
+    for (const page of OLD_MAIL_PAGES) {
+      delete process.env["EGGHEAD_MARKETING_PAGES"];
+      assert.equal(
+        askOldMail(page + query).headers.get("location"),
+        "https://beta.egghead.io" + page + query,
+      );
+      process.env["EGGHEAD_MARKETING_PAGES"] = "true";
+      process.env["EGGHEAD_RUNTIME"] = "beta";
+      assert.equal(
+        askOldMail(page + query).headers.get("location"),
+        "https://beta.egghead.io" + page + query,
+      );
+      process.env["EGGHEAD_RUNTIME"] = "local";
+      for (const method of ["GET", "HEAD"]) {
+        const answer = askOldMail(page + query, method);
+        assert.equal(answer.headers.get("x-middleware-next"), "1");
+        assert.equal(answer.headers.get("referrer-policy"), "strict-origin");
+        assert.equal(answer.headers.get("cache-control"), "no-store");
+        assert.equal(answer.headers.get("x-robots-tag"), "noindex, nofollow");
+        assert.equal(
+          askOldMail(page.toUpperCase() + "/" + query, method).headers.get("location"),
+          "https://egghead.io" + page + query,
+        );
+      }
+      assert.equal(askOldMail(page, "POST").status, 405);
+    }
+  } finally {
+    if (before === undefined) delete process.env["EGGHEAD_MARKETING_PAGES"];
+    else process.env["EGGHEAD_MARKETING_PAGES"] = before;
+    if (runtime === undefined) delete process.env["EGGHEAD_RUNTIME"];
+    else process.env["EGGHEAD_RUNTIME"] = runtime;
+  }
+});

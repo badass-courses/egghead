@@ -63,8 +63,10 @@ it("recognises only the Rails team_invite_id shape", () => {
 it("a Rails invite link gets a how-to-join page with Support, not a 404", async () => {
   const { errors, html } = await render(RAILS_TOKEN);
   expect(errors).toEqual([]);
-  expect(html).toContain("previous team system");
-  expect(html).toContain("Ask your team admin to add you");
+  expect(html).toContain("old team system and no longer works");
+  expect(html).toContain("Email us from the address you want to use");
+  // An old team's admin can't add anybody on this site.
+  expect(html).not.toContain("Ask your team admin");
   expect(html).toContain('href="mailto:support@egghead.io?subject=Team%20invite"');
   expect(html).not.toContain("Accept team invitation");
   expect(html).not.toContain("no longer available");
@@ -80,7 +82,7 @@ it("answers a Rails link without reading the session or any team row", async () 
 it("an unrecognised non-UUID token still 404s", async () => {
   const { errors, html } = await render("not-a-real-token");
   expect(String(errors[0])).toContain("NOT_FOUND");
-  expect(html).not.toContain("previous team system");
+  expect(html).not.toContain("old team system");
 });
 
 it("a CourseBuilder token still reaches the CourseBuilder invite flow", async () => {

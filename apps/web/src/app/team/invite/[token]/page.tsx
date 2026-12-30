@@ -97,12 +97,12 @@ function InviteMessage({
 }
 
 // A Rails-issued link (egghead's old team system). The seat lives in a
-// Rails-owned team, so it can't be accepted here; point the person to the
-// team admin or Support instead of a 404.
+// Rails-owned team, so it can't be accepted here. Its admin can't add anybody on
+// this site either, so the page only sends people to Support.
 function RailsInviteMessage() {
   return (
     <InviteMessage
-      description="This invite link comes from egghead's previous team system, so it can't be accepted on this page. Ask your team admin to add you, or email Support and we'll help you join your team."
+      description="This invite link is from egghead's old team system and no longer works. Email us from the address you want to use and tell us which team you're joining. We'll check with your team's admin and add you."
       title="Let's get you on your team"
     >
       <a
