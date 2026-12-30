@@ -26,6 +26,8 @@ export const OTHER_WRITERS: Record<string, string> = {
   detachVideoResourceFromPost: "video-attach-authz.test.ts",
   saveTranscript: "sends the event that starts the job in video-web-refresh.ts",
   storeFields: "saves a transcript and its audit in the same transaction",
+  callbackAdapter: "stages the callback until saveTranscription can commit everything together",
+  saveTranscription: "the handler sends the ready event for video-web-refresh.ts after commit",
   // Parts of a function above.
   replaceCourseBuilderTags: "updatePostTags",
   changeCourseBuilderTag: "the three tag functions",

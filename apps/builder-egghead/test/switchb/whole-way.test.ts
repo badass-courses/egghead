@@ -84,7 +84,18 @@ vi.mock('@coursebuilder/core/providers/deepgram', async (original) => {
 	const renderer = await original<typeof import('@coursebuilder/core/providers/deepgram')>()
 	return { ...renderer, srtFromTranscriptResult: vi.fn(renderer.srtFromTranscriptResult) }
 })
-vi.mock('next/headers', () => ({ headers: async () => wires.headers }))
+const requestScope = vi.hoisted(() => () => ({
+	headers: async () => wires.headers,
+	cookies: async () => ({ getAll: () => [], get: () => undefined, set: () => undefined }),
+}))
+vi.mock('next/headers', requestScope)
+vi.mock('next/headers.js', requestScope)
+vi.mock('@/coursebuilder/openai-provider', () => ({
+	openaiProvider: { id: 'openai-test', name: 'OpenAI', type: 'llm', options: {} },
+}))
+vi.mock('@/coursebuilder/stripe-provider', () => ({
+	stripeProvider: { id: 'stripe-test', name: 'Stripe', type: 'payment', options: {} },
+}))
 vi.mock('next/cache', () => ({
 	unstable_cache: (read: unknown) => read,
 	revalidateTag: () => {},
@@ -1981,22 +1992,95 @@ it.skipIf(!mysqlUrl)(
 				utterances: [{ id: 'line', channel: 0, transcript: text, words: [word], start: 0, end: 1, confidence: 1 }],
 			}
 		}
-		const originalWords = timed('Before')
+		// A second transcription must replace the words used for the next correction.
+		const { POST: callback } = await import('@/app/api/coursebuilder/[...nextCourseBuilder]/route')
+		const { signTranscriptionCallback } = await import('@/coursebuilder/transcription-callback-signature')
+		const exp = Math.floor(Date.now() / 1000) + 3600
+		const sig = signTranscriptionCallback('synthetic-auth-secret', videoResourceId, exp)
+		const receive = (text: string) => callback(new NextRequest(
+			BUILDER + '/api/coursebuilder/webhook/deepgram?' + new URLSearchParams({
+				videoResourceId, exp: String(exp), sig,
+			}),
+			{
+				method: 'POST', headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ results: timed(text) }),
+			},
+		))
+		const media = async () => [await stored(videoResourceId), await stored(rawId), await stored(guest.id)]
 		await pool.query(
-			"INSERT INTO egghead_ContentResource (id,type,createdById,fields) VALUES (?,'raw-transcript','admin',?)",
-			[rawId, JSON.stringify({ deepgramResults: originalWords })],
-		)
-		await pool.query(
-			"UPDATE egghead_ContentResource SET fields=JSON_SET(fields,'$.transcript','Before','$.duration',3) WHERE id=?",
+			"UPDATE egghead_ContentResource SET fields=JSON_SET(fields,'$.duration',3) WHERE id=?",
 			[videoResourceId],
 		)
-		const transcriptRead = await mcp('get_transcript', video)
-		expect(transcriptRead).toEqual({ ...video, version: expect.any(String), transcript: 'Before' })
-		expect(await mcp('get_transcript', { ...video, timestamps: true }, admin)).toEqual({
-			...transcriptRead, deepgramResults: originalWords,
+		// Abort the last write. Even a new words row and link must roll back.
+		const interrupt = async (text: string) => {
+			const before = await media()
+			const sends = wires.job.mock.calls.length
+			await pool.query(
+				"CREATE TRIGGER interrupt_callback BEFORE UPDATE ON egghead_ContentResource FOR EACH ROW BEGIN IF NEW.id='guest-video' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Write interrupted'; END IF; END",
+			)
+			try {
+				const failure = await receive(text)
+				expect(failure.status).toBe(500)
+				expect(await failure.text()).toBe('')
+				expect(await media()).toEqual(before)
+				expect(wires.job.mock.calls).toHaveLength(sends)
+			} finally {
+				await pool.query('DROP TRIGGER interrupt_callback')
+			}
+		}
+		await interrupt('Before')
+		expect((await receive('Before')).status).toBe(200)
+		expect((await stored(videoResourceId)).linked).toEqual([{ resourceId: rawId }])
+		expect((await stored(rawId)).post).toMatchObject({
+			createdById: 'admin', fields: { deepgramResults: timed('Before') },
 		})
-		const fix = { ...video, version: transcriptRead.version, deepgramResults: timed('After') }
-		const media = async () => [await stored(videoResourceId), await stored(rawId), await stored(guest.id)]
+		// Read outside the writer's transaction at each send. Neither ready
+		// event should reach a worker while it can still see the old words.
+		const atSend: Awaited<ReturnType<typeof media>>[] = []
+		const ready = async () => {
+			atSend.push(await media())
+			return { ids: [] }
+		}
+		const sentBefore = wires.job.mock.calls.length
+		wires.job.mockImplementationOnce(ready).mockImplementationOnce(ready)
+		expect((await receive('Replacement')).status).toBe(200)
+		expect(wires.job.mock.calls).toHaveLength(sentBefore + 2)
+		expect(atSend).toHaveLength(2)
+		for (const [video, raw] of atSend) {
+			expect(raw?.post?.fields.deepgramResults).toEqual(timed('Replacement'))
+			for (const field of ['transcript', 'srt', 'wordLevelSrt'])
+				expect(video?.post?.fields[field]).toContain('Replacement')
+		}
+		const transcriptRead = await mcp('get_transcript', video)
+		expect(transcriptRead).toEqual({
+			...video, version: expect.any(String), transcript: expect.stringContaining('Replacement'),
+		})
+		const originalWords = timed('Replacement')
+		const withTimes = await mcp('get_transcript', { ...video, timestamps: true }, admin)
+		expect(withTimes).toEqual({ ...transcriptRead, deepgramResults: originalWords })
+		const afterCallback = await media()
+		expect(afterCallback[0]?.post?.fields).toMatchObject({ muxPlaybackId: 'ready', duration: 3 })
+		// A duplicate must still send both events, even with updates forbidden.
+		await pool.query(
+			"CREATE TRIGGER reject_duplicate BEFORE UPDATE ON egghead_ContentResource FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Duplicate update'",
+		)
+		try {
+			expect((await receive('Replacement')).status).toBe(200)
+			expect(await media()).toEqual(afterCallback)
+			expect(wires.job.mock.calls).toHaveLength(sentBefore + 4)
+		} finally {
+			await pool.query('DROP TRIGGER reject_duplicate')
+		}
+		await interrupt('Interrupted')
+		const punctuation = JSON.parse(JSON.stringify(withTimes.deepgramResults).replaceAll('Replacement', 'Replacement!'))
+		const correctionFromRead = await mcp('set_transcript', {
+			...video, version: withTimes.version, deepgramResults: punctuation,
+		})
+		expect(correctionFromRead.transcript).toContain('Replacement!')
+		expect((await stored(rawId)).post?.fields.deepgramResults).toEqual(punctuation)
+		const { srtFromTranscriptResult: captions } = await import('@coursebuilder/core/providers/deepgram')
+		vi.mocked(captions).mockClear()
+		const fix = { ...video, version: correctionFromRead.version, deepgramResults: timed('After') }
 		const initialMedia = await media()
 		const jobCount = wires.job.mock.calls.length
 		for (const [name, input] of [
@@ -2011,7 +2095,6 @@ it.skipIf(!mysqlUrl)(
 		tooLong.utterances[0]!.end = 30
 		const noCaption = timed('Missing')
 		noCaption.channels[0]!.alternatives[0]!.words[0]!.punctuated_word = ' '
-		const { srtFromTranscriptResult: captions } = await import('@coursebuilder/core/providers/deepgram')
 		for (const deepgramResults of [{}, timed(''), { channels: [], utterances: [] }, backwards, tooLong, noCaption]) {
 			expect(await refusal('set_transcript', { ...fix, deepgramResults })).toMatchObject({
 				code: 'InvalidTranscript',
