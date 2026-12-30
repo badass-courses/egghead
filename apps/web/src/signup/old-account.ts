@@ -178,9 +178,10 @@ async function bringBack(email: string) {
 
 /**
  * The button on that link. Nothing about an address is read before the link has proved
- * right. The account is made first and the link used up after it, so whatever fails on the
- * way, the same link works again. Pressed twice at once, both use the one account the
- * address can have, and only one signs in.
+ * right. The account is made first and the link used up after it, so until then a failure
+ * leaves the link working. After that only the sign-in itself is left. If that fails, the
+ * account is there, and the ordinary sign-in email works for it. Pressed twice at once, both
+ * use the one account the address can have, and only one signs in.
  *
  * Null is a refusal. A failed read or write throws.
  */
