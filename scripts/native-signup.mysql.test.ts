@@ -4,6 +4,7 @@
 // the membership writer, so every statement is checked against its allowlist.
 // SIGNUP_MYSQL_TEST_URL=mysql://root@127.0.0.1:3306/ pnpm signup:mysql-test
 import assert from "node:assert/strict";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 import { quoteTeam } from "@egghead/core/team-offer";
 import type { SignupStartPlan } from "../apps/web/src/signup/native-signup-start";
@@ -963,7 +964,8 @@ void test("a click on a discounted link that lost its offer counts and emails a 
       ],
     );
     /** A link sent while the buyer's team checkout was open, clicked once that has closed.
-     * Every part of the click is the site's own. Only the mail service isn't there. */
+     * Every part of the click is the site's own, and only the mail service isn't there. But
+     * the team checkout is closed here before the click, so the click doesn't close it. */
     const clickLost = async (email: string) => {
       sent.length = 0;
       errors.mock.resetCalls();
@@ -1013,6 +1015,19 @@ void test("a click on a discounted link that lost its offer counts and emails a 
         alarms: errors.mock.calls.map((call) => call.arguments),
       };
     };
+    // Outside its phase it fails like any other failure: the caller waits for a promise.
+    const finished = await withLoginOnlyRequestPhase(async () => AsyncLocalStorage.snapshot());
+    await assert.rejects(
+      finished(() =>
+        runtimeSignupCheckoutDeps("https://egghead.example").reissue({
+          emailNormalized: "nobody@example.invalid",
+          plan: "monthly",
+          quote: SIGNUP_QUOTE,
+        }),
+      ),
+    );
+    assert.deepEqual(sent, []);
+
     const buyer = "lost-offer@example.invalid";
     const first = await clickLost(buyer);
     assert.ifError(first.failure);

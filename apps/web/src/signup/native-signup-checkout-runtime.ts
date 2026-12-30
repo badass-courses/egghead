@@ -529,8 +529,9 @@ export function runtimeSignupCheckoutDeps(origin: string): SignupCheckoutDeps {
       typeof linkToken === "string" && quotedLinkLostOffer(getMembershipDatabase(), linkToken, now),
     takeForReissue: (linkToken, now) =>
       takeLinkForReissue(getMembershipDatabase(), { linkToken, now }),
-    // This runs before the answer, so it counts and sends on the request's own pool.
-    reissue: (input) =>
+    // This runs before the answer, so it counts and sends on the request's own pool. `async`,
+    // because the phase can also throw at once, and the caller only hears of a rejection.
+    reissue: async (input) =>
       withLoginOnlyRequestPhase(() =>
         sendSignupStartNow({ ...input, origin }, runtimeSignupStartDeps("request")),
       ),

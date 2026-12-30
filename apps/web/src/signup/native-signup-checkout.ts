@@ -177,7 +177,9 @@ export async function continueSignupCheckout(
  * 4. the new link, with the offer stored, is sent now. `check_email` only once
  *    it went; otherwise `checkout-retry`, and a failure logs a fixed line with no
  *    address and no cause. The row is then an ordinary closed team attempt, so a
- *    new start from pricing stores the offer and works.
+ *    new start from pricing stores the offer and works. Past the limit of three
+ *    emails in 15 minutes neither this link nor that start sends one, until the
+ *    window frees up.
  */
 async function reissueLostOffer(
   input: {
