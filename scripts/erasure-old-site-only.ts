@@ -63,6 +63,15 @@ import {
 const PLAN_MAX_AGE_MS = 60 * 60 * 1000;
 const FEED_TOKEN_TABLE = "egghead_LegacyFeedToken";
 const MOVES_TABLE = "egghead_MemberEmailChange";
+const TOKEN_TABLE = "egghead_VerificationToken";
+/**
+ * A sign-up that has run out and that nobody took to a checkout. The daily clean-up has
+ * emptied its address, and deletes the row a week later. Anything else holds, however old
+ * it is: it can have a payment. This is about the current sign-up only: an earlier one that
+ * was paid may have used the same row, and a new link overwrote what it said about that.
+ */
+const SPENT_INTENT =
+  "state = 'started' AND expiresAt <= UTC_TIMESTAMP(3) AND email IS NULL AND attempt = 0 AND attemptStartedAt IS NULL AND attemptOrder IS NULL AND sessionId IS NULL AND sessionExpiresAt IS NULL AND userId IS NULL";
 
 /** Everything one decision rests on. Counts and yes or no, no address. */
 export type OldSiteFacts = {
@@ -73,6 +82,7 @@ export type OldSiteFacts = {
   /** Rails deleted whoever had it, and that deletion isn't finished here. */
   readonly openDeletion: boolean;
   readonly accountHere: boolean;
+  /** One that can still lead somewhere. What has run out unpaid goes with them. */
   readonly signupStarted: boolean;
   /** An operator moved a member off or onto the address. */
   readonly moved: boolean;
@@ -127,6 +137,9 @@ const planSchema = z.strictObject({
   railsUserId: z.string().regex(/^[1-9][0-9]{0,19}$/),
   indexRows: z.number().int().nonnegative(),
   feedTokens: z.number().int().nonnegative(),
+  /** Sign-ups at the address that have run out unpaid, and their links and markers. */
+  spentSignups: z.number().int().nonnegative(),
+  spentLinks: z.number().int().nonnegative(),
   refusals: z.number().int().nonnegative(),
 });
 type OldSitePlan = z.infer<typeof planSchema>;
@@ -198,21 +211,29 @@ async function readHere(
       )
     : [];
   const signups = async (at: readonly string[]) => {
-    if (!at.length) return 0;
     const identifiers = at.flatMap((one) => identityTokenIdentifiers(one));
-    const intents = await read(
-      NATIVE_SIGNUP_INTENT_TABLE,
-      `SELECT intentId AS id FROM ${NATIVE_SIGNUP_INTENT_TABLE} WHERE identityHmac IN (${marksFor(at)})`,
-      [...at],
-    );
-    // One that has run out leads nowhere, and nothing says when it is cleared away.
-    const links = await read(
-      "egghead_VerificationToken",
-      `SELECT identifier AS id FROM egghead_VerificationToken WHERE expires > NOW() AND identifier IN (${marksFor(identifiers)})`,
-      identifiers,
-    );
-    return intents.length + links.length;
+    const split = async (table: string, spent: string, column: string, values: string[]) => {
+      const rows =
+        values.length && has(table)
+          ? z
+              .array(z.object({ progress: z.enum(["open", "spent"]) }))
+              .parse(
+                await queryRows(
+                  db,
+                  `SELECT CASE WHEN ${spent} THEN 'spent' ELSE 'open' END AS progress FROM ${table} WHERE ${column} IN (${marksFor(values)})${lock && " FOR UPDATE"}`,
+                  values,
+                ),
+              )
+          : [];
+      const open = rows.filter((row) => row.progress === "open").length;
+      return { open, spent: rows.length - open };
+    };
+    const intents = await split(NATIVE_SIGNUP_INTENT_TABLE, SPENT_INTENT, "identityHmac", [...at]);
+    // A link that has run out leads nowhere either.
+    const links = await split(TOKEN_TABLE, "expires <= NOW()", "identifier", identifiers);
+    return { open: intents.open + links.open > 0, intents: intents.spent, links: links.spent };
   };
+  const ownSignups = await signups([hmac]);
   const watched = [hmac, ...contacts, ...excused.keys()];
   const moves = has(MOVES_TABLE)
     ? z
@@ -252,10 +273,12 @@ async function readHere(
     accountHere: users.length + bound.length + holders.length > 0,
     accountBound: bound.length > 0,
     otherAccountHere: [...users, ...holders].some((id) => !bound.includes(id)),
-    signupStarted: (await signups([hmac])) > 0,
+    signupStarted: ownSignups.open,
+    spentSignups: ownSignups.intents,
+    spentLinks: ownSignups.links,
     moved: movedAt(hmac),
     otherAddressHere:
-      (await signups(contacts)) > 0 ||
+      (await signups(contacts)).open ||
       contacts.some((contact) => movedAt(contact)) ||
       [...excused].some(([contact, accounts]) => movedAt(contact, accounts)),
     blocked: blocks.length > 0,
@@ -473,8 +496,8 @@ async function deletePerson(input: {
     excused,
     refusalsKey,
   };
-  const removed = async (sql: string, expected: number) => {
-    const [result] = await db.execute({ sql, timeout: 5000 }, [plan.railsUserId]);
+  const removed = async (sql: string, expected: number, values = [plan.railsUserId]) => {
+    const [result] = await db.execute({ sql, timeout: 5000 }, values);
     if (z.object({ affectedRows: z.number() }).parse(result).affectedRows !== expected)
       refuse("OLD_SITE_ROWS_CHANGED");
   };
@@ -495,13 +518,28 @@ async function deletePerson(input: {
       now.refusalShared ||
       now.refusals.length !== plan.refusals ||
       now.indexRows !== plan.indexRows ||
-      now.feedTokens !== plan.feedTokens
+      now.feedTokens !== plan.feedTokens ||
+      now.spentSignups !== plan.spentSignups ||
+      now.spentLinks !== plan.spentLinks
     )
       refuse("OLD_SITE_ROWS_CHANGED");
     await appendNativeSuppressions(db, [input.request], input.key);
     await removed(`DELETE FROM ${LEGACY_INDEX_TABLE} WHERE railsUserId = ?`, plan.indexRows);
     if (plan.feedTokens)
       await removed(`DELETE FROM ${FEED_TOKEN_TABLE} WHERE legacyRailsUserId = ?`, plan.feedTokens);
+    if (plan.spentSignups)
+      await removed(
+        `DELETE FROM ${NATIVE_SIGNUP_INTENT_TABLE} WHERE identityHmac = ?`,
+        plan.spentSignups,
+        [plan.hmac],
+      );
+    const identifiers = identityTokenIdentifiers(plan.hmac);
+    if (plan.spentLinks)
+      await removed(
+        `DELETE FROM ${TOKEN_TABLE} WHERE identifier IN (${marksFor(identifiers)})`,
+        plan.spentLinks,
+        identifiers,
+      );
     await deleteRefusals(db, now.refusals);
     await recordLegacyIndexErasure(
       db,
@@ -658,14 +696,18 @@ export async function runOldSiteOnly(
       railsUserId,
       indexRows: here.indexRows,
       feedTokens: here.feedTokens,
+      spentSignups: here.spentSignups,
+      spentLinks: here.spentLinks,
       refusals: here.refusals.length,
     } as const satisfies OldSitePlan;
     const planSha256 = shaOf(planText(drafted));
-    const { indexRows, feedTokens, refusals } = drafted;
+    const { indexRows, feedTokens, spentSignups, spentLinks, refusals } = drafted;
     const counts = {
       indexRows,
       indexRowsElsewhere: here.indexRowsElsewhere,
       feedTokens,
+      spentSignups,
+      spentLinks,
       refusals,
       alsoContactOf: said.alsoContactOf,
       otherAddressesUnowned: said.otherAddressesUnowned,
