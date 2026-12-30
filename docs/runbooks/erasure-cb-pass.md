@@ -232,6 +232,8 @@ The import made one organization for each Rails team account, with its marks on 
 
 An open seat is a grant on the person's membership, whoever it names.
 
+A membership that [`pnpm old-team:member`](old-team-member.md) made (`source` `old_team_member`) counts like one of the import's. That person may never have had an account in Rails: then neither the membership nor the account names a Rails id. If either does, it has to be the same one.
+
 An owner with other people in the organization holds as `NON_PERSONAL_ORGANIZATION`. So does any organization or membership without the import's marks. If the last check before the commit sees that someone joined, the person is held and nothing changes.
 
 ## Read pipeline and scale

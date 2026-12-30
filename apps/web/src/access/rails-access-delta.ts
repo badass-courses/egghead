@@ -22,6 +22,7 @@ import {
   type CarryPlans,
 } from "./bare-pro-carry";
 import type { BlockedPeople } from "./blocked-people";
+import { changedByHand, OLD_TEAM_MEMBER_SOURCE } from "./old-team-mark";
 import type { HandedOverTeam } from "./handed-over";
 import {
   NO_WRITER_PLAN_OPTIONS,
@@ -994,6 +995,37 @@ export function withoutPeople(
     backingGrants: kept(railsExport.backingGrants),
   };
 }
+
+/**
+ * People `pnpm old-team:member` put on an old team or took off one. Rails doesn't know
+ * of it, so the export says the opposite. Somebody deleted in Rails isn't kept: Rails
+ * grants them nothing, and neither does the import.
+ */
+export function changedByHandPeople(
+  railsExport: Pick<RailsAccessExport, "users" | "orphanRailsUserIds">,
+  snapshot: Pick<CbSnapshot, "users" | "memberships" | "exportEmailKeys">,
+): ReadonlySet<string> {
+  const marked = snapshot.memberships.filter((row) => changedByHand(row.fields));
+  if (marked.length === 0) return new Set();
+  const accounts = new Set(marked.map((row) => row.userId));
+  const named = new Set(marked.map((row) => row.fields["legacyRailsUserId"]));
+  const everybody = new Set(railsExport.users.map((user) => user.railsUserId));
+  const theirs = [...ownAccounts(accountsOf(railsExport, snapshot, everybody), snapshot)].flatMap(
+    ([railsUserId, userIds]) =>
+      named.has(railsUserId) || [...userIds].some((userId) => accounts.has(userId))
+        ? [railsUserId]
+        : [],
+  );
+  const orphans = new Set(railsExport.orphanRailsUserIds);
+  return new Set(theirs.filter((railsUserId) => !orphans.has(railsUserId)));
+}
+
+/** Everybody the import leaves as they are, with every row and seat they have. */
+export const heldPeople = (
+  railsExport: Pick<RailsAccessExport, "users" | "orphanRailsUserIds">,
+  snapshot: Pick<CbSnapshot, "users" | "memberships" | "exportEmailKeys" | "blocked">,
+): ReadonlySet<string> =>
+  new Set([...snapshot.blocked.railsUserIds, ...changedByHandPeople(railsExport, snapshot)]);
 
 /** Identity outcomes a person must resolve: they fail the gate. */
 export function identityConflicts(identities: ReadonlyMap<string, IdentityOutcome>) {
@@ -2688,9 +2720,9 @@ function carryPlansOf(
 }
 
 /**
- * Plan the import. People on the block list (`snapshot.blocked`) are held: the plan
- * reads the export as if they weren't in it, and leaves every row and seat they
- * have here as it is.
+ * Plan the import. People on the block list (`snapshot.blocked`) are held, and so is
+ * whoever an operator put on an old team or took off one: the plan reads the export as if
+ * they weren't in it, and leaves every row and seat they have here as it is.
  */
 export function computeDeltaPlan(
   fullExport: RailsAccessExport,
@@ -2698,7 +2730,7 @@ export function computeDeltaPlan(
   nowMs: number,
   options: DeltaPlanOptions = {},
 ): DeltaPlan {
-  const blocked = new Set(snapshot.blocked.railsUserIds);
+  const blocked = heldPeople(fullExport, snapshot);
   const railsExport = withoutPeople(fullExport, blocked);
   const blockedCbUserIds = new Set(
     [...ownAccounts(accountsOf(fullExport, snapshot, blocked), snapshot).values()].flatMap(
@@ -3120,6 +3152,14 @@ export function computeDeltaPlan(
   let activeRailsSeatFlags = 0;
   for (const membership of snapshot.memberships) {
     const source = membership.fields["source"];
+    // Put on the team by an operator. Rails may never have had them, so no hold names them,
+    // but the team's grant reaches them all the same.
+    if (
+      source === OLD_TEAM_MEMBER_SOURCE &&
+      changedByHand(membership.fields) &&
+      membershipGrants(membership)
+    )
+      heldMembershipIds.add(membership.id);
     if (typeof source !== "string" || !RAILS_MEMBERSHIP_SOURCES.has(source)) continue;
     if (!membershipGrants(membership)) continue;
     if (inAdoptedTeam(membership.organizationId)) {

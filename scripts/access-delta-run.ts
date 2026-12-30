@@ -7,6 +7,7 @@ import { createHash } from "node:crypto";
 import {
   ACCESS_DELTA_LAW,
   ALL_ACCESS_TYPE,
+  changedByHandPeople,
   computeDeltaPlan,
   BACKING_SOURCE_TYPES,
   COVER_MARGIN_MS,
@@ -19,6 +20,7 @@ import {
   DELTA_OP_KINDS,
   exportProEquivalent,
   emailKeyFor,
+  heldPeople,
   IDENTITY_OP_KINDS,
   identityConflicts,
   legacyGrantName,
@@ -222,6 +224,8 @@ export interface DeltaAnalysis {
   readonly carriedWithGrant: readonly string[];
   /** People on the block list, whom this plan leaves alone. */
   readonly blockedPeople: readonly BlockedPerson[];
+  /** Rails ids of whoever an operator put on an old team or took off one: left alone too. */
+  readonly changedByHand: readonly string[];
   /** Ops that touch one of them anyway, or an account an erasure emptied. The gate fails on any. */
   readonly blockedOps: BlockedOps;
   /** The moment it was made for. */
@@ -908,6 +912,7 @@ export function analysisForUsers(
     blockedPeople: analysis.blockedPeople.filter((person) =>
       onlyUsers.includes(person.railsUserId),
     ),
+    changedByHand: analysis.changedByHand.filter((railsUserId) => onlyUsers.includes(railsUserId)),
     blockedOps: {
       onBlocked: inRun(analysis.blockedOps.onBlocked),
       onShared: analysis.blockedOps.onShared.map((account) =>
@@ -1050,7 +1055,7 @@ export function analyze(
 ): DeltaAnalysis {
   const pass = options.pass ?? "full";
   // The planner holds them itself; the comparisons below must not miss them either.
-  const unblocked = withoutPeople(railsExport, new Set(snapshot.blocked.railsUserIds));
+  const unblocked = withoutPeople(railsExport, heldPeople(railsExport, snapshot));
   const listOptions = {
     ...(options.seatFlagRulings === undefined ? {} : { seatFlagRulings: options.seatFlagRulings }),
     ...(options.legacyStaleDays === undefined ? {} : { legacyStaleDays: options.legacyStaleDays }),
@@ -1190,6 +1195,9 @@ export function analyze(
     carryProblems: pass === "identity" ? [] : carryRefusals(),
     carriedWithGrant: carriedWithGrant(railsExport, plan, simulated, nowMs),
     blockedPeople: blockedPeople(railsExport, snapshot, nowMs, options.bareProActiveDays),
+    changedByHand: [...changedByHandPeople(railsExport, snapshot)].toSorted(
+      (a, b) => Number(a) - Number(b),
+    ),
     blockedOps: blockedOps(railsExport, plan.ops, snapshot),
     nowMs,
     blockedAccounts,
@@ -2456,6 +2464,10 @@ export function buildReceipt(
       activeWithoutAccess: withoutAccess,
       partlyServed,
       blocked,
+      changedByHand: {
+        count: analysis.changedByHand.length,
+        railsUserIds: analysis.changedByHand,
+      },
     },
     backingGrants: {
       ...backing,
@@ -2660,7 +2672,7 @@ export async function applyAndVerify(
   const withoutAccess = activeForUsers(
     full
       ? activeAccess(
-          withoutPeople(railsExport, new Set(verify.snapshot.blocked.railsUserIds)),
+          withoutPeople(railsExport, heldPeople(railsExport, verify.snapshot)),
           verify.plan,
           verify.snapshot,
           options.analysisNowMs,

@@ -829,6 +829,11 @@ async function main() {
         `access-delta: block_list_no_match 0 people of the export are on the block list, which has ${blocked.entries} entries; ` +
           (blocked.acceptedNoneMatches ? "accepted, the key was checked" : "check the key"),
       );
+    const { changedByHand } = built.proCrossCheck;
+    if (changedByHand.count > 0)
+      console.error(
+        `access-delta: changed_by_hand ${changedByHand.count} left alone (pnpm old-team:member)`,
+      );
     if (pass === "full") {
       console.error(
         `access-delta: carry_bare_pro ${carried.count} on the list${carried.sha256 === null ? "" : ` (sha256 ${carried.sha256})`}, ${carried.problems.count} problems, ${carried.given} given, ${carried.unknownPlans.count} named plans the import doesn't know; ` +

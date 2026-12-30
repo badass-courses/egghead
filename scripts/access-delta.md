@@ -392,6 +392,15 @@ Expected rows preserve the July projection's ids and keys. Subscription metadata
 - backed `pro`: one `egghead_all_access_subscription` row per live backing of a user Rails grants as pro, with source type `rails_gift` (expires with the gift; an end past 2038 means no expiry), `rails_managed_subscription` (expires 30 days after the team's paid-to day, or with it if the team cancelled) or `rails_legacy_subscription` (no expiry; the period end is metadata, and `legacySubscriptionsPastPeriodEnd` counts granted ones already past it). A legacy subscription past `--legacy-stale-days` is held instead. When the backing lapses or the user loses `pro`, the row expires or is revoked like any owned row. The runtime enforces every source's `expiresAt`, including gifts and account subscriptions;
 - bare `pro` (including a holder whose only backing is a stale legacy subscription) signed in within `--bare-pro-active-days`: one `egghead_all_access_subscription` row with source type `rails_bare_pro_active`, keyed on the Rails user id, no expiry, lenient law, with any stale subscription ids in `staleLegacySubscriptionIds`. The sign-in date stays in the plan and receipt, not the row: it would churn an update every run. The window decides only the first grant: a later run keeps the row while Rails keeps the user's `pro` role, and revokes it when the role goes.
 
+### People an operator put on an old team or took off one
+
+`pnpm old-team:member` changes one person on a team that Rails still bills ([runbook](../docs/runbooks/old-team-member.md)). Rails doesn't know of it, so its export still says the opposite, and an import would take the change back. The command leaves a mark on that person's membership row (`oldTeamChange` in its `fields`), and the import leaves whoever has one alone, the way it does with people on the block list: no account, seat, grant, end date or new address for them, and nothing they have here is closed. Their team and their colleagues go on as usual.
+
+- `proCrossCheck.changedByHand` lists them, and the summary has a line `changed_by_hand`. They need no yes, and they aren't on any other list.
+- It goes for everything of theirs, not just the team. A change in Rails that has nothing to do with it doesn't reach them any more. Grants of a running plan still get their dates from the grant writer.
+- Undoing the change takes the mark away, and the next import treats them like anybody else.
+- If the block list has them as well, the rules below count.
+
 ### People on the block list
 
 `egghead_ErasureSuppression` holds the addresses of people whose account was deleted at their request. The import must not bring them back, and they must not stop everybody else. So the plan leaves them alone by name: no account, seat, grant, end date or new address for them, and nothing they still have here is closed. Their team and their colleagues go on as usual.
