@@ -1,5 +1,11 @@
+import {
+  deliveryEnabled,
+  endsDelivery,
+  releasedAddress,
+  requestDelivery,
+} from "./delivery-request";
 import { normalizeSuppressionEmail, suppressionHmac } from "@egghead/core/erasure-suppression";
-import { eq, inArray } from "drizzle-orm";
+import { eq, inArray, sql } from "drizzle-orm";
 import type { MySql2Database } from "drizzle-orm/mysql2";
 import { reportSources, type ProfileChoice } from "../coursebuilder/customer-io";
 import { marketingOptOut as stops } from "../db/marketing-opt-out";
@@ -24,12 +30,17 @@ type Database = {
     config: { isolationLevel: "read committed" },
   ): Promise<T>;
 };
-type SaveOptions = { retries?: number; confirmedRestartKey?: string };
+type SaveOptions = {
+  afterCommit?: (work: Promise<void>) => void;
+  retries?: number;
+  confirmedRestartKey?: string;
+};
 type Refusal = Report & { contacts?: string[]; profiles?: string[]; checks?: ProfileChoice[] };
 type Row = typeof stops.$inferSelect;
 type Target = Pick<Row, "kind" | "identifier">;
 type Result =
   | "replay"
+  | "superseded"
   | "blocked"
   | "covered"
   | "conflict-recheck"
@@ -165,6 +176,15 @@ async function save(
     (await linkedElsewhere(tx, targets, rows));
   let pending = false;
   let ready = remaining;
+  if (report.kind === "refusal" && report.direct && report.time !== null) {
+    const at = report.time * 1000;
+    const later = rows.filter((r) => r.endedAt && r.endedAt.getTime() > at);
+    // One person's click cannot override a different person's refusal.
+    // A release applies only to the mailbox, even on a consistent report.
+    if (!conflict && later.some((r) => !releasedAddress(r))) return "superseded";
+    ready = remaining.filter((target) => !later.some((r) => sameTarget(r, target)));
+    if (!conflict && !ready.length) return "superseded";
+  }
   if (report.kind === "preferences") {
     if (
       !conflict &&
@@ -225,6 +245,37 @@ async function save(
   return conflict ? "conflict" : "saved";
 }
 
+// With only an address the first job is the only way to find a profile.
+// A retry must match the saved hash and cannot reopen an ended choice.
+async function reportDelivery(tx: Tx, result: Result, report: Refusal) {
+  if (!deliveryEnabled() || (result !== "saved" && result !== "replay")) return undefined;
+  const rows = await tx
+    .select({
+      id: stops.id,
+      kind: stops.kind,
+      identifier: stops.identifier,
+      source: stops.source,
+      originalId: stops.originalId,
+      endedAt: stops.endedAt,
+      endReason: stops.endReason,
+      delivered: sql<number>`deliveredAt IS NOT NULL`,
+    })
+    .from(stops)
+    .where(eq(stops.eventKey, report.key))
+    .orderBy(stops.id)
+    .for("update");
+  const originals = rows.filter((r) => !r.originalId);
+  const work = originals.find((r) => r.source === reportSources.refusal && !r.endedAt);
+  if (!work || work.delivered || originals.some(endsDelivery)) return undefined;
+  const required = originals.every((r) => r.kind === "address");
+  if (result === "replay" && !required) return undefined;
+  const address = report.addresses[0];
+  const hash = address && (await suppressionHmac(address, marketingKey()));
+  const saved = originals.some((r) => !r.endedAt && r.kind === "address" && r.identifier === hash);
+  if (required && (!saved || !address || (await erased(tx, address)))) return undefined;
+  return { id: work.id, required, address: saved ? address : undefined };
+}
+
 export async function saveReport(
   db: Database,
   report: Refusal,
@@ -235,14 +286,23 @@ export async function saveReport(
     throw new Error("Reports unavailable");
   signal?.throwIfAborted();
   try {
-    return await db.transaction(
+    const { result: outcome, delivery: work } = await db.transaction(
       async (tx) => {
         const result = await save(tx, report, options, signal);
+        const delivery = await reportDelivery(tx, result, report);
         signal?.throwIfAborted();
-        return result;
+        return { result, delivery };
       },
       { isolationLevel: "read committed" },
     );
+    if (outcome === "superseded") console.info("marketing_report count=1 superseded");
+    if (work) {
+      const { id, address, required } = work;
+      const send = requestDelivery(id, { key: report.key, address, required });
+      if (options.afterCommit && !required) options.afterCommit(send);
+      else await send;
+    }
+    return outcome;
   } catch (error) {
     const retries = options.retries ?? 2;
     const safe = marketingError(error);

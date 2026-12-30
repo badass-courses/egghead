@@ -1,5 +1,7 @@
 import { normalizeSuppressionEmail } from "@egghead/core/erasure-suppression";
 import { z } from "zod";
+import { deliveryEnabled } from "../marketing/delivery-request";
+import { mapInOrder } from "../subscriptions/grants/in-order";
 import { reportAddress, reportId, reportsEnabled, type Report } from "../marketing/report";
 import { marketingEnabled, maySendMarketing, type MarketingPerson } from "../marketing/opt-out";
 
@@ -15,7 +17,7 @@ export const customerIoSources = {
   live: [reportSources.refusal, reportSources.conflict, "customerio-nightly"],
 } as const;
 
-/** There is no Customer.io producer today. Future identify adapters must enter
+/** Identify adapters must enter
  * here before emitting an event or creating/updating a marketing profile.
  * Account access, self-service sign-in and renewal notices grant no permission.
  */
@@ -61,9 +63,10 @@ const preferences = z.object({
     .optional(),
 });
 
-async function readCustomer(path: string): Promise<unknown> {
+async function readCustomer(path: string, forStop = false): Promise<unknown> {
   const key = process.env["CUSTOMERIO_APP_API_KEY"];
-  if (!reportsEnabled() || !key?.trim()) throw new Error("Reader unavailable");
+  if (!(forStop ? deliveryEnabled() : reportsEnabled()) || !key?.trim())
+    throw new Error("Reader unavailable");
   const response = await fetch("https://api.customer.io/v1/customers" + path, {
     headers: { Authorization: "Bearer " + key },
     redirect: "error",
@@ -189,4 +192,95 @@ export async function readPreference(report: Report) {
       profile: profiles[0] ?? "",
     },
   } as const;
+}
+
+// Keep explicit choices, including string flags, without other profile fields.
+const stored = z.object({
+  channels: z
+    .object({
+      email: flag.optional(),
+      sms: flag.optional(),
+      push: flag.optional(),
+      in_app: flag.optional(),
+    })
+    .optional(),
+  topics: z.record(z.string().regex(/^topic_[0-9]+$/), flag).optional(),
+});
+const profileNumber = z.string().regex(/^[a-zA-Z0-9_-]{1,255}$/);
+
+function oneValue(values: (string | null | undefined)[]) {
+  const present = new Set(values.filter((value): value is string => !!value));
+  if (present.size > 1) throw new Error("Inconsistent identity");
+  return [...present][0] ?? "";
+}
+
+export async function deliveryProfile(id: string, by: "contact" | "cio") {
+  if (!reportId(id)) throw new Error("Missing identifier");
+  const response = await readCustomer(
+    "/" + encodeURIComponent(id) + "/attributes" + (by === "cio" ? "?id_type=cio_id" : ""),
+    true,
+  );
+  if (response === null) return null;
+  const found = z.object({ customer }).parse(response).customer;
+  const { identifiers, attributes } = found;
+  const cioId = profileNumber.parse(
+    oneValue([identifiers?.cio_id, attributes.cio_id, found.cio_id]),
+  );
+  const contact = oneValue([identifiers?.id, found.id]);
+  const email = reportAddress(oneValue([identifiers?.email, attributes.email, found.email]));
+  if (!email || (by === "cio" ? cioId : contact) !== id || (contact && !reportId(contact)))
+    throw new Error("Unverified profile");
+  const raw = attributes.cio_subscription_preferences;
+  const settings = stored.parse(!raw ? {} : typeof raw === "string" ? JSON.parse(raw) : raw);
+  const choices =
+    Object.keys(settings.channels ?? {}).length || Object.keys(settings.topics ?? {}).length
+      ? settings
+      : null;
+  const global = found.unsubscribed ?? attributes.unsubscribed;
+  if (global == null) throw new Error("Missing unsubscribe flag");
+  if (attributes.unsubscribed != null && String(global) !== String(attributes.unsubscribed))
+    throw new Error("Inconsistent unsubscribe flag");
+  return {
+    cioId,
+    contact,
+    email,
+    choices,
+    readAt: new Date(),
+    stopped: choice(found) === "off",
+    marked: global === true || global === "true",
+  };
+}
+export type DeliveryProfile = NonNullable<Awaited<ReturnType<typeof deliveryProfile>>>;
+
+export async function deliveryProfilesByEmail(email: string) {
+  const spellings = [...new Set([email, normalizeSuppressionEmail(email)])];
+  const groups = await mapInOrder(spellings, async (spelling) => {
+    const result = await readCustomer("?email=" + encodeURIComponent(spelling), true);
+    return results.parse(result).results.map((row) => profileNumber.parse(row.cio_id));
+  });
+  return [...new Set(groups.flat())];
+}
+
+// Track v1 requires the cio_ prefix for a provider number. No other
+// identifier goes in the path or body, even when a profile is missing.
+export async function markStopped(person: DeliveryProfile) {
+  const site = process.env["CUSTOMERIO_TRACK_SITE_ID"];
+  const key = process.env["CUSTOMERIO_TRACK_API_KEY"];
+  if (!deliveryEnabled() || !site?.trim() || !key?.trim() || person.marked)
+    throw new Error("Update unavailable");
+  const response = await fetch(
+    "https://track.customer.io/api/v1/customers/cio_" + profileNumber.parse(person.cioId),
+    {
+      method: "PUT",
+      redirect: "error",
+      cache: "no-store",
+      signal: AbortSignal.timeout(5000),
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Basic " + Buffer.from(site + ":" + key).toString("base64"),
+      },
+      body: JSON.stringify({ unsubscribed: true, _update: true }),
+    },
+  );
+  if (response.status !== 200) throw new Error("Update unavailable");
 }

@@ -1,6 +1,6 @@
 # Marketing opt-outs
 
-Both settings default to off. Keep them off when deploying this change.
+The marketing settings default to off. Keep them off when deploying this change.
 Sign-in links, receipts and renewal notices use their own mail rules.
 
 ## Before enabling
@@ -175,13 +175,8 @@ The two new POST routes are closed.
 Old unsubscribe links on `app.egghead.io` lead to the contact page until
 this setting is on, then to `/unsubscribed`.
 
-**The pages alone cannot stop delivery at Customer.io.** Before enabling them,
-the provider integration must resolve each contact and signed-in member
-separately, record delivery work with the choice and start it immediately.
-Retry failed updates until readback confirms the change. Recheck ownership,
-deletion blocks and newer choices before each attempt. Recover missed work
-hourly and compare the lists nightly. Prove the stop and the return to mail
-with test recipients before the release operator sets
+**The pages alone cannot stop delivery at Customer.io.** Prove the stop,
+recovery and comparison with test recipients before the release operator sets
 `EGGHEAD_MARKETING_PAGES=true`. The site needs permission to read and update
 the list as well as insert rows. This setting requires the existing list
 switch and keys. It never enables marketing sends.
@@ -216,6 +211,87 @@ after retry, and navigation after saving and undoing.
 TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx scripts/marketing-pages.browser.ts
 ```
 
+## Delivering stops
+
+Leave `EGGHEAD_MARKETING_DELIVERY` unset. It controls only the stop.
+Read-only hosts and sites without the list switch cannot run the writer.
+Keep `EGGHEAD_MARKETING_CONFIRM` and `EGGHEAD_MARKETING_LIST_VERIFIED` off.
+Use Support for a return to mail until restoration and readback are available.
+This writer adds profile rows that an earlier receipt cannot cover. It issues
+no undo offer if both delivery and confirmation are enabled.
+
+Before activation, verify the [delivery schema](migrations/0002-marketing-delivery.sql)
+and [completion timestamp](migrations/0003-marketing-delivered.sql). Run fresh
+erasure dry runs with tools that cover saved choices for both site and
+old-site-only accounts. Check the marker, both list keys, read, insert and
+update permissions, the read-only `CUSTOMERIO_APP_API_KEY` and the separate
+`CUSTOMERIO_TRACK_SITE_ID` and `CUSTOMERIO_TRACK_API_KEY`. Verify monitoring
+and the nightly comparison. Test with approved profiles only.
+
+Have the firewall rate limit in place when delivery starts. Cover only
+`POST /api/marketing/unsubscribe` and `POST /api/marketing/confirm`. Keep
+`/api/marketing/cio` outside this rule. Verify the response offers Support
+even without JavaScript and test visits from a shared network.
+
+With `EGGHEAD_MARKETING_DELIVERY=true`, verify that Inngest registered
+`marketing-deliver` and `marketing-recover`. Each page or report transaction
+records the work in the refusal itself. After commit the job gets a local
+row ID. For a report it may also get an encrypted lookup bound to that row
+and event, only for an address saved in that event. The writer verifies
+the address hash and records matching profile numbers. It never delivers
+an import, a copy or an unresolved conflict.
+The contact and signed-in reader stay separate. A link click alone adds
+only a verified profile number. A provider report can also link a verified
+account and address. A later signup cannot claim an earlier contact or
+profile refusal. A signed-in page refusal can follow the same account
+through recorded address changes. Check the current address and owner
+under lock. Keep the original address row unchanged.
+
+The writer checks the current choice and ownership under lock on each side
+of the update. It preserves the first explicit topic and channel choices
+before a mark and never repoints them. A page press requires a global
+stop. A provider report can also confirm an existing channel or topic
+stop without an update. Only the provider number goes in the Track
+path. The update sets only `unsubscribed` and `_update` to true. Read back the
+same profile, contact, address and stop. Retry unresolved stops at one, five
+and thirty minutes. Never create, unblock or rename a profile.
+
+Set `deliveredAt` on the work row under lock once every profile confirms.
+A new refusal starts with an empty timestamp. A repeat press checks all
+open page events again, even after delivery. Save a fresh event if none
+of the member’s open page events covers the current address. A release
+ends only the old address row. Never search by that address after release.
+When the signed-in member's unchanged address still has no profile at
+thirty minutes, record completion and log the outcome. Review a missing
+link contact, a vanished profile or an empty search after a move.
+
+Every five minutes check pending starts from the last six hours. Also
+check open refusals affected by a recent end, even if already delivered.
+Hourly, retry pending page and report events from the last seven days.
+Older refusals stay in the list. `marketing:compare` checks the provider
+export against our list. Separately check our open refusals against the
+provider for missing stops, including refusals over seven days old.
+Watch for `marketing-recovery` or three hours without an hourly completion.
+Review `marketing-delivery-` alerts by local row ID. For an unconfirmed
+stop, verify the provider record and the current refusal before repair.
+Retry a failed save of preferences before marking. On the last attempt a
+`choices` alert means the stop took priority. Review preferences manually
+before restoring mail. An `ended-after-mark` alert needs immediate review
+of the latest choice and provider state. Never restore mail automatically.
+The scans skip events with only a hashed address. If the job exhausts its
+attempts before recording a profile, use the full comparison to resolve it.
+
+For a missing page contact use the reader and a fresh file in a private
+directory outside the checkout. The command writes only the contact number
+with mode 0600. It prints nothing. Check its exit status before using the file.
+
+```sh
+pnpm --silent marketing:contact --row "$row" --output "$private_file"
+```
+
+To pause updates, unset delivery and verify the jobs are disabled. Keep
+the local refusals and reconcile all open choices before resuming.
+
 ## Customer.io reports
 
 Leave `EGGHEAD_MARKETING_CIO_REPORTS` unset. This keeps
@@ -244,9 +320,13 @@ drain pending checks and unset the switch. A disabled webhook misses events.
   first failure's deadline, even if later attempts give a later date.
 - A missing or blank metric counts as an unsubscribe. Save a contact ID,
   a profile ID or a keyed address hash even if there is no member.
-  A recipient makes it a direct unsubscribe, even for an unknown address
-  or a late report that predates a click to resume. Store every usable
-  identifier. A retry of the same saved event never reopens it.
+  A recipient and a reliable time make it a direct unsubscribe, even
+  for an unknown address. A later click to resume mail supersedes a
+  consistent report. A later mailbox release supersedes only that address.
+  When identities conflict, leave out only those with a later end, save
+  the other refusals separately and raise the conflict alert.
+  Without a reliable time, check the current profile first. A retry of
+  the same saved event never reopens it.
 - A report without a recipient may repeat our own mark. Queue a fresh
   profile read for every such unsubscribe and every preference change,
   regardless of timestamp. Acknowledge only after the job is accepted.
@@ -265,9 +345,12 @@ drain pending checks and unset the switch. A disabled webhook misses events.
   `marketing-report-identity` or `marketing-report-unknown` alert. A missing
   profile also raises the identity alert. On `marketing-report-blocked`,
   check the deletion record. Leave the address out of the list.
-- An unsaved refusal or failed job handoff gets 500 for retry. A committed
-  refusal needs no job for acknowledgement. The request budget is 3.5
-  seconds. Bodies over 256 KiB get 413 without an alert.
+- An unsaved refusal gets 500 for retry. With delivery enabled, an
+  address-only refusal needs job acceptance before acknowledgement.
+  A failed handoff gets 500. A matching replay can resend the encrypted
+  lookup while that refusal is pending. Other direct reports can hand
+  off after acknowledgement. The request budget is 3.5 seconds.
+  Bodies over 256 KiB get 413 without an alert.
 - The job receives an encrypted lookup and a safe event reference. It
   reads the current profile by contact ID, profile ID or address. A global
   unsubscribe or a disabled email channel always counts as a refusal.

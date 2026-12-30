@@ -2,6 +2,8 @@ import { isReadOnlyBeta } from "../runtime";
 import { inngest } from "./client";
 import { disputePathCheck } from "./dispute-path-check";
 import { marketingPreferenceCheck } from "./marketing-preferences";
+import { marketingDeliver, marketingRecover } from "./marketing-delivery";
+import { deliveryEnabled } from "../marketing/delivery-request";
 import { reportsEnabled } from "../marketing/report";
 import { grantConfigurationRecovery } from "./grant-configuration-recovery";
 import { nativeSignupRetention } from "./native-signup-retention";
@@ -31,6 +33,7 @@ export const inngestConfig = {
         nativeSignupRetention,
         teamOverCapacitySweep,
         ...(reportsEnabled() ? [marketingPreferenceCheck] : []),
+        ...(deliveryEnabled() ? [marketingDeliver, marketingRecover] : []),
         ...(localWorkshopPurchasesEnabled() ? [stripeWorkshopLocalPurchase] : []),
       ],
 };

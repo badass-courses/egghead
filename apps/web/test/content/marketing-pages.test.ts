@@ -61,7 +61,7 @@ it.each([contact, "co_0123456789abcdef1234"])(
     expect(api.database).not.toHaveBeenCalled();
     const answer = await stop(send("cio_id", id));
     expect(await answer.text()).toContain("You’ve been unsubscribed");
-    expect(api.unsubscribe).toHaveBeenCalledWith({}, id, null);
+    expect(api.unsubscribe).toHaveBeenCalledWith({}, id, null, expect.any(Function));
   },
 );
 it("only the three topic links need a click, including mixed case and repeated lists", async () => {
@@ -179,7 +179,12 @@ it.each([undefined, "", "1", "TRUE", " true", "false"])(
     vi.stubEnv("EGGHEAD_MARKETING_CONFIRM", setting);
     const seen = await wayBack();
     expect(seen.status).toEqual([200, 200, 403]);
-    expect(api.unsubscribe).toHaveBeenCalledExactlyOnceWith({}, contact, "member");
+    expect(api.unsubscribe).toHaveBeenCalledExactlyOnceWith(
+      {},
+      contact,
+      "member",
+      expect.any(Function),
+    );
     expect(seen.receipt).toContain("You’ve been unsubscribed");
     expect(seen.receipt).toContain(`If this was a mistake, please email ${support}.`);
     for (const page of [seen.offer, seen.post]) {
@@ -228,7 +233,7 @@ it("a signed-in visitor sees both recipients and can only undo with the proof fr
   api.session.mockResolvedValue({ id: "member" });
   api.unsubscribe.mockResolvedValue({ view: "saved", signedIn: true, proof });
   const first = await (await stop(send("cio_id", contact))).text();
-  expect(api.unsubscribe).toHaveBeenCalledWith({}, contact, "member");
+  expect(api.unsubscribe).toHaveBeenCalledWith({}, contact, "member", expect.any(Function));
   expect(first).toContain(
     "That’s for the account you’re signed in with, and for the address this link was sent to.",
   );
