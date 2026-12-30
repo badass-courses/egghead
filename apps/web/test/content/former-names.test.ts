@@ -18,6 +18,8 @@ vi.mock("../../src/content/course", () => ({
   getCourseStaticParams: vi.fn(),
 }));
 vi.mock("../../src/content/old-address", () => ({ oldAddressTarget: io.list }));
+// The ending of an address has its own tests in renamed-post.test.ts.
+vi.mock("../../src/content/renamed-post", () => ({ renamedPost: async () => null }));
 vi.mock("../../src/content/old-lesson-address", () => ({ otherContentPath: io.other }));
 vi.mock("../../src/content/podcast", () => ({
   getPodcastShowBySlug: io.show,
