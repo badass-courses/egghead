@@ -262,7 +262,9 @@ it("a failed restart offers a restart with the original proof", async () => {
 it("a signed-out reader can get help if mail keeps coming", async () => {
   const html = await (await stop(send("cio_id", contact))).text();
   expect(html).toContain("An email that’s already on its way may still arrive.");
-  expect(html).toContain(`If they keep coming, email ${support} and we’ll stop them.`);
+  expect(html).toContain(
+    `If they keep coming, email ${support} from the address that gets them, and we’ll stop them.`,
+  );
   const question = (await visit("cio_id=" + contact).text()).split("<script")[0];
   expect(question).toContain("You’ll still get receipts");
   expect(question).toContain(`Questions? Email ${support}.`);
@@ -274,10 +276,10 @@ it("a signed-in visitor sees both recipients and can only undo with the proof fr
   const first = await (await stop(send("cio_id", contact))).text();
   expect(api.unsubscribe).toHaveBeenCalledWith({}, contact, "member");
   expect(first).toContain(
-    "This covers the account you’re signed in with and the address we sent this email to.",
+    "An email that’s already on its way may still arrive. This covers the account you’re signed in with and the address your email came to.",
   );
   expect(first).toContain("If another address still gets our emails");
-  expect(first).not.toContain("An email that’s already on its way");
+  expect(first).not.toContain("If they keep coming");
   expect(first).toContain('name="proof" value="' + proof + '"');
   expect(first).not.toContain(contact);
   api.unsubscribe.mockResolvedValue({ view: "saved", signedIn: true });

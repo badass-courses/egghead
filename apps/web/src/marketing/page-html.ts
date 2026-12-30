@@ -47,7 +47,7 @@ function content(page: Page): string {
     case "saved":
       return `<h1>You’ve been unsubscribed from egghead’s newsletters, announcements and offers.</h1>
         <p>${receipts}</p>
-        ${page.signedIn ? `<p>This covers the account you’re signed in with and the address we sent this email to. If another address still gets our emails, please email ${support} and we’ll take it off the list.</p>` : `<p>An email that’s already on its way may still arrive. If they keep coming, email ${support} and we’ll stop them.</p>`}
+        <p>An email that’s already on its way may still arrive. ${page.signedIn ? `This covers the account you’re signed in with and the address your email came to. If another address still gets our emails, please email ${support} and we’ll take it off the list.` : `If they keep coming, email ${support} from the address that gets them, and we’ll stop them.`}</p>
         <div class="after">If this was a mistake, ${page.proof ? `you can ${form({ proof: page.proof }, "get our emails again", true)}.` : `please email ${support}.`}</div>`;
     case "topic":
       return `${topicHeading}
@@ -99,14 +99,9 @@ function script(page: Page, nonce: string) {
     const initial = result.querySelector("form");
     if (!window.fetch || !window.AbortController || !window.URLSearchParams ||
         !window.FormData || !initial.querySelector("template").content) return;
-    const question = initial.elements.cio_id && location.pathname === "/unsubscribed"
-      ? result.cloneNode(true) : null;
-    let confirmation;
-    let askWhenRestored = false;
+    const first = result.cloneNode(true);
     let busy = false;
     function askOnReturn() {
-      if (!question) return;
-      askWhenRestored = true;
       if (result.dataset.choice === "auto") {
         history.replaceState(null, "", "/unsubscribed?cio_id=" +
           encodeURIComponent(initial.elements.cio_id.value) + "&ask=1");
@@ -125,8 +120,7 @@ function script(page: Page, nonce: string) {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 10000);
       try {
-        const undo = question && form.elements.proof;
-        if (undo) askOnReturn();
+        if (form.elements.proof) askOnReturn();
         const response = await fetch(form.getAttribute("action"), {
           method:"POST", body:new URLSearchParams(new FormData(form)),
           signal:controller.signal, redirect:"error", keepalive:true
@@ -140,12 +134,6 @@ function script(page: Page, nonce: string) {
           return;
         }
         if (!saved) throw new Error();
-        askWhenRestored = false;
-        if (undo && saved.dataset.choice === "confirmed") {
-          // Back from an undo must show the question, even without a new GET.
-          confirmation = saved;
-          history.pushState(null, "", "/confirmed");
-        }
         show(saved);
       } catch {
         // A firewall can return plain text. Reuse this form, including its
@@ -170,11 +158,10 @@ function script(page: Page, nonce: string) {
       event.preventDefault();
       save(event.target, true);
     });
-    addEventListener("popstate", () => {
-      if (confirmation) show(location.pathname === "/confirmed" ? confirmation : question);
-    });
+    // A later visit in this tab may have changed the choice. Restore the
+    // original form without repeating the request or replaying an answer.
     addEventListener("pageshow", event => {
-      if (event.persisted && askWhenRestored) show(question);
+      if (event.persisted) show(first);
     });
     ${page.view === "auto" ? automatic : ""}
   })();

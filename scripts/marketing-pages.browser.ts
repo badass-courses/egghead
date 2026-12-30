@@ -36,10 +36,6 @@ const harness = `<!doctype html><meta charset="utf-8"><title>Mail page checks</t
       doc().readyState === "complete", "missing form on " + path);
     const undo = label === "get our emails again";
     const opened = undo ? before + ",stop" : before;
-    if (undo) {
-      frame.contentWindow.dispatchEvent(new PageTransitionEvent("pageshow", {persisted:true}));
-      check(receipt() && button()?.innerText === label, "restored receipt lost undo");
-    }
     await calls(opened);
     const stop = operation === "stop";
     const title = stop ? "We couldn’t unsubscribe you yet." : "We couldn’t turn your emails back on yet.";
@@ -58,14 +54,24 @@ const harness = `<!doctype html><meta charset="utf-8"><title>Mail page checks</t
     button().click();
     await wait(() => stop ? receipt() : heading().startsWith("You’ll get"), "retry failed on " + path);
     await calls(opened + ("," + operation).repeat(3));
+    restore();
+    check(path === "/confirmed" ? heading() === "Do you want our emails again?" : question(),
+      "restored an outdated answer on " + path);
+    await calls(opened + ("," + operation).repeat(3));
     report.textContent += "\\nPASS — 429, retry and success for " + label;
   }
-  async function undoAndGoBack(expected) {
+  function restore() {
+    frame.contentWindow.dispatchEvent(new PageTransitionEvent("pageshow", {persisted:true}));
+  }
+  async function undo(expected) {
     await wait(receipt, "no receipt");
     button().click();
     await wait(() => heading().startsWith("You’ll get"), "undo failed");
-    frame.contentWindow.history.back();
-    await wait(question, "Back should ask before saving");
+    check(doc().location.pathname === "/unsubscribed" && doc().location.search.includes("ask=1"),
+      "undo should stay on the question page");
+    await calls(expected);
+  }
+  async function reloadQuestion(expected) {
     const previous = doc();
     frame.contentWindow.location.reload();
     await wait(() => doc() !== previous && doc().readyState === "complete" && question(), "reload should ask");
@@ -88,15 +94,30 @@ const harness = `<!doctype html><meta charset="utf-8"><title>Mail page checks</t
     check(!doc().querySelector("img").complete, "expected a pending image");
     await fetch("/release");
     await wait(() => doc().readyState === "complete", "logo did not finish");
-    await undoAndGoBack("stop,stop,undo");
-    report.textContent += "\\nPASS — pending logo, undo, Back and reload";
+    await undo("stop,stop,undo");
+    await reloadQuestion("stop,stop,undo");
+    report.textContent += "\\nPASS — pending logo, undo and reload";
 
+    frame.src = "/away";
+    await wait(() => doc().location.pathname === "/away" && doc().readyState === "complete", "missing previous page");
     frame.src = link + "&fail";
     await wait(() => button()?.innerText === "Try again", "no retry");
     check(frame.contentWindow.location.search.includes("ask=1"), "automatic retry in history");
     button().click();
-    await undoAndGoBack("stop,stop,undo,stop,stop,undo");
-    report.textContent += "\\nPASS — retry, undo, Back and reload";
+    const untilUndo = "stop,stop,undo,stop,stop,undo";
+    await undo(untilUndo);
+    frame.contentWindow.history.back();
+    await wait(() => doc().location.pathname === "/away", "Back should leave the undo");
+    frame.contentWindow.history.forward();
+    await wait(() => question() && doc().readyState === "complete", "Forward should ask");
+    await calls(untilUndo);
+    button().click();
+    await wait(receipt, "no receipt after unsubscribing again");
+    await calls(untilUndo + ",stop");
+    restore();
+    check(question(), "restored receipt should ask");
+    await calls(untilUndo + ",stop");
+    report.textContent += "\\nPASS — retry, undo, Back, Forward, another stop and restore";
 
     frame.src = link + "&refused";
     await wait(() => heading().startsWith("We couldn’t unsubscribe"), "no refusal page");

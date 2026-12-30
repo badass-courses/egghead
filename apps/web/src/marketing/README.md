@@ -204,8 +204,9 @@ contact. A signed-in account has its own event even if the link was
 forwarded. A ten-minute receipt in the form lets that visit take back just
 the choices it saved. A second visit invalidates the first receipt.
 Further reloads keep the same two open page refusals. When the browser
-reports a history visit, Back asks before saving again. A receipt restored
-from memory still works until used, expired or superseded.
+reports a history visit, Back asks before saving again. A page restored
+from memory shows its initial form. Undo shows its answer in place, so
+Back leaves the page and Forward returns to the question without saving.
 A signed-in member can also confirm their own choices on `/confirmed`.
 Other owners, unresolved profiles and deletion blocks need Support.
 With scripts, a 429 on either form offers Support and a button to retry
@@ -216,7 +217,8 @@ old pages, unset only the pages setting and keep processing saved choices.
 For the browser test, run the following command at the repository root and
 open the local URL it prints. The checks use simulated POST responses.
 They cover a blocked script, a slow logo, a refused form, repeated 429s,
-keyboard focus after retry, and navigation after saving and undoing.
+keyboard focus after retry, Back, Forward, reload and restoring a page
+from memory after a choice.
 
 ```sh
 TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx scripts/marketing-pages.browser.ts
