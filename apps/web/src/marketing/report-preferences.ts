@@ -1,28 +1,18 @@
-import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
+import { openLookup, sealLookup } from "./job-lookup";
 import { readPreference } from "../coursebuilder/customer-io";
 import { getEggheadDatabase } from "../db/adapter";
-import { eventDigest, marketingEnabled } from "./opt-out";
+import { marketingEnabled } from "./opt-out";
 import { reportAlert, reportsEnabled, type Report } from "./report";
 import { recordedReport, saveReport } from "./report-save";
 
 // An address can be the only way to find a profile. Neither the job nor its
 // step history should expose it. Keep only the fields needed for this check.
-const jobKey = () => Buffer.from(eventDigest("marketing-preference-job-v1"), "hex");
-
+const purpose = "marketing-preference-job-v1";
 export function sealPreference(report: Report) {
-  const iv = randomBytes(12);
-  const cipher = createCipheriv("aes-256-gcm", jobKey(), iv);
-  const bytes = cipher.update(JSON.stringify(report), "utf8");
-  return Buffer.concat([iv, bytes, cipher.final(), cipher.getAuthTag()]).toString("base64url");
+  return sealLookup(purpose, JSON.stringify(report));
 }
-
 function openPreference(payload: string): Report {
-  const bytes = Buffer.from(payload, "base64url");
-  const reader = createDecipheriv("aes-256-gcm", jobKey(), bytes.subarray(0, 12));
-  reader.setAuthTag(bytes.subarray(-16));
-  return JSON.parse(
-    Buffer.concat([reader.update(bytes.subarray(12, -16)), reader.final()]).toString("utf8"),
-  );
+  return JSON.parse(openLookup(purpose, payload));
 }
 
 export async function checkPreference(payload: string, after?: "recheck" | "awaiting-refusal") {

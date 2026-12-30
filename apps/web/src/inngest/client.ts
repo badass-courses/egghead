@@ -1,3 +1,4 @@
+import type { DeliveryEvents } from "../marketing/delivery-request";
 import type { WebMembershipEvents } from "../subscriptions/membership-events";
 import type { MarketingReportEvents } from "../marketing/report";
 import type { CourseBuilderCoreEvents } from "@coursebuilder/core/events";
@@ -10,6 +11,7 @@ export const inngest = new Inngest({
     CourseBuilderCoreEvents &
       EggheadSubscriptionEvents &
       WebMembershipEvents &
+      DeliveryEvents &
       MarketingReportEvents
   >(),
 });

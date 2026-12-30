@@ -1,4 +1,5 @@
 import { watchSessionRead } from "../coursebuilder/session-read";
+import { after } from "next/server";
 import { getEggheadDatabase } from "../db/adapter";
 import { getEggheadRuntime } from "../runtime";
 import { EGGHEAD_ORIGIN } from "../routing/rails-host";
@@ -97,7 +98,7 @@ export async function mailPost(request: Request, operation: "confirm" | "unsubsc
     const userId = await member();
     const db = getEggheadDatabase();
     if (contact) {
-      const saved = await unsubscribe(db, contact, userId);
+      const saved = await unsubscribe(db, contact, userId, after);
       if (!mailRestartEnabled()) delete saved.proof;
       return mailPage(saved);
     }

@@ -1,4 +1,4 @@
-import { char, datetime, index, uniqueIndex, varchar } from "drizzle-orm/mysql-core";
+import { char, datetime, index, json, uniqueIndex, varchar } from "drizzle-orm/mysql-core";
 import { mysqlTable } from "./mysql-table";
 
 // The manual migration pins ascii_bin for exact identifier comparisons.
@@ -24,4 +24,15 @@ export const marketingOptOut = mysqlTable(
     match: index("MarketingOptOut_match").on(row.identifier, row.kind, row.endedAt),
     original: index("MarketingOptOut_original").on(row.originalId),
   }),
+);
+
+export const marketingSavedChoice = mysqlTable(
+  "MarketingSavedChoice",
+  {
+    cioId: varchar("cioId", { length: 255 }).primaryKey(),
+    choices: json("choices").notNull(),
+    readAt: datetime("readAt", { fsp: 3 }).notNull(),
+    refusalId: char("refusalId", { length: 36 }).notNull(),
+  },
+  (row) => ({ refusal: index("MarketingSavedChoice_refusal").on(row.refusalId) }),
 );

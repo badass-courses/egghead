@@ -84,7 +84,7 @@ export const APPROVAL = "EGGHEAD_OLD_TEAM_MEMBER_APPROVED";
 /** What a closed grant says about who closed it, where the import names itself. */
 const CLOSED_BY = "old_team_member";
 
-async function select<Row>(
+export async function select<Row>(
   db: Connection,
   row: z.ZodType<Row>,
   sql: string,
@@ -93,7 +93,7 @@ async function select<Row>(
   const [rows] = await db.query(sql, [...values]);
   return z.array(row).parse(rows);
 }
-const json = z.preprocess(
+export const json = z.preprocess(
   (value) => (typeof value === "string" ? JSON.parse(value) : (value ?? {})),
   z.record(z.string(), z.unknown()),
 );
@@ -264,7 +264,7 @@ const userRow = z.object({
   legacyRailsUserId: z.string().nullable(),
 });
 type User = z.infer<typeof userRow>;
-const usersBy = (db: Connection, column: "id" | "email", value: string, lock: boolean) =>
+export const usersBy = (db: Connection, column: "id" | "email", value: string, lock: boolean) =>
   select(
     db,
     userRow,
@@ -272,6 +272,24 @@ const usersBy = (db: Connection, column: "id" | "email", value: string, lock: bo
     `SELECT id, email, role, fields, legacyRailsUserId FROM egghead_User WHERE ${column} = ?${lock ? " FOR UPDATE" : ""}`,
     [value],
   );
+
+/** Banned, erased, or with an address nobody can sign in with. */
+export function cannotSignIn(user: User) {
+  const canonical = parseBetaAuthEmail(user.email);
+  return (
+    user.role === "banned" ||
+    [true, "true", 1, "1"].some((flag) => flag === user.fields["isBanned"]) ||
+    isErasureSentinelUser(user) ||
+    !canonical.success ||
+    canonical.data !== user.email
+  );
+}
+/** They asked us to delete them or never to write, and nobody has lifted that. */
+export async function isBlocked(db: Connection, address: string) {
+  const readers = mysqlSignupRouteReaders(db);
+  const email = normalizeSuppressionEmail(address);
+  return (await readers.isSuppressed(email)) && !(await readers.isLifted(email));
+}
 
 const routed = async <T>(work: () => Promise<T>) =>
   work().catch((error: unknown) => {
@@ -388,9 +406,6 @@ async function readPerson(
   // Something else than the import gave them this. It isn't ours to close, and with a new date
   // it would bring them back.
   if (!gives && !closes.every(imported)) return refuse("TEAM_RECORDS_DISAGREE");
-  const canonical = parseBetaAuthEmail(user.email);
-  const readers = mysqlSignupRouteReaders(db);
-  const email = normalizeSuppressionEmail(user.email);
   // At the apply too: the old site's list can have changed since. An undo goes by the account.
   if (gives && receipt === null && (await belongsToAnother(db, user)))
     return refuse("PERSON_UNCLEAR");
@@ -410,15 +425,8 @@ async function readPerson(
     email: user.email,
     railsUserId: user.legacyRailsUserId,
     createsAccount: false,
-    unavailable:
-      user.role === "banned" ||
-      [true, "true", 1, "1"].some((flag) => flag === user.fields["isBanned"]) ||
-      isErasureSentinelUser(user) ||
-      !canonical.success ||
-      canonical.data !== user.email,
-    blocked: await routed(
-      async () => (await readers.isSuppressed(email)) && !(await readers.isLifted(email)),
-    ),
+    unavailable: cannotSignIn(user),
+    blocked: await routed(() => isBlocked(db, user.email)),
     seat: row ? seatOf(row) : null,
     grants: (gives ? closed : closes).map((found) => found.id),
     alsoHas: others.map((found) => found.sourceType),

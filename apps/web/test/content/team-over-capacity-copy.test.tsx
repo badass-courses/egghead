@@ -9,7 +9,11 @@ import type { SubscriptionState } from "../../src/subscriptions/lifecycle";
 import { overCapacityFlags } from "../../src/subscriptions/over-capacity-copy";
 import type { OwnedTeamSubscription } from "../../src/subscriptions/team";
 
-const mocks = vi.hoisted(() => ({ team: vi.fn() }));
+const mocks = vi.hoisted(() => ({ team: vi.fn(), execute: vi.fn() }));
+vi.mock("../../src/db/local-docker", async (original) => ({
+  ...(await original<typeof import("../../src/db/local-docker")>()),
+  getEggheadMysqlPool: () => ({ execute: mocks.execute }),
+}));
 vi.mock("next/headers", () => ({
   headers: async () => new Headers({ origin: "https://egghead-web.vercel.app" }),
 }));
@@ -122,7 +126,10 @@ const pages = {
   pricing: () => html(<PricingPage searchParams={Promise.resolve({})} />),
 };
 
-beforeEach(() => mocks.team.mockReset());
+beforeEach(() => {
+  mocks.team.mockReset();
+  mocks.execute.mockReset();
+});
 
 it.each(Object.entries(pages))(
   "%s: an over-capacity team that is paid through is told it still has access",
@@ -155,3 +162,41 @@ it.each(
     expect(body).not.toContain(ASSURANCE);
   },
 );
+
+const learningPage = () => html(<TeamPage searchParams={Promise.resolve({ view: "learning" })} />);
+
+it("keeps capacity review visible and loads learning only on its owner view", async () => {
+  const owned = team(state("active", FUTURE));
+  for (const member of owned.members) member.joinedAt = new Date(0);
+  mocks.team.mockResolvedValue({
+    ...owned,
+    learningEnabled: true,
+  });
+  const roster = await pages.team();
+  expect(roster).toContain("/team?view=learning");
+  expect(roster).toContain("Your roster");
+  expect(roster).toContain('id="seat-reduction"');
+  expect(mocks.execute).not.toHaveBeenCalled();
+  mocks.execute.mockResolvedValue([
+    [{ userId: "a", completedMs: Date.now() - 86400000, topic: "TypeScript" }],
+  ]);
+  const body = await learningPage();
+  expect(body).toContain("Review seats");
+  expect(body).toContain("TypeScript");
+  expect(body).not.toContain("a@example.test");
+  expect(body).not.toContain("synthetic-token");
+  expect(mocks.execute).toHaveBeenCalledTimes(1);
+});
+
+it("does not query progress for an inactive subscription even with a learning URL", async () => {
+  mocks.team.mockResolvedValue({ ...team(state("unpaid", PAST)), learningEnabled: false });
+  expect(await learningPage()).toContain("Your roster");
+  expect(mocks.execute).not.toHaveBeenCalled();
+});
+
+it("distinguishes a failed read from no activity", async () => {
+  mocks.team.mockResolvedValue({ ...team(state("active", FUTURE)), learningEnabled: true });
+  mocks.execute.mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce([[]]);
+  expect(await learningPage()).toContain("Learning activity is unavailable");
+  expect(await learningPage()).toContain("No completed lessons yet");
+});

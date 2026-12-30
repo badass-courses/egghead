@@ -61,7 +61,7 @@ async function receive(request: Request, signal: AbortSignal) {
     return reply(200);
   }
   signal.throwIfAborted();
-  if (report.kind === "preferences" || !report.direct) {
+  if (report.kind === "preferences" || !report.direct || report.time === null) {
     const result = await inngest.send({
       name: "egghead/marketing.preferences",
       id: report.key,
@@ -69,7 +69,7 @@ async function receive(request: Request, signal: AbortSignal) {
     });
     if (!result.ids.length) throw new Error("Preference check unavailable");
   } else {
-    const outcome = await saveReport(getEggheadDatabase(), report, signal);
+    const outcome = await saveReport(getEggheadDatabase(), report, signal, { afterCommit: after });
     if (outcome === "conflict" || outcome === "blocked") reportAlert(outcome, report);
   }
   return reply(200);

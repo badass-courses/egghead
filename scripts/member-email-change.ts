@@ -450,14 +450,15 @@ export async function assertSuppressionKey(db: Connection, key: string) {
   if (row?.fingerprint !== (await suppressionKeyFingerprint(key))) refuseChange("KEY_MISMATCH");
 }
 
-/** The operator's own database login and Stripe key, both from the environment. */
-export async function connectFromEnvironment(options: {
+type ConnectOptions = {
   database: string;
   branch: string;
   apply: boolean;
   /** The switch an operator sets for this script's applies. */
   approval?: string;
-}): Promise<ChangeDeps> {
+};
+/** The operator's own database login, from the environment. */
+function databaseFromEnvironment(options: ConnectOptions) {
   const url = getDatabaseUrl();
   const safety = options.apply
     ? assertCommerceWritesAllowed(url)
@@ -470,28 +471,40 @@ export async function connectFromEnvironment(options: {
   )
     refuseChange("APPROVAL_REQUIRED");
   const key = required(process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"]);
-  const token = required(process.env["STRIPE_SECRET_TOKEN"]);
   const live = safety.runtime === "production";
+  const connect = async () => {
+    const db = await mysql.createConnection(mysqlConnectionOptionsFromUrl(url));
+    try {
+      await assertSuppressionKey(db, key);
+    } catch (error) {
+      await db.end();
+      throw error;
+    }
+    return {
+      db,
+      target: sourceFingerprint(url, key, options.branch),
+      live,
+      hash: (email: string) => suppressionHmac(email, key),
+    };
+  };
+  return { live, connect };
+}
+/** For a script that has no business with Stripe. */
+export const connectWithoutStripe = (
+  options: ConnectOptions,
+): Promise<Omit<ChangeDeps, "stripe">> => databaseFromEnvironment(options).connect();
+
+/** The same login, and the operator's Stripe key. */
+export async function connectFromEnvironment(options: ConnectOptions): Promise<ChangeDeps> {
+  const { live, connect } = databaseFromEnvironment(options);
+  const token = required(process.env["STRIPE_SECRET_TOKEN"]);
   // A live key only ever meets the production database, and the reverse.
   if (/^(?:sk|rk)_live_/.test(token) !== live) refuseChange("WRONG_DATABASE");
   const { stripe } = new StripePaymentAdapter({
     stripeToken: token,
     stripeWebhookSecret: "unused",
   });
-  const db = await mysql.createConnection(mysqlConnectionOptionsFromUrl(url));
-  try {
-    await assertSuppressionKey(db, key);
-  } catch (error) {
-    await db.end();
-    throw error;
-  }
-  return {
-    db,
-    stripe,
-    target: sourceFingerprint(url, key, options.branch),
-    live,
-    hash: (email) => suppressionHmac(email, key),
-  };
+  return { ...(await connect()), stripe };
 }
 
 /** Run it and print the outcome. Returns the exit code. */
