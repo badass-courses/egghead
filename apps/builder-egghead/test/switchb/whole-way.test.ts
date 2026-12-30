@@ -2069,19 +2069,36 @@ it.skipIf(!mysqlUrl)(
 			"UPDATE egghead_ContentResource SET fields=JSON_SET(fields,'$.duration',3) WHERE id=?",
 			[videoResourceId],
 		)
-		// Abort the last write. Even a new words row and link must roll back.
-		const interrupt = async (text: string) => {
+		const expectFailedDelivery = async (text: string, reason: string) => {
 			const before = await media()
 			const sends = wires.job.mock.calls.length
-			await pool.query(
-				"CREATE TRIGGER interrupt_callback BEFORE UPDATE ON egghead_ContentResource FOR EACH ROW BEGIN IF NEW.id='guest-video' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Write interrupted'; END IF; END",
-			)
+			const log = vi.spyOn(console, 'error').mockImplementation(() => undefined)
 			try {
 				const failure = await receive(text)
 				expect(failure.status).toBe(500)
 				expect(await failure.text()).toBe('')
 				expect(await media()).toEqual(before)
 				expect(wires.job.mock.calls).toHaveLength(sends)
+				const event = 'transcription.callback.failed'
+				const reports = log.mock.calls.filter(([line]) => typeof line === 'string' && line.includes(event))
+				expect(reports).toEqual([[JSON.stringify({ event, reason })]])
+			} finally {
+				log.mockRestore()
+			}
+		}
+		const setDeleted = async (resourceId: string, deletedAt: Date | null) =>
+			pool.query('UPDATE egghead_ContentResource SET deletedAt=? WHERE id=?', [deletedAt, resourceId])
+		await setDeleted(videoResourceId, new Date())
+		await expectFailedDelivery('Deleted video', 'video_unavailable')
+		await setDeleted(videoResourceId, null)
+
+		// Abort the last write. Even a new words row and link must roll back.
+		const interrupt = async (text: string) => {
+			await pool.query(
+				"CREATE TRIGGER interrupt_callback BEFORE UPDATE ON egghead_ContentResource FOR EACH ROW BEGIN IF NEW.id='guest-video' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Write interrupted'; END IF; END",
+			)
+			try {
+				await expectFailedDelivery(text, 'save_failed')
 			} finally {
 				await pool.query('DROP TRIGGER interrupt_callback')
 			}
@@ -2092,6 +2109,10 @@ it.skipIf(!mysqlUrl)(
 		expect((await stored(rawId)).post).toMatchObject({
 			createdById: 'admin', fields: { deepgramResults: timed('Before') },
 		})
+		await setDeleted(rawId, new Date())
+		await expectFailedDelivery('Deleted words', 'transcript_unavailable')
+		await setDeleted(rawId, null)
+
 		// Read outside the writer's transaction at each send. Neither ready
 		// event should reach a worker while it can still see the old words.
 		const atSend: Awaited<ReturnType<typeof media>>[] = []

@@ -1,6 +1,6 @@
 import type { NextCourseBuilderConfig } from '@coursebuilder/next'
 import { z } from 'zod'
-import { saveTranscription } from './save-transcription'
+import { saveTranscription, TranscriptionUnavailable } from './save-transcription'
 
 type Adapter = NonNullable<NextCourseBuilderConfig['adapter']>
 
@@ -49,7 +49,9 @@ export function callbackAdapter(adapter: Adapter, videoId: string): Adapter {
 			if (id !== videoId || !linked || !words) throw new Error('Incomplete transcription')
 			try {
 				await saveTranscription(id, words, rendered.parse(fields))
-			} catch {
+			} catch (error) {
+				const reason = error instanceof TranscriptionUnavailable ? error.reason : 'save_failed'
+				console.error(JSON.stringify({ event: 'transcription.callback.failed', reason }))
 				throw new Error('Transcription save failed')
 			}
 			return null

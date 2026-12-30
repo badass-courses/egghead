@@ -35,7 +35,10 @@ vi.mock("server-only", () => ({}));
 vi.mock("next/headers", emptyRequestScope);
 vi.mock("next/headers.js", emptyRequestScope);
 vi.mock("@/env.mjs", () => ({ env: mocks.env }));
-vi.mock("@/coursebuilder/save-transcription", () => ({ saveTranscription: mocks.save }));
+vi.mock("@/coursebuilder/save-transcription", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../src/coursebuilder/save-transcription")>()),
+  saveTranscription: mocks.save,
+}));
 vi.mock("@/db", () => ({
   courseBuilderAdapter: {
     getContentResource: mocks.getContentResource,
