@@ -1140,6 +1140,10 @@ it.skipIf(!mysqlUrl)(
 		expect(await refusal('set_course_lessons', editOrder(order, []), admin)).toMatchObject({
 			code: 'Conflict',
 		})
+		expect(await refusal('delete_empty_section', {
+			id: course.id, sectionId: 'section', lastKnown: order,
+		}, admin)).toMatchObject({ code: 'Conflict' })
+		expect((await outline(course.id, admin)).order).toEqual(order)
 		expect(await refusal('set_course_lessons', { id: course.id, order }, admin)).toMatchObject({
 			code: 'InvalidInput',
 		})
@@ -1336,10 +1340,68 @@ it.skipIf(!mysqlUrl)(
 			}),
 		).toMatchObject({ code: 'NotFound', id: lesson.id })
 		expect((await outline(another.id)).order).toEqual(withSection)
+		const removePart = { id: another.id, sectionId: 'part', lastKnown: withSection }
+		const beforeSectionRemoval = await stored(another.id)
+		expect(await refusal('delete_empty_section', removePart, other)).toMatchObject({ code: 'NotFound' })
+		expect(await refusal('delete_empty_section', { ...removePart, sectionId: id })).toMatchObject({
+			code: 'NotFound',
+		})
+		expect(await refusal('delete_empty_section', { ...removePart, lastKnown: reversed })).toMatchObject({
+			code: 'Conflict',
+		})
+		vi.stubEnv('BUILDER_STRUCTURE_PAUSED', 'true')
+		try {
+			expect(await refusal('delete_empty_section', removePart)).toMatchObject({ code: 'StructurePaused' })
+		} finally {
+			vi.unstubAllEnvs()
+		}
+		await pool.query("UPDATE egghead_ContentResource SET createdById='other' WHERE id='part'")
+		expect(await refusal('delete_empty_section', removePart)).toMatchObject({ code: 'NotFound' })
+		await pool.query("UPDATE egghead_ContentResource SET createdById=? WHERE id='part'", [author.id])
+		await pool.query(
+			"INSERT INTO egghead_ContentResourceResource (resourceOfId,resourceId) VALUES (?, 'part')",
+			[course.id],
+		)
+		expect(await refusal('delete_empty_section', removePart, admin)).toMatchObject({
+			code: 'UnsupportedCourse',
+		})
 		await pool.query(
 			"DELETE FROM egghead_ContentResourceResource WHERE resourceOfId=? AND resourceId='part'",
-			[another.id],
+			[course.id],
 		)
+		// A link hidden from the outline can still count towards access on the site.
+		await pool.query(
+			"INSERT INTO egghead_ContentResourceResource (resourceOfId,resourceId,deletedAt) VALUES ('part',?,NOW())",
+			[id],
+		)
+		expect((await outline(another.id)).order).toEqual(withSection)
+		expect(await refusal('delete_empty_section', removePart)).toMatchObject({ code: 'Conflict' })
+		await pool.query(
+			"DELETE FROM egghead_ContentResourceResource WHERE resourceOfId='part' AND resourceId=?",
+			[id],
+		)
+		expect(await stored(another.id)).toEqual(beforeSectionRemoval)
+		expect((await stored('part')).post?.deletedAt).toBeNull()
+		const refreshesBeforeRemoval = wires.later.length
+		expect(await mcp('delete_empty_section', removePart)).toMatchObject({
+			id: another.id, order: reversed, removedLessonIds: [],
+		})
+		expect(wires.later).toHaveLength(refreshesBeforeRemoval + 1)
+		await Promise.all(wires.later)
+		expect(told.at(-1)).toMatchObject({ ids: expect.arrayContaining([another.id]) })
+		const deletedSection = (await stored('part')).post
+		expect(deletedSection?.deletedAt).toBeTruthy()
+		expect(deletedSection?.fields.state).toBe('deleted')
+		expect(deletedSection?.fields.contentMcpAudit.at(-1)).toMatchObject({ userId: author.id })
+		const afterSectionRemoval = await stored(another.id)
+		expect(afterSectionRemoval.linked).toEqual(beforeSectionRemoval.linked)
+		expect(afterSectionRemoval.versions).toEqual(beforeSectionRemoval.versions)
+		expect(afterSectionRemoval.post?.fields.contentMcpAudit).toEqual([
+			...beforeSectionRemoval.post?.fields.contentMcpAudit,
+			expect.objectContaining({ userId: author.id, actorLabel: 'switchb-proof' }),
+		])
+		expect((await outline(another.id)).order).toEqual(reversed)
+		expect(await refusal('delete_empty_section', removePart)).toMatchObject({ code: 'Conflict' })
 		await pool.query('UPDATE egghead_ContentResource SET createdById=? WHERE id=?', [
 			author.id,
 			lesson.id,

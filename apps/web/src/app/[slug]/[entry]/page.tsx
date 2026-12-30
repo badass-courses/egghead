@@ -8,6 +8,7 @@ import {
   getCourseLessonStaticParams,
 } from "../../../content/course";
 import { CourseLessonProgressExperience } from "../../../content/course-progress-experience";
+import { redirectRenamedPost } from "../../../content/former-name-redirect";
 import {
   CourseLessonPageStatic,
   LessonFactsExperience,
@@ -90,6 +91,8 @@ export default async function CollectionEntryPage({ params }: CollectionEntryPag
   if (podcastShow && podcastEpisode) {
     return <PodcastEpisodePageStatic episode={podcastEpisode} show={podcastShow} />;
   }
+
+  await redirectRenamedPost(entry, `/${collection}/${entry}`);
 
   return notFound();
 }

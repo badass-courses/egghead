@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 
-import { redirectFormerName } from "../../../content/former-name-redirect";
+import { redirectFormerName, redirectRenamedPost } from "../../../content/former-name-redirect";
 import {
   getPublicContentBySlug,
   getPublicContentStaticParams,
@@ -38,8 +38,10 @@ export async function generateMetadata({ params }: TalkPageProps): Promise<Metad
 export default async function TalkPage({ params }: TalkPageProps) {
   const slug = await slugFromParams(params);
   // The old site kept its talks as lessons.
-  if (!(await getPublicContentBySlug(slug, ["talk"])))
+  if (!(await getPublicContentBySlug(slug, ["talk"]))) {
     await redirectFormerName("lesson", slug, `/talks/${slug}`);
+    await redirectRenamedPost(slug, `/talks/${slug}`, "talk");
+  }
 
   return renderPublicContentRoute({ eyebrow: "Talk", families: ["talk"], slug });
 }

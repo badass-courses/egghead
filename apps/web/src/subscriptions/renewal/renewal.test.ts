@@ -1,11 +1,13 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
+import { cbBornCustomerMetadata } from "@egghead/core/owner-timeline";
 import {
   chicagoDay,
   paymentFailedRenewal,
   renewalCandidate,
   renewalDay,
   renewalDays,
+  renewalRunAt,
 } from "./policy";
 import { attemptRenewal, renewalCandidates, type RenewalDeps } from "./handler";
 import type { JournalState, RenewalJournal } from "./journal";
@@ -62,6 +64,10 @@ function fixtureDb(rows: unknown[]) {
     execute: async (sql: string) => [sql.includes("FROM egghead_Subscription") ? [] : rows, []],
   };
 }
+const movedBy = (timeline: string) => ({
+  egghead_owner: timeline.split(";").at(-1)?.split("@")[0] ?? "",
+  egghead_owner_timeline: timeline,
+});
 function setup() {
   const states = new Map<string, JournalState>();
   const journal: RenewalJournal = {
@@ -130,7 +136,7 @@ describe("Rails Chicago calendar and eligibility", () => {
     // Nor when the payment fails between the list and the mail.
     const { deps, planned, send, states } = setup();
     deps.retrieveSubscription = async () => failed;
-    expect(await attemptRenewal(deps, planned, day)).toBe("changed");
+    expect(await attemptRenewal(deps, planned, day, false)).toBe("changed");
     expect(send).not.toHaveBeenCalled();
     expect(states.size).toBe(0);
   });
@@ -248,7 +254,7 @@ describe("durable attempt", () => {
     deps.retrieveSubscription = vi.fn(async () => {
       throw new Error("Must not read");
     });
-    expect(await attemptRenewal(deps, planned, day)).toBe("disabled");
+    expect(await attemptRenewal(deps, planned, day, false)).toBe("disabled");
     expect(send).not.toHaveBeenCalled();
     expect(RENEWAL_CRON).toBe("TZ=America/Chicago 10 0 * * *");
   });
@@ -260,10 +266,13 @@ describe("durable attempt", () => {
     });
     expect(
       (
-        await Promise.all([attemptRenewal(deps, planned, day), attemptRenewal(deps, planned, day)])
+        await Promise.all([
+          attemptRenewal(deps, planned, day, false),
+          attemptRenewal(deps, planned, day, false),
+        ])
       ).toSorted(),
     ).toEqual(["stuck-claimed", "sent"].toSorted());
-    expect(await attemptRenewal(deps, planned, day)).toBe("duplicate");
+    expect(await attemptRenewal(deps, planned, day, false)).toBe("duplicate");
     expect(send).toHaveBeenCalledTimes(1);
   });
   it("asks the block list about this owner and plan before the claim", async () => {
@@ -272,7 +281,7 @@ describe("durable attempt", () => {
       expect(states.size).toBe(0);
     });
     deps.confirmBlockListReadable = confirm;
-    expect(await attemptRenewal(deps, planned, day)).toBe("sent");
+    expect(await attemptRenewal(deps, planned, day, false)).toBe("sent");
     expect(confirm.mock.calls).toEqual([[owner, planned]]);
   });
   it("without an answer from the block list nothing is claimed, and a retry sends", async () => {
@@ -280,14 +289,16 @@ describe("durable attempt", () => {
     deps.confirmBlockListReadable = async () => {
       throw new Error("sensitive lookup details");
     };
-    await expect(attemptRenewal(deps, planned, day)).rejects.toThrow("Renewal attempt unavailable");
+    await expect(attemptRenewal(deps, planned, day, false)).rejects.toThrow(
+      "Renewal attempt unavailable",
+    );
     expect(states.size).toBe(0);
     expect(send).not.toHaveBeenCalled();
     expect(log.mock.calls).toEqual([
       [{ name: "subscription.renewal", suffix: "ynthetic", status: "blocklist-unreadable" }],
     ]);
     deps.confirmBlockListReadable = async () => {};
-    expect(await attemptRenewal(deps, planned, day)).toBe("sent");
+    expect(await attemptRenewal(deps, planned, day, false)).toBe("sent");
     expect(send).toHaveBeenCalledTimes(1);
   });
   it.each([
@@ -317,7 +328,7 @@ describe("durable attempt", () => {
         deps.journal.complete = async () => {
           throw new Error("sensitive journal details");
         };
-      expect(await attemptRenewal(deps, planned, day)).toBe("ambiguous");
+      expect(await attemptRenewal(deps, planned, day, false)).toBe("ambiguous");
       expect(fetchEmail).not.toHaveBeenCalled();
       expect([...states.values()]).toEqual([state]);
       const suffix = "ynthetic";
@@ -330,8 +341,8 @@ describe("durable attempt", () => {
   it("network failure becomes ambiguous, is surfaced, and never auto-resent", async () => {
     const { deps, planned, send, log } = setup();
     send.mockRejectedValue(new Error("sensitive provider outcome"));
-    expect(await attemptRenewal(deps, planned, day)).toBe("ambiguous");
-    expect(await attemptRenewal(deps, planned, day)).toBe("ambiguous");
+    expect(await attemptRenewal(deps, planned, day, false)).toBe("ambiguous");
+    expect(await attemptRenewal(deps, planned, day, false)).toBe("ambiguous");
     expect(send).toHaveBeenCalledTimes(1);
     expect(JSON.stringify(log.mock.calls)).not.toContain(owner.email);
     expect(JSON.stringify(log.mock.calls)).not.toContain("sensitive");
@@ -343,7 +354,7 @@ describe("durable attempt", () => {
       deps.journal.nearby = async () => state;
       const retrieve = vi.fn(async () => subscription());
       deps.retrieveSubscription = retrieve;
-      expect(await attemptRenewal(deps, planned, day)).toBe(
+      expect(await attemptRenewal(deps, planned, day, false)).toBe(
         state === "sent" ? "period-duplicate" : state === "claimed" ? "stuck-claimed" : "ambiguous",
       );
       expect(retrieve).not.toHaveBeenCalled();
@@ -356,8 +367,8 @@ describe("durable attempt", () => {
       const { deps, planned } = setup();
       const send = vi.fn(async () => ({ status }));
       deps.send = send;
-      expect(await attemptRenewal(deps, planned, day)).toBe(status);
-      expect(await attemptRenewal(deps, planned, day)).toBe(status);
+      expect(await attemptRenewal(deps, planned, day, false)).toBe(status);
+      expect(await attemptRenewal(deps, planned, day, false)).toBe(status);
       expect(send).toHaveBeenCalledTimes(1);
     },
   );
@@ -366,13 +377,15 @@ describe("durable attempt", () => {
     deps.journal.claim = async () => {
       throw new Error("journal unavailable");
     };
-    await expect(attemptRenewal(deps, planned, day)).rejects.toThrow("Renewal attempt unavailable");
+    await expect(attemptRenewal(deps, planned, day, false)).rejects.toThrow(
+      "Renewal attempt unavailable",
+    );
     expect(send).not.toHaveBeenCalled();
   });
   it("crash after committed claim, even before mail, is never auto-reclaimed", async () => {
     const { deps, planned, send } = setup();
     await deps.journal.claim(planned);
-    expect(await attemptRenewal(deps, planned, day)).toBe("stuck-claimed");
+    expect(await attemptRenewal(deps, planned, day, false)).toBe("stuck-claimed");
     expect(send).not.toHaveBeenCalled();
   });
   it("receipt write failure preserves no-resend claim", async () => {
@@ -380,8 +393,8 @@ describe("durable attempt", () => {
     deps.journal.complete = async () => {
       throw new Error("db unavailable");
     };
-    expect(await attemptRenewal(deps, planned, day)).toBe("ambiguous");
-    expect(await attemptRenewal(deps, planned, day)).toBe("stuck-claimed");
+    expect(await attemptRenewal(deps, planned, day, false)).toBe("ambiguous");
+    expect(await attemptRenewal(deps, planned, day, false)).toBe("stuck-claimed");
     expect(send).toHaveBeenCalledTimes(1);
   });
   it.each([
@@ -403,9 +416,58 @@ describe("durable attempt", () => {
     if (change === "missing-owner") deps.recipient = async () => null;
     if (change === "foreign-customer")
       deps.retrieveCustomer = async () => ({ id: "cus_synthetic", metadata: { site: "other" } });
-    expect(["changed", "owner-mismatch"]).toContain(await attemptRenewal(deps, planned, day));
+    expect(["changed", "owner-mismatch"]).toContain(
+      await attemptRenewal(deps, planned, day, false),
+    );
     expect(send).not.toHaveBeenCalled();
     expect(states.size).toBe(0);
+  });
+  describe("on a day Rails sends for everybody but the plans we own", () => {
+    const run = renewalRunAt(day);
+    it.each<[string, Record<string, string> | undefined, string]>([
+      ["bought here", cbBornCustomerMetadata(), "sent"],
+      ["moved to us in time", movedBy(`rails@0;cb@${run}`), "sent"],
+      ["moved to us after Rails' run", movedBy(`rails@0;cb@${run + 1}`), "left-to-rails"],
+      ["given back after our run", movedBy(`rails@0;cb@100;rails@${run + 1}`), "sent"],
+      ["given back before it", movedBy(`rails@0;cb@100;rails@${run}`), "left-to-rails"],
+      ["an old plan", {}, "left-to-rails"],
+      ["no metadata at all", undefined, "left-to-rails"],
+      ["an owner without a timeline", { egghead_owner: "cb" }, "owner-unreadable"],
+      ["a timeline nobody can read", movedBy("rails@0;cb@soon"), "owner-unreadable"],
+      ["an unreadable one of another site", { egghead_owner: "cb", site: "x" }, "owner-unreadable"],
+      ["an old plan of another site", { site: "other" }, "left-to-rails"],
+      ["ours, for another site", { ...cbBornCustomerMetadata(), site: "other" }, "owner-mismatch"],
+    ])("%s", async (_case, metadata, status) => {
+      const { deps, planned, send, states, log } = setup();
+      deps.retrieveCustomer = async () => ({ id: "cus_synthetic", metadata });
+      expect(await attemptRenewal(deps, planned, day, true)).toBe(status);
+      expect(send).toHaveBeenCalledTimes(status === "sent" ? 1 : 0);
+      expect(states.size).toBe(status === "sent" ? 1 : 0);
+      expect(log).toHaveBeenCalledWith(expect.objectContaining({ status }));
+      // On a day of ours nobody asks whose plan it is.
+      const ours = setup();
+      ours.deps.retrieveCustomer = async () => ({ id: "cus_synthetic", metadata });
+      expect(await attemptRenewal(ours.deps, ours.planned, day, false)).toBe(
+        metadata?.["site"] ? "owner-mismatch" : "sent",
+      );
+    });
+    it("a customer who is gone is a person's question, whoever had the plan", async () => {
+      const { deps, planned, send } = setup();
+      deps.retrieveCustomer = async () => ({ id: "cus_synthetic", deleted: true });
+      expect(await attemptRenewal(deps, planned, day, true)).toBe("owner-mismatch");
+      expect(send).not.toHaveBeenCalled();
+    });
+    it.each([
+      ["2026-01-15", "2026-01-15T06:10:00Z"],
+      ["2026-07-15", "2026-07-15T05:10:00Z"],
+      // Clocks change at 2:00 on these two, after the run.
+      ["2026-03-08", "2026-03-08T06:10:00Z"],
+      ["2026-03-09", "2026-03-09T05:10:00Z"],
+      ["2026-11-01", "2026-11-01T05:10:00Z"],
+      ["2026-11-02", "2026-11-02T06:10:00Z"],
+    ])("the run of %s starts at %s", (window, at) => {
+      expect(renewalRunAt(window)).toBe(Date.parse(at) / 1000);
+    });
   });
   it("deduplicates list results and filters nonannual subscriptions", async () => {
     const { deps } = setup();
@@ -678,7 +740,7 @@ describe("subscription-renewal tombstone exception", () => {
             now: () => created * 1000 + 3000,
             fetchEmail,
           });
-        return attemptRenewal(deps, planned, day);
+        return attemptRenewal(deps, planned, day, false);
       };
       expect(await run(true)).toBe("erased");
       expect(fetchEmail).not.toHaveBeenCalled();

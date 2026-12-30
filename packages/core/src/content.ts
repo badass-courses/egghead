@@ -17,6 +17,7 @@ import {
   listTagsContract,
   getCourseContract,
   setCourseLessonsContract,
+  deleteEmptySectionContract,
   setTagsContract,
   setAuthorContract,
   getTranscriptContract,
@@ -71,6 +72,10 @@ export class ContentStore extends Context.Tag("egghead/ContentStore")<
         input: typeof setCourseLessonsContract.input.Type,
         audit: ContentAudit,
       ) => Effect.Effect<typeof setCourseLessonsContract.output.Type, ContentFailure>;
+      deleteEmptySection: (
+        input: typeof deleteEmptySectionContract.input.Type,
+        audit: ContentAudit,
+      ) => Effect.Effect<typeof deleteEmptySectionContract.output.Type, ContentFailure>;
       listTags: () => Effect.Effect<typeof listTagsContract.output.Type, ContentFailure>;
       getTranscript: (
         input: typeof getTranscriptContract.input.Type,
@@ -281,6 +286,13 @@ export const setCourseLessons = implement(setCourseLessonsContract, (input) =>
     return yield* (yield* publisher).setCourseLessons(input, auditOf(actor));
   }),
 );
+export const deleteEmptySection = implement(deleteEmptySectionContract, (input) =>
+  Effect.gen(function* () {
+    const actor = yield* ContentActor;
+    if (!actor.canCreate) return yield* Effect.fail(missing());
+    return yield* (yield* publisher).deleteEmptySection(input, auditOf(actor));
+  }),
+);
 
 export const contentCapabilities = [listPosts, getPost, createDraft, updateDraft] as const;
 export const publishingCapabilities = [
@@ -298,6 +310,7 @@ export const publishingCapabilities = [
   setTags,
   getCourse,
   setCourseLessons,
+  deleteEmptySection,
   setAuthor,
   getTranscript,
   setTranscript,

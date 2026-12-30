@@ -51,9 +51,10 @@ export function chicagoDayOffset(day: string, days: number) {
   date.setUTCDate(date.getUTCDate() + days);
   return date.toISOString().slice(0, 10);
 }
-/** Which notice days are ours. Rails reads the same two settings by the same rules:
+/** Whose notice days they are. Rails reads the same two settings by the same rules:
  * - Nothing set: Rails sends.
  * - A first day: ours from that day on, up to the day before `untilDay` if there is one.
+ *   From `untilDay` on Rails sends again, but not for plans we own. Those stay ours.
  * - Anything else (a day that doesn't exist, only the second one, or the second not after
  *   the first): Rails sends, we don't, and we raise an alarm. Never "nobody sends". */
 export type RenewalDays =
@@ -72,6 +73,13 @@ export function renewalDays(input: {
   } catch {
     return { state: "invalid" };
   }
+}
+/** When both sites run for this day: 00:10 in Chicago, in epoch seconds. Clocks there
+ * never change that early, so it exists once a day. */
+export function renewalRunAt(day: string) {
+  const inSummer = Date.parse(`${day}T05:10:00Z`);
+  const at = chicagoDay(new Date(inSummer)) === day ? inSummer : Date.parse(`${day}T06:10:00Z`);
+  return at / 1000;
 }
 export function renewalDay(day: string) {
   return chicagoDayOffset(day, 15);

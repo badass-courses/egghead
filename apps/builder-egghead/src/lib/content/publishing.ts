@@ -391,10 +391,15 @@ export function publishingStore(ability: AppAbility): PublishingStore {
           requireLocal();
           return readCourse(ability, id);
         }),
-      setCourseLessons: (input, audit) =>
+      setCourseLessons: ({ id, lastKnown, order }, audit) =>
         run("order", () => {
           requireLocal();
-          return writeCourseOrder(ability, input, audit);
+          return writeCourseOrder(ability, { id, lastKnown, order }, audit);
+        }),
+      deleteEmptySection: ({ id, lastKnown, sectionId }, audit) =>
+        run("order", () => {
+          requireLocal();
+          return writeCourseOrder(ability, { id, lastKnown, sectionId }, audit);
         }),
       listTags: () =>
         run("read", async () => {
