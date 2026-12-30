@@ -59,6 +59,11 @@ const OTHER_WORD =
 export const atPlanetScale = ({ host }: { host?: string | undefined }) =>
   host?.endsWith(".connect.psdb.cloud") ?? false;
 
+/** An instance that was frozen for a while runs its timers late. From this much on it isn't
+ * just busy, and its connections have a moment more: the answer may only be coming in now. */
+const LATE_MS = 1000;
+const WAKE_UP_MS = 2000;
+
 /** How long one of PlanetScale's own errors is not named again. In a bad minute every
  * statement may fail with the same one. */
 export const SAY_AGAIN_MS = 60_000;
@@ -92,24 +97,33 @@ export function queryLimiter(pool: string) {
 
     let heardAt = performance.now();
     let timer: NodeJS.Timeout | undefined;
+    let wakingUp: NodeJS.Timeout | undefined;
+    const stop = () => {
+      clearTimeout(timer);
+      clearTimeout(wakingUp);
+    };
     const heard = () => {
       heardAt = performance.now();
-      timer ??= setTimeout(quiet, limits.ours).unref();
+      timer ??= setTimeout(() => quiet(heardAt, heardAt + limits.ours), limits.ours).unref();
       timer.refresh();
     };
     const cut = (by: "database" | "us", code?: string) => {
-      clearTimeout(timer);
+      stop();
       const ms = Math.round(performance.now() - heardAt);
       console.warn(`[egghead-db] warning=query-cut ${JSON.stringify({ by, pool, ms, code })}`);
       closeInnerNow(connection);
     };
     const waiting = () => Boolean(Reflect.get(connection, "_command"));
-    const quiet = () => {
-      const before = heardAt;
-      // An instance that was frozen wakes up late, maybe with the answer already here. That is
-      // read before this runs.
+    /** Nothing was heard after `since`, and at `due` that was too long. */
+    const quiet = (since: number, due: number) => {
+      const now = performance.now();
+      if (now - due > LATE_MS) {
+        wakingUp = setTimeout(quiet, WAKE_UP_MS, since, now + WAKE_UP_MS).unref();
+        return;
+      }
+      // Late by less, the answer may be here already. That is read before this runs.
       setImmediate(() => {
-        if (heardAt === before && waiting()) cut("us");
+        if (heardAt === since && waiting()) cut("us");
       });
     };
 
@@ -117,7 +131,7 @@ export function queryLimiter(pool: string) {
     // is sent right behind it.
     heard();
     socket.on("data", heard);
-    socket.once("close", () => clearTimeout(timer));
+    socket.once("close", stop);
 
     if (planetScale) {
       // First in line, before anybody else sends anything. And before the change below: whatever

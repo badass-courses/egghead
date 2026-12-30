@@ -1694,10 +1694,11 @@ function oldAccounts() {
       email === OLD ? { kind: "cb_link", railsUserId: parseRailsUserId(4242) } : { kind: "cb_new" },
     payment: async (): Promise<{ state: string; sessionId: string | null }[]> => [],
     /** What the transaction answers at the button. */
-    account: async (): Promise<string | null> => {
+    account: async (newUserId: () => string): Promise<string | null> => {
       const user = fixture.users.get("existing");
-      fixture.users.set("came-back", { ...user, id: "came-back", email: OLD });
-      return "came-back";
+      const id = newUserId();
+      fixture.users.set(id, { ...user, id, email: OLD });
+      return id;
     },
     reads: new Array<string>(),
   };
@@ -1723,8 +1724,9 @@ function oldAccounts() {
     }),
   }));
   vi.doMock("../../src/subscriptions/account-at-address", () => ({
-    accountAtAddress: () => state.account(),
-    runtimeAccountDeps: {},
+    accountAtAddress: (_: unknown, __: unknown, deps: { newUserId: () => string }) =>
+      state.account(deps.newUserId),
+    runtimeAccountDeps: { newUserId: () => "came-back" },
   }));
   onTestFinished(() => {
     vi.doUnmock("../../src/signup/signup-route");
@@ -4259,11 +4261,31 @@ describe("an old free account that comes back", () => {
     expect(await (await request("session")).json()).toMatchObject({ user: { id: "made-since" } });
   });
 
+  it("an account another press makes just before ours is signed in, and ours isn't counted", async () => {
+    const old = oldAccounts();
+    await ask();
+    // We asked who is here, and only then the other one was saved.
+    old.account = async () => {
+      fixture.users.set("made-first", {
+        ...fixture.users.get("existing"),
+        id: "made-first",
+        email: OLD,
+      });
+      return "made-first";
+    };
+    logs.length = 0;
+    expect(await press()).toBe(`${BASE}/lessons/intro?a=1`);
+    expect(logs).toEqual([]);
+  });
+
   it("when the sign-in fails after the account was made, the account stays and signs in the ordinary way", async () => {
     oldAccounts();
     await ask();
     fixture.failBindingInsert = true;
+    logs.length = 0;
     expect(await press()).toBe(FAILED);
+    // The account is there, so it counts.
+    expect(logs).toContainEqual(came("came_back"));
     fixture.failBindingInsert = false;
     expect(fixture.users.has("came-back")).toBe(true);
     await ownForm(OLD);
