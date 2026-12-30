@@ -41,6 +41,22 @@ const LIFT_JUST_ASKED_MS = 2 * 60 * 1000;
  * the daily sweep. From this many on, no new press is marked, and only the limit on
  * emails counts. */
 const PRESS_MARKS = 40;
+/** Links that bring an old free account back: three for one address in this window. Anyone
+ * can type an address that has no account here, so it's much longer than the others. */
+export const OLD_ACCOUNT_WINDOW_MS = 24 * 60 * 60 * 1000;
+/** And this many in it for the whole site, so that nobody can mail a list of strangers and
+ * spoil the sender of our sign-in links. */
+export const OLD_ACCOUNT_SITE_LIMIT = 60;
+const OLD_ACCOUNT_SITE_SLOTS = Array.from(
+  { length: OLD_ACCOUNT_SITE_LIMIT },
+  (_, index) => `sent-${index + 1}`,
+);
+/** Counted under this instead of an address. No address looks like it. */
+const EVERYONE = "everyone";
+/** Mail for `ann+anything@…` usually reaches Ann, so she would get three for each. Only for
+ * counting: the address is looked up and written to as it was typed. */
+const withoutTag = (email: string) => email.replace(/^([^+@]+)\+[^@]*@/, "$1@");
+export type OldAccountSend = "reserved" | "limit" | "site_limit";
 const duplicateKey = z.object({ code: z.literal("ER_DUP_ENTRY") });
 const deadlock = z.object({ code: z.literal("ER_LOCK_DEADLOCK") });
 /** Someone is waiting for the answer, so the pauses are short and no try starts
@@ -273,6 +289,28 @@ export function emailLimit(client: Pick<AuthSqlPool, "execute" | "within">) {
       const marker = await takeSlot(client, "signup-held-send", email, now, window);
       if (marker) taken = [...taken, marker];
       return marker !== null;
+    },
+    /** One link that brings an old account back. Throws like `reserve`, so nothing is sent
+     * when the markers can't be read or saved: nobody was told that an email comes. Its
+     * marker is under the address without a `+tag`, so erasing only the tagged one leaves
+     * it to expire within the day. */
+    oldAccount: async (email: string, now: Date): Promise<OldAccountSend> => {
+      const window = { slots: LINK_TOKENS, ms: OLD_ACCOUNT_WINDOW_MS };
+      const own = await takeSlot(client, "old-account-send", withoutTag(email), now, window);
+      if (!own) return "limit";
+      taken = [...taken, own];
+      const site = await takeSlot(client, "old-account-site", EVERYONE, now, {
+        slots: OLD_ACCOUNT_SITE_SLOTS,
+        ms: OLD_ACCOUNT_WINDOW_MS,
+      });
+      if (site) {
+        taken = [...taken, site];
+        return "reserved";
+      }
+      // None went to this address, so it gets one as soon as the site may send again.
+      taken = taken.filter((marker) => marker !== own);
+      await release(own);
+      return "site_limit";
     },
     /** This request's email goes now. Never throws, and answers in time for the email. */
     sent: async (now: Date): Promise<void> => {
