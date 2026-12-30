@@ -762,6 +762,46 @@ describe.skipIf(!mysqlUrl)("search:check", { timeout: 60_000 }, () => {
     expect(await idsNow()).not.toContain("21");
   });
 
+  it("waits for servers that take a write over later", async () => {
+    await everything();
+    if (!fake) return;
+    const { hooks, catchUp } = fake;
+    let writes = 0;
+    hooks.afterWrite = () => void writes++;
+    // First nobody has it. Then two servers take turns, and each has only half of it.
+    hooks.lag = (read, nth) => read < 2 || nth % 2 === read % 2;
+    const before = await index.all();
+    for (const action of ["add", "correct", "remove"]) {
+      const { code, out, counts } = await act(action);
+      expect([action, code, out]).toEqual([action, 0, expect.stringContaining("written")]);
+      expect(counts["written"]).toBeGreaterThan(1);
+      catchUp();
+      const { counts: left } = await check();
+      expect(left[`to ${action}`]).toBe(0);
+    }
+    expect(writes).toBe(3);
+    for (const action of ["remove", "correct", "add"]) {
+      expect((await check("--restore", file(action))).code).toBe(0);
+      catchUp();
+    }
+    expect(writes).toBe(6);
+    expect(await index.all()).toEqual(before);
+  });
+
+  it("stops when a server never has one of them, and doesn't write again", async () => {
+    await everything();
+    if (!fake) return;
+    const { hooks } = fake;
+    let writes = 0;
+    hooks.afterWrite = () => void writes++;
+    hooks.lag = (_, nth) => nth === 1;
+    const { code, out } = await act("add", "one");
+    expect(code).toBe(1);
+    expect(out).toMatch(/Stopped halfway\. 1 entries aren't as written, also after 20 seconds\. .*: [^,]+\.$/m);
+    expect(out).toContain("0 of 4 changes are confirmed");
+    expect(writes).toBe(1);
+  });
+
   it("puts nothing back that has changed, or that is there by another name", async () => {
     await everything();
     await act("remove");

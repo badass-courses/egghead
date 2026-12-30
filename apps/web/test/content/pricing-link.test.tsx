@@ -96,3 +96,13 @@ it.each([
   expect(learn?.includes(">Pricing<")).toBe(shown);
   expect(learn).toContain(">Articles<");
 });
+
+it("no link in the footer loads its page before a click, and those in the header still do", () => {
+  renderToStaticMarkup(<SiteFooter />);
+  expect(seen.links.length).toBeGreaterThan(10);
+  expect(seen.links.filter(({ prefetch }) => prefetch !== false)).toEqual([]);
+  seen.links.length = 0;
+  renderToStaticMarkup(<SiteNavView accountState="anonymous" pathname="/" />);
+  const early = seen.links.filter(({ prefetch }) => prefetch !== false);
+  expect(early.map(({ href }) => href)).toEqual(["/", "/workshops", "/q"]);
+});
