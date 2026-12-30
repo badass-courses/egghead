@@ -27,11 +27,16 @@ export type CanaryFacts = {
   readonly guards: readonly string[];
   /** The adoption preview's holds. */
   readonly holds: readonly string[];
-  /** Rails `account_member` holders on the account. */
-  readonly railsHolders: number;
-  /** Holders is 0, or exactly 1 and that holder is the owner. */
+  /** Everybody on the team: Rails' `account_member` holders, with what an operator changed here. */
+  readonly people: number;
+  /** Of those, how many an operator added here, and how many Rails still lists that aren't on it. */
+  readonly addedHere: number;
+  readonly takenOffHere: number;
+  /** Seats Stripe bills; null when it doesn't say. */
+  readonly seats: number | null;
+  /** Nobody is on it, or exactly 1 and that is the owner. */
   readonly ownerOnly: boolean;
-  /** The account owner is one of the `account_member` holders (canary 1's scope). */
+  /** The owner has a seat (canary 1's scope). */
   readonly ownerIsMember: boolean;
   /** Every Rails member, the owner included, maps to a CourseBuilder user. */
   readonly membersMapped: boolean;
@@ -57,12 +62,16 @@ export type CanaryAsk =
 export const roleOf = (ask: CanaryAsk): CanaryRole =>
   ask.kind === "next" ? "next" : ask.index === 0 ? "canary-0" : "canary-1";
 
+/** A plan with one seat is one person's: nothing of it needs a team page here. */
+export const FEWEST_SEATS = 2;
+
 /** Why a customer is not eligible for an ask; empty means eligible. */
 export function ineligibleReasons(ask: CanaryAsk, facts: CanaryFacts, now: number): string[] {
   const reasons = [...facts.guards, ...facts.holds];
   // One marker routes all of a customer's events: a second team would flip with no row.
   if (facts.railsTeams !== 1) reasons.push("not-one-rails-team");
   if (facts.mapRows !== 1) reasons.push("not-one-map-row");
+  if (facts.seats === null || facts.seats < FEWEST_SEATS) reasons.push("fewer-than-two-seats");
   if (ask.kind === "next") return reasons;
   if (ask.index === 0) {
     if (!facts.ownerOnly) reasons.push("not-owner-only");
@@ -71,7 +80,7 @@ export function ineligibleReasons(ask: CanaryAsk, facts: CanaryFacts, now: numbe
     if (facts.billingInFlight) reasons.push("billing-in-flight");
     return reasons;
   }
-  if (facts.railsHolders < 2 || facts.railsHolders > 3) reasons.push("not-2-or-3-members");
+  if (facts.people < 2 || facts.people > 3) reasons.push("not-2-or-3-members");
   // 2 or 3 members, the owner included (item 10).
   if (!facts.ownerIsMember) reasons.push("owner-not-member");
   if (!facts.membersMapped) reasons.push("members-unmapped");

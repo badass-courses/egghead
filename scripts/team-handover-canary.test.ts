@@ -56,7 +56,10 @@ const facts = (overrides: Partial<CanaryFacts> = {}): CanaryFacts => ({
   subscriptionId: "sub_a",
   guards: [],
   holds: [],
-  railsHolders: 1,
+  people: 1,
+  addedHere: 0,
+  takenOffHere: 0,
+  seats: 3,
   ownerOnly: true,
   ownerIsMember: true,
   membersMapped: true,
@@ -190,12 +193,27 @@ await test("canary 0: owner-only, no discount, no schedule, not billing in fligh
   assert.deepEqual(ranked.ineligible, [{ customerId: "cus_x", reasons: ["not-owner-only"] }]);
 });
 
+await test("a one-seat plan, or one whose seats Stripe doesn't say, is never picked", () => {
+  for (const ask of [ZERO, ONE, NEXT])
+    for (const [seats, refused] of [
+      [0, true],
+      [1, true],
+      [null, true],
+      [2, false],
+    ] as const)
+      assert.equal(
+        ineligibleReasons(ask, facts({ seats }), NOW).includes("fewer-than-two-seats"),
+        refused,
+        `${JSON.stringify(ask)} ${seats}`,
+      );
+});
+
 await test("canary 1: 2 or 3 mapped members, a portal price, last invoice paid, 7 to 30 days from renewal", () => {
-  const ok = facts({ railsHolders: 2, ownerOnly: false });
+  const ok = facts({ people: 2, ownerOnly: false });
   assert.deepEqual(ineligibleReasons(ONE, ok, NOW), []);
-  assert.deepEqual(ineligibleReasons(ONE, { ...ok, railsHolders: 3 }, NOW), []);
-  assert.deepEqual(ineligibleReasons(ONE, { ...ok, railsHolders: 4 }, NOW), ["not-2-or-3-members"]);
-  assert.deepEqual(ineligibleReasons(ONE, { ...ok, railsHolders: 1 }, NOW), ["not-2-or-3-members"]);
+  assert.deepEqual(ineligibleReasons(ONE, { ...ok, people: 3 }, NOW), []);
+  assert.deepEqual(ineligibleReasons(ONE, { ...ok, people: 4 }, NOW), ["not-2-or-3-members"]);
+  assert.deepEqual(ineligibleReasons(ONE, { ...ok, people: 1 }, NOW), ["not-2-or-3-members"]);
   // The owner must be one of the members (item 10).
   assert.deepEqual(ineligibleReasons(ONE, { ...ok, ownerIsMember: false }, NOW), [
     "owner-not-member",
@@ -232,7 +250,7 @@ await test("canary 1: 2 or 3 mapped members, a portal price, last invoice paid, 
 });
 
 await test("--next needs only clear guards and holds; customers with a receipt are left out", () => {
-  const busy = facts({ railsHolders: 9, ownerOnly: false, interval: "year", renewsAt: null });
+  const busy = facts({ people: 9, ownerOnly: false, interval: "year", renewsAt: null });
   assert.deepEqual(ineligibleReasons(NEXT, busy, NOW), []);
   assert.deepEqual(ineligibleReasons(NEXT, { ...busy, guards: ["open_invoices"] }, NOW), [
     "open_invoices",

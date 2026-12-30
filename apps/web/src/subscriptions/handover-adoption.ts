@@ -54,29 +54,65 @@ export type ImportedMembership = {
   readonly id: string;
   readonly userId: string | null;
   readonly roles: { readonly owner: boolean; readonly member: boolean } | null;
+  /**
+   * `pnpm old-team:member` put this person on the team or took them off it, and
+   * when (ms). Rails never hears of it, so its list still says the opposite.
+   */
+  readonly change: { readonly state: "added" | "removed"; readonly at: number } | null;
 };
 
 /**
- * The roster: each member grant's person, once, in grant order (PR 189 M1). The
- * one definition adoption and the runner's facts both use, so the facts never
- * call a roster projected that adoption would hold (r1 Opus residual 4).
+ * Who is on the team here (PR 189 M1): each member grant's person, once, in
+ * grant order, then whoever an operator added, who has a seat and no grant of
+ * their own. `changed` is everybody an operator added or took off. The one
+ * definition adoption and the runner's facts both use, so the facts never call a
+ * roster projected that adoption would hold (r1 Opus residual 4).
  */
-export function rosterUserIds(
+export function handoverRoster(
   grants: readonly { readonly userId: string | null }[],
-): readonly string[] {
-  return [...new Set(grants.flatMap((grant) => (grant.userId === null ? [] : [grant.userId])))];
+  memberships: readonly Pick<ImportedMembership, "userId" | "change">[],
+): { readonly people: readonly string[]; readonly changed: readonly string[] } {
+  const withGrants = grants.flatMap((grant) => (grant.userId === null ? [] : [grant.userId]));
+  const byHand = memberships.flatMap(({ userId, change }) =>
+    userId === null || change === null ? [] : [{ userId, state: change.state }],
+  );
+  const added = byHand.filter(({ state }) => state === "added");
+  return {
+    people: [...new Set([...withGrants, ...added.map(({ userId }) => userId)])],
+    changed: [...new Set(byHand.map(({ userId }) => userId))],
+  };
 }
 
+/** Who is on an imported team here, for the runner's facts. */
+export type RosterFacts = {
+  /** Rails user ids of everybody no operator changed; null where one has none. */
+  readonly rosterIds: readonly (string | null)[];
+  /** Rails user ids of whoever an operator added or took off here. */
+  readonly changedIds: readonly string[];
+  /** How many an operator changed, with or without a Rails id. */
+  readonly changed: number;
+  /** Everybody on the team, and whether its owner has a seat. */
+  readonly people: number;
+  readonly ownerIsMember: boolean;
+};
+
 /**
- * The roster's Rails user ids (PR 189 M1, r1): each person's own
+ * What is compared with Rails' list of members: both sides without whoever an
+ * operator changed here. Each person's Rails id is their own
  * `egghead_User.legacyRailsUserId`, the generated column over the import's user
- * fields, keyed by CourseBuilder user id. Null where the user has none.
+ * fields, keyed by CourseBuilder user id; null where the user has none.
  */
-export function rosterRailsIds(
-  grants: readonly { readonly userId: string | null }[],
+export function comparedWithRails(
+  { people, changed }: ReturnType<typeof handoverRoster>,
   railsUserIds: ReadonlyMap<string, string | null>,
-): readonly (string | null)[] {
-  return rosterUserIds(grants).map((userId) => railsUserIds.get(userId) ?? null);
+): { readonly rosterIds: readonly (string | null)[]; readonly changedIds: readonly string[] } {
+  const byHand = new Set(changed);
+  return {
+    rosterIds: people
+      .filter((userId) => !byHand.has(userId))
+      .map((userId) => railsUserIds.get(userId) ?? null),
+    changedIds: changed.flatMap((userId) => railsUserIds.get(userId) ?? []),
+  };
 }
 
 /** A stored `legacyRailsUserId` as a Rails id: a positive decimal string, else null. */
@@ -125,6 +161,8 @@ export type HandoverHold =
   | "membership_mismatch"
   /** Rails counts a different number of members than the import projected. */
   | "roster_unmapped"
+  /** Somebody an operator took off here still has a seat or a grant of their own. */
+  | "changed_by_hand_unclear"
   /** Rails' member user ids are not the imported roster's Rails user ids (PR 189 M1). */
   | "roster_drift"
   | "owner_not_unique"
@@ -168,6 +206,9 @@ export type HandoverPlan = {
   readonly clearedMemberships: readonly RecordedMembership[];
   /** Each roster member's own membership row, for the projection. */
   readonly membershipFor: ReadonlyMap<string, string>;
+  /** People on the team here whom Rails doesn't list, and the other way round. */
+  readonly addedHere: number;
+  readonly takenOffHere: number;
 };
 
 // The statuses the paid-through rule can grant. Trialing never grants
@@ -193,7 +234,7 @@ export function planHandoverAdoption(input: {
   readonly railsHolders: number;
   /** Rails' `account_member` holders' user ids, read with the count (PR 189 M1). */
   readonly railsHolderIds: readonly string[];
-  /** The roster's users' Rails ids, read locked from `egghead_User` (`rosterRailsIds`). */
+  /** The roster's and the changed people's Rails ids, read locked from `egghead_User`. */
   readonly railsUserIds: ReadonlyMap<string, string | null>;
   /** From the runner's Stripe read; see the `billing_in_flight` hold. */
   readonly billingInFlight: boolean;
@@ -249,14 +290,33 @@ export function planHandoverAdoption(input: {
     const at = grant.createdAt.getTime();
     members.set(grant.userId, Math.min(members.get(grant.userId) ?? at, at));
   }
+  // Whoever an operator added here has a seat and no grant of their own. They were
+  // on the team from then on.
+  let addedHere = 0;
+  let takenOffHere = 0;
+  for (const { userId, change, roles } of memberships) {
+    if (!userId || !change) continue;
+    if (change.state === "added") {
+      addedHere += 1;
+      members.set(userId, Math.min(members.get(userId) ?? change.at, change.at));
+    } else {
+      takenOffHere += 1;
+      if (members.has(userId) || roles?.member === true) holds.add("changed_by_hand_unclear");
+    }
+  }
   // The shared roster definition (r2 S3): the same people the facts compare and
   // drift is judged over, so the checks below can never use another roster.
-  const roster = new Set(rosterUserIds(grants));
+  const shared = handoverRoster(grants, memberships);
+  const roster = new Set(shared.people);
   if (!sameSet(roster, flagged)) holds.add("roster_mismatch");
-  if (roster.size !== input.railsHolders) holds.add("roster_unmapped");
-  // By identity, from each roster member's own locked user row (M1).
-  if (rosterDrift(input.railsHolderIds, rosterRailsIds(grants, input.railsUserIds)))
-    holds.add("roster_drift");
+  // Rails doesn't know what an operator changed here, so those people are left out
+  // on both sides. Everybody else has to be the same, by identity (M1).
+  const compared = comparedWithRails(shared, input.railsUserIds);
+  const changedIds = new Set(compared.changedIds);
+  const railsIds = input.railsHolderIds.filter((railsId) => !changedIds.has(railsId));
+  const leftOut = input.railsHolderIds.length - railsIds.length;
+  if (compared.rosterIds.length !== input.railsHolders - leftOut) holds.add("roster_unmapped");
+  if (rosterDrift(railsIds, compared.rosterIds)) holds.add("roster_drift");
   // R2 (revised, Piston 2026-12-16): nobody's team access changes at adoption.
   // An owner who is not a Rails member has no team access today, so they are
   // adopted seatless (CourseBuilder owners need no seat); a member owner keeps
@@ -268,7 +328,9 @@ export function planHandoverAdoption(input: {
   const closed = new Set(grants.map((grant) => grant.id));
   if (input.organizationGrantIds.some((id) => !closed.has(id))) holds.add("organization_shared");
   // r2 N1: a 100-member team closes 101 grants in one statement.
-  if (closed.size > HANDOVER_ID_LIST_LIMIT || roster.size > HANDOVER_ID_LIST_LIMIT)
+  // The store reads the roster's and the changed people's accounts in one, too.
+  const read = new Set([...shared.people, ...shared.changed]);
+  if (closed.size > HANDOVER_ID_LIST_LIMIT || read.size > HANDOVER_ID_LIST_LIMIT)
     holds.add("roster_too_large");
 
   if (snapshot.seatsReported !== true) holds.add("seats_unreported");
@@ -317,6 +379,8 @@ export function planHandoverAdoption(input: {
       membershipFor: new Map(
         [...roster].map((userId) => [userId, membershipFor.get(userId) ?? ""]),
       ),
+      addedHere,
+      takenOffHere,
     },
   };
 }
@@ -445,18 +509,18 @@ export function planHandoverRelease(input: {
     return { status: "held", holds: [...holds].toSorted(byName) };
 
   const roster = new Set(input.state.assignments.map((assignment) => assignment.userId));
-  const imported = new Set(
-    input.grants.flatMap((grant) => (grant.userId === null ? [] : [grant.userId])),
-  );
+  // Everybody on the team at the adoption: their seat comes back with the release,
+  // also for somebody an operator had added, who never had a grant of their own.
+  const adopted = new Set(membershipUser.values());
   return {
     status: "planned",
     reopenGrantIds: [...grantIds].toSorted(byName),
     restoreMembershipIds: [...membershipIds].toSorted(byName),
     closeGrantIds: input.courseBuilderGrants.map((grant) => grant.id).toSorted(byName),
     expiresAt: new Date(input.currentPeriodEnd * 1000),
-    /** Added in CourseBuilder after the adoption: no Rails grant to reopen. */
-    addedInCourseBuilder: [...roster].filter((userId) => !imported.has(userId)).length,
-    /** Removed in CourseBuilder after the adoption: Rails' grant comes back anyway. */
-    removedInCourseBuilder: [...imported].filter((userId) => !roster.has(userId)).length,
+    /** Added in CourseBuilder after the adoption: nothing recorded to restore. */
+    addedInCourseBuilder: [...roster].filter((userId) => !adopted.has(userId)).length,
+    /** Removed in CourseBuilder after the adoption: their seat comes back anyway. */
+    removedInCourseBuilder: [...adopted].filter((userId) => !roster.has(userId)).length,
   };
 }

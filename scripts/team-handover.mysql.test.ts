@@ -63,7 +63,7 @@ const {
   readBackRelease,
   readConnectionUser,
   readRestorationSet,
-  readRosterRailsIds,
+  readRoster,
 } = await import("../apps/web/src/subscriptions/handover-readback");
 const { getEggheadDatabase } = await import("../apps/web/src/db/adapter");
 const { getOwnedTeamSubscription } = await import("../apps/web/src/subscriptions/team");
@@ -1362,6 +1362,8 @@ await test("S5 runner: the preview predicts adoption, sends only plain selects, 
     railsSourceId: team.sourceId,
     organizationId: team.organizationId,
     seats: 3,
+    addedHere: 0,
+    takenOffHere: 0,
     grantsWritten: (await courseBuilderGrants(team)).length,
     grantsClosed: importedBefore.length - (await liveImported(team)).length,
     membershipsCleared: Object.keys(flagsBefore).filter(
@@ -1571,6 +1573,8 @@ await test("S5 runner: the preview predicts a re-adoption, whose projection rows
     railsSourceId: team.sourceId,
     organizationId: team.organizationId,
     seats: 3,
+    addedHere: 0,
+    takenOffHere: 0,
     grantsWritten: (await courseBuilderGrants(team)).length,
     grantsClosed: importedBefore.length - (await liveImported(team)).length,
     membershipsCleared: Object.keys(flagsBefore).filter(
@@ -1646,7 +1650,7 @@ await test("S5 runner: the read-backs run in a transaction the server keeps read
     assert.ok(await readRestorationSet(team.stripeSubscriptionId));
     assert.equal(await countMapRows([team.stripeSubscriptionId]), 1);
     assert.ok((await readConnectionUser()).length > 0);
-    assert.ok(await readRosterRailsIds(team.sourceId));
+    assert.ok(await readRoster(team.sourceId));
   } finally {
     db.transaction = original;
   }
@@ -2074,7 +2078,7 @@ await test("PR 189 M1: a same-count member swap in Rails holds roster_drift and 
   assert.deepEqual(changed(before, await dump()), [], "nothing written");
   // The facts' read sees the same roster, by Rails id.
   assert.deepEqual(
-    (await readRosterRailsIds(team.sourceId))?.toSorted(),
+    (await readRoster(team.sourceId))?.rosterIds.toSorted(),
     [...team.railsIds].toSorted(),
   );
   // In any order, the same people adopt.
@@ -2091,7 +2095,144 @@ await test("PR 189 M1: a roster member whose user row has no Rails id holds rost
     [team.members[1]],
   );
   assert.deepEqual(await adopt(team), { status: "held", holds: ["roster_drift"] });
-  assert.ok((await readRosterRailsIds(team.sourceId))?.includes(null));
+  assert.ok((await readRoster(team.sourceId))?.rosterIds.includes(null));
+});
+
+/** As `pnpm old-team:member` leaves a row it changed. */
+const byHand = (state: "added" | "removed") => ({
+  oldTeamChange: {
+    state,
+    at: "2026-12-30T12:00:00.000Z",
+    planSha256: "a".repeat(64),
+    supportReference: "case-1",
+  },
+});
+/** Somebody an operator put on the team here: a seat, and no grant of their own. */
+async function addedHere(team: Team, name: string, railsId: string | null) {
+  const userId = `${team.owner}-${name}`;
+  await pool.query("INSERT INTO egghead_User (id, email, fields) VALUES ?", [
+    [[userId, `${userId}@example.test`, JSON.stringify({ legacyRailsUserId: railsId })]],
+  ]);
+  await pool.query(
+    "INSERT INTO egghead_OrganizationMembership (id, organizationId, invitedById, userId, fields) VALUES ?",
+    [
+      [
+        [
+          `eh_orgmem_${userId}`,
+          team.organizationId,
+          userId,
+          userId,
+          JSON.stringify({
+            source: "old_team_member",
+            hasAccountOwnerRole: false,
+            hasAccountMemberRole: true,
+            ...byHand("added"),
+          }),
+        ],
+      ],
+    ],
+  );
+  return userId;
+}
+/** Somebody an operator took off it: no seat, and their grant from it closed. */
+async function takenOffHere(team: Team, userId: string) {
+  await pool.query(
+    "UPDATE egghead_OrganizationMembership SET fields = JSON_MERGE_PATCH(fields, ?) WHERE organizationId = ? AND userId = ?",
+    [
+      JSON.stringify({ hasAccountMemberRole: false, ...byHand("removed") }),
+      team.organizationId,
+      userId,
+    ],
+  );
+  await pool.query(
+    "UPDATE egghead_Entitlement SET deletedAt = NOW(3) WHERE sourceId = ? AND userId = ?",
+    [team.sourceId, userId],
+  );
+}
+
+await test("a team an operator changed here moves over as it is here, reads back, and comes back the same", async () => {
+  const team = await importedTeam({ members: ["owner", "a", "b"] });
+  const [, stays, gone] = team.members;
+  assert.ok(stays && gone);
+  await takenOffHere(team, gone);
+  const added = await addedHere(team, "new", null);
+  // Rails lists the three it always had. It knows nothing of either change.
+  assert.deepEqual(await readRoster(team.sourceId), {
+    rosterIds: (await readRoster(team.sourceId))?.rosterIds,
+    changedIds: [team.railsIds[2]],
+    changed: 2,
+    people: 3,
+    ownerIsMember: true,
+  });
+  assert.deepEqual(
+    (await readRoster(team.sourceId))?.rosterIds.toSorted(),
+    team.railsIds.slice(0, 2).toSorted(),
+  );
+  const everybody = [...team.people, added];
+  const access = await accessOf(everybody);
+  assert.deepEqual(access, {
+    [team.owner]: true,
+    [stays]: true,
+    [gone]: false,
+    [added]: true,
+  });
+  const flags = await memberFlags(team);
+  const predicted = await preview(handover, team);
+  assert.ok(predicted.status === "would-adopt", JSON.stringify(predicted));
+  assert.deepEqual([predicted.addedHere, predicted.takenOffHere], [1, 1]);
+  const before = await dump();
+  const adopted = await adopt(team);
+  assert.ok(adopted.status === "adopted", JSON.stringify(adopted));
+  assert.deepEqual(adopted.counts, countsOf(predicted));
+  assert.equal(adopted.counts.grantsWritten, 3);
+  assert.deepEqual(await courseBuilderGrants(team), sorted([team.owner, stays, added]));
+  assert.deepEqual(await accessOf(everybody), access, "nobody's access changes");
+  assert.deepEqual(await readBack(team), []);
+  await assertOnlyTeamChanged(team, changed(before, await dump()));
+
+  assert.equal((await release(team)).status, "released");
+  assert.deepEqual(await accessOf(everybody), access);
+  assert.deepEqual(await memberFlags(team), flags);
+  const marks = await rows(
+    "SELECT JSON_UNQUOTE(JSON_EXTRACT(fields, '$.oldTeamChange.state')) AS state FROM egghead_OrganizationMembership WHERE organizationId = ? AND JSON_CONTAINS_PATH(fields, 'one', '$.oldTeamChange')",
+    [team.organizationId],
+  );
+  assert.deepEqual(sorted(marks.map((row) => z.string().parse(row["state"]))), [
+    "added",
+    "removed",
+  ]);
+  // And it can go over again.
+  assert.equal((await adopt(team)).status, "adopted");
+});
+
+await test("a team changed here still needs a seat for everybody, and Rails' list for everybody else", async () => {
+  const team = await importedTeam({ members: ["owner", "a", "b"] });
+  const added = await addedHere(team, "new", "990001");
+  const before = await dump();
+  assert.deepEqual(await adopt(team), { status: "held", holds: ["seats_over_capacity"] });
+  const room = { snapshot: { seats: 4 } };
+  const swapped = [...team.railsIds.slice(0, 2), "999999"];
+  assert.deepEqual(await adopt(team, { ...room, railsHolderIds: swapped }), {
+    status: "held",
+    holds: ["roster_drift"],
+  });
+  assert.deepEqual(changed(before, await dump()), []);
+  // Whether Rails has them by now or not.
+  const known = { ...room, holders: 4, railsHolderIds: [...team.railsIds, "990001"] };
+  assert.equal((await preview(handover, team, known)).status, "would-adopt");
+  assert.equal((await adopt(team, room)).status, "adopted");
+  assert.ok(await hasAccess(added));
+});
+
+await test("a mark nobody can read holds the team", async () => {
+  const team = await importedTeam({ members: ["owner", "a"] });
+  await pool.query(
+    "UPDATE egghead_OrganizationMembership SET fields = JSON_SET(fields, '$.oldTeamChange', 'added') WHERE organizationId = ? AND userId = ?",
+    [team.organizationId, team.members[1]],
+  );
+  const before = await dump();
+  assert.equal((await adopt(team)).status, "held");
+  assert.deepEqual(changed(before, await dump()), []);
 });
 
 await test("renewal notice: an adopted team's recipient is its adopted owner; a released or mismatched record is nobody (handover gate 1)", async () => {

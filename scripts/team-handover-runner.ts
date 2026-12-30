@@ -118,10 +118,12 @@ export type RunnerArgs = {
   readonly alertDrainProven: string | undefined;
   /** Which app answers egghead.io access checks, stated by the operator. */
   readonly accessReadSide: "cb" | "rails";
+  /** The file that names the teams a canary or `--next` may pick; undefined for the others. */
+  readonly teams: string | undefined;
 };
 
 const USAGE =
-  "usage: HANDOVER_RUNNER_ROOT=<dir> team:handover (--canary 0|--canary 1|--next|--handback <cus>|--confirm-renewal <cus>|--desk-clear <cus> --cleared-by <desk>) --batch <id> --access-read-side cb|rails --access-delta-receipt <path> --alert-drain-proven <path> [--out <root>] [--state <root>/state] [--list]";
+  "usage: HANDOVER_RUNNER_ROOT=<dir> team:handover ((--canary 0|--canary 1|--next) --teams <path>|--handback <cus>|--confirm-renewal <cus>|--desk-clear <cus> --cleared-by <desk>) --batch <id> --access-read-side cb|rails --access-delta-receipt <path> --alert-drain-proven <path> [--out <root>] [--state <root>/state] [--list]";
 const CUSTOMER_ID = /^cus_[A-Za-z0-9_]+$/;
 
 /**
@@ -166,6 +168,7 @@ export function parseRunnerArgs(
         handback: { type: "string" },
         "confirm-renewal": { type: "string" },
         "cleared-by": { type: "string" },
+        teams: { type: "string" },
       },
       strict: true,
       allowPositionals: false,
@@ -213,6 +216,9 @@ export function parseRunnerArgs(
   else if (values.canary === "0") ask = { kind: "canary", index: 0 };
   else if (values.canary === "1") ask = { kind: "canary", index: 1 };
   else return { error: `--canary takes 0 or 1\n${USAGE}` };
+  const picks = ask.kind === "canary" || ask.kind === "next";
+  if (picks !== Boolean(values.teams))
+    return { error: `--teams goes with --canary and --next, and they need it\n${USAGE}` };
   const batchId = values.batch;
   // The code rule (item 5): a batch id rides in reasons and receipts as a code.
   if (!batchId || !/^[a-z0-9_:-]{1,80}$/.test(batchId))
@@ -230,8 +236,63 @@ export function parseRunnerArgs(
     accessDeltaReceipt: values["access-delta-receipt"],
     alertDrainProven: values["alert-drain-proven"],
     accessReadSide: side,
+    teams: values.teams,
   };
 }
+
+// ---------------------------------------------------------------------------
+// The teams it may pick
+
+const teamListSchema = z.strictObject({
+  version: z.literal(1),
+  /** Stripe subscription ids, each reviewed by a person. */
+  teams: z
+    .array(z.string().regex(/^sub_[A-Za-z0-9_]+$/))
+    .min(1)
+    .max(200)
+    .refine((ids) => new Set(ids).size === ids.length),
+});
+export type TeamList = { readonly ids: readonly string[]; readonly sha256: string };
+
+/** Null for a file nobody can read as exactly that. */
+export function parseTeamList(text: string): TeamList | null {
+  try {
+    const { teams } = teamListSchema.parse(JSON.parse(text));
+    return { ids: teams, sha256: sha256(text) };
+  } catch {
+    return null;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// The half hour of the renewal notices
+
+const inChicago = new Intl.DateTimeFormat("en-US", {
+  timeZone: "America/Chicago",
+  hour: "numeric",
+  minute: "numeric",
+  hourCycle: "h23",
+});
+
+/**
+ * The renewal notices go out at 00:10 in Chicago. While they do, each plan's owner
+ * is read once, so nobody's owner may change from 00:00 to 00:30.
+ */
+export function duringNotices(at: number): boolean {
+  const parts = new Map(
+    inChicago.formatToParts(at * 1000).map((part) => [part.type, part.value] as const),
+  );
+  return Number(parts.get("hour")) === 0 && Number(parts.get("minute")) < 30;
+}
+const NOTICES = "renewal-notices-now";
+/** Now, or when a request made now would take effect. */
+const meetsNotices = (deps: Pick<RunnerDeps, "now">, policy: OwnershipPolicy, leads = 1) =>
+  Array.from({ length: leads + 1 }, (_, lead) => deps.now() + lead * policy.flipLeadSeconds).some(
+    duringNotices,
+  );
+/** A new run looks one lead further: it may wait for Stripe to settle before it asks. */
+const tooCloseToStart = (deps: Pick<RunnerDeps, "now">, policy: OwnershipPolicy) =>
+  meetsNotices(deps, policy, 2);
 
 // ---------------------------------------------------------------------------
 // Dependencies
@@ -245,6 +306,9 @@ export type StorePreview =
       readonly grantsWritten: number;
       readonly grantsClosed: number;
       readonly membershipsCleared: number;
+      /** On the team here and not on Rails' list, and the other way round. */
+      readonly addedHere: number;
+      readonly takenOffHere: number;
     }
   | { readonly status: "already-adopted"; readonly subscriptionId: string }
   | { readonly status: "held"; readonly holds: readonly string[] }
@@ -306,10 +370,15 @@ export type RunnerDeps = {
   readonly writesAllowed: () => { readonly membership: boolean; readonly team: boolean };
   readonly preconditions: (args: RunnerArgs) => Promise<Preconditions>;
   readonly sweep: () => Promise<{ readonly overCapacity: readonly string[] }>;
-  readonly candidates: () => Promise<{
+  /** The map's rows for these Stripe subscriptions, and no others. */
+  readonly candidates: (stripeSubscriptionIds: readonly string[]) => Promise<{
     readonly candidates: readonly Candidate[];
     readonly unreadable: number;
+    /** Asked for, and not in the map. */
+    readonly unmapped: readonly string[];
   }>;
+  /** The team list's text (`--teams`). */
+  readonly teamList: (path: string) => Promise<string>;
   readonly facts: FactsPorts;
   readonly writeMarker: (effect: WriteEffect) => Promise<WriteResponse>;
   readonly store: RunnerStore;
@@ -412,7 +481,8 @@ async function judge(
   if (own === null)
     return { unreadable: { customerId: candidate.customerId, reason: "map-rows-unreadable" } };
   const at = deps.now();
-  const { holds } = await previewFor(deps, gathered.adoption);
+  const { result, holds } = await previewFor(deps, gathered.adoption);
+  const changed = result?.status === "would-adopt" ? result : { addedHere: 0, takenOffHere: 0 };
   const { record } = createOwnershipRecord({
     customerId: candidate.customerId,
     marker: gathered.transition.liveMarker,
@@ -433,6 +503,8 @@ async function judge(
       holds,
       membersMapped: !holds.includes("roster_unmapped"),
       mapRows: Math.max(mapRows, own),
+      addedHere: changed.addedHere,
+      takenOffHere: changed.takenOffHere,
     },
   };
 }
@@ -450,6 +522,12 @@ async function judgeAll(
   return judgeAll(deps, policy, candidates, [...done, await judge(deps, policy, first, rows)]);
 }
 
+/** For whoever compares it with Rails: people an operator added or took off here. */
+const changedHere = ({ addedHere, takenOffHere }: CanaryFacts) =>
+  addedHere + takenOffHere === 0
+    ? ""
+    : ` people=changed-here added=${addedHere} taken-off=${takenOffHere}`;
+
 function printRanked(
   deps: RunnerDeps,
   ranked: Ranked | null,
@@ -463,7 +541,9 @@ function printRanked(
   if (!ranked) return;
   deps.print(`eligible ${ranked.eligible.length}`);
   for (const [index, facts] of ranked.eligible.entries())
-    deps.print(`  ${index + 1}. customer=${facts.customerId} subscription=${facts.subscriptionId}`);
+    deps.print(
+      `  ${index + 1}. customer=${facts.customerId} subscription=${facts.subscriptionId}${changedHere(facts)}`,
+    );
   deps.print(`ineligible ${ranked.ineligible.length}`);
   for (const { customerId, reasons } of ranked.ineligible)
     deps.print(`  customer=${customerId} reasons=${reasons.join(",")}`);
@@ -719,6 +799,7 @@ async function oneTeam(deps: RunnerDeps, facts: TeamFacts | null): Promise<reado
 /** The loop's ports for one customer, over the runner's dependencies. */
 function portsFor(
   deps: RunnerDeps,
+  policy: OwnershipPolicy,
   candidate: Candidate,
   runStore: Pick<RunnerPorts<AdoptionInput>, "load" | "save">,
   seen: Seen,
@@ -744,7 +825,12 @@ function portsFor(
       ]);
       const { result } = previewed;
       if (result?.status === "would-adopt") seen.organizationId = result.organizationId;
-      const holds = [...previewed.holds, ...shape];
+      // This also runs before each send, hours after the start if it had to wait.
+      const holds = [
+        ...previewed.holds,
+        ...shape,
+        ...(meetsNotices(deps, policy) ? [NOTICES] : []),
+      ];
       return holds.length === 0 ? { status: "would-adopt" } : { status: "held", holds };
     },
     adopt: async (adoption, readOwnership) => {
@@ -800,7 +886,7 @@ async function moveLocked(deps: RunnerDeps, args: RunnerArgs, ask: CanaryAsk, pi
   if (done !== null) return done;
   const startedAt = deps.now();
   const seen = nothingSeen();
-  const outcome: RunOutcome = await runHandover(portsFor(deps, candidate, runStore, seen), {
+  const outcome: RunOutcome = await runHandover(portsFor(deps, policy, candidate, runStore, seen), {
     customerId: candidate.customerId,
     subscriptionId: candidate.stripeSubscriptionId,
     batchId: args.batchId,
@@ -888,7 +974,9 @@ async function plannedHandback(
     if (run.role !== adopted.role) return refuse(deps, ["batch-role-mismatch"]);
     if (run.step === "done") return receiptFallback(deps, args, run, receipts);
   } else if (batchUsed(args.batchId, records, all)) return refuseUsed(deps, args.batchId);
-  const { candidates } = await deps.candidates();
+  // Only a new one waits. One that's underway has to be able to finish.
+  else if (tooCloseToStart(deps, policy)) return refuse(deps, [NOTICES]);
+  const { candidates } = await deps.candidates([adopted.subscriptionId]);
   const candidate = candidates.find(
     (entry) =>
       entry.customerId === ask.customerId && entry.stripeSubscriptionId === adopted.subscriptionId,
@@ -937,15 +1025,18 @@ async function plannedLocked(
   const done = batchAlreadyRun(deps, args, before);
   if (done !== null) return done;
   const startedAt = deps.now();
-  const outcome = await runPlannedHandback(portsFor(deps, candidate, runStore, nothingSeen()), {
-    customerId: candidate.customerId,
-    subscriptionId: candidate.stripeSubscriptionId,
-    batchId: args.batchId,
-    role,
-    accessReadSide: args.accessReadSide,
-    policy: input.policy,
-    deskCleared: before !== null && deskClearedFor(input.receipts, before),
-  });
+  const outcome = await runPlannedHandback(
+    portsFor(deps, input.policy, candidate, runStore, nothingSeen()),
+    {
+      customerId: candidate.customerId,
+      subscriptionId: candidate.stripeSubscriptionId,
+      batchId: args.batchId,
+      role,
+      accessReadSide: args.accessReadSide,
+      policy: input.policy,
+      deskCleared: before !== null && deskClearedFor(input.receipts, before),
+    },
+  );
   if (movedNothing(outcome)) return refusedByLoop(deps, outcome);
   const after = await runStore.load();
   const finishedAt = deps.now();
@@ -1581,7 +1672,8 @@ async function settleOwnBatch(
   if (run.purpose !== "handover") return refuse(deps, ["batch-purpose-mismatch"]);
   if (run.role !== roleOf(ask)) return refuse(deps, ["batch-role-mismatch"]);
   if (run.step === "done") return receiptFallback(deps, args, run, receipts);
-  const { candidates } = await deps.candidates();
+  // Its own team, whatever the list says by now: a changed list never strands a run.
+  const { candidates } = await deps.candidates([run.subscriptionId]);
   const candidate = candidates.find(
     (entry) =>
       entry.customerId === run.customerId && entry.stripeSubscriptionId === run.subscriptionId,
@@ -1776,6 +1868,12 @@ async function runChecked(args: RunnerArgs, deps: RunnerDeps) {
   }
 }
 
+async function teamList(deps: RunnerDeps, args: RunnerArgs) {
+  if (args.teams === undefined) return null;
+  const text = await deps.teamList(args.teams).catch(() => null);
+  return text === null ? null : parseTeamList(text);
+}
+
 async function runLocked(args: RunnerArgs, deps: RunnerDeps): Promise<number> {
   const { ask } = args;
   if (ask.kind === "desk-clear") return deskClear(deps, args, ask);
@@ -1811,7 +1909,13 @@ async function runLocked(args: RunnerArgs, deps: RunnerDeps): Promise<number> {
     return refuseUsed(deps, args.batchId);
   const unsettled = unsettledRuns(deps, records, receipts);
   if (unsettled.length > 0) return args.listOnly ? EXIT.notMoved : refuse(deps, unsettled);
-  const { candidates, unreadable: unreadableCount } = await deps.candidates();
+  const list = await teamList(deps, args);
+  if (list === null) return refuse(deps, ["teams-unreadable"]);
+  deps.print(`teams ${list.ids.length} sha256=${list.sha256}`);
+  if (!args.listOnly && tooCloseToStart(deps, policy)) return refuse(deps, [NOTICES]);
+  const found = await deps.candidates(list.ids);
+  const { candidates, unreadable: unreadableCount } = found;
+  for (const id of found.unmapped) deps.print(`  not in the map subscription=${id}`);
   const judged = await judgeAll(deps, policy, candidates);
   const readable = judged.flatMap((entry) => ("facts" in entry ? [entry.facts] : []));
   const unreadable = judged.flatMap((entry) => ("unreadable" in entry ? [entry.unreadable] : []));

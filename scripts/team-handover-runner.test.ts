@@ -34,6 +34,8 @@ import {
 import {
   EXIT,
   parseRunnerArgs,
+  parseTeamList,
+  duringNotices,
   closingAfter,
   readerProblems,
   runRunner,
@@ -103,6 +105,12 @@ const READER_PIN = createHash("sha256").update(READER_USER).digest("hex");
 async function world(
   setup: {
     people?: readonly Person[];
+    /** Epoch seconds (default: 2 AM in Chicago). */
+    startAt?: number;
+    /** The team list's text (default: everybody in this world). */
+    teamList?: string;
+    /** What an operator changed on a team, as the preview says (default: nothing). */
+    changedHere?: { readonly addedHere: number; readonly takenOffHere: number };
     preconditions?: "ok" | "refused";
     writes?: { membership: boolean; team: boolean };
     sweepFails?: boolean;
@@ -136,7 +144,7 @@ async function world(
 ) {
   const people = setup.people ?? [ALPHA, BETA];
   const out = await mkdtemp(path.join(os.tmpdir(), "handover-runner-"));
-  let clock = T0;
+  let clock = setup.startAt ?? T0;
   const metadata = new Map<string, Record<string, string>>();
   const events = new Map<string, number>();
   const log: string[] = [];
@@ -148,6 +156,8 @@ async function world(
     if (!person) throw new Error("unknown customer");
     return person;
   };
+  /** Which subscriptions each candidate read asked for. */
+  const asked: string[][] = [];
   const adopted = new Set<string>();
   /** The store's adoption stamps, ms, by customer. */
   const stamps = new Map<string, number>();
@@ -201,17 +211,28 @@ async function world(
       if (setup.sweepFails) throw new Error("db down");
       return { overCapacity: ["sub_row_over"] };
     },
-    candidates: async () => ({
-      candidates: people.map(
-        (person): Candidate => ({
-          customerId: person.customerId,
-          stripeSubscriptionId: person.subscriptionId,
-          railsSourceId: person.sourceId,
-          productId: "pro",
-        }),
-      ),
-      unreadable: 0,
-    }),
+    teamList: async (file) => {
+      if (setup.teamList !== undefined) return setup.teamList;
+      assert.equal(file, "/teams.json");
+      return JSON.stringify({ version: 1, teams: people.map((person) => person.subscriptionId) });
+    },
+    candidates: async (ids) => {
+      asked.push([...ids]);
+      return {
+        candidates: people
+          .filter((person) => ids.includes(person.subscriptionId))
+          .map(
+            (person): Candidate => ({
+              customerId: person.customerId,
+              stripeSubscriptionId: person.subscriptionId,
+              railsSourceId: person.sourceId,
+              productId: "pro",
+            }),
+          ),
+        unreadable: 0,
+        unmapped: ids.filter((id) => !people.some((person) => person.subscriptionId === id)),
+      };
+    },
     facts: {
       now: () => clock,
       stripe: {
@@ -283,8 +304,13 @@ async function world(
             ]),
         ),
       // The import projected each team's Rails members, person for person.
-      rosterRailsIds: async (sourceId) =>
-        people.find((person) => person.sourceId === sourceId)?.holderIds ?? [],
+      roster: async (sourceId) => ({
+        rosterIds: people.find((person) => person.sourceId === sourceId)?.holderIds ?? [],
+        changedIds: [],
+        changed: 0,
+        people: 0,
+        ownerIsMember: false,
+      }),
     },
     writeMarker: async (effect) => {
       writes.push(`${effect.customerId}:${effect.generation}`);
@@ -311,6 +337,7 @@ async function world(
           grantsWritten: person.holders,
           grantsClosed: person.holders + 1,
           membershipsCleared: person.holders,
+          ...(setup.changedHere ?? { addedHere: 0, takenOffHere: 0 }),
         };
       },
       adoptHandedOver: async (input) => {
@@ -413,6 +440,7 @@ async function world(
     accessDeltaReceipt: "/receipts/delta.json",
     alertDrainProven: "/receipts/drain.json",
     accessReadSide: "cb",
+    teams: "/teams.json",
     ...overrides,
   });
   /** Every file the run left in its folder. */
@@ -433,10 +461,16 @@ async function world(
     files,
     renewal,
     releaseExpected,
+    asked,
     readerReads: () => readerReads,
+    advance: (to: number) => {
+      clock = to;
+    },
     clock: () => clock,
   };
 }
+
+const teams = ["--teams", "/teams.json"];
 
 /** Nothing the run printed, alerted or wrote holds a value. */
 async function assertValueFree(w: Awaited<ReturnType<typeof world>>) {
@@ -453,21 +487,173 @@ async function assertValueFree(w: Awaited<ReturnType<typeof world>>) {
 
 await test("args: exactly one ask, a batch id, an --out folder and the access read side", () => {
   const ok = parseRunnerArgs(
-    ["--canary", "0", "--batch", "b-1", "--out", "/o", "--access-read-side", "cb"],
+    ["--canary", "0", ...teams, "--batch", "b-1", "--out", "/o", "--access-read-side", "cb"],
     "/o",
   );
   assert.ok(!("error" in ok));
   assert.deepEqual(ok.ask, { kind: "canary", index: 0 });
   assert.equal(ok.state, "/o/state");
+  assert.equal(ok.teams, "/teams.json");
   for (const bad of [
-    ["--batch", "b", "--out", "/o", "--access-read-side", "cb"],
-    ["--canary", "0", "--next", "--batch", "b", "--out", "/o", "--access-read-side", "cb"],
-    ["--canary", "2", "--batch", "b", "--out", "/o", "--access-read-side", "cb"],
-    ["--next", "--batch", "b c", "--out", "/o", "--access-read-side", "cb"],
-    ["--next", "--batch", "b", "--out", "/o"],
-    ["--next", "--batch", "b", "--out", "/o", "--access-read-side", "cb", "--force"],
+    ["--batch", "b", ...teams, "--out", "/o", "--access-read-side", "cb"],
+    ["--canary", "0", "--next", ...teams, "--batch", "b", "--access-read-side", "cb"],
+    ["--canary", "2", ...teams, "--batch", "b", "--out", "/o", "--access-read-side", "cb"],
+    ["--next", ...teams, "--batch", "b c", "--out", "/o", "--access-read-side", "cb"],
+    ["--next", ...teams, "--batch", "b", "--out", "/o"],
+    ["--next", ...teams, "--batch", "b", "--access-read-side", "cb", "--force"],
+    // Whatever picks a team needs the list of teams, and nothing else takes one.
+    ["--canary", "0", "--batch", "b", "--access-read-side", "cb"],
+    ["--next", "--list", "--batch", "b", "--access-read-side", "cb"],
+    ["--next", "--teams", "", "--batch", "b", "--access-read-side", "cb"],
+    ["--handback", "cus_alpha", ...teams, "--batch", "b", "--access-read-side", "cb"],
   ])
     assert.ok("error" in parseRunnerArgs(bad, "/o"), bad.join(" "));
+});
+
+await test("teams: exactly a list of Stripe subscriptions, each once", () => {
+  const text = JSON.stringify({ version: 1, teams: ["sub_A", "sub_B"] });
+  assert.deepEqual(parseTeamList(text), {
+    ids: ["sub_A", "sub_B"],
+    sha256: createHash("sha256").update(text).digest("hex"),
+  });
+  for (const bad of [
+    "",
+    "sub_A",
+    JSON.stringify(["sub_A"]),
+    JSON.stringify({ version: 1, teams: [] }),
+    JSON.stringify({ version: 1, teams: ["sub_A", "sub_A"] }),
+    JSON.stringify({ version: 1, teams: ["cus_A"] }),
+    JSON.stringify({ version: 2, teams: ["sub_A"] }),
+    JSON.stringify({ version: 1, teams: ["sub_A"], note: "x" }),
+  ])
+    assert.equal(parseTeamList(bad), null, bad);
+});
+
+await test("run: only a named team is read or moved, and a file nobody can read refuses", async () => {
+  // BETA alone, though ALPHA would come first.
+  const w = await world({ teamList: JSON.stringify({ version: 1, teams: ["sub_A", "sub_gone"] }) });
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.moved);
+  assert.deepEqual(w.writes, ["cus_beta:1"]);
+  assert.deepEqual(w.asked, [["sub_A", "sub_gone"]]);
+  assert.ok(w.printed.some((line) => /^teams 2 sha256=[0-9a-f]{64}$/.test(line)));
+  assert.ok(w.printed.includes("  not in the map subscription=sub_gone"));
+  assert.equal(
+    w.log.some((line) => line.includes("cus_alpha")),
+    false,
+    "nobody else's team is even read",
+  );
+  await assertValueFree(w);
+  const broken = await world({ teamList: "{}" });
+  assert.equal(await runRunner(broken.args(), broken.deps), EXIT.refused);
+  assert.ok(broken.printed.includes("refused teams-unreadable"));
+  assert.deepEqual(broken.asked, []);
+});
+
+await test("run: a handback and a resumed run read their own team, whatever the list says", async () => {
+  const w = await world();
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.moved);
+  w.asked.length = 0;
+  const back = w.args({
+    ask: { kind: "handback", customerId: "cus_alpha" },
+    batchId: "batch-2",
+    teams: undefined,
+  });
+  assert.equal(await runRunner(back, w.deps), EXIT.moved);
+  assert.deepEqual(w.asked, [["sub_B"]]);
+});
+
+const epoch = (iso: string) => Date.parse(iso) / 1000;
+
+await test("the notices' half hour is Chicago's, in summer and winter", () => {
+  // Central time is six hours behind in January, five in July.
+  for (const [iso, during] of [
+    ["2027-01-15T05:59:59Z", false],
+    ["2027-01-15T06:00:00Z", true],
+    ["2027-01-15T06:29:59Z", true],
+    ["2027-01-15T06:30:00Z", false],
+    ["2027-01-15T18:10:00Z", false],
+    ["2027-07-15T05:00:00Z", true],
+    ["2027-07-15T06:10:00Z", false],
+  ] as const)
+    assert.equal(duringNotices(epoch(iso)), during, iso);
+});
+
+await test("run: nothing starts while the renewal notices go out, or would take effect then", async () => {
+  const midnight = Date.parse("2027-01-15T06:00:00Z") / 1000;
+  const refusal = "refused renewal-notices-now";
+  const started = async (startAt: number) => {
+    const w = await world({ startAt });
+    const exit = await runRunner(w.args(), w.deps);
+    return { w, exit };
+  };
+  const during = await started(midnight + 10 * 60);
+  assert.equal(during.exit, EXIT.refused);
+  assert.ok(during.w.printed.includes(refusal));
+  assert.deepEqual([during.w.writes, during.w.asked], [[], []]);
+  // It takes effect 15 minutes after it's asked for, and may first wait for Stripe.
+  const early = await Promise.all(
+    [1, 14, 16, 30].map((minutes) => started(midnight - minutes * 60)),
+  );
+  assert.deepEqual(
+    early.map(({ w, exit }) => [exit, w.writes.length]),
+    early.map(() => [EXIT.refused, 0]),
+  );
+  const inTime = await started(midnight - 31 * 60);
+  assert.equal(inTime.exit, EXIT.moved);
+  assert.ok(inTime.w.clock() < midnight, "and it's done before they go out");
+  assert.equal((await started(midnight + 30 * 60)).exit, EXIT.moved);
+  // Only looking is fine at any time.
+  const look = await world({ startAt: midnight });
+  assert.equal(await runRunner(look.args({ listOnly: true }), look.deps), EXIT.moved);
+});
+
+await test("run: a planned handback waits for the notices, too", async () => {
+  const w = await world();
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.moved);
+  const back = w.args({
+    ask: { kind: "handback", customerId: "cus_alpha" },
+    batchId: "batch-2",
+    teams: undefined,
+  });
+  w.advance(Date.parse("2027-01-16T06:05:00Z") / 1000);
+  assert.equal(await runRunner(back, w.deps), EXIT.refused);
+  assert.ok(w.printed.includes("refused renewal-notices-now"));
+  assert.deepEqual(w.writes, ["cus_alpha:1"]);
+  w.advance(Date.parse("2027-01-16T06:30:00Z") / 1000);
+  assert.equal(await runRunner(back, w.deps), EXIT.moved);
+});
+
+await test("run: a run that reaches the notices before its marker went out stops, and nothing moved", async () => {
+  // It starts in time, and then something holds it up until midnight.
+  const midnight = Date.parse("2027-01-15T06:00:00Z") / 1000;
+  const w = await world({
+    startAt: midnight - 60 * 60,
+    people: [ALPHA],
+    mapRows: (call, ids) => {
+      if (call === 0) w.advance(midnight);
+      return ids.length;
+    },
+  });
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.notMoved);
+  assert.deepEqual(w.writes, []);
+  const [receipt] = await loadReceipts(w.out);
+  assert.ok(receipt?.kind === "run");
+  assert.deepEqual(receipt.outcome, {
+    kind: "held-before-marker",
+    stage: "preview",
+    reasons: ["renewal-notices-now"],
+  });
+});
+
+await test("run: the list says where an operator changed a team here", async () => {
+  const w = await world({ changedHere: { addedHere: 1, takenOffHere: 2 } });
+  assert.equal(await runRunner(w.args({ listOnly: true }), w.deps), EXIT.moved);
+  assert.ok(
+    w.printed.includes(
+      "  1. customer=cus_alpha subscription=sub_B people=changed-here added=1 taken-off=2",
+    ),
+    w.printed.join("\n"),
+  );
 });
 
 await test("run: canary 0 moves the first customer by rule, then writes a value-free receipt", async () => {
@@ -509,7 +695,7 @@ await test("run: --list prints the ordered list and writes nothing, not even pre
   assert.deepEqual(w.writes, []);
   assert.equal(w.log.includes("preconditions"), false);
   assert.deepEqual(await w.files(), []);
-  assert.deepEqual(w.printed.slice(0, 3), [
+  assert.deepEqual(w.printed.slice(1, 4), [
     "eligible 2",
     "  1. customer=cus_alpha subscription=sub_B",
     "  2. customer=cus_beta subscription=sub_A",
@@ -864,7 +1050,7 @@ await test("run: a release read-back with a false fact is on the record and open
 // Chunk 3 r1: one canonical root, the runner's lock, and a gate that trusts only settled runs
 
 await test("args: the root comes from HANDOVER_RUNNER_ROOT; --out and --state may only repeat it", () => {
-  const base = ["--canary", "0", "--batch", "b-1", "--access-read-side", "cb"];
+  const base = ["--canary", "0", ...teams, "--batch", "b-1", "--access-read-side", "cb"];
   const ok = parseRunnerArgs(base, "/srv/handover");
   assert.ok(!("error" in ok));
   assert.equal(ok.out, "/srv/handover");
@@ -999,7 +1185,7 @@ await test("run: a customer with two map rows is not eligible, and nothing moves
 // Chunk 3 r1 items 5–9
 
 await test("args: a batch id follows the code rule, so no uppercase letter or dot", () => {
-  const base = ["--canary", "0", "--out", "/o", "--access-read-side", "cb"];
+  const base = ["--canary", "0", ...teams, "--out", "/o", "--access-read-side", "cb"];
   for (const bad of ["S5.canary0", "Batch-1", "b.1", ""])
     assert.ok("error" in parseRunnerArgs([...base, "--batch", bad], "/o"), bad);
   for (const good of ["s5-canary0", "b_1", "b:1"])

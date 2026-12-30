@@ -8,13 +8,14 @@ import {
   IMPORTED_ACCESS_TYPE,
   planHandoverAdoption,
   rosterDrift,
-  rosterRailsIds,
-  rosterUserIds,
+  comparedWithRails,
+  handoverRoster,
   planHandoverRelease,
   type HandoverRecord,
   type ImportedGrant,
   type ImportedMembership,
 } from "../apps/web/src/subscriptions/handover-adoption";
+import { membershipFacts } from "../apps/web/src/subscriptions/handover-membership";
 import type { SubscriptionSnapshot } from "../apps/web/src/subscriptions/lifecycle";
 import {
   handoverState,
@@ -43,9 +44,14 @@ function membership(
   userId: string | null,
   roles: ImportedMembership["roles"] = { owner: false, member: true },
   id = `mem-${userId ?? "none"}`,
+  change: ImportedMembership["change"] = null,
 ): ImportedMembership {
-  return { id, userId, roles };
+  return { id, userId, roles, change };
 }
+const CHANGED_AT = 1500;
+/** As `pnpm old-team:member` leaves a row. */
+const byHand = (userId: string, state: "added" | "removed", onTeam = state === "added") =>
+  membership(userId, { owner: false, member: onTeam }, undefined, { state, at: CHANGED_AT });
 /** Each fixture person's Rails user id, as the import writes it on their user row. */
 const railsIdFor = (userId: string) => `r_${userId}`;
 type PlanInput = Parameters<typeof planHandoverAdoption>[0];
@@ -58,7 +64,7 @@ const plan = (
   input: Omit<PlanInput, "railsHolderIds" | "railsUserIds"> &
     Partial<Pick<PlanInput, "railsHolderIds" | "railsUserIds">>,
 ) => {
-  const people = rosterUserIds(input.grants);
+  const { people } = handoverRoster(input.grants, []);
   return planHandoverAdoption({
     ...input,
     railsHolderIds: input.railsHolderIds ?? people.map(railsIdFor),
@@ -678,12 +684,14 @@ await test("rosterDrift compares identities, and a missing or repeated id is dri
 
 await test("one roster definition: each member grant's person once, with their user row's Rails id (PR 189 M1 r1)", () => {
   const rows = [{ userId: null }, { userId: "b" }, { userId: "a" }, { userId: "b" }];
-  assert.deepEqual(rosterUserIds(rows), ["b", "a"]);
+  const roster = handoverRoster(rows, []);
+  const rosterRailsIds = (ids: ReadonlyMap<string, string | null>) =>
+    comparedWithRails(roster, ids).rosterIds;
+  assert.deepEqual(roster, { people: ["b", "a"], changed: [] });
   // A person with no user row, or no Rails id on it, is null: drift, never a pass.
-  assert.deepEqual(rosterRailsIds(rows, new Map([["a", "2"]])), [null, "2"]);
+  assert.deepEqual(rosterRailsIds(new Map([["a", "2"]])), [null, "2"]);
   assert.deepEqual(
     rosterRailsIds(
-      rows,
       new Map([
         ["a", "2"],
         ["b", "1"],
@@ -703,5 +711,156 @@ await test("drift runs over the planner's own roster: an expired grant is stale,
     holds: ["stale_grant"],
   });
   // The facts' roster is the planner's: every member grant's person, expired or not.
-  assert.deepEqual(rosterUserIds(expired).toSorted(), rosterUserIds(team.grants).toSorted());
+  assert.deepEqual(
+    handoverRoster(expired, []).people.toSorted(),
+    handoverRoster(team.grants, []).people.toSorted(),
+  );
+});
+
+// People an operator put on the team here or took off it: Rails' list doesn't have that.
+const withRow = (...rows: ImportedMembership[]) => [
+  ...team.memberships.filter((row) => !rows.some((next) => next.userId === row.userId)),
+  ...rows,
+];
+const railsIds = new Map(["owner", "a", "b"].map((userId) => [userId, railsIdFor(userId)]));
+
+await test("somebody added here moves over with their seat, and Rails needn't know them", () => {
+  const input = {
+    ...team,
+    memberships: withRow(byHand("new", "added")),
+    snapshot: snapshot({ seats: 4 }),
+  };
+  // Never on the old site, or there without this team, or by now on its list as well.
+  for (const [ids, holders] of [
+    [railsIds, ["r_owner", "r_a", "r_b"]],
+    [new Map([...railsIds, ["new", "r_new"]]), ["r_owner", "r_a", "r_b"]],
+    [new Map([...railsIds, ["new", "r_new"]]), ["r_owner", "r_a", "r_b", "r_new"]],
+  ] as const) {
+    const planned = plan({
+      ...input,
+      railsUserIds: ids,
+      railsHolderIds: holders,
+      railsHolders: holders.length,
+    });
+    assert.ok(planned.status === "planned", JSON.stringify(planned));
+    const { state, membershipFor, clearedMemberships, closedGrants, ...counts } = planned.plan;
+    // In the order they came: the others' grants are from 1000 and 2000.
+    assert.deepEqual(state.assignments, [
+      { userId: "b", assignedAt: 1000 },
+      { userId: "new", assignedAt: CHANGED_AT },
+      { userId: "a", assignedAt: 2000 },
+      { userId: "owner", assignedAt: 2000 },
+    ]);
+    assert.equal(membershipFor.get("new"), "mem-new");
+    assert.ok(clearedMemberships.some((row) => row.userId === "new"));
+    assert.equal(closedGrants.length, 4);
+    assert.deepEqual([counts.addedHere, counts.takenOffHere], [1, 0]);
+  }
+  // They count for the seats.
+  assert.deepEqual(plan({ ...input, railsUserIds: railsIds, snapshot: snapshot() }), {
+    status: "held",
+    holds: ["seats_over_capacity"],
+  });
+});
+
+await test("somebody taken off here stays off, though Rails still lists them", () => {
+  const input = {
+    ...team,
+    grants: grants.filter((row) => row.userId !== "b"),
+    organizationGrantIds: ["ent-org", "ent-owner", "ent-a"],
+    memberships: withRow(byHand("b", "removed")),
+    railsHolderIds: ["r_owner", "r_a", "r_b"],
+    railsUserIds: railsIds,
+  };
+  const planned = plan(input);
+  assert.ok(planned.status === "planned", JSON.stringify(planned));
+  assert.deepEqual(
+    planned.plan.state.assignments.map(({ userId }) => userId),
+    ["a", "owner"],
+  );
+  assert.deepEqual([planned.plan.addedHere, planned.plan.takenOffHere], [0, 1]);
+  // Rails has taken them off by now, too.
+  const gone = plan({ ...input, railsHolderIds: ["r_owner", "r_a"], railsHolders: 2 });
+  assert.equal(gone.status, "planned");
+  // Without the mark, that's a list that differs.
+  const unmarked = plan({
+    ...input,
+    memberships: withRow(membership("b", { owner: false, member: false })),
+  });
+  assert.deepEqual(unmarked, { status: "held", holds: ["roster_drift", "roster_unmapped"] });
+});
+
+await test("a change here excuses nobody else, and nothing that contradicts it", () => {
+  const marked = { ...team, railsUserIds: railsIds, snapshot: snapshot({ seats: 4 }) };
+  const cases: [string, Partial<PlanInput>, string[]][] = [
+    [
+      "Rails replaced somebody else at the same count",
+      {
+        memberships: withRow(byHand("new", "added")),
+        railsHolderIds: ["r_owner", "r_a", "r_other"],
+      },
+      ["roster_drift"],
+    ],
+    [
+      "added, and the seat is gone again",
+      { memberships: withRow(byHand("new", "added", false)) },
+      ["roster_mismatch"],
+    ],
+    [
+      "taken off, and still with a grant of their own",
+      { memberships: withRow(byHand("b", "removed")) },
+      ["changed_by_hand_unclear", "roster_mismatch"],
+    ],
+    [
+      "taken off, and still with a seat",
+      {
+        grants: grants.filter((row) => row.userId !== "b"),
+        organizationGrantIds: ["ent-org", "ent-owner", "ent-a"],
+        memberships: withRow(byHand("b", "removed", true)),
+      },
+      ["changed_by_hand_unclear", "roster_mismatch"],
+    ],
+    [
+      "more people to look up than one statement takes",
+      {
+        memberships: [
+          ...team.memberships,
+          ...Array.from({ length: HANDOVER_ID_LIST_LIMIT - 2 }, (_, n) =>
+            byHand(`x${n}`, "removed"),
+          ),
+        ],
+      },
+      ["roster_too_large"],
+    ],
+  ];
+  for (const [name, change, holds] of cases)
+    assert.deepEqual(
+      plan({ railsHolderIds: ["r_owner", "r_a", "r_b"], ...marked, ...change }),
+      { status: "held", holds },
+      name,
+    );
+});
+
+const row = (fields: unknown) => membershipFacts({ id: "m", userId: "u", fields });
+
+await test("a membership row's mark: who was changed and when, and one nobody can read holds", () => {
+  const mark = {
+    state: "added",
+    at: "2026-12-30T12:00:00.000Z",
+    planSha256: "a".repeat(64),
+    supportReference: "case-1",
+  };
+  const roles = { owner: false, member: true };
+  assert.deepEqual(row({ hasAccountMemberRole: true, oldTeamChange: mark }), {
+    id: "m",
+    userId: "u",
+    roles,
+    change: { state: "added", at: Date.parse(mark.at) },
+  });
+  assert.deepEqual(row({ hasAccountMemberRole: true }).change, null);
+  assert.deepEqual(row({ hasAccountMemberRole: true, oldTeamChange: null }).roles, roles);
+  for (const odd of [{}, "added", { ...mark, state: "moved" }, { ...mark, at: "yesterday" }])
+    assert.equal(row({ hasAccountMemberRole: true, oldTeamChange: odd }).roles, null);
+  assert.equal(row({ hasAccountMemberRole: "yes" }).roles, null);
+  assert.deepEqual(row(null).roles, { owner: false, member: false });
 });
