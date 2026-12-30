@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { after, before as beforeAll, test } from "node:test";
+import { after, before as beforeAll, mock, test } from "node:test";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import mysql, { type RowDataPacket } from "mysql2/promise";
 import { z } from "zod";
@@ -16,6 +16,7 @@ import {
   type AccessEntitlementRow,
 } from "../apps/web/src/access/evaluate";
 import { suppressionKeyFingerprint } from "../apps/web/src/signup/legacy-identity-hmac";
+import { checkoutSubscriptionId } from "../apps/web/src/subscriptions/checkout-row";
 import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
 import { fixtureStatements } from "./fixtures/erasure-cb/schema";
 import { APPROVAL, printMemberAccess, runMemberAccess } from "./member-access";
@@ -221,7 +222,7 @@ async function run(args: string[], how: Connect = connect): Promise<Outcome> {
   const code = await printMemberAccess([...args, ...target], how);
   const [line, ...more] = printed;
   assert(line);
-  for (const text of printed) assert.doesNotMatch(text, /@|Synthetic|person-\d|sub_|row-\d/);
+  for (const text of printed) assert.doesNotMatch(text, /@|Synthetic|person-\d|\bsub_|row-\d/);
   const result = outcome.parse(JSON.parse(line));
   const codes = z.array(z.string()).optional().parse(result["codes"]);
   assert.equal(code, codes ? 1 : 0);
@@ -334,6 +335,7 @@ void test("a refunded bundle closes with every course it opened, and nothing els
     takesAway: true,
     confirm: bridgeHash(buyer.userId).slice(0, 12),
     people: 1,
+    leftOut: 0,
     rows: ["rails_sellable_purchase", "course_copy_merge", "course_copy_merge"].map((source) => ({
       source,
       from: "no end",
@@ -458,11 +460,42 @@ void test("a lifetime membership closes with its role, whichever of the two is n
   await refused({ action: "end", ...purchase(four, "2901") }, "SEVERAL_PURCHASES");
 });
 
+void test("a closed lifetime purchase never takes an open one with it", async () => {
+  const buyer = await person();
+  const role = `lifetime_subscriber:${buyer.rails}`;
+  const lifetime = { type: LIFETIME };
+  await row(buyer, "rails_sellable_purchase", "2911", { ...lifetime, closed: true });
+  const paid = await row(buyer, "rails_sellable_purchase", "2912", lifetime);
+  const roleRow = await row(buyer, "rails_user_role", role, { type: "egghead_lifetime_access" });
+  await refused({ action: "end", ...purchase(buyer, "2911") }, "SEVERAL_PURCHASES");
+  // Which one the role should go with, nobody can say.
+  const byRole = { email: buyer.email, source: "rails_user_role", sourceId: role };
+  await refused({ action: "end", ...byRole }, "SEVERAL_PURCHASES");
+  await refused({ action: "move", ...byRole, lastDay: dayIn(9) }, "SEVERAL_PURCHASES");
+  assert.deepEqual([await isClosed(paid), await isClosed(roleRow)], [false, false]);
+  // The open one named: the role stands for it now, and both go.
+  await done({ action: "end", ...purchase(buyer, "2912") });
+  assert.deepEqual([await isClosed(paid), await isClosed(roleRow)], [true, true]);
+});
+
+void test("a role left behind by closed purchases can be ended", async () => {
+  const buyer = await person();
+  const sourceId = `lifetime_subscriber:${buyer.rails}`;
+  await row(buyer, "rails_sellable_purchase", "2921", { type: LIFETIME, closed: true });
+  await row(buyer, "rails_sellable_purchase", "2922", { type: LIFETIME, closed: true });
+  const roleRow = await row(buyer, "rails_user_role", sourceId, {
+    type: "egghead_lifetime_access",
+  });
+  await done({ action: "end", email: buyer.email, source: "rails_user_role", sourceId });
+  assert.equal(await isClosed(roleRow), true);
+});
+
 void test("what a plan keeps is never touched, and the plan is named", async () => {
   const member = await person();
   const plans = [
     ["rails_account_subscription", "3001"],
-    ["stripe_subscription", "our-own-3002"],
+    // The row of a new plan has a hash of Stripe's id, so that may be printed.
+    ["stripe_subscription", checkoutSubscriptionId("sub_1Synthetic3002")],
   ] as const;
   const rows = await mapInOrder(plans, ([source, sourceId]) =>
     row(member, source, sourceId, { ends: inDays(20) }),
@@ -637,6 +670,104 @@ void test("a company team that ended by mistake comes back as it was", async () 
   assert.equal(await isClosed(gone), true);
 });
 
+void test("a team comes back without those who may not have access any more", async () => {
+  const [stays, blocked, banned, gone] = await mapInOrder([1, 2, 3, 4], () => person());
+  assert(stays && blocked && banned && gone);
+  const rows = await mapInOrder([stays, blocked, banned, gone], (who) => seat(who, "81"));
+  // A row without a person has nobody to check, so it stays closed.
+  const nobody = await row(null, "rails_managed_subscription", "81:0");
+  const ended = await done({ action: "end", companyTeam: "81" });
+  await block(blocked.email);
+  await db.query("UPDATE egghead_User SET role = 'banned' WHERE id = ?", [banned.userId]);
+  await db.query("DELETE FROM egghead_User WHERE id = ?", [gone.userId]);
+  const undo = await undone(ended);
+  assert.deepEqual([undo.result["people"], undo.result["leftOut"]], [1, 4]);
+  const plan = parsePlanText(await readFile(undo.files.plan, "utf8"), undo.sha);
+  assert.deepEqual(plan.leftOut, [
+    { userId: blocked.userId, email: blocked.email },
+    { userId: banned.userId, email: banned.email },
+    { userId: gone.userId, email: "" },
+    { userId: nobody, email: "" },
+  ]);
+  assert.equal(await isClosed(nobody), true);
+  assert.deepEqual(await mapInOrder(rows, isClosed), [false, true, true, true]);
+  assert.equal((await applyUndo(ended, undo))["already"], true);
+});
+
+void test("somebody blocked between an undo's dry run and its apply stops it", async () => {
+  const [one, two] = [await person(), await person()];
+  const rows = [await seat(one, "82"), await seat(two, "82")];
+  const ended = await done({ action: "end", companyTeam: "82" });
+  const undo = await dry(undoArgs(ended));
+  await block(one.email);
+  assert.equal((await applyUndo(ended, undo)).refused, "PLAN_MISMATCH");
+  assert.deepEqual(await mapInOrder(rows, isClosed), [true, true]);
+  // Nobody left who may: there is nothing to undo.
+  await block(two.email);
+  await undoRefused(ended, "PERSON_BLOCKED");
+});
+
+void test("a team's new day is for everybody on it, blocked or not", async () => {
+  const [one, blocked] = [await person(), await person()];
+  await block(blocked.email);
+  const rows = await mapInOrder([one, blocked], (who) => seat(who, "83", { ends: inDays(30) }));
+  const moved = await done({ action: "move", companyTeam: "83", paidTo: "2037-01-16" });
+  assert.equal(moved.result["leftOut"], 0);
+  assert.deepEqual(
+    await mapInOrder(rows, ends),
+    rows.map(() => "2037-02-16T00:00:00.000Z"),
+  );
+  await undone(moved);
+  assert.deepEqual(
+    await mapInOrder(rows, ends),
+    rows.map(() => inDays(30).toISOString()),
+  );
+});
+
+void test("a seat doesn't come back once its team has ended", async () => {
+  const [ann, stays] = [await person(), await person()];
+  const id = await seat(ann, "84", { ends: inDays(30) });
+  await seat(stays, "84", { ends: inDays(30) });
+  const seatOfAnn = {
+    email: ann.email,
+    source: "rails_managed_subscription",
+    sourceId: `84:${ann.rails}`,
+  };
+  const taken = await done({ action: "end", ...seatOfAnn });
+  await done({ action: "end", companyTeam: "84" });
+  await undoRefused(taken, "CHANGED_SINCE");
+  assert.equal(await isClosed(id), true);
+
+  // Somebody who was the whole team gets the old day.
+  const alone = await person();
+  const only = await seat(alone, "85", { ends: inDays(30) });
+  const left = await done({
+    action: "end",
+    email: alone.email,
+    source: "rails_managed_subscription",
+    sourceId: `85:${alone.rails}`,
+  });
+  await undone(left);
+  assert.deepEqual([await isClosed(only), await ends(only)], [false, inDays(30).toISOString()]);
+});
+
+void test("somebody who joined an ended team can still be taken off by an undo", async () => {
+  await seat(await person(), "86", { ends: inDays(30) });
+  const guest = await person();
+  const joined = await done({
+    action: "give",
+    email: guest.email,
+    opens: "company_team",
+    companyTeam: "86",
+  });
+  // The team's own row was closed by somebody else since.
+  await db.query(
+    "UPDATE egghead_Entitlement SET deletedAt = UTC_TIMESTAMP(3) WHERE sourceType = 'rails_managed_subscription' AND sourceId LIKE '86:%'",
+  );
+  await undone(joined);
+  assert.equal(await opens(guest), false);
+});
+
 void test("a team's change can't be undone once somebody joined", async () => {
   await seat(await person(), "77", { ends: inDays(30) });
   const moved = await done({ action: "move", companyTeam: "77", paidTo: "2037-01-16" });
@@ -741,6 +872,32 @@ void test("nobody blocked, banned or unknown gets access, also not by an undo", 
   assert.equal(await isClosed(gift), true);
 });
 
+void test("a later end counts as giving, and so does none at all", async () => {
+  const guest = await person();
+  const row1 = { email: guest.email, source: "rails_gift", sourceId: "7:1" };
+  const id = await row(guest, "rails_gift", "7:1");
+  const shorter = await done({ action: "move", ...row1, lastDay: dayIn(5) });
+  await block(guest.email);
+  // Also once the day is over: the row was never closed.
+  await undoRefused(shorter, "PERSON_BLOCKED");
+  mock.timers.enable({ apis: ["Date"], now: inDays(10).getTime() });
+  try {
+    await undoRefused(shorter, "PERSON_BLOCKED");
+  } finally {
+    mock.timers.reset();
+  }
+  await refused({ action: "move", ...row1, lastDay: dayIn(9) }, "PERSON_BLOCKED");
+  await refused({ action: "move", ...row1, lastDay: "none" }, "PERSON_BLOCKED");
+  // Less is always possible.
+  await done({ action: "move", ...row1, lastDay: dayIn(2) });
+  assert.equal(await ends(id), inDays(3).toISOString());
+
+  const banned = await person({ role: "banned" });
+  await row(banned, "rails_gift", "7:2", { ends: inDays(-3) });
+  const over = { email: banned.email, source: "rails_gift", sourceId: "7:2" };
+  await refused({ action: "move", ...over, lastDay: dayIn(9) }, "PERSON_UNAVAILABLE");
+});
+
 void test("an undo finds the account after its address changed", async () => {
   const buyer = await person();
   await bought(buyer, "1401", "10");
@@ -842,6 +999,39 @@ void test("only with the approval, and only the plan somebody read", async () =>
   const late = args.map((arg) => (arg === plan.sha ? bridgeHash(planText(old)) : arg));
   assert.equal((await run(late)).refused, "PLAN_EXPIRED");
   assert.equal(await isClosed(id), false);
+});
+
+void test("a last day that is over by the time it would be written", async () => {
+  const guest = await person();
+  const gift = { email: guest.email, source: "rails_gift", sourceId: "8:1" };
+  const id = await row(guest, "rails_gift", "8:1", { ends: inDays(30) });
+  const midnight = inDays(1).getTime();
+  const [evening, morning] = [midnight - 600_000, midnight + 600_000];
+  mock.timers.enable({ apis: ["Date"], now: evening });
+  try {
+    const today = await dryRun({ action: "move", ...gift, lastDay: dayIn(0) });
+    // Midnight comes while it waits for the locks.
+    const slow: Connect = async (options) => {
+      const deps = await connect(options);
+      const query = deps.db.query.bind(deps.db);
+      Reflect.set(deps.db, "query", (sql: string, values: unknown[]) => {
+        if (sql.includes("FOR UPDATE")) mock.timers.setTime(morning);
+        return query(sql, values);
+      });
+      return deps;
+    };
+    assert.equal((await apply(today, undefined, slow)).refused, "DATE_UNUSABLE");
+    assert.equal((await apply(today)).refused, "DATE_UNUSABLE");
+  } finally {
+    mock.timers.reset();
+  }
+  assert.equal(await ends(id), inDays(30).toISOString());
+
+  // An undo puts back a day that is over, too. That is what was there.
+  const old = await row(guest, "rails_gift", "8:2", { ends: inDays(-3) });
+  const longer = await done({ action: "move", ...gift, sourceId: "8:2", lastDay: dayIn(9) });
+  await undone(longer);
+  assert.equal(await ends(old), inDays(-3).toISOString());
 });
 
 void test("something changed since the dry run", async () => {

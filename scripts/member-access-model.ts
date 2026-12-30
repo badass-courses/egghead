@@ -33,7 +33,7 @@ export type AccessRefusal =
   | "COMMIT_UNKNOWN"
   | "TRY_AGAIN";
 
-/** A plan's row, by our own names for it: never a Stripe id. */
+/** A plan's row, by our own names for it: the old site's number, or a hash. Never a Stripe id. */
 export type KeptBy = { readonly source: string; readonly sourceId: string };
 
 export class AccessRefused extends Error {
@@ -181,9 +181,14 @@ export function belongTogether(
   const named = rows.filter((row) => row.sourceType === source && row.sourceId === sourceId);
   if (named.length === 0) return refuse("NOTHING_OPEN");
   if (named.some(isLifetimePurchase) || named.some(isLifetimeRole)) {
-    const purchases = rows.filter((row) => isLifetimePurchase(row) && !row.state.closed);
-    // The role stands for all of them, and nothing says which one it should go with.
-    if (new Set(purchases.map((row) => row.sourceId)).size > 1) refuse("SEVERAL_PURCHASES");
+    const all = rows.filter(isLifetimePurchase);
+    const purchases = all.filter((row) => !row.state.closed);
+    // The role stands for all of them, and nothing says which one it should go with. A closed
+    // one counts if it was named: the open one is another, and paid. If only the role was
+    // named, any closed one counts, because it may be the one somebody has in mind.
+    const meant = named.some(isLifetimeRole) ? all : [...purchases, ...named];
+    if (purchases.length > 0 && new Set(meant.map((row) => row.sourceId)).size > 1)
+      refuse("SEVERAL_PURCHASES");
     const ids = new Set([...named, ...purchases, ...rows.filter(isLifetimeRole)].map((r) => r.id));
     return rows.filter((row) => ids.has(row.id));
   }
@@ -252,6 +257,8 @@ const planSchema = z.strictObject({
   /** What `--confirm` has to say then: the team's number, or this person's hash. */
   confirm: z.string().min(1),
   changes: z.array(changeSchema).min(1),
+  /** An undo opens a team again without these: blocked, banned or gone since. */
+  leftOut: z.array(personSchema),
   /** What else gives this one person access, by its source. It stays as it is. */
   alsoHas: z.array(z.string()),
 });
@@ -305,6 +312,19 @@ const less = ({ before, after }: RowChange) =>
   (after.closed ||
     (after.expiresAt !== null &&
       (before.expiresAt === null || Date.parse(after.expiresAt) < Date.parse(before.expiresAt))));
+/** Somebody has access they didn't have, or for longer. */
+const more = ({ before, after }: RowChange) =>
+  !after.closed &&
+  (before === null ||
+    before.closed ||
+    (before.expiresAt !== null &&
+      (after.expiresAt === null || Date.parse(after.expiresAt) > Date.parse(before.expiresAt))));
+/** A last day somebody asked for, and it's over. An undo only puts back what was there. */
+export const isOver = (plan: AccessPlan, now: number) =>
+  plan.undoes === null &&
+  plan.changes.some(
+    ({ after }) => !after.closed && after.expiresAt !== null && Date.parse(after.expiresAt) <= now,
+  );
 const same = (a: RowState | null, b: RowState | null) => canonicalBridge(a) === canonicalBridge(b);
 
 /** The rows are where this plan found them, or where it puts them. */
@@ -447,9 +467,18 @@ export function draftPlan(
     )
       refuse("CHANGED_SINCE");
   }
-  const team = facts.team.filter(
-    (row) => !row.state.closed && !receipt?.plan.changes.some((change) => change.row.id === row.id),
+  const others = facts.team.filter(
+    (row) => !receipt?.plan.changes.some((change) => change.row.id === row.id),
   );
+  const team = others.filter((row) => !row.state.closed);
+  // Their team was ended after them. Only somebody who was the whole team gets the old day.
+  if (
+    others.length > 0 &&
+    team.length === 0 &&
+    receipt?.plan.changes.some(({ before }) => before !== null)
+  )
+    refuse("CHANGED_SINCE");
+  const leftOut = new Map<string, Person>();
   const changes = (
     receipt
       ? receipt.plan.changes.map(
@@ -464,13 +493,25 @@ export function draftPlan(
           }),
         )
       : wanted(request, facts, draft)
-  ).map(({ row, before, after }) => ({
-    row,
-    before,
-    after: { ...after, metadata: { ...after.metadata, [BY_HAND_KEY]: note } },
-  }));
-  const gives = changes.some(({ before, after }) => !after.closed && (before?.closed ?? true));
-  if (gives && companyTeam === null) {
+  )
+    .filter(({ row, before, after }) => {
+      if (companyTeam === null || !before?.closed || after.closed) return true;
+      const person = facts.people.find(({ userId }) => userId === row.userId);
+      if (person && !person.blocked && !person.unavailable) return true;
+      const userId = row.userId ?? row.id;
+      leftOut.set(userId, person ?? { userId, email: "", blocked: false, unavailable: true });
+      return false;
+    })
+    .map(({ row, before, after }) => ({
+      row,
+      before,
+      after: { ...after, metadata: { ...after.metadata, [BY_HAND_KEY]: note } },
+    }));
+  if (changes.length === 0) refuse("PERSON_BLOCKED");
+  // A new day for a whole team is for everybody on it, blocked or not. The company pays for
+  // them, somebody blocked can't sign in, and one row with another day would stop the team's
+  // next renewal.
+  if (companyTeam === null && changes.some(more)) {
     if (facts.people.some((person) => person.blocked)) refuse("PERSON_BLOCKED");
     if (facts.people.some((person) => person.unavailable)) refuse("PERSON_UNAVAILABLE");
   }
@@ -484,7 +525,13 @@ export function draftPlan(
     requestSha256: requestSha256(request),
     action: request.action,
     companyTeam,
-    people: facts.people.map(({ userId, email: address }) => ({ userId, email: address })),
+    people: facts.people
+      .filter(({ userId }) => !leftOut.has(userId))
+      .map(({ userId, email: address }) => ({ userId, email: address })),
+    leftOut: [...leftOut.values()].map(({ userId, email: address }) => ({
+      userId,
+      email: address,
+    })),
     takesAway: changes.some(less),
     confirm: companyTeam ?? personHash(person?.userId ?? refuse("PERSON_NOT_FOUND")),
     changes,

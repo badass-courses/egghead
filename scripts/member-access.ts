@@ -22,6 +22,7 @@ import {
   accessRequestSchema,
   draftPlan,
   GIVEN,
+  isOver,
   parsePlanText,
   PLAN_MAX_AGE_MS,
   planSha256,
@@ -118,6 +119,16 @@ async function readUser(db: Connection, who: Who, lock: boolean) {
   return user ?? refuse("PERSON_NOT_FOUND");
 }
 
+const personOf = async (
+  db: Connection,
+  user: Awaited<ReturnType<typeof readUser>>,
+): Promise<Person> => ({
+  userId: user.id,
+  email: user.email,
+  unavailable: cannotSignIn(user),
+  blocked: await isBlocked(db, user.email),
+});
+
 /** What a seat on another team opens for them. */
 const readSeats = (db: Connection, userId: string) =>
   select(
@@ -171,9 +182,9 @@ async function readFacts(
     const ids = [...new Set(theirs.flatMap((row) => row.userId ?? []))];
     const people = await mapInOrder(
       ids.toSorted((a, b) => a.localeCompare(b)),
-      async (userId) => {
+      async (userId): Promise<Person> => {
         const [user] = await usersBy(db, "id", userId, false);
-        return { userId, email: user?.email ?? "", unavailable: false, blocked: false };
+        return user ? personOf(db, user) : { userId, email: "", unavailable: true, blocked: false };
       },
     );
     return { people, rows, team: [], seats: [], courseExists: false };
@@ -185,14 +196,8 @@ async function readFacts(
   const number = request.action === "look" ? null : teamOfSeat(request);
   const team = number === null ? [] : await teamRows(db, number, lock);
   // Every lock is taken. From here on, plain reads.
-  const person: Person = {
-    userId: user.id,
-    email: user.email,
-    unavailable: cannotSignIn(user),
-    blocked: await isBlocked(db, user.email),
-  };
   return {
-    people: [person],
+    people: [await personOf(db, user)],
     rows,
     team,
     seats: await readSeats(db, user.id),
@@ -249,6 +254,8 @@ async function change(
     // Also a row the plan makes: an undone gift is still there, closed, and isn't made again.
     if (planText(again) !== planText(plan) || !rowsAre(plan, "before", await byIds(db, plan, true)))
       refuse("PLAN_MISMATCH");
+    // The dry run may be from yesterday, and this may have waited for a lock.
+    if (isOver(plan, Date.now())) refuse("DATE_UNUSABLE");
     await writeRows(db, plan);
     if (!rowsAre(plan, "after", await byIds(db, plan, true))) refuse("RECORDS_DISAGREE");
     written = true;
@@ -306,6 +313,7 @@ const report = (plan: AccessPlan) => ({
   takesAway: plan.takesAway,
   confirm: plan.confirm,
   people: plan.people.length,
+  leftOut: plan.leftOut.length,
   rows: plan.changes.map(({ row, before, after }) => ({
     source: row.sourceType,
     from: before === null ? "none" : before.closed ? "closed" : (before.expiresAt ?? "no end"),
