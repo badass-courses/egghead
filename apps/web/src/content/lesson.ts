@@ -24,6 +24,7 @@ import {
   lessonHasRailsProContentSignal,
 } from "./lesson-access";
 import { canonicalLessonOrderSql } from "./canonical-order";
+import { type CodeLinks, codeLinksFromFields } from "./code-links";
 import { courseLinksSql, courseResourceCondition, homeCourseOrderSql } from "./home-course";
 import { instructorsForPage, type RecordedInstructor } from "./instructors";
 import { contentResourceSlugSql } from "./resource-slug";
@@ -61,6 +62,7 @@ export type LessonForPage = {
   instructors: RecordedInstructor[];
   headDescription?: string;
   body: string | null;
+  codeLinks: CodeLinks;
   duration: number | null;
   freeForever: boolean;
   isProContent: boolean;
@@ -76,6 +78,8 @@ export type LessonForPage = {
   hasTranscript: boolean;
   hasSrt: boolean;
   state: string | null;
+  /** Taken out of the catalogue, so it may be outdated. */
+  retired: boolean;
   visibilityState: string | null;
   unlisted: boolean;
   /** True when the lesson has any playable source. Carries no source itself. */
@@ -281,6 +285,16 @@ async function sameSlugRailsTruthFreeForever(
   return null;
 }
 
+/** The first import also marked current lessons as retired, when it didn't find their video. */
+const VIDEO_NOT_FOUND = "Video source file not found during migration";
+
+function isRetired(fields: JsonFields) {
+  return (
+    stringField(fields, "state")?.toLowerCase() === "retired" &&
+    stringField(fields, "retiredReason") !== VIDEO_NOT_FOUND
+  );
+}
+
 function lessonFromRows(input: {
   freeForeverOverride?: boolean | null;
   instructors: RecordedInstructor[];
@@ -311,6 +325,7 @@ function lessonFromRows(input: {
     instructors: input.instructors,
     headDescription: headExcerpt(fields),
     body: markdownField(fields),
+    codeLinks: codeLinksFromFields(fields),
     duration: numberField(fields, "duration") ?? numberField(videoFields, "duration"),
     freeForever: input.freeForeverOverride ?? lessonFreeForeverFromFields(fields),
     isProContent: lessonExplicitlyProFromFields(fields),
@@ -339,6 +354,7 @@ function lessonFromRows(input: {
       Boolean(stringField(fields, "srt")) ||
       Boolean(stringField(videoFields, "srt")),
     state: stringField(fields, "state"),
+    retired: isRetired(fields),
     visibilityState: stringField(fields, "visibilityState"),
     unlisted: isUnlisted(fields),
     hasVideo: Boolean(sources.muxPlaybackId || sources.hlsUrl || sources.dashUrl),

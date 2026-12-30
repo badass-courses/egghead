@@ -53,6 +53,10 @@ const inSitemap = async () =>
 const inOpenClass = async () =>
   (await getCourseBySlug("open-class"))?.lessons.map((lesson) => lesson.canonicalPath);
 
+/** Where the code of an article or a talk is, or undefined without a page. */
+const codeOf = async (slug: string) =>
+  (await getPublicContentBySlug(slug, [...STANDALONE_PUBLIC_CONTENT_FAMILIES]))?.codeLinks;
+
 /** The rows of the unlisted cases in what a reader returned, without its other rows. */
 const mine = (ids: readonly string[]) =>
   ids.flatMap((id) => id.match(/(?:open|quiet)-[a-z]+/g)?.at(-1) ?? []).toSorted();
@@ -647,6 +651,82 @@ describe.skipIf(!testUrl)("archive plans and public listing parity", () => {
       expect(queries.filter(({ sql }) => sql.includes("egghead_ContentContribution"))).toHaveLength(
         asked,
       );
+    });
+
+    it("reads where the code of a lesson, an article and a talk is, and of nothing closed", async () => {
+      const code = {
+        github: "https://github.com/eggheadio/a",
+        codeUrl: "https://codesandbox.io/s/a",
+      };
+      const rows = [
+        ["code-lesson", "lesson", {}],
+        ["code-retired", "lesson", { state: "retired" }],
+        ["code-post", "post", { postType: "lesson" }],
+        ["code-article", "post", { postType: "article" }],
+        ["code-talk", "talk", {}],
+        ["code-study", "case-study", {}],
+        ["code-draft", "lesson", { state: "draft" }],
+        ["code-private", "lesson", { visibility: "private" }],
+        ["code-draft-article", "article", { state: "draft" }],
+      ] as const;
+      await db.query(
+        "INSERT INTO egghead_ContentResource (id, type, createdById, fields) VALUES ?",
+        [
+          rows.map(([id, type, fields]) => [
+            id,
+            type,
+            "maker",
+            JSON.stringify({ slug: id, title: id, ...code, ...fields }),
+          ]),
+        ],
+      );
+      const links = { github: code.github, playground: code.codeUrl };
+      const none = { github: null, playground: null };
+      const lessons = ["code-lesson", "code-retired", "code-post"];
+      expect(
+        await Promise.all(
+          lessons
+            .flatMap((id) => [getLessonBySlug(id), getLessonById(id)])
+            .map(async (lesson) => (await lesson)?.codeLinks),
+        ),
+      ).toEqual(Array.from({ length: 6 }, () => links));
+      expect(await codeOf("code-article")).toEqual(links);
+      expect(await codeOf("code-talk")).toEqual(links);
+      expect(await codeOf("code-study")).toEqual(none);
+      expect(await codeOf("talk-given")).toEqual(none);
+      expect(await getLessonBySlug("code-draft")).toBeNull();
+      expect(await getLessonBySlug("code-private")).toBeNull();
+      expect(await codeOf("code-draft-article")).toBeUndefined();
+    });
+
+    it("knows a retired lesson from one that only lost its video in the first import", async () => {
+      const lost = "Video source file not found during migration";
+      const rows = [
+        ["old-retired", { state: "retired" }, true],
+        ["old-capitals", { state: "Retired" }, true],
+        ["old-other-reason", { state: "retired", retiredReason: "Out of date" }, true],
+        ["old-lost-video", { state: "retired", retiredReason: lost }, false],
+        ["old-published", { state: "published" }, false],
+        ["old-no-state", {}, false],
+      ] as const;
+      await db.query(
+        "INSERT INTO egghead_ContentResource (id, type, createdById, fields) VALUES ?",
+        [
+          rows.map(([id, fields]) => [
+            id,
+            "lesson",
+            "maker",
+            JSON.stringify({ slug: id, title: id, ...fields }),
+          ]),
+        ],
+      );
+      const read = await Promise.all(
+        rows.map(async ([id]) => [
+          (await getLessonBySlug(id))?.retired,
+          (await getLessonById(id))?.retired,
+        ]),
+      );
+      expect(read).toEqual(rows.map(([, , retired]) => [retired, retired]));
     });
 
     it("no picture made from an email address gets into an article's page", async () => {
