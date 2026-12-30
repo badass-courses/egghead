@@ -172,6 +172,8 @@ Check the linked events and profile history with the list owner before retrying.
 Leave `EGGHEAD_MARKETING_PAGES` unset. By default `/unsubscribed` and
 `/confirmed` still redirect to the old site with the original query.
 The two new POST routes are closed.
+Never use either form in a `List-Unsubscribe` header. Both refuse posts
+that do not come from our own page.
 Old unsubscribe links on `app.egghead.io` lead to the contact page until
 this setting is on, then to `/unsubscribed`.
 
@@ -195,7 +197,9 @@ Unset it on its own to close the way back and keep unsubscribing open.
 
 An ordinary link shows a form. The script submits it as soon as the page
 is active, even if the logo is still loading. Without the script or for a
-topic that needs confirmation, the visitor clicks the button. The link names a
+topic that needs confirmation, the visitor clicks the button. A link for
+`onboarding`, `course_completions`, `5day_cursor_workshop`, `online_presence`
+or `portfolio_foundations` always asks first. The link names a
 contact. A signed-in account has its own event even if the link was
 forwarded. A ten-minute receipt in the form lets that visit take back just
 the choices it saved. A second visit invalidates the first receipt.
@@ -204,13 +208,15 @@ reports a history visit, Back asks before saving again. A receipt restored
 from memory still works until used, expired or superseded.
 A signed-in member can also confirm their own choices on `/confirmed`.
 Other owners, unresolved profiles and deletion blocks need Support.
+With scripts, a 429 on either form offers Support and a button to retry
+the same choice. Without scripts the browser displays the server response.
 If saving fails, check the count-only alarm and retry. To return to the
 old pages, unset only the pages setting and keep processing saved choices.
 
 For the browser test, run the following command at the repository root and
 open the local URL it prints. The checks use simulated POST responses.
-They cover a blocked script, a slow logo, a refused form, keyboard focus
-after retry, and navigation after saving and undoing.
+They cover a blocked script, a slow logo, a refused form, repeated 429s,
+keyboard focus after retry, and navigation after saving and undoing.
 
 ```sh
 TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx scripts/marketing-pages.browser.ts

@@ -64,18 +64,26 @@ it.each([contact, "co_0123456789abcdef1234"])(
     expect(api.unsubscribe).toHaveBeenCalledWith({}, id, null);
   },
 );
-it("only the three topic links need a click, including mixed case and repeated lists", async () => {
+it("all five topic links need a click, including mixed case and repeated lists", async () => {
   await Promise.all(
-    ["onboarding", "Course_completions", "5day_cursor_workshop", "other&from=onboarding"].map(
-      async (from) => {
-        const page = await visit("cio_id=" + contact + "&from=" + from).text();
-        expect(page).toContain("Do you want to stop");
-        expect(page).toContain("This button stops our newsletters, announcements and offers.");
-        expect(page).toContain("<span>sign-in</span> links.");
-        expect(page).not.toContain("Unsubscribing you…");
-        expect(page).not.toContain("<div data-auto");
-      },
-    ),
+    [
+      "onboarding",
+      "Course_completions",
+      "5day_cursor_workshop",
+      "online_presence",
+      "portfolio_foundations",
+      "other&from=ONLINE_PRESENCE",
+      "Portfolio_Foundations&from=all",
+    ].map(async (from) => {
+      const page = await visit("cio_id=" + contact + "&from=" + from).text();
+      expect(page).toContain("Do you want to stop");
+      expect(page).toContain("This button stops our newsletters, announcements and offers.");
+      expect(page).toContain("<span>sign-in</span> links.");
+      expect(page).toContain(`Questions? Email ${support}.`);
+      expect(page).toContain('addEventListener("submit"');
+      expect(page).not.toContain("Unsubscribing you…");
+      expect(page).not.toContain("prerenderingchange");
+    }),
   );
   await Promise.all(
     ["", "all", "<invalid>"].map(async (from) => {
@@ -90,7 +98,10 @@ it("the address kept in history always asks before saving again", async () => {
   const html = await visit("cio_id=" + contact + "&ask=1").text();
   expect(html).toContain("Do you want to stop");
   expect(html).toContain('action="/api/marketing/unsubscribe"');
-  expect(html).not.toContain("<script");
+  expect(html).toContain("You’ll still get receipts");
+  expect(html).toContain(`Questions? Email ${support}.`);
+  expect(html).toContain('addEventListener("submit"');
+  expect(html).not.toContain("prerenderingchange");
 });
 it("missing and malformed contacts never use a cookie, and log only lengths", async () => {
   const warning = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -170,6 +181,10 @@ it("with both settings the receipt, /confirmed and the POST lead back to our mai
   expect(seen.receipt).toContain('action="/api/marketing/confirm"');
   expect(seen.receipt).toContain("get our emails again");
   expect(seen.offer).toContain("Yes, send me those emails");
+  for (const html of [seen.receipt, seen.offer]) {
+    expect(html).toContain('addEventListener("submit"');
+    expect(html).not.toContain("prerenderingchange");
+  }
   expect(seen.post).toContain("You’ll get our emails again.");
   expect(api.confirm).toHaveBeenCalledExactlyOnceWith({}, proof, "member");
 });
@@ -187,7 +202,9 @@ it.each([undefined, "", "1", "TRUE", " true", "false"])(
       expect(page).toContain(`Please email ${support} from the address you want them at.`);
     }
     for (const page of [seen.receipt, seen.offer, seen.post])
-      expect(page).not.toMatch(/<form|<button|proof|marketing\/confirm|sign in<|emails again/);
+      expect(page).not.toMatch(
+        /<script|<form|<button|proof|marketing\/confirm|sign in<|emails again/,
+      );
     // Nothing was read or written for either of them.
     expect(api.offerConfirmation).not.toHaveBeenCalled();
     expect(api.confirm).not.toHaveBeenCalled();
@@ -217,11 +234,38 @@ it("a failed save offers the same operation again without showing success or log
   const response = await stop(send("cio_id", contact));
   expect(response.status).toBe(500);
   const body = await response.text();
+  expect(body).toContain("<h1>We couldn’t unsubscribe you yet. Please try again.</h1>");
+  expect(body).toContain(
+    `${support} from the address that gets our emails, and we’ll do it for you.`,
+  );
   expect(body).toContain("Try again");
   expect(body).toContain('value="' + contact + '"');
   expect(body + JSON.stringify(warning.mock.calls)).not.toMatch(
     /private detail|You’ve been unsubscribed/,
   );
+});
+
+it("a failed restart offers a restart with the original proof", async () => {
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  api.confirm.mockRejectedValue(new Error());
+  const response = await yes(send("proof", proof));
+  expect(response.status).toBe(500);
+  const body = await response.text();
+  expect(body).toContain("<h1>We couldn’t turn your emails back on yet. Please try again.</h1>");
+  expect(body).toContain(`${support} from the address you want them at, and we’ll do it for you.`);
+  expect(body).toContain('action="/api/marketing/confirm"');
+  expect(body).toContain('name="proof" value="' + proof + '"');
+  expect(body).not.toContain('action="/api/marketing/unsubscribe"');
+  expect(body).not.toContain("prerenderingchange");
+});
+
+it("a signed-out reader can get help if mail keeps coming", async () => {
+  const html = await (await stop(send("cio_id", contact))).text();
+  expect(html).toContain("An email that’s already on its way may still arrive.");
+  expect(html).toContain(`If they keep coming, email ${support} and we’ll stop them.`);
+  const question = (await visit("cio_id=" + contact).text()).split("<script")[0];
+  expect(question).toContain("You’ll still get receipts");
+  expect(question).toContain(`Questions? Email ${support}.`);
 });
 
 it("a signed-in visitor sees both recipients and can only undo with the proof from this save", async () => {
@@ -230,8 +274,10 @@ it("a signed-in visitor sees both recipients and can only undo with the proof fr
   const first = await (await stop(send("cio_id", contact))).text();
   expect(api.unsubscribe).toHaveBeenCalledWith({}, contact, "member");
   expect(first).toContain(
-    "That’s for the account you’re signed in with, and for the address this link was sent to.",
+    "This covers the account you’re signed in with and the address we sent this email to.",
   );
+  expect(first).toContain("If another address still gets our emails");
+  expect(first).not.toContain("An email that’s already on its way");
   expect(first).toContain('name="proof" value="' + proof + '"');
   expect(first).not.toContain(contact);
   api.unsubscribe.mockResolvedValue({ view: "saved", signedIn: true });

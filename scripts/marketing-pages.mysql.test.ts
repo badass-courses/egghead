@@ -187,7 +187,8 @@ async function expectUnsubscribedWithoutUndo(userId: string | null) {
       'If this was a mistake, please email <a href="mailto:support@egghead.io">support@egghead.io</a>.',
     ),
   );
-  assert.equal(html.includes("That’s for the account you’re signed in with"), userId !== null);
+  assert.equal(html.includes("This covers the account you’re signed in with"), userId !== null);
+  assert.equal(html.includes("An email that’s already on its way"), userId === null);
   assert.doesNotMatch(html, /<button|name="proof"|get our emails again/);
   assert.deepEqual(choice, { view: "saved", signedIn: userId !== null });
 }
