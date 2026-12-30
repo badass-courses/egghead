@@ -44,7 +44,7 @@ function* paragraphsForHead(value: string) {
       .replace(/\uFFFC(\d+)\uFFFC/g, (_match, index: string) => code[Number(index)] ?? "");
     if (
       !/[\p{L}\p{N}]/u.test(text) ||
-      /content manifest rehearsal|legacy public archive route preserved|mux\.com|\.m3u8\b|playback-?id/i.test(
+      /content manifest rehearsal|legacy public archive route preserved|mux\.com|\.m3u8\b|playback[-_]?id/i.test(
         text,
       )
     )

@@ -3,19 +3,16 @@ import type { MetadataRoute } from "next";
 import { cacheLife, cacheTag } from "next/cache";
 
 import { createLocalMysqlConnection } from "../db/local-docker";
+import { courseLinksSql, courseResourceCondition, homeCourseOrderSql } from "./home-course";
 import { contentResourceSlugSql } from "./resource-slug";
 import { contentForward } from "../routing/legacy-redirects";
 import { replacedLessonDestination } from "../routing/replaced-lessons";
-import {
-  listedResourceSql,
-  notUnlistedSql,
-  publishedResourceSql,
-  routeableLessonResourceSql,
-} from "./publication";
+import { listedResourceSql, notUnlistedSql, routeableLessonResourceSql } from "./publication";
 import {
   STANDALONE_PUBLIC_CONTENT_FAMILIES,
   canonicalPodcastPath,
   canonicalPublicContentPath,
+  collectionEntryPath,
   collectionPath,
   standaloneContentPath,
   type PublicContentFamily,
@@ -60,18 +57,6 @@ function placeholders(values: readonly unknown[]) {
 
 function jsonString(alias: string, key: string) {
   return `JSON_UNQUOTE(JSON_EXTRACT(${alias}.fields, '$.${key}'))`;
-}
-
-function courseResourceCondition(alias: string) {
-  return `
-    (
-      ${alias}.type = 'course'
-      OR (
-        ${alias}.type = 'post'
-        AND ${jsonString(alias, "postType")} = 'course'
-      )
-    )
-  `;
 }
 
 function lessonResourceCondition(alias: string) {
@@ -147,138 +132,70 @@ async function courseRows(connection: Awaited<ReturnType<typeof createLocalMysql
     .map((row) => sitemapEntry(collectionPath(row.path ?? ""), row.updatedAt, 0.9));
 }
 
-async function collectionLessonRows(
-  connection: Awaited<ReturnType<typeof createLocalMysqlConnection>>,
-) {
-  const courseSlugSql = await contentResourceSlugSql(connection, "course");
-  const lessonSlugSql = await contentResourceSlugSql(connection, "lesson");
-  const [rows] = await connection.execute<SitemapRow[]>(
-    `
-      SELECT route.path, MAX(route.updatedAt) AS updatedAt
-      FROM (
-        SELECT
-          CONCAT('/', ${courseSlugSql}, '/', ${lessonSlugSql}) AS path,
-          lesson.updatedAt AS updatedAt
-        FROM egghead_ContentResourceResource directLink
-        JOIN egghead_ContentResource course
-          ON course.id = directLink.resourceOfId
-         AND course.deletedAt IS NULL
-         ${publishedResourceSql("course")}
-        JOIN egghead_ContentResource lesson
-          ON lesson.id = directLink.resourceId
-         AND lesson.deletedAt IS NULL
-         ${routeableLessonResourceSql("lesson")}
-         ${notUnlistedSql("lesson")}
-        WHERE ${courseResourceCondition("course")}
-          AND directLink.deletedAt IS NULL
-          AND ${lessonResourceCondition("lesson")}
-          AND ${courseSlugSql} IS NOT NULL
-          AND ${courseSlugSql} != ''
-          AND ${lessonSlugSql} IS NOT NULL
-          AND ${lessonSlugSql} != ''
+type LessonRow = RowDataPacket & {
+  id: string;
+  slug: string;
+  updatedAt: Date | string | null;
+};
 
-        UNION ALL
-
-        SELECT
-          CONCAT('/', ${courseSlugSql}, '/', ${lessonSlugSql}) AS path,
-          lesson.updatedAt AS updatedAt
-        FROM egghead_ContentResourceResource sectionLink
-        JOIN egghead_ContentResource course
-          ON course.id = sectionLink.resourceOfId
-         AND course.deletedAt IS NULL
-         ${publishedResourceSql("course")}
-        JOIN egghead_ContentResource section
-          ON section.id = sectionLink.resourceId
-         AND section.deletedAt IS NULL
-         ${publishedResourceSql("section")}
-        JOIN egghead_ContentResourceResource lessonLink
-          ON lessonLink.resourceOfId = section.id
-        JOIN egghead_ContentResource lesson
-          ON lesson.id = lessonLink.resourceId
-         AND lesson.deletedAt IS NULL
-         ${routeableLessonResourceSql("lesson")}
-         ${notUnlistedSql("lesson")}
-        WHERE ${courseResourceCondition("course")}
-          AND sectionLink.deletedAt IS NULL
-          AND lessonLink.deletedAt IS NULL
-          AND section.type = 'section'
-          AND ${lessonResourceCondition("lesson")}
-          AND ${courseSlugSql} IS NOT NULL
-          AND ${courseSlugSql} != ''
-          AND ${lessonSlugSql} IS NOT NULL
-          AND ${lessonSlugSql} != ''
-      ) route
-      GROUP BY route.path
-      ORDER BY MAX(route.updatedAt) DESC
-    `,
-  );
-
-  return rows
-    .filter((row) => row.path)
-    .map((row) => sitemapEntry(row.path ?? "", row.updatedAt, 0.7));
-}
+type LessonCourseRow = RowDataPacket & {
+  lessonId: string;
+  lessonSlug: string | null;
+  courseSlug: string | null;
+  removed: number;
+};
 
 /**
- * Lessons outside every course. A removed link still counts here, as it does on the
- * lesson's own page: that sends the reader to the course, where the lesson no longer is.
+ * Each lesson once: under its home course, or alone if it has no course. An address that
+ * only leads to a course isn't listed.
  */
-async function standaloneLessonRows(
-  connection: Awaited<ReturnType<typeof createLocalMysqlConnection>>,
-) {
+async function lessonEntries(connection: Awaited<ReturnType<typeof createLocalMysqlConnection>>) {
   const lessonSlugSql = await contentResourceSlugSql(connection, "lesson");
-  const [rows] = await connection.execute<SitemapRow[]>(
+  const [links] = await connection.execute<LessonCourseRow[]>(
     `
-      SELECT lesson_slug.slug AS path, MAX(lesson_slug.updatedAt) AS updatedAt
-      FROM (
-        SELECT
-          lesson.id,
-          ${lessonSlugSql} AS slug,
-          lesson.updatedAt
-        FROM egghead_ContentResource lesson
-        WHERE lesson.deletedAt IS NULL
-          ${routeableLessonResourceSql("lesson")}
-          ${notUnlistedSql("lesson")}
-          AND ${lessonSlugSql} IS NOT NULL
-          AND ${lessonSlugSql} != ''
-          AND ${lessonResourceCondition("lesson")}
-      ) lesson_slug
-      WHERE NOT EXISTS (
-        SELECT 1
-        FROM egghead_ContentResourceResource directLink
-        JOIN egghead_ContentResource parent
-          ON parent.id = directLink.resourceOfId
-         AND parent.deletedAt IS NULL
-         ${publishedResourceSql("parent")}
-        WHERE directLink.resourceId = lesson_slug.id
-          AND ${courseResourceCondition("parent")}
-      )
-      AND NOT EXISTS (
-        SELECT 1
-        FROM egghead_ContentResourceResource lessonLink
-        JOIN egghead_ContentResource section
-          ON section.id = lessonLink.resourceOfId
-         AND section.deletedAt IS NULL
-         ${publishedResourceSql("section")}
-        JOIN egghead_ContentResourceResource sectionLink
-          ON sectionLink.resourceId = section.id
-        JOIN egghead_ContentResource parent
-          ON parent.id = sectionLink.resourceOfId
-         AND parent.deletedAt IS NULL
-         ${publishedResourceSql("parent")}
-        WHERE lessonLink.resourceId = lesson_slug.id
-          AND section.type = 'section'
-          AND ${courseResourceCondition("parent")}
-      )
-      GROUP BY lesson_slug.slug
-      ORDER BY MAX(lesson_slug.updatedAt) DESC
+      SELECT link.lessonId, ${lessonSlugSql} AS lessonSlug, link.courseSlug, link.removed
+      FROM (${courseLinksSql("IS NOT NULL")}) link
+      JOIN egghead_ContentResource lesson
+        ON lesson.id = link.lessonId
+       AND lesson.deletedAt IS NULL
+       ${routeableLessonResourceSql("lesson")}
+      WHERE ${lessonResourceCondition("lesson")}
+      ORDER BY link.lessonId ASC, ${homeCourseOrderSql("link")}
+    `,
+  );
+  const homes = new Map<string, LessonCourseRow>();
+  // When two lessons share a name, their address opens the one in a course, there.
+  const inCourses = new Set<string>();
+  for (const link of links) {
+    if (link.courseSlug && !homes.has(link.lessonId)) homes.set(link.lessonId, link);
+    if (link.lessonSlug) inCourses.add(link.lessonSlug.toLowerCase());
+  }
+
+  const [lessons] = await connection.execute<LessonRow[]>(
+    `
+      SELECT lesson.id, ${lessonSlugSql} AS slug, lesson.updatedAt
+      FROM egghead_ContentResource lesson
+      WHERE lesson.deletedAt IS NULL
+        ${routeableLessonResourceSql("lesson")}
+        ${notUnlistedSql("lesson")}
+        AND ${lessonSlugSql} IS NOT NULL
+        AND ${lessonSlugSql} != ''
+        AND ${lessonResourceCondition("lesson")}
+      ORDER BY lesson.updatedAt DESC
     `,
   );
 
-  return rows
-    .filter((row) => row.path)
-    .map((row) => ({ path: standaloneContentPath(row.path ?? ""), updatedAt: row.updatedAt }))
-    .filter(({ path }) => !replacedLessonDestination(path))
-    .map(({ path, updatedAt }) => sitemapEntry(path, updatedAt, 0.7));
+  return lessons.flatMap(({ id, slug, updatedAt }) => {
+    const home = homes.get(id);
+    if (home) {
+      // A lesson whose courses all let it go: its own address still leads to one of them.
+      if (home.removed || !home.courseSlug) return [];
+      return [sitemapEntry(collectionEntryPath(home.courseSlug, slug), updatedAt, 0.7)];
+    }
+    const path = standaloneContentPath(slug);
+    if (inCourses.has(slug.toLowerCase()) || replacedLessonDestination(path)) return [];
+    return [sitemapEntry(path, updatedAt, 0.7)];
+  });
 }
 
 async function publicContentRows(
@@ -333,21 +250,14 @@ export async function getEggheadSitemapEntriesUncached(): Promise<MetadataRoute.
 
   try {
     const courses = await courseRows(connection);
-    const collectionLessons = await collectionLessonRows(connection);
-    const standaloneLessons = await standaloneLessonRows(connection);
+    const lessons = await lessonEntries(connection);
     const publicResources = await publicContentRows(connection);
 
     const staticEntries = SITEMAP_STATIC_PATHS.map((path) =>
       sitemapEntry(path, null, path === "/" ? 1 : 0.6),
     );
 
-    return uniqueEntries([
-      ...staticEntries,
-      ...courses,
-      ...collectionLessons,
-      ...standaloneLessons,
-      ...publicResources,
-    ]);
+    return uniqueEntries([...staticEntries, ...courses, ...lessons, ...publicResources]);
   } finally {
     await connection.end();
   }

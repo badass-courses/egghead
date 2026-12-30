@@ -85,6 +85,38 @@ it("draws a cached PNG from the page, including the right course, with no media 
   expect([png.getUint32(16), png.getUint32(20)]).toEqual([1200, 630]);
 }, 15000);
 
+/** What a page of the lesson in two courses gives to whoever shares it. */
+const sharedFrom = async (course: string) => {
+  const page = await readPageHead(course, "in-two");
+  if (!page) throw new Error("Expected a lesson");
+  const tags = await finishedTags({}, pageMetadata(page));
+  return [tags["og:image"], tags["twitter:image"], tags["og:url"]];
+};
+it("shares one picture for a lesson in two courses, and that address draws it", async () => {
+  io.lesson.mockResolvedValue({ ...lesson, title: "In two", canonicalPath: "/home/in-two" });
+  io.course.mockImplementation(async (slug: string) => ({
+    title: slug === "home" ? "Home course" : "Second course",
+    canonicalPath: `/${slug}`,
+    lessons: [{ id: "1", slug: "in-two", canonicalPath: `/${slug}/in-two` }],
+  }));
+  try {
+    const shared = "https://egghead.io/api/share/home/in-two";
+    const both = [shared, shared, "https://egghead.io/home/in-two"];
+    expect(await sharedFrom("second")).toEqual(both);
+    expect(await sharedFrom("home")).toEqual(both);
+
+    const response = await get("home", "in-two");
+    expect(response.status).toBe(200);
+    expect(response.headers.get("Content-Type")).toBe("image/png");
+    expect(drawCard).toHaveBeenLastCalledWith("In two", "lesson", "Home course");
+    // Links that were shared with the other course's picture keep theirs.
+    expect((await get("second", "in-two")).status).toBe(200);
+    expect(drawCard).toHaveBeenLastCalledWith("In two", "lesson", "Second course");
+  } finally {
+    io.course.mockReset();
+  }
+}, 15000);
+
 it.each([
   { path: [], title: "Learn web development from expert developers" },
   { path: ["q"], title: "Search egghead" },
