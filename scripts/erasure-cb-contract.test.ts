@@ -140,7 +140,9 @@ void test("all recursive migration and scripts/sql CREATEs have explicit erasure
   // 18: egghead_PaymentResolution retains only attempt UUIDs and staff decision codes.
   // 19: egghead_MemberEmailChange (operator email changes), deleted per subject by userId.
   // 20: egghead_MarketingOptOut (one identifier per row).
-  assert.equal(result.tables, 20);
+  // 21: egghead_OldAddress, paths of lessons and courses only. Both columns start with a slash and
+  // can't hold an @ (apps/web/src/routing/old-address.ts), so no row equals an id or an address.
+  assert.equal(result.tables, 21);
   assert.ok(result.files >= 10);
 });
 /** Every place a source file adds an email change, up to the end of the statement. */
