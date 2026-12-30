@@ -1,0 +1,145 @@
+# Move an old team's billing over to us
+
+`pnpm team:handover` moves one team that the old site bills to our own billing, one
+team per run. Its owner then has the team page, and adds and takes off people there.
+Nobody pays more or less for it, and nobody gains or loses access.
+
+It's an operator script. There is no page for it. Whoever runs it needs a go for that
+run. The first two teams are proven end to end before the rest can go.
+
+## What it does
+
+1. It reads the team fresh from Stripe, the old site's database and ours, and checks
+   that all three agree.
+2. It writes the new owner on the Stripe customer, 15 minutes before that takes effect.
+3. When it takes effect, it writes the team, its people and their access here, and
+   closes the imported access in the same transaction.
+4. It reads everything back and writes a receipt.
+
+If step 3 can't be done, nothing here has changed, and it gives the team back at once.
+The Stripe customer's marker is its only write at Stripe.
+
+It prints Stripe ids, codes, counts and times. It never prints an address, a name or an
+amount.
+
+## The teams it may take
+
+It never picks from every old plan. **It only takes teams from a list that a person has
+reviewed:**
+
+```json
+{ "version": 1, "teams": ["sub_example1", "sub_example2"] }
+```
+
+`--teams <path>` is needed for `--canary` and `--next`, with `--list` too. The list has 1
+to 200 Stripe subscriptions, each once, and nothing else. Any other content refuses with
+`teams-unreadable`.
+
+- It prints how many teams the list has and the file's sha256. Compare both with the
+  review.
+- A team that isn't in the map of old plans is named: `not in the map subscription=…`.
+- A plan with fewer than two paid seats is never taken (`fewer-than-two-seats`). That's
+  one person's plan, and it stays where it is.
+- Changing the list later doesn't strand a run. A run that goes on, and a handback, read
+  their own team.
+
+## Who is on the team
+
+Everybody on it here has to be who the old site has on it, person by person. If that
+differs, the team is held: `roster_drift`, and `roster_unmapped` if the number differs
+too.
+
+**People changed with `pnpm old-team:member` are the exception,** because the old site
+never hears of those changes:
+
+- Somebody added here goes over with their seat, whether the old site knows them or not.
+- Somebody taken off here stays off, though the old site still lists them.
+- Everybody else still has to match.
+
+The list shows it: `people=changed-here added=1 taken-off=1`. Read those teams again
+before a go.
+
+The mark of such a change stays on the person's row. An access import has to know it if
+the team ever comes back.
+
+| Refusal                   | What it means                                                          | What to do                                                                           |
+| ------------------------- | ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| `roster_drift`            | Somebody is on one side only, and nobody changed that with the command | Find out who. If our side is right, make the same change with `pnpm old-team:member` |
+| `changed_by_hand_unclear` | Somebody was taken off, and still has a seat or a grant from the team  | Look at their rows. Something wrote them again                                       |
+| `membership_malformed`    | A row on the team can't be read, or a mark on it                       | Look at the row before anything else                                                 |
+| `seats_over_capacity`     | More people than paid seats                                            | The owner buys seats, or somebody is taken off                                       |
+
+**If somebody is deleted here after the old site has stopped,** the old site's list still
+has them and the team is held. That needs a decision. Don't work around it.
+
+## When it can run
+
+**Not while the renewal notices go out.** They go out at 00:10 Chicago time, and each side
+asks once who has the plan. So nothing may change from 00:00 to 00:30.
+
+- A new run refuses with `renewal-notices-now` from 23:30 to 00:30 Chicago time. It takes
+  effect 15 minutes after it asks, and may first wait 10 minutes for Stripe.
+- A run that meets that time anyway stops before it writes the marker. Nothing has moved.
+  It leaves a desk case, and a new run can start after 00:30.
+- A handback that you start waits the same way. One that's under way, or that the tool
+  starts itself after a failed step, goes on: a team between two owners is worse.
+- `--list` and `--confirm-renewal` work at any time.
+
+It also stays away from a team's own renewal: not within 24 hours of it.
+
+## Before a run
+
+- `HANDOVER_RUNNER_ROOT` is one private folder on durable storage. It holds every receipt
+  and the state of each run. **Always use the same one.** Another folder means another
+  history, and the order of the first teams can't be checked.
+- The settings come from approved credential injection: `EGGHEAD_RUNTIME`,
+  `DATABASE_URL`, `HANDOVER_STRIPE_KEY`, `HANDOVER_RAILS_READER_URL`, `HANDOVER_RAILS_CA`
+  and `HANDOVER_READER_USER_SHA256`, and the settings that allow membership and team
+  writes.
+- `--access-delta-receipt <path>`: the newest receipt of the access import against
+  production, at most 7 days old. A dry run is enough. **Once the old site has stopped,
+  only ever do a dry run.** Its data stands still then and is older than ours, so a real
+  import would take changes back.
+- `--alert-drain-proven <path>`: a file saying that a test alert reached the desk.
+
+## The order
+
+The tool checks this order in its receipts and refuses anything else.
+
+1. `--list`: read who would be next and why others aren't. It writes nothing.
+2. `--canary 0`: a team with nobody on it but its owner.
+3. `--handback <customer>` for that team, then `--canary 0` again.
+4. `--canary 1`: a team of two or three. Wait for its renewal, then
+   `--confirm-renewal <customer>`.
+5. `--next`: the others, one per run.
+
+```sh
+pnpm team:handover -- --canary 0 --teams "$PRIVATE/teams.json" --list \
+  --batch look-1 --access-read-side cb \
+  --access-delta-receipt "$PRIVATE/import.json" --alert-drain-proven "$PRIVATE/alerts.json"
+```
+
+`--batch` is a new name for each run. The same name goes on with a run that was cut off.
+
+**Leave a running command alone.** It takes half an hour, most of it waiting. If it was cut
+off, run the same command with the same batch name. The receipt and the state say where it
+was.
+
+| Exit | Meaning                                          |
+| ---- | ------------------------------------------------ |
+| 0    | Moved, or the list was read                      |
+| 1    | Not moved. The receipt and the desk case say why |
+| 2    | Refused before anything started                  |
+| 64   | The command was wrong                            |
+
+## To give a team back
+
+`--handback <customer>`, without `--teams`. It puts back exactly the access and the seats
+the move closed, also for people who were added or taken off before it. It refuses if one
+of those rows has changed since.
+
+After the old site has stopped, a team that is given back is where it is today: its
+renewals and payments go on, and it has no team page.
+
+After a desk case, somebody at the desk looks first. Then
+`--desk-clear <customer> --cleared-by <desk>` lets that team go again.

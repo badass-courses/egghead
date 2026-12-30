@@ -2155,6 +2155,7 @@ await test("a team an operator changed here moves over as it is here, reads back
   const [, stays, gone] = team.members;
   assert.ok(stays && gone);
   await takenOffHere(team, gone);
+  assert.equal((await readRoster(team.sourceId))?.people, 2);
   const added = await addedHere(team, "new", null);
   // Rails lists the three it always had. It knows nothing of either change.
   assert.deepEqual(await readRoster(team.sourceId), {
@@ -2190,7 +2191,10 @@ await test("a team an operator changed here moves over as it is here, reads back
   assert.deepEqual(await readBack(team), []);
   await assertOnlyTeamChanged(team, changed(before, await dump()));
 
-  assert.equal((await release(team)).status, "released");
+  // Nobody came or went here since: the added seat comes back like everybody's.
+  const released = await release(team);
+  assert.ok(released.status === "released");
+  assert.deepEqual([released.addedInCourseBuilder, released.removedInCourseBuilder], [0, 0]);
   assert.deepEqual(await accessOf(everybody), access);
   assert.deepEqual(await memberFlags(team), flags);
   const marks = await rows(
@@ -2222,6 +2226,12 @@ await test("a team changed here still needs a seat for everybody, and Rails' lis
   assert.equal((await preview(handover, team, known)).status, "would-adopt");
   assert.equal((await adopt(team, room)).status, "adopted");
   assert.ok(await hasAccess(added));
+});
+
+await test("an owner without a seat isn't on the team", async () => {
+  const team = await importedTeam({ members: ["a", "b"], owners: ["owner"] });
+  const roster = await readRoster(team.sourceId);
+  assert.deepEqual([roster?.people, roster?.ownerIsMember], [2, false]);
 });
 
 await test("a mark nobody can read holds the team", async () => {
