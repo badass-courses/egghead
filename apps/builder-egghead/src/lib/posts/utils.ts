@@ -7,15 +7,20 @@ import { Post } from './types'
 /** As stored, or as `getPost` returns it. */
 type WithAddress = { id: string; fields?: Record<string, unknown> | null }
 
+/** When a post first came out. The two older dates are from before `firstPublishedAt`. */
+export function firstPublication(fields: Record<string, unknown>) {
+	return fields.firstPublishedAt ?? fields.publishedAt ?? fields.published_at ?? null
+}
+
 /**
- * Published now, or at some time before. Without a state, egghead.io shows a post as
- * published. The two older dates are on posts from before `firstPublishedAt`.
+ * Published now, or at some time before. Not every post that is out has a date. Without
+ * a state, egghead.io shows a post as published.
  */
-function wasPublic(fields: Record<string, unknown>) {
-	return (
-		fields.state !== 'draft' ||
-		Boolean(fields.firstPublishedAt ?? fields.publishedAt ?? fields.published_at)
-	)
+export function wasPublic(fields: Record<string, unknown>) {
+	if (firstPublication(fields) !== null) return true
+	// Archiving keeps the first date, and writes an empty one for a draft.
+	if (fields.state === 'archived') return fields.firstPublishedAt !== null
+	return fields.state !== 'draft'
 }
 
 /**
@@ -27,21 +32,24 @@ function wasPublic(fields: Record<string, unknown>) {
  * unlisted or private post, or for any other ending, so there the address stays as it is
  * once the post has been published.
  *
- * `visibility` is the one the post has after this save.
+ * `saved` is what this save changes. It can close the post, or open it.
  */
 export function updatePostSlug(
 	post: WithAddress,
 	newTitle: string,
-	visibility = post.fields?.visibility,
+	saved: Record<string, unknown> = {},
 ): string {
 	const fields = post.fields ?? {}
+	const after: Record<string, unknown> = { ...fields, ...saved }
 	const slug = typeof fields.slug === 'string' ? fields.slug : ''
 	const title = typeof fields.title === 'string' ? fields.title : ''
 	if (slug && newTitle.trim() === title.trim()) return slug
 	const idEnding = /~([0-9a-z]{5})$/.exec(slug)?.[1]
-	const found = post.id === `post_${idEnding}` && (visibility ?? 'public') === 'public'
+	const marks = [after.visibility, after.visibilityState]
+	const listed = marks.every((mark) => (mark ?? 'public') === 'public')
+	const found = listed && post.id === `post_${idEnding}`
 	if (slug && !found && wasPublic(fields)) return slug
-	return `${slugify(newTitle)}~${slug.split('~')[1] || guid()}`
+	return `${slugify(newTitle)}~${idEnding || slug.split('~')[1] || guid()}`
 }
 
 type VersionFields = Pick<Post['fields'], 'title' | 'body' | 'description' | 'slug'>

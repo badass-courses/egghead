@@ -40,8 +40,18 @@ describe("the address under a new title", () => {
     // The same save can change who sees it.
     const closed = { id: "post_abc12", fields: { title: "Old words", ...live, visibility } };
     const open = { id: "post_abc12", fields: { title: "Old words", ...live } };
-    expect(updatePostSlug(closed, "New words", "public")).toBe("new-words~abc12");
-    expect(updatePostSlug(open, "New words", visibility)).toBe(slug);
+    const sent = { visibility: "public" };
+    expect(updatePostSlug(closed, "New words", sent)).toBe("new-words~abc12");
+    expect(updatePostSlug(open, "New words", { visibility })).toBe(slug);
+    // The old site's mark closes a post just the same.
+    expect(under("post_abc12", { ...live, ...sent, visibilityState: visibility })).toBe(slug);
+    expect(updatePostSlug(open, "New words", { ...sent, visibilityState: visibility })).toBe(slug);
+  });
+
+  it("takes the ending egghead.io looks for", () => {
+    expect(under("post_abc12", { state: "published", slug: "old~words~abc12" })).toBe(
+      "new-words~abc12",
+    );
   });
 
   it("follows the title of a draft that was never public", () => {
@@ -50,6 +60,10 @@ describe("the address under a new title", () => {
       "new-words~abc12",
     );
     expect(under("lesson_1", { ...draft, slug: "old-words" })).toMatch(/^new-words~[0-9a-z]+$/);
+    // Nor when it was put into the archive, which writes the empty dates.
+    expect(
+      under("post_0123456789abcdef", { ...draft, state: "archived", slug: "old-words~abc12" }),
+    ).toBe("new-words~abc12");
   });
 
   it("isn't changed by spaces around the title", () => {

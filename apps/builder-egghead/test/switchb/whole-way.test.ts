@@ -988,6 +988,60 @@ it.skipIf(!mysqlUrl)(
 		await mcp('update_draft', { id: 'post_byhandlive', title: 'Newest words' })
 		expect((await stored('post_byhandlive')).post?.fields.slug).toBe('old-words~h4nd1')
 
+		// Out for years, without a date. The feeds then take the day the row was made.
+		const MADE = '2021-03-04T05:06:07.000Z'
+		expect(await titled('post_undated', { state: 'published', slug: 'old-words~h4nd3' }))
+			.toBe('old-words~h4nd3')
+		await pool.query(
+			"UPDATE egghead_ContentResource SET createdAt=FROM_UNIXTIME(?), fields=JSON_REMOVE(fields,'$.firstPublishedAt','$.publishedAt','$.published_at') WHERE id='post_undated'",
+			[Date.parse(MADE) / 1000],
+		)
+		const undated = async () => (await stored('post_undated')).post?.fields
+		await mcp('update_post', { id: 'post_undated', fields: { body: 'A typo less' } })
+		expect(await undated()).toMatchObject({
+			body: 'A typo less', state: 'published',
+			firstPublishedAt: MADE, publishedAt: MADE, published_at: MADE,
+		})
+		await pool.query(
+			"UPDATE egghead_ContentResource SET fields=JSON_REMOVE(fields,'$.firstPublishedAt','$.publishedAt','$.published_at') WHERE id='post_undated'",
+		)
+		await mcp('unpublish_post', { id: 'post_undated' })
+		await mcp('update_post', { id: 'post_undated', fields: { title: 'Newer words' } })
+		expect(await undated()).toMatchObject({
+			title: 'Newer words', slug: 'old-words~h4nd3', state: 'draft',
+			firstPublishedAt: MADE, publishedAt: null,
+		})
+		const publishNow = async (id: string) => {
+			const { version, fields } = z.object({
+				version: z.string(), fields: z.object({ state: z.string() }),
+			}).parse(await mcp('get_post', { id }))
+			await mcp('publish_post', { id, version, lastKnownState: fields.state })
+			return (await stored(id)).post?.fields.publishedAt
+		}
+		expect(await publishNow('post_undated')).toBe(MADE)
+
+		// Only an older date says that this one was out. A save without a title comes first.
+		await pool.query(
+			"INSERT INTO egghead_ContentResource (id,type,createdById,fields) VALUES ('post_olddate','post',?,?)",
+			[author.id, JSON.stringify({
+				title: 'Old words', postType: 'article', state: 'draft', slug: 'old-words~h4nd4', publishedAt: MADE,
+			})],
+		)
+		await mcp('update_post', { id: 'post_olddate', fields: { body: 'Text' } })
+		await mcp('update_post', { id: 'post_olddate', fields: { title: 'New words' } })
+		expect((await stored('post_olddate')).post?.fields).toMatchObject({
+			title: 'New words', slug: 'old-words~h4nd4', firstPublishedAt: MADE, publishedAt: null,
+		})
+
+		// A first publication is dated now, also from the archive.
+		const beforePublishing = Date.now()
+		await titled('post_shelved', { state: 'draft', slug: 'old-words~h4nd5' })
+		await mcp('archive_post', { id: 'post_shelved' })
+		await pool.query("UPDATE egghead_ContentResource SET createdAt=FROM_UNIXTIME(?) WHERE id='post_shelved'", [
+			Date.parse(MADE) / 1000,
+		])
+		expect(Date.parse(String(await publishNow('post_shelved')))).toBeGreaterThanOrEqual(beforePublishing)
+
 		// Renamed by somebody else between our reading and our saving, which sends no title.
 		wires.beforeLock.mockImplementationOnce(async () => {
 			await pool.query(
@@ -1011,6 +1065,7 @@ it.skipIf(!mysqlUrl)(
 		})
 		for (const id of [
 			'oldcourse', 'post_e1d1t', 'post_byhandlive', 'post_byhanddraft', 'post_unl1a', 'post_unl2a',
+			'post_undated', 'post_olddate', 'post_shelved',
 		]) {
 			await pool.query('DELETE FROM egghead_ContentResource WHERE id=?', [id])
 			searched.entries.delete(entryId(id))
