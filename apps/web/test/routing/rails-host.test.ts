@@ -1222,7 +1222,14 @@ void test("old unsubscribe links on app.egghead.io lead to our page once it's op
     ],
     // Two contacts stay two, so the page can refuse them.
     ["/unsubscribed?cio_id=a&cio_id=b", `${page}?cio_id=a&cio_id=b`],
-    ["/unsubscribed?cio_id=a%26from%3Db%23c&email=x", `${page}?cio_id=a%26from%3Db%23c`],
+    ["/unsubscribed?cio_id=co_0a1b-2c&email=me%40example.test", `${page}?cio_id=co_0a1b-2c`],
+    // One value that isn't plain takes the whole query with it.
+    ["/unsubscribed?cio_id=me%40example.test", page],
+    ["/unsubscribed?cio_id=0a1b&from=me%40example.test", page],
+    ["/unsubscribed?cio_id=0a1b&cio_id=me%40example.test&from=onboarding", page],
+    ["/unsubscribed?cio_id=a%26from%3Db%23c", page],
+    ["/unsubscribed?cio_id=0a1b%0A", page],
+    ["/unsubscribed?cio_id=0a1b&cio_id=", page],
     ["/mailkick/subscriptions/TOKEN/unsubscribe?cio_id=0a1b", page],
   ] as const;
   const ask = (path: string, method = "GET") => askOldMail(path, method, legacyHost);

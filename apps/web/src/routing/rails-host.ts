@@ -160,6 +160,9 @@ export function railsHostRoute(pathname: string): RailsHostRoute {
  * Where an unsubscribe link in an old mail leads once this site has a page for it.
  * That page takes the contact and the topic. A "mailkick" link names nobody it could
  * read, so the page tells the reader how to write to us.
+ *
+ * Somebody's address could stand in a value. Then the whole query goes: without one of
+ * two contacts the page would take the other, and without the topic it wouldn't ask.
  */
 export function unsubscribeLocation(pathname: string, query: URLSearchParams): string | null {
   if (!UNSUBSCRIBE.test(pathname)) return null;
@@ -167,7 +170,8 @@ export function unsubscribeLocation(pathname: string, query: URLSearchParams): s
   if (pathname.startsWith("/unsubscribed"))
     for (const name of ["cio_id", "from"])
       for (const value of query.getAll(name)) kept.append(name, value);
-  return `${EGGHEAD_ORIGIN}/unsubscribed${kept.size > 0 ? `?${kept}` : ""}`;
+  const plain = [...kept.values()].every((value) => /^[A-Za-z0-9_-]+$/.test(value));
+  return `${EGGHEAD_ORIGIN}/unsubscribed${plain && kept.size > 0 ? `?${kept}` : ""}`;
 }
 
 function canonicalPath(path: string): string | null {
