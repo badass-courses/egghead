@@ -10,7 +10,7 @@
 // The row keeps a mark, so a later import leaves this person alone (old-team-mark.ts).
 import { createHash, randomUUID } from "node:crypto";
 import { lstat } from "node:fs/promises";
-import { resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { isEggheadSubscription } from "@egghead/core/egghead-tenant";
@@ -22,6 +22,7 @@ import type { Connection } from "mysql2/promise";
 import { z } from "zod";
 import { canonicalBridge } from "../apps/web/src/access/access-bridge-model";
 import {
+  changedByHand,
   OLD_TEAM_MARK,
   OLD_TEAM_MEMBER_SOURCE,
   oldTeamMarkSchema,
@@ -158,26 +159,26 @@ function seatOf(row: MemberRow): SeatFacts {
   };
 }
 
-type Team = TeamFacts & {
+type TeamRows = Omit<TeamFacts, "owner"> & {
   readonly members: readonly MemberRow[];
   readonly teamGrantId: string;
   readonly railsAccountId: string;
 };
 
-/** The team as the import made it. `lock` takes the organization first: two changes for
- * one team then wait for each other, and the second one counts the first one's seat. */
+/** The team as the import made it. With `lock`, two changes for one team wait for each
+ * other, and the second one counts the first one's seat. The import and a move wait too. */
 async function readTeam(
   db: Connection,
   request: OldTeamRequest,
   stripe: StripeAnswer,
   lock: boolean,
-): Promise<Team> {
+): Promise<TeamRows> {
   const forUpdate = lock ? " FOR UPDATE" : "";
   const plan = request.stripeSubscriptionId;
   const [mapped] = await select(
     db,
     z.object({ sourceId: z.string() }),
-    "SELECT sourceId FROM GrantSubscriptionMap WHERE stripeSubscriptionId = ?",
+    `SELECT sourceId FROM GrantSubscriptionMap WHERE stripeSubscriptionId = ?${forUpdate}`,
     [plan],
   );
   if (!mapped) return refuse("TEAM_NOT_FOUND");
@@ -187,7 +188,7 @@ async function readTeam(
     z.object({ fields: json }),
     `SELECT s.fields FROM egghead_MerchantSubscription ms
      JOIN egghead_Subscription s ON s.merchantSubscriptionId = ms.id
-     WHERE ms.identifier = ?`,
+     WHERE ms.identifier = ?${forUpdate}`,
     [plan],
   );
   const states = own.map(({ fields }) => ({
@@ -214,7 +215,7 @@ async function readTeam(
        (expiresAt IS NULL OR expiresAt > CURRENT_TIMESTAMP(3)) AS open
      FROM egghead_Entitlement
      WHERE sourceType = ? AND sourceId = ? AND entitlementType = ? AND deletedAt IS NULL
-     ORDER BY id`,
+     ORDER BY id${forUpdate}`,
     [IMPORTED_GRANT_SOURCE, mapped.sourceId, EGGHEAD_SUBSCRIPTION_ENTITLEMENT],
   );
   if (grants.length === 0) return refuse("NOT_A_RUNNING_TEAM");
@@ -244,13 +245,11 @@ async function readTeam(
      WHERE organizationId = ? ORDER BY id${forUpdate}`,
     [organizationId],
   );
-  const owner = await renewalRecipient(db, plan, stripe.customerId);
   return {
     organizationId,
     railsAccountId,
     railsPlanId: mapped.sourceId,
     teamGrantId: shared.id,
-    owner: owner && { userId: owner.userId, email: owner.email },
     grantOpen: shared.open === 1,
     taken: members.filter((row) => flagged(row.fields["hasAccountMemberRole"])).length,
     members,
@@ -313,7 +312,37 @@ async function belongsToAnother(db: Connection, user: User) {
   return index.hits.some((hit) => hit.railsUserId !== user.legacyRailsUserId);
 }
 
-type Person = PersonFacts & { readonly email: string; readonly railsUserId: string | null };
+/** Their own grants in this team: the open ones, and those the change being undone closed. */
+async function readOwnGrants(
+  db: Connection,
+  user: User,
+  { organizationId }: TeamRows,
+  receipt: OldTeamReceipt | null,
+  lock: boolean,
+) {
+  const forUpdate = lock ? " FOR UPDATE" : "";
+  const grant = z.object({ id: z.string(), sourceType: z.string() });
+  const open = await select(
+    db,
+    grant,
+    `SELECT id, sourceType FROM egghead_Entitlement
+     WHERE organizationId = ? AND userId = ? AND deletedAt IS NULL ORDER BY id${forUpdate}`,
+    [organizationId, user.id],
+  );
+  const closed = receipt
+    ? await select(
+        db,
+        grant,
+        `SELECT id, sourceType FROM egghead_Entitlement
+         WHERE organizationId = ? AND userId = ? AND deletedAt IS NOT NULL
+           AND JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.revokedPlan')) = ? ORDER BY id${forUpdate}`,
+        [organizationId, user.id, receipt.planSha256],
+      )
+    : [];
+  return { open, closed };
+}
+
+type Person = PersonFacts & { readonly email: string };
 
 /** By the address in the request, or by the account once a plan has named it. */
 type Who = { readonly userId: string } | { readonly email: string; readonly newUserId: string };
@@ -321,11 +350,11 @@ type Who = { readonly userId: string } | { readonly email: string; readonly newU
 async function readPerson(
   db: Connection,
   who: Who,
-  input: { readonly gives: boolean; readonly receipt: OldTeamReceipt | null },
+  { gives, receipt }: { readonly gives: boolean; readonly receipt: OldTeamReceipt | null },
   user: User | null,
-  team: Team,
+  { open, closed }: Awaited<ReturnType<typeof readOwnGrants>>,
+  team: TeamRows,
 ): Promise<Person> {
-  const { gives, receipt } = input;
   if (user === null) {
     // They were on the team by this account, and it's gone.
     if ("userId" in who) return refuse(gives ? "PERSON_UNAVAILABLE" : "NOT_ON_TEAM");
@@ -349,33 +378,15 @@ async function readPerson(
   const rows = team.members.filter((row) => row.userId === user.id);
   if (rows.length > 1) return refuse("TEAM_RECORDS_DISAGREE");
   const [row] = rows;
-  const canonical = parseBetaAuthEmail(user.email);
-  const readers = mysqlSignupRouteReaders(db);
-  const email = normalizeSuppressionEmail(user.email);
-  if (gives && "email" in who && (await belongsToAnother(db, user)))
-    return refuse("PERSON_UNCLEAR");
-  const grant = z.object({ id: z.string(), sourceType: z.string() });
-  const open = await select(
-    db,
-    grant,
-    `SELECT id, sourceType FROM egghead_Entitlement
-     WHERE organizationId = ? AND userId = ? AND deletedAt IS NULL ORDER BY id`,
-    [team.organizationId, user.id],
-  );
   // Something else than the import gave them this. It isn't ours to close.
   if (!gives && open.some((found) => found.sourceType !== IMPORTED_GRANT_SOURCE))
     return refuse("TEAM_RECORDS_DISAGREE");
-  const closed =
-    gives && receipt
-      ? await select(
-          db,
-          grant,
-          `SELECT id, sourceType FROM egghead_Entitlement
-           WHERE organizationId = ? AND userId = ? AND deletedAt IS NOT NULL
-             AND JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.revokedPlan')) = ? ORDER BY id`,
-          [team.organizationId, user.id, receipt.planSha256],
-        )
-      : [];
+  const canonical = parseBetaAuthEmail(user.email);
+  const readers = mysqlSignupRouteReaders(db);
+  const email = normalizeSuppressionEmail(user.email);
+  // At the apply too: the old site's list can have changed since. An undo goes by the account.
+  if (gives && receipt === null && (await belongsToAnother(db, user)))
+    return refuse("PERSON_UNCLEAR");
   const seat = `m.userId = ? AND JSON_UNQUOTE(JSON_EXTRACT(m.fields, '$.hasAccountMemberRole')) = 'true'`;
   const others = await select(
     db,
@@ -409,7 +420,11 @@ async function readPerson(
   };
 }
 
-/** Everything a change is judged on, from one moment. */
+/** Everything a change is judged on, from one moment.
+ *
+ * With `lock`, every read that locks comes first, in the order a move takes them. A plain
+ * read shows the database as it was at the transaction's first plain read, so none may come
+ * before the last lock: it would miss what somebody saved while this waited. */
 async function readFacts(
   deps: ChangeDeps,
   request: OldTeamRequest,
@@ -419,6 +434,7 @@ async function readFacts(
   lock = false,
 ) {
   const { db } = deps;
+  const rows = await readTeam(db, request, stripe, lock);
   const found =
     "userId" in who
       ? await usersBy(db, "id", who.userId, lock)
@@ -429,8 +445,11 @@ async function readFacts(
   const gives = givesSeat(request.action, receipt !== null);
   // Another account's address only looks like this one, and would stand in the way.
   if (gives && found.length > exact.length) refuse("PERSON_UNCLEAR");
-  const team = await readTeam(db, request, stripe, lock);
-  const person = await readPerson(db, who, { gives, receipt }, exact[0] ?? null, team);
+  const user = exact[0] ?? null;
+  const own = user ? await readOwnGrants(db, user, rows, receipt, lock) : { open: [], closed: [] };
+  const owner = await renewalRecipient(db, request.stripeSubscriptionId, stripe.customerId);
+  const team = { ...rows, owner: owner && { userId: owner.userId, email: owner.email } };
+  const person = await readPerson(db, who, { gives, receipt }, user, own, rows);
   return { team, person };
 }
 type Facts = Awaited<ReturnType<typeof readFacts>>;
@@ -637,6 +656,19 @@ async function seatNow(db: Connection, plan: OldTeamPlan) {
   return row ? seatOf(row) : null;
 }
 
+/** Whether the import still leaves this person alone: one mark on any team is enough for
+ * that. Null when the database didn't say, which changes nothing about what was saved. */
+const isStillMarked = (db: Connection, userId: string) =>
+  select(
+    db,
+    z.object({ fields: json }),
+    "SELECT fields FROM egghead_OrganizationMembership WHERE userId = ?",
+    [userId],
+  ).then(
+    (rows) => rows.some((row) => changedByHand(row.fields)),
+    () => null,
+  );
+
 /** Apply one approved plan. Run again after it finished, it changes nothing. */
 async function applyChange(
   deps: ChangeDeps,
@@ -686,6 +718,7 @@ const report = (plan: OldTeamPlan) => ({
   refusals: [],
   planSha256: planSha256(plan),
   createsAccount: plan.person.createsAccount,
+  knownToOldSite: plan.person.railsUserId !== null,
   seats: plan.seats,
   ownGrants: plan.grants.length,
   alsoHas: plan.alsoHas,
@@ -694,8 +727,10 @@ const report = (plan: OldTeamPlan) => ({
 const required = (value: string | undefined) => value || refuse("INPUT_INVALID");
 /** A missing, open or malformed custody file: say so, never what it holds. */
 const usable = <T>(work: Promise<T>) => work.catch(() => refuse("INPUT_INVALID"));
-/** Beside the receipt: the change it belongs to is never run again after an undo. */
-const undoneMark = (receiptPath: string) => `${receiptPath}.undone`;
+/** Beside the receipt, by the change's own hash: it is never run again after an undo, also
+ * not with another receipt. */
+const undoneMark = (receiptPath: string, changeSha256: string) =>
+  join(dirname(receiptPath), `${changeSha256}.undone`);
 const exists = (path: string) =>
   lstat(path).then(
     () => true,
@@ -733,7 +768,11 @@ export async function runOldTeamMember(
     ? parsePlanText(await usable(readPaidPrivate(planPath)), values["expect-plan"])
     : null;
   const receiptPath = plan && !receipt ? required(values.receipt) : null;
-  if (receiptPath && (await exists(undoneMark(receiptPath)))) refuse("ALREADY_UNDONE");
+  // One folder for both, so that an undo's mark is always where this looks for it.
+  if (receiptPath && dirname(resolve(receiptPath)) !== dirname(resolve(planPath)))
+    refuse("INPUT_INVALID");
+  if (plan && receiptPath && (await exists(undoneMark(receiptPath, planSha256(plan)))))
+    refuse("ALREADY_UNDONE");
   const deps = await connect({
     database: required(values.database),
     branch: required(values.branch),
@@ -756,11 +795,12 @@ export async function runOldTeamMember(
       return report(drafted);
     }
     const saveRecord = async () => {
-      if (!receiptPath) {
-        const mark = undoneMark(required(values.undo));
+      if (receipt) {
+        const mark = undoneMark(required(values.undo), receipt.planSha256);
         if (!(await exists(mark))) await usable(writeBridgePrivate(mark, `${planSha256(plan)}\n`));
         return;
       }
+      const path = required(values.receipt);
       const content = `${canonicalBridge({
         format: RECEIPT_FORMAT,
         note: OLD_SITE_NOTE,
@@ -769,15 +809,18 @@ export async function runOldTeamMember(
         plan,
       } satisfies OldTeamReceipt)}\n`;
       // A rerun finds the receipt the stopped run already saved.
-      const saved = await readPaidPrivate(receiptPath).catch(() => null);
-      if (saved === null) await usable(writeBridgePrivate(receiptPath, content));
+      const saved = await readPaidPrivate(path).catch(() => null);
+      if (saved === null) await usable(writeBridgePrivate(path, content));
       else if (saved !== content) refuse("INPUT_INVALID");
     };
+    const outcome = await applyChange(deps, { plan, request, receipt, saveRecord });
     return {
       mode: "apply",
-      ...(await applyChange(deps, { plan, request, receipt, saveRecord })),
-      // After an undo the old site is right again.
-      ...(receipt ? {} : { note: OLD_SITE_NOTE }),
+      ...outcome,
+      // After an undo the old site is right again, for this team.
+      ...(receipt
+        ? { stillLeftAlone: await isStillMarked(deps.db, plan.person.userId) }
+        : { note: OLD_SITE_NOTE }),
     };
   } finally {
     // It fails when the connection is gone, and must not hide what happened.

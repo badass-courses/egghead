@@ -54,6 +54,16 @@ it pays for, and this script refuses to add anybody else.
 **Don't run it while an import is running.** An import whose dry run came before the change
 refuses its plan and needs a new dry run.
 
+**What the old site has for this person has to be here first.** The import leaves them alone
+from now on, also with a plan, a gift or a course of their own that it hasn't brought yet. If
+they have an account on the old site, finish a full import from a fresh export before you
+change them. The dry run says whether that site knows them (`knownToOldSite`); ask Support
+too, since they may be there with another address.
+
+If the old site has something new for them later, the next import stops and names it. Then
+undo this change, run the import, and make the change again. Or accept that it stays out. See
+[access-delta.md](../../scripts/access-delta.md).
+
 ## Before you start
 
 - A short-lived database login that can read and write, never the app's own.
@@ -114,7 +124,9 @@ refuses its plan and needs a new dry run.
    - `action` is what they asked for.
    - `team.ownerEmail` runs the team now, and `team.stripeSubscriptionId` is its plan.
    - `person.email` is the person. `createsAccount` says whether they get a new account. If
-     Support says they have one already, stop: it has another address.
+     Support says they have one already, stop: it has another address. `railsUserId` is the
+     old site's account this person has, and a new account is linked to it. `null` means that
+     site has nobody with this address.
    - `seats` says how many the team pays for in Stripe and how many are taken before this
      change. If they don't fit the team Support described, stop.
    - `alsoHas` says what else gives them access. When you take somebody off and it isn't
@@ -145,6 +157,10 @@ was saved, and otherwise makes it now. That is also the way to find out after
 
 ## Undo
 
+**Correct a mistake with an undo, not with the opposite change.** Taking somebody off whom you
+added by mistake leaves a mark of its own, and the import goes on leaving them alone. An undo
+only works while the folder with the receipt is there.
+
 It puts back the seat and the mark as they were, and opens exactly the access the change
 closed. If the team has renewed since, that access gets the team's new date. An account it
 made stays, without a seat.
@@ -153,8 +169,9 @@ It refuses with `CHANGED_SINCE` when this person was changed by this script agai
 the change was undone already. Undo the newest change first. Putting somebody back needs a
 free seat, a running plan and an address that isn't blocked, like adding.
 
-Starting an undo leaves `receipt.json.undone` beside the receipt. From then on the change
-itself refuses with `ALREADY_UNDONE`.
+Starting an undo leaves a file beside the receipt, named after the plan it undoes
+(`<planSha256>.undone`). From then on the change itself refuses with `ALREADY_UNDONE`, also
+with another receipt. That's why the plan and its receipt have to be in the same folder.
 
 Make a new private folder, keep the old one, and do a dry run:
 
@@ -175,8 +192,10 @@ EGGHEAD_OLD_TEAM_MEMBER_APPROVED=true pnpm old-team:member \
   --database "$DATABASE" --branch "$BRANCH" --apply --expect-plan "$PLAN_SHA"
 ```
 
-`"state":"undone"` means it's saved. The next import treats this person like anybody else
-again.
+`"state":"undone"` means it's saved. `"stillLeftAlone":false` means that the next import treats
+this person like anybody else again. `true` means that another change of this script still
+stands for them, on this team or another one, and the import goes on leaving them alone.
+`null` means that the database didn't say: run the same command again.
 
 ## What to keep, and when to delete it
 
@@ -184,8 +203,8 @@ again.
 They stay in the private folder. Delete whole folders, never single files, and cross them
 off the list.
 
-- **A finished change or undo:** keep the folder for 30 days, then delete it. Until an undo
-  says `undone`, keep its folder and the original one.
+- **A finished change or undo:** keep the folder for 30 days, then delete it. After that it
+  can't be undone any more. Until an undo says `undone`, keep its folder and the original one.
 - **A refused dry run:** delete it. It changed nothing.
 - **Either person is erased:** delete every folder with their address as soon as the erasure
   pass reports a clean readback.
@@ -199,7 +218,7 @@ off the list.
 | `TEAM_MOVED_OVER`                                                      | The team is billed here, or its move is planned. Its administrator does this on the team page, once the move is over.                                                                                                                                 |
 | `TEAM_NOT_FOUND`                                                       | Stripe or our records have no such team plan. Check the id.                                                                                                                                                                                           |
 | `NOT_A_RUNNING_TEAM`                                                   | The plan has ended or its date is over. There is nothing to add somebody to.                                                                                                                                                                          |
-| `TEAM_RECORDS_DISAGREE`                                                | Our records don't agree on this team, or something else than the import gave this person access through it. A person has to look. One person's own plan also ends up here.                                                                            |
+| `TEAM_RECORDS_DISAGREE`                                                | Our records don't agree on this team, or something else than the import gave this person access through it, or they have access through it without a seat. A person has to look. One person's own plan also ends up here.                             |
 | `ALREADY_ON_TEAM`, `NOT_ON_TEAM`                                       | There is nothing to change, or the address is another person's. Check it with Support.                                                                                                                                                                |
 | `IS_THE_OWNER`                                                         | Whoever runs the team can't be taken off it. Somebody else has to run it first.                                                                                                                                                                       |
 | `PERSON_BLOCKED`                                                       | Their account was deleted at their request, or they asked us never to write. Don't work around it. Support asks a person who may lift that.                                                                                                           |

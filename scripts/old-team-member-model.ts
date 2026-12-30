@@ -107,6 +107,8 @@ const planSchema = z.strictObject({
     email: z.string(),
     /** They have no account here yet. The apply makes one with this id. */
     createsAccount: z.boolean(),
+    /** Who they are on the old site. A new account gets this number. Null: nobody there. */
+    railsUserId: z.string().nullable(),
   }),
   membershipId: id,
   /** They were never on this team, so there is no row to change. */
@@ -178,6 +180,7 @@ export type SeatFacts = {
 export type PersonFacts = {
   readonly userId: string;
   readonly createsAccount: boolean;
+  readonly railsUserId: string | null;
   /** Banned, erased, or with an address nobody can sign in with. */
   readonly unavailable: boolean;
   readonly blocked: boolean;
@@ -206,8 +209,11 @@ export function judge(
   const gives = givesSeat(request.action, receipt !== null);
   const onTeam = person.seat?.onTeam === true;
   const { owner } = team;
+  // A grant of their own from this team without a seat. An add and its undo would leave
+  // them with less than they had, and "not on the team" would be wrong.
+  const halfOn = person.reached && !onTeam;
   const codes: [boolean, OldTeamRefusal][] = [
-    [owner === null, "TEAM_RECORDS_DISAGREE"],
+    [owner === null || halfOn, "TEAM_RECORDS_DISAGREE"],
     // An undo goes by the ids it has: the owner may have a new address by now.
     [
       owner !== null &&
@@ -222,9 +228,15 @@ export function judge(
     [gives && onTeam, "ALREADY_ON_TEAM"],
     [gives && person.blocked, "PERSON_BLOCKED"],
     [gives && person.unavailable, "PERSON_UNAVAILABLE"],
-    [!gives && !onTeam, "NOT_ON_TEAM"],
-    // Their billing and the team's mail hang on it, whether they use a seat or not.
-    [!gives && person.seat?.isOwner === true, "IS_THE_OWNER"],
+    [!gives && !onTeam && !halfOn, "NOT_ON_TEAM"],
+    // Their billing and the team's mail hang on it, whether they use a seat or not. An undo
+    // only takes back the seat this script gave them.
+    [
+      !gives &&
+        receipt === null &&
+        (person.seat?.isOwner === true || owner?.userId === person.userId),
+      "IS_THE_OWNER",
+    ],
   ];
   return [...new Set(codes.filter(([refused]) => refused).map(([, code]) => code))];
 }
@@ -259,6 +271,7 @@ export function draftPlan(
       userId: person.userId,
       email: person.email,
       createsAccount: person.createsAccount,
+      railsUserId: person.railsUserId,
     },
     membershipId: person.seat?.membershipId ?? facts.newMembershipId,
     createsMembership: person.seat === null,

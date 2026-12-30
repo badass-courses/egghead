@@ -4,7 +4,7 @@
 // OLD_TEAM_MEMBER_MYSQL_URL=mysql://root@127.0.0.1:3306/ pnpm old-team:member:mysql-test
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { after, before as beforeAll, test } from "node:test";
 import { StripePaymentAdapter } from "@coursebuilder/commerce/stripe-provider";
 import { EGGHEAD_STRIPE_CATALOGUE } from "@egghead/core/egghead-catalogue";
@@ -17,7 +17,9 @@ import { bridgeHash } from "../apps/web/src/access/access-bridge-model";
 import { oldTeamMarkSchema } from "../apps/web/src/access/old-team-mark";
 import { changedByHandPeople } from "../apps/web/src/access/rails-access-delta";
 import { newCursor, planSha256 } from "../apps/web/src/access/rails-access-delta-plan";
+import { captureUndo } from "../apps/web/src/access/rails-access-delta-rollback";
 import { readCbSnapshot } from "../apps/web/src/access/rails-access-delta-store";
+import { undoImport } from "../apps/web/src/access/rails-access-delta-undo";
 import * as tables from "../apps/web/src/db/schema";
 import {
   legacyIdentityHmac,
@@ -28,13 +30,14 @@ import {
 import { LEGACY_INDEX_SEAL_ENV } from "../apps/web/src/signup/signup-route";
 import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
 import { renewalRecipient } from "../apps/web/src/subscriptions/renewal/recipient";
-import { analyzeDatabase, applyAndVerify } from "./access-delta-run";
+import { analysisForUsers, analyzeDatabase, applyAndVerify } from "./access-delta-run";
 import { railsExport, receipt as importReceipt, type Line } from "./access-delta-scenario.fixtures";
 import { ids, member, subscription } from "./access-delta.fixtures";
 import { fixtureStatements } from "./fixtures/erasure-cb/schema";
 import type { ChangeDeps } from "./member-email-change";
 import { APPROVAL, printOldTeamMember, runOldTeamMember } from "./old-team-member";
 import {
+  judge,
   OLD_SITE_NOTE,
   oldTeamReceiptSchema,
   OldTeamRefused,
@@ -438,6 +441,13 @@ const applied = (already = false) => ({
   already,
   note: OLD_SITE_NOTE,
 });
+/** `still`: another mark keeps the import away from them. */
+const undone = ({ already = false, still = false } = {}) => ({
+  mode: "apply",
+  state: "undone",
+  already,
+  stillLeftAlone: still,
+});
 const add = (fake: Fake, team: Team, email: string) => runOf(fake, team, { action: "add", email });
 const remove = (fake: Fake, team: Team, email: string) =>
   runOf(fake, team, { action: "remove", email });
@@ -453,9 +463,11 @@ void test("somebody without an account gets one, a seat, and everything the team
   assert.deepEqual(run.refusals, []);
   assert.deepEqual(run.dry["seats"], { paid: 3, taken: 1 });
   assert.equal(run.dry["createsAccount"], true);
+  assert.equal(run.dry["knownToOldSite"], false);
   assert.deepEqual(await everything(), before, "a dry run writes nothing");
   const plan = await run.read();
   assert.equal(plan.person.email, "newcomer@example.invalid");
+  assert.equal(plan.person.railsUserId, null);
   assert.equal(plan.team.ownerEmail, team.owner.email);
   const { userId } = plan.person;
 
@@ -494,12 +506,12 @@ void test("somebody without an account gets one, a seat, and everything the team
 
   const undo = await runOf(fake, team, { undo: run.receipt });
   assert.deepEqual(undo.refusals, []);
-  assert.deepEqual(await undo.apply(), { mode: "apply", state: "undone", already: false });
+  assert.deepEqual(await undo.apply(), undone());
   assert.deepEqual(await opens(userId), []);
   const left = await seatFields(team, userId);
   assert.equal("oldTeamChange" in left, false, "the import takes care of them again");
   assert.equal(left["hasAccountMemberRole"], false);
-  assert.deepEqual(await undo.apply(), { mode: "apply", state: "undone", already: true });
+  assert.deepEqual(await undo.apply(), undone({ already: true }));
   await refuses(run.apply(), "ALREADY_UNDONE");
   // Put back on by a new request: the row is there already.
   const again = await add(fake, team, "newcomer@example.invalid");
@@ -513,7 +525,10 @@ void test("somebody the old site knows gets an account with their number, on bot
   const team = await teamOf(fake);
   await inIndex("known@example.invalid", "4711");
   const run = await add(fake, team, "known@example.invalid");
-  const { userId } = (await run.read()).person;
+  const { userId, railsUserId } = (await run.read()).person;
+  // Whoever approves the plan sees which old account the new one is linked to.
+  assert.equal(railsUserId, "4711");
+  assert.equal(run.dry["knownToOldSite"], true);
   await run.apply();
   const [user] = await readRows("SELECT legacyRailsUserId FROM egghead_User WHERE id = ?", [
     userId,
@@ -548,6 +563,43 @@ void test("the owner can take a seat of their own team", async () => {
   assert.deepEqual(await opens(team.owner.userId), TEAM);
   assert.equal((await recipientOf(team))?.userId, team.owner.userId);
   assert.deepEqual((await remove(fake, team, team.owner.email)).refusals, ["IS_THE_OWNER"]);
+  // An undo only takes back the seat. They still run the team.
+  const undo = await runOf(fake, team, { undo: run.receipt });
+  assert.deepEqual(undo.refusals, []);
+  await undo.apply();
+  assert.deepEqual(await opens(team.owner.userId), []);
+  assert.equal((await seatFields(team, team.owner.userId))["hasAccountOwnerRole"], true);
+});
+
+void test("whoever the records name as the owner can't be taken off, whatever their row says", () => {
+  const boss = { userId: "boss", email: "boss@example.invalid" };
+  const request: OldTeamRequest = {
+    version: 1,
+    action: "remove",
+    stripeSubscriptionId: "sub_x",
+    ownerEmail: boss.email,
+    email: boss.email,
+    supportReference: "case-1",
+    reviewer: "Synthetic Reviewer",
+  };
+  const judged = (userId: string) =>
+    judge(
+      { request, receipt: null, stripe: { running: true, paid: 3 } },
+      { organizationId: "team", railsPlanId: "1", owner: boss, grantOpen: true, taken: 1 },
+      {
+        userId,
+        createsAccount: false,
+        railsUserId: null,
+        unavailable: false,
+        blocked: false,
+        seat: { membershipId: "seat", onTeam: true, isOwner: false, mark: null },
+        grants: [],
+        alsoHas: [],
+        reached: true,
+      },
+    );
+  assert.deepEqual(judged("boss"), ["IS_THE_OWNER"]);
+  assert.deepEqual(judged("somebody else"), []);
 });
 
 void test("a full team, and a team that has room again", async () => {
@@ -660,11 +712,49 @@ void test("a change after a change: each undo goes back one step, and only the n
     "CHANGED_SINCE",
     "ALREADY_ON_TEAM",
   ]);
-  await (await runOf(fake, team, { undo: back.receipt })).apply();
+  // The first change's mark is back, so the import still leaves them alone.
+  const first = await runOf(fake, team, { undo: back.receipt });
+  assert.deepEqual(await first.apply(), undone({ still: true }));
   assert.deepEqual(await opens(team.mate.userId), []);
-  await (await runOf(fake, team, { undo: out.receipt })).apply();
+  assert.deepEqual(await (await runOf(fake, team, { undo: out.receipt })).apply(), undone());
   assert.deepEqual(await opens(team.mate.userId), TEAM);
   assert.equal((await grantOf(`seat-${team.organizationId}-${team.mate.userId}`))?.["open"], 1);
+});
+
+void test("an undo says when a change on another team still keeps the import away", async () => {
+  const fake = fakeStripe();
+  const [team, other] = [await teamOf(fake), await teamOf(fake)];
+  const out = await remove(fake, team, team.mate.email);
+  await out.apply();
+  const into = await add(fake, other, team.mate.email);
+  await into.apply();
+  const undo = await runOf(fake, team, { undo: out.receipt });
+  assert.deepEqual(await undo.apply(), undone({ still: true }));
+  // The change is saved whatever comes of the question after it.
+  const silent = connectTo(fake, (sql) =>
+    sql.includes("OrganizationMembership WHERE userId = ?")
+      ? Promise.reject(new Error("synthetic failure"))
+      : undefined,
+  );
+  const last = await runOf(fake, other, { undo: into.receipt });
+  assert.deepEqual(await last.apply(silent), { ...undone(), stillLeftAlone: null });
+  assert.deepEqual(await last.apply(), undone({ already: true }));
+});
+
+void test("an undone change can't be made again with another receipt", async () => {
+  const fake = fakeStripe();
+  const team = await teamOf(fake);
+  const run = await remove(fake, team, team.mate.email);
+  await run.apply();
+  await (await runOf(fake, team, { undo: run.receipt })).apply();
+  const before = await everything();
+  const withReceipt = (path: string) =>
+    runOldTeamMember(run.argv.toSpliced(-1, 1, path), connectTo(fake));
+  await refuses(withReceipt(join(dirname(run.plan), "second.json")), "ALREADY_UNDONE");
+  // Anywhere else, the undo's mark couldn't be found.
+  const elsewhere = await mkdtemp(join(root, "elsewhere-"));
+  await refuses(withReceipt(join(elsewhere, "receipt.json")), "INPUT_INVALID");
+  assert.deepEqual(await everything(), before);
 });
 
 void test("the import finds whoever this command changed, and nobody else", async () => {
@@ -689,16 +779,20 @@ void test("the import finds whoever this command changed, and nobody else", asyn
 
 // --- The access import, for real ----------------------------------------------------
 
+const importStore = () => drizzle(db, { mode: "default", schema: tables });
+const importFrom = async (lines: readonly Line[], people: readonly string[]) =>
+  (await runImport(lines, people)).changedByHand;
 /** One import as its own command runs it: read, plan, apply, read again. */
-async function importFrom(lines: readonly Line[], people: readonly string[]) {
+async function runImport(lines: readonly Line[], people: readonly string[]) {
   const nowMs = Date.now();
   const source = railsExport(lines, nowMs, people, []);
-  const store = drizzle(db, { mode: "default", schema: tables });
+  const store = importStore();
   const analysis = await analyzeDatabase(store, source, nowMs);
   const { plan, changedByHand } = analysis;
   // What stops the import's own command.
   assert.deepEqual(importReceipt({ source, analysis }).gate.failures, []);
-  const { verify } = await applyAndVerify(
+  const undoRows = await captureUndo(store, plan.ops);
+  const { verify, cursor } = await applyAndVerify(
     store,
     source,
     plan.ops,
@@ -716,10 +810,11 @@ async function importFrom(lines: readonly Line[], people: readonly string[]) {
       analysisNowMs: nowMs,
       now: () => new Date(),
       saveCursor: () => Promise.resolve(),
+      undoRows,
     },
   );
   assert.deepEqual([verify.remainingOps, verify.underGrantUsers], [0, 0]);
-  return changedByHand;
+  return { changedByHand, ops: plan.ops, undoRows: cursor.undoRows ?? [] };
 }
 
 const BOSS = "302";
@@ -741,6 +836,12 @@ const accountOf = (id: string) => ({
   email: `u${id}@example.test`,
   railsUserId: id,
 });
+/** From here on the plan's dates are the grant writer's. */
+const inMap = (stripeId: string) =>
+  db.query("INSERT INTO GrantSubscriptionMap (stripeSubscriptionId, sourceId) VALUES (?, ?)", [
+    stripeId,
+    "9501",
+  ]);
 /** The team after a first import, with nothing else in the database. */
 async function importedTeam(fake: Fake) {
   const base = await teamOf(fake, { paid: 4 });
@@ -754,11 +855,7 @@ async function importedTeam(fake: Fake) {
     (table) => db.query(`DELETE FROM ${table}`),
   );
   await importFrom([onOldSite(30, [MATE, BOSS])], RAILS_PEOPLE);
-  // From here on the plan's dates are the grant writer's.
-  await db.query(
-    "INSERT INTO GrantSubscriptionMap (stripeSubscriptionId, sourceId) VALUES (?, ?)",
-    [base.stripeId, "9501"],
-  );
+  await inMap(base.stripeId);
   const team: Team = {
     ...base,
     owner: accountOf(BOSS),
@@ -829,6 +926,72 @@ void test("somebody put on stays on, though the old site doesn't have them on th
   await mapInOrder([...joined, team.owner.userId], async (userId) =>
     assert.deepEqual(await opens(userId), []),
   );
+});
+
+void test("an identity import and one for some people see the marks too", async () => {
+  const fake = fakeStripe();
+  const team = await importedTeam(fake);
+  await (await remove(fake, team, team.mate.email)).apply();
+  const address = (email: string) =>
+    db.query("UPDATE egghead_User SET email = ? WHERE id = ?", [email, team.mate.userId]);
+  await address("moved-here@example.test");
+  try {
+    const nowMs = Date.now();
+    const source = railsExport([onOldSite(30, [MATE, BOSS])], nowMs, RAILS_PEOPLE, []);
+    const planned = (pass: "full" | "identity") =>
+      analyzeDatabase(importStore(), source, nowMs, undefined, { pass });
+    const [identity, full] = [await planned("identity"), await planned("full")];
+    for (const analysis of [identity, full, analysisForUsers(full, [MATE])]) {
+      assert.deepEqual(analysis.changedByHand, [MATE]);
+      assert.deepEqual(analysis.plan.ops, []);
+      assert.deepEqual(
+        analysis.missedChanges.map(({ kind, railsUserId }) => [kind, railsUserId]),
+        [["user_email_update", MATE]],
+      );
+    }
+    // A colleague's run has nothing to say about them.
+    assert.deepEqual(analysisForUsers(full, [BOSS]).changedByHand, []);
+    // Without the mark, the same pass plans their address.
+    await db.query(
+      "UPDATE egghead_OrganizationMembership SET fields = JSON_REMOVE(fields, '$.oldTeamChange') WHERE userId = ?",
+      [team.mate.userId],
+    );
+    const unmarked = await planned("identity");
+    assert.deepEqual(
+      unmarked.plan.ops.map((op) => op.kind),
+      ["user_email_update"],
+    );
+  } finally {
+    await address(team.mate.email);
+  }
+});
+
+void test("undoing an import doesn't give back a seat somebody was taken off since", async () => {
+  const fake = fakeStripe();
+  const team = await importedTeam(fake);
+  // This import puts them on the team, with its own dates.
+  await db.query("DELETE FROM GrantSubscriptionMap");
+  const run = await runImport([onOldSite(30, [MATE, BOSS, JOINER])], RAILS_PEOPLE);
+  await inMap(team.stripeId);
+  const out = await remove(fake, team, `u${JOINER}@example.test`);
+  const { userId } = (await out.read()).person;
+  assert.deepEqual(await opens(userId), TEAM);
+  await out.apply();
+  const theirs = async () => [
+    await membershipOf(team, userId),
+    await readRows("SELECT * FROM egghead_Entitlement WHERE userId = ?", [userId]),
+  ];
+  const before = await theirs();
+  const undo = await undoImport(importStore(), run.undoRows, { ops: run.ops });
+  assert.deepEqual(undo.start.refused, []);
+  const left = undo.end?.left.map(({ table, reason }) => `${table} ${reason}`) ?? [];
+  assert.deepEqual(
+    left.toSorted((a, b) => a.localeCompare(b)),
+    ["egghead_Entitlement changed", "egghead_OrganizationMembership changed"],
+  );
+  assert.deepEqual(await theirs(), before);
+  assert.deepEqual(await opens(userId), []);
+  assert.deepEqual(await opens(team.mate.userId), TEAM);
 });
 
 // --- Refusals ------------------------------------------------------------------------------
@@ -922,6 +1085,11 @@ void test("the person: who can't be taken out", async () => {
     "NOT_ON_TEAM",
     "IS_THE_OWNER",
   ]);
+  // A grant of their own without a seat: not on the team, and still in.
+  await ownGrant(team, former, `half-${team.n}`);
+  await mapInOrder([add, remove], async (change) =>
+    assert.deepEqual((await change(fake, team, former.email)).refusals, ["TEAM_RECORDS_DISAGREE"]),
+  );
   // Something else than the import gave them access through this team.
   await ownGrant(team, team.mate, `odd-${team.n}`, { source: "manual" });
   await refuses(remove(fake, team, team.mate.email), "TEAM_RECORDS_DISAGREE");
@@ -1156,6 +1324,88 @@ void test("what changed since the dry run stops the apply", async () => {
   const full = await add(fake, team, "full@example.invalid");
   fake.plans.get(team.stripeId)?.items.forEach((item) => Object.assign(item, { quantity: 1 }));
   await refuses(full.apply(), "TEAM_FULL");
+});
+
+void test("the old site's list is asked again at the apply, but not for an undo", async () => {
+  const fake = fakeStripe();
+  const team = await teamOf(fake);
+  const known = await person();
+  const joining = await add(fake, team, known.email);
+  await inIndex(known.email, "31338");
+  await refuses(joining.apply(), "PERSON_UNCLEAR");
+  // Who a new account is linked to is part of what was approved.
+  const linked = await add(fake, team, "linked-since@example.invalid");
+  await inIndex("linked-since@example.invalid", "31339");
+  await refuses(linked.apply(), "PLAN_MISMATCH");
+  const leaving = await remove(fake, team, team.mate.email);
+  await leaving.apply();
+  await inIndex(team.mate.email, "31340");
+  assert.deepEqual(await (await runOf(fake, team, { undo: leaving.receipt })).apply(), undone());
+});
+
+void test("a grant that comes in while the apply waits is seen", async () => {
+  const fake = fakeStripe();
+  const team = await teamOf(fake);
+  const run = await remove(fake, team, team.mate.email);
+  const before = await seatFields(team, team.mate.userId);
+  let isIn = false;
+  const late = connectTo(fake, async (sql) => {
+    // Right after the apply has the plan's map row.
+    if (isIn || !/egghead_MerchantSubscription[\s\S]*FOR UPDATE/.test(sql)) return;
+    isIn = true;
+    await ownGrant(team, team.mate, `late-${team.n}`);
+  });
+  await refuses(run.apply(late), "PLAN_MISMATCH");
+  assert.equal(isIn, true);
+  assert.deepEqual(await seatFields(team, team.mate.userId), before);
+  assert.equal((await grantOf(`late-${team.n}`))?.["open"], 1);
+});
+
+void test("the apply takes every lock before its first plain read, in a move's order", async () => {
+  const fake = fakeStripe();
+  const team = await teamOf(fake);
+  const run = await remove(fake, team, team.mate.email);
+  const said: string[] = [];
+  let mapWasLocked = false;
+  await run.apply(
+    connectTo(fake, async (sql) => {
+      if (/^\s*UPDATE/.test(sql) && !mapWasLocked)
+        await assert.rejects(
+          db.query(
+            "SELECT 1 FROM GrantSubscriptionMap WHERE stripeSubscriptionId = ? FOR SHARE NOWAIT",
+            [team.stripeId],
+          ),
+          () => (mapWasLocked = true),
+        );
+      said.push(sql);
+    }),
+  );
+  assert.equal(mapWasLocked, true, "an import and a move wait for it");
+  const start = said.findLastIndex((sql) => /^\s*(?:begin|start transaction)/i.test(sql));
+  const reads = said.slice(
+    start + 1,
+    said.findIndex((sql) => /^\s*UPDATE/.test(sql)),
+  );
+  const locks = reads.slice(
+    0,
+    reads.findIndex((sql) => !sql.includes("FOR UPDATE")),
+  );
+  assert.deepEqual(
+    locks.map((sql) => /FROM (\w+)/.exec(sql)?.[1]),
+    [
+      "GrantSubscriptionMap",
+      "egghead_MerchantSubscription",
+      "egghead_Entitlement",
+      "egghead_Organization",
+      "egghead_OrganizationMembership",
+      "egghead_User",
+      "egghead_Entitlement",
+    ],
+  );
+  assert.equal(
+    reads.slice(locks.length).some((sql) => sql.includes("FOR UPDATE")),
+    false,
+  );
 });
 
 void test("the receipt is there before the first write, and holds what an undo needs", async () => {
