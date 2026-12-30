@@ -1,7 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { Effect, Layer } from "effect";
+import { Effect, Either, Layer, Schema } from "effect";
 import { Approval } from "@egghead/core/capability";
 import { ContentActor, createDraft, getPost, listPosts, updateDraft } from "@egghead/core/content";
+import {
+  createDraftContract,
+  createPostContract,
+  updateDraftContract,
+  updatePostContract,
+} from "@egghead/core/contracts/content";
 import {
   contentStoreLayer,
   type ContentPersistence,
@@ -65,6 +71,33 @@ const input = {
   postType: "lesson",
   fields: { description: "Description" },
 };
+
+it.each([
+  ["  ", null],
+  ["\tX ", null],
+  ["  OK\n", "OK"],
+  ["  Two  words  ", "Two  words"],
+  [" " + "a".repeat(90) + " ", "a".repeat(90)],
+  ["a".repeat(91), null],
+] as const)("checks the length of the trimmed title %j on every write", (title, expected) => {
+  const fields = { title, body: "  Body  " };
+  const results = [
+    Schema.decodeUnknownEither(createDraftContract.input)({ ...input, ...fields }),
+    Schema.decodeUnknownEither(createPostContract.input)({
+      ...input,
+      ...fields,
+      idempotencyKey: "key",
+    }),
+    Schema.decodeUnknownEither(updateDraftContract.input)({ id: "post", ...fields }),
+    Schema.decodeUnknownEither(updatePostContract.input)({ id: "post", fields }).pipe(
+      Either.map((post) => post.fields),
+    ),
+  ];
+  for (const result of results) {
+    if (expected === null) expect(result._tag).toBe("Left");
+    else expect(result).toMatchObject({ right: { title: expected, body: fields.body } });
+  }
+});
 
 describe("content contract over an in-memory store", () => {
   it("creates, lists, edits and reads native drafts with atomic write attribution", async () => {
@@ -244,18 +277,28 @@ describe("content contract over an in-memory store", () => {
     await server.connect(serverTransport);
     await client.connect(clientTransport);
     try {
-      expect((await client.listTools()).tools.map((tool) => tool.name)).toEqual([
+      const { tools } = await client.listTools();
+      expect(tools.map((tool) => tool.name)).toEqual([
         "list_posts",
         "get_post",
         "create_draft",
         "update_draft",
       ]);
-      const created = await client.callTool({ name: "create_draft", arguments: input });
+      const create = tools.find((tool) => tool.name === "create_draft");
+      expect(create?.inputSchema.properties?.title).toEqual({
+        type: "string",
+        description: expect.stringMatching(/2 to 90.*trim/),
+      });
+      const title = "a".repeat(90);
+      const created = await client.callTool({
+        name: "create_draft",
+        arguments: { ...input, title: ` ${title} ` },
+      });
       expect(created.isError).not.toBe(true);
       expect(created.structuredContent).toMatchObject({
         type: "post",
         createdById: "author",
-        fields: { state: "draft" },
+        fields: { state: "draft", title },
       });
       expect((await client.callTool({ name: "publish", arguments: {} })).isError).toBe(true);
     } finally {
