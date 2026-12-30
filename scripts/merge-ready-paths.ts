@@ -183,25 +183,38 @@ function vitestConfig(args: string[], cwd: string): string | undefined {
 /** The flags of `vitest run` that don't change which files it runs. */
 const VITEST_FLAGS = new Set(["--config", "--no-file-parallelism"]);
 
+/** A quoted text, or a comment outside of one: a glob has a comment's signs in it too. */
+const TEXT_OR_COMMENT =
+  /("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`)|\/\*[\s\S]*?\*\/|\/\/.*$/gm;
+const INCLUDE = /\binclude\s*:/;
+
 /**
- * The globs in a vitest config's `include` list, or undefined when it has none. Throws when
- * the config, or a vitest config it builds on, leaves files out again. Comments
- * don't count. A glob has a comment's signs in it too, but never with a space.
+ * The globs in a vitest config's `include` list, or undefined when it has none. Comments
+ * don't count. Throws when the config, or a vitest config it builds on, however far up,
+ * leaves files out again, and when only one it builds on has a list.
  */
 export function includeList(config: string, readFile = read): string[] | undefined {
-  const source = (file: string) =>
-    readFile(file)
-      .replace(/^\s*\/\*[\s\S]*?\*\/$/gm, "")
-      .replace(/(?:^|\s)\/\/\s.*$/gm, "");
-  const text = source(config);
-  const others = [...text.matchAll(/["'](\.[\w./-]*vitest[\w.-]*\.config)(?:\.ts)?["']/g)].map(
-    ([, name = ""]) => path.join(path.dirname(config), `${name}.ts`),
-  );
-  for (const file of [config, ...others])
-    if (/\bexclude\s*:/.test(source(file)))
+  const sources = new Map<string, string>();
+  const load = (file: string) => {
+    if (sources.has(file)) return;
+    const text = readFile(file).replace(TEXT_OR_COMMENT, "$1");
+    sources.set(file, text);
+    for (const [, name = ""] of text.matchAll(
+      /["'](\.[\w./-]*vitest[\w.-]*\.config)(?:\.ts)?["']/g,
+    ))
+      load(path.join(path.dirname(file), `${name}.ts`));
+  };
+  load(config);
+  for (const [file, text] of sources)
+    if (/\bexclude\s*:/.test(text))
       throw new Error(`${file}: can't read \`exclude\`. List what runs in \`include\` instead`);
-  const include = /include:\s*\[([^\]]*)\]/.exec(text)?.[1];
-  if (include === undefined) return undefined;
+  const own = sources.get(config) ?? "";
+  if (!INCLUDE.test(own)) {
+    const base = [...sources].find(([, text]) => INCLUDE.test(text))?.[0];
+    if (base) throw new Error(`${config}: only ${base} has an \`include\`. Give it one of its own`);
+    return undefined;
+  }
+  const include = /\binclude\s*:\s*\[([^\]]*)\]/.exec(own)?.[1] ?? "";
   const listed = [...include.matchAll(/(["'])(.+?)\1/g)].map(([, , name = ""]) => name);
   if (listed.length === 0) throw new Error(`${config}: can't read its include list`);
   return listed;
@@ -436,12 +449,21 @@ const walk = (root: string, folder: string): string[] =>
     return entry.isFile() ? [name] : [];
   });
 
+/** The environment without git's own settings. A hook sets GIT_DIR, and then git works on the
+ * hook's repository, whatever folder it's called in. */
+export const gitEnv = (): NodeJS.ProcessEnv => ({
+  // Next's types ask for this one by name.
+  NODE_ENV: process.env.NODE_ENV,
+  ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("GIT_"))),
+});
+
 /** Every file in the repository, new ones too, without what git ignores. */
 export function repoFiles(root = ROOT): string[] {
   // A copy without its own `.git` can lie inside another repository.
   if (!existsSync(path.join(root, ".git"))) return walk(root, "");
   return execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], {
     cwd: root,
+    env: gitEnv(),
     encoding: "utf8",
     maxBuffer: 64 * 1024 * 1024,
   })
