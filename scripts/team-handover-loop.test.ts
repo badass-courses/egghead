@@ -1280,6 +1280,14 @@ await test("a planned handback cut off before its send can still wait, and never
   const requested = await cut((run) => run.ownership.state === "handback_pending");
   assert.equal(requested.run.step, "handback-sending");
   assert.equal(handbackAsked(requested.run), false);
+  // Any one sign that it went out is enough.
+  for (const sign of [
+    { writeSent: true },
+    { writeLeft: true },
+    { sendSavedAt: T0 },
+    { step: "releasing" as const },
+  ])
+    assert.equal(handbackAsked({ ...requested.run, ...sign }), true);
   const past = [
     (run: RunRecord) => run.writeSent,
     (run: RunRecord) => run.writeLeft,

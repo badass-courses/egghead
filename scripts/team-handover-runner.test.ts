@@ -29,6 +29,7 @@ import {
   buildRunReceipt,
   fileKey,
   loadReceipts,
+  outcomeReasons,
   ReceiptExistsError,
   parseReceipt,
   recordReceipt,
@@ -548,7 +549,7 @@ await test("args: exactly one ask, a batch id, an --out folder and the access re
     ["--canary", "0", "--batch", "b", "--access-read-side", "cb"],
     ["--next", "--list", "--batch", "b", "--access-read-side", "cb"],
     ["--next", "--teams", "", "--batch", "b", "--access-read-side", "cb"],
-    ["--handback", "cus_alpha", ...teams, "--batch", "b", "--access-read-side", "cb"],
+    ["--handback", "cus_alpha", "--teams", "/t", "--batch", "b", "--access-read-side", "cb"],
   ])
     assert.ok("error" in parseRunnerArgs(bad, "/o"), bad.join(" "));
 });
@@ -915,6 +916,67 @@ await test("run: somebody who comes while a handback waits for Stripe stops it b
   const people = { added: 1, takenOff: 0 };
   const next = w.args({ ask: { ...handback(), people }, batchId: "batch-3" });
   assert.equal(await runRunner(next, w.deps), EXIT.moved, w.printed.join("\n"));
+});
+
+await test("run: a handback held up until the notices stops before its marker", async () => {
+  // It starts in time. What it would ask for now takes effect while they go out.
+  const midnight = epoch("2027-01-16T06:00:00Z");
+  const w = await world({
+    people: [ALPHA],
+    peopleSince: (call) => {
+      if (call === 1) w.advance(midnight - 5 * 60);
+      return since(0, 0);
+    },
+  });
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.moved);
+  w.advance(midnight - 40 * 60);
+  const ask = w.args({ ask: handback(), batchId: "batch-2" });
+  assert.equal(await runRunner(ask, w.deps), EXIT.notMoved);
+  assert.deepEqual(w.writes, ["cus_alpha:1"]);
+  assert.ok(w.printed.includes("desk case customer=cus_alpha reasons=renewal-notices-now"));
+});
+
+await test("run: no renewal is confirmed while a handback is unfinished, or after one the desk has to see", async () => {
+  const confirm = {
+    ask: { kind: "confirm-renewal", customerId: "cus_alpha" },
+    batchId: "renewal-1",
+  } as const;
+  const cut = await world({ people: [ALPHA] });
+  assert.equal(await runRunner(cut.args(), cut.deps), EXIT.moved);
+  await cutBack(cut, (run) => run.step === "handing-back", cut.clock());
+  const refused = await world({ people: [ALPHA] });
+  assert.equal(await runRunner(refused.args(), refused.deps), EXIT.moved);
+  // Too close to its renewal: the handback is refused, and the team is still ours.
+  refused.renewal.stripePeriodEnd = refused.clock() + 60 * 60;
+  const ask = refused.args({ ask: handback(), batchId: "batch-2" });
+  assert.equal(await runRunner(ask, refused.deps), EXIT.notMoved);
+  assert.deepEqual(refused.writes, ["cus_alpha:1"]);
+  await mapInOrder([cut, refused], async (w) => {
+    assert.equal(await runRunner(w.args(confirm), w.deps), EXIT.refused);
+    assert.equal(w.printed.at(-1), "refused not-cb-owned-since-adoption");
+  });
+});
+
+await test("receipts: people nobody could count, or who changed, open a desk case beside any mismatch", () => {
+  const facts = { rowReleased: true, importedGrantsReopened: true, memberFlagsRestored: true };
+  const reasonsOf = (
+    check: "as-asked" | "changed" | "unread",
+    kind: "released" | "release-mismatch" = "released",
+  ) =>
+    outcomeReasons({
+      kind,
+      generation: 2,
+      flipAt: T0,
+      facts: kind === "released" ? facts : { ...facts, importedGrantsReopened: false },
+      people: { added: 0, takenOff: 0, check },
+    });
+  assert.deepEqual(reasonsOf("as-asked"), []);
+  assert.deepEqual(reasonsOf("changed"), ["people-changed-meanwhile"]);
+  assert.deepEqual(reasonsOf("unread"), ["people-since-move-unreadable"]);
+  assert.deepEqual(reasonsOf("changed", "release-mismatch"), [
+    "imported-grants-closed",
+    "people-changed-meanwhile",
+  ]);
 });
 
 await test("run: a released team whose people changed on the way settles only with its run receipt", async () => {
