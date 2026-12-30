@@ -789,9 +789,14 @@ await test("a dispute on a plan Rails still bills is published once its money is
       },
     );
   assert.equal(await dispatch("charge.dispute.created", "sub_1"), "not-owner");
-  // A payment without a plan has nothing to end.
-  assert.equal(await dispatch("charge.dispute.funds_withdrawn", null), "not-owner");
-  assert.deepEqual([published, info.mock.callCount()], [[], 0]);
+  assert.deepEqual([warn.mock.callCount(), info.mock.callCount()], [1, 0]);
+  // A payment without a plan has nothing to end. Support finds it in the log.
+  assert.equal(await dispatch("charge.dispute.funds_withdrawn", null), "unmatched");
+  assert.deepEqual([published, info.mock.callCount()], [[], 1]);
+  assert.match(
+    String(info.mock.calls[0]?.arguments[0]),
+    /receipt=unmatched-refund-or-dispute .*"stripeCustomerId":"cus_1".*"owner":"rails"/,
+  );
   assert.equal(await dispatch("charge.dispute.funds_withdrawn", "sub_1"), "old-plan-dispute");
   assert.deepEqual(published, [
     {
@@ -808,11 +813,11 @@ await test("a dispute on a plan Rails still bills is published once its money is
     },
   ]);
   assert.match(
-    String(info.mock.calls[0]?.arguments[0]),
+    String(info.mock.calls[1]?.arguments[0]),
     /receipt=billing-signal-receipt .*"owner":"rails"/,
   );
-  // The two before it say whose they are. This one isn't skipped.
-  assert.equal(warn.mock.callCount(), 2);
+  // Neither dispute was skipped, and neither raised an alarm.
+  assert.equal(warn.mock.callCount(), 1);
   assert.equal(error.mock.callCount(), 0);
 });
 

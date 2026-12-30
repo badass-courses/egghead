@@ -42,7 +42,7 @@ const CUS = "cus_synthetic";
 const DISPUTE = "dp_synthetic";
 const EVENT = "evt_synthetic_dispute";
 const DISPUTE_NOT_ENDED =
-  "A plan wasn't ended after a dispute. Check the dispute in Stripe. If the money is still gone, follow the dispute steps in CHECKOUT.md for all the customer's egghead plans.";
+  "A plan wasn't ended after a dispute. First check in Stripe that the disputed payment was for egghead and that the money is still gone. Then follow the dispute steps in CHECKOUT.md for all the customer's egghead plans, except ones bought after the money was taken.";
 
 class FakeStripeError extends Error {
   readonly type = "StripeInvalidRequestError";
@@ -929,6 +929,29 @@ await test("3. already canceled or missing: done without throwing, and the recei
 });
 
 const oldPlanWithdrawn = () => signalEvent("charge.dispute.funds_withdrawn", "rails");
+/** All five tries of the job, and what comes when they're used up: its one alarm. */
+async function exhausted(
+  event: ReturnType<typeof oldPlanWithdrawn>,
+  h: ReturnType<typeof harness>,
+  logs: ReturnType<typeof captureLogs>,
+) {
+  const [error] = await mapInOrder([1, 2, 3, 4, 5], () =>
+    handleSubscriptionBillingEvent(event, h.memoized, h.deps).then(
+      () => assert.fail("must throw for Inngest to retry"),
+      (thrown: unknown) => thrown,
+    ),
+  );
+  assert.deepEqual(
+    logs.all().filter((line) => line.includes("alert=")),
+    [],
+    "no alarm while it still tries",
+  );
+  alarmFor(error, event);
+  const alerts = logs.all().filter((line) => line.includes("alert="));
+  assert.equal(alerts.length, 1);
+  assert.match(alerts[0] ?? "", /alert=retries-exhausted/);
+  return alerts[0] ?? "";
+}
 await test("4. a customer Rails still bills: every live egghead plan ends, and no local row is touched", async () => {
   const fake = fakeStripe({ [SUB]: live(), [SUB_2]: live(), [SUB_OTHER_SITE]: live("foreign") });
   const h = harness(fake);
@@ -1006,24 +1029,87 @@ await test("4b. a customer Rails still bills: money that came back and another s
       { status: "old-plan-dispute", outcome: "not-cancelled" },
     );
     assert.deepEqual(fake.cancels, []);
-    assert.deepEqual([...won.reconciled, ...foreign.reconciled], []);
+    const alone = harness(fakeStripe({ [SUB]: live("foreign") }));
+    assert.deepEqual(
+      await handleSubscriptionBillingEvent(oldPlanWithdrawn(), alone.memoized, alone.deps),
+      { status: "old-plan-dispute", outcome: "not-cancelled" },
+    );
+    assert.deepEqual(
+      logs.all().filter((line) => line.includes("alert=")),
+      alerts,
+      "another site's dispute is nobody's alarm",
+    );
+    assert.deepEqual([...won.reconciled, ...foreign.reconciled, ...alone.reconciled], []);
     assert.deepEqual(logs.json(), []);
   } finally {
     logs.restore();
   }
 });
 
-await test("4c. a customer Rails still bills: a dispute while changes are off raises the alert", async () => {
-  const fake = fakeStripe({ [SUB]: live() });
-  const h = harness(fake, () => false);
+// Off from the start, before the plans are read, and before one is ended.
+for (const [allowed, when] of ["at once", "before the look", "before the end"].entries()) {
+  void test(`4c. a customer Rails still bills: changes are off ${when}, and the alert says whose it is`, async () => {
+    const fake = fakeStripe({ [SUB]: live() });
+    let asked = 0;
+    const h = harness(fake, () => asked++ < allowed);
+    const logs = captureLogs();
+    try {
+      assert.deepEqual(
+        await handleSubscriptionBillingEvent(oldPlanWithdrawn(), h.memoized, h.deps),
+        { status: "skipped", reason: "writes-blocked" },
+      );
+      assert.deepEqual(fake.cancels, []);
+      const alerts = logs.all().filter((line) => line.includes("alert="));
+      assert.equal(alerts.length, 1);
+      assert.match(alerts[0] ?? "", /alert=dispute-cancel-writes-blocked .*"owner":"rails"/);
+    } finally {
+      logs.restore();
+    }
+  });
+}
+
+await test("4e. another site's plan that Stripe no longer has: the running egghead plan stays, and one alarm says what to check first", async () => {
+  // Builder reads the disputed payment, finds another site's, and refuses.
+  const fake = fakeStripe(
+    { [SUB_2]: live() },
+    {
+      builder: async () => {
+        throw new FixedMessageError("Membership payments are unavailable");
+      },
+    },
+  );
+  const h = harness(fake);
   const logs = captureLogs();
   try {
-    assert.deepEqual(await handleSubscriptionBillingEvent(oldPlanWithdrawn(), h.memoized, h.deps), {
-      status: "skipped",
-      reason: "writes-blocked",
-    });
-    assert.deepEqual(fake.cancels, []);
-    assert.ok(logs.all().some((line) => line.includes("alert=dispute-cancel-writes-blocked")));
+    const alert = await exhausted(oldPlanWithdrawn(), h, logs);
+    assert.equal(fake.state.get(SUB_2)?.status, "active");
+    assert.match(alert, /First check in Stripe that the disputed payment was for egghead/);
+    // The disputed plan is gone, and that is all the log may say has ended.
+    assert.deepEqual(
+      logs.json().map((line) => [line["stripe_subscription_id"], line["outcome"]]),
+      [[SUB, "missing"]],
+    );
+  } finally {
+    logs.restore();
+  }
+});
+
+await test("4f. a customer Rails still bills: out of tries, exactly one alarm and nothing else", async () => {
+  const fake = fakeStripe(
+    { [SUB]: live() },
+    {
+      builder: async () => {
+        throw new FixedMessageError("Membership payments are unavailable");
+      },
+    },
+  );
+  const h = harness(fake);
+  const logs = captureLogs();
+  try {
+    await exhausted(oldPlanWithdrawn(), h, logs);
+    assert.equal(fake.state.get(SUB)?.status, "active");
+    assert.equal(fake.cancels.length, 5);
+    assert.deepEqual([h.reconciled, logs.receipts(), logs.json()], [[], [], []]);
   } finally {
     logs.restore();
   }
@@ -1132,7 +1218,7 @@ await test("6b. the published signal carries the dispute id to the handler", asy
 });
 
 /** What Inngest hands to `onFailure`: the last error, after its round trip. */
-function alarmFor(error: unknown) {
+function alarmFor(error: unknown, event = withdrawn()) {
   alertOnRetriesExhausted({
     error: JSON.parse(
       JSON.stringify({
@@ -1140,7 +1226,7 @@ function alarmFor(error: unknown) {
         message: Reflect.get(Object(error), "message"),
       }),
     ),
-    event: { name: "inngest/function.failed", data: { event: withdrawn() } },
+    event: { name: "inngest/function.failed", data: { event } },
   });
 }
 const refusal = (answer: () => Promise<never>) => ({ builder: answer });

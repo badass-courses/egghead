@@ -50,7 +50,7 @@ export const DISPUTE_MONEY_RETURNED =
   "The dispute's money came back, so the plan wasn't ended. Nothing to cancel; have a look.";
 /** What a person reads when a dispute came while membership changes were off. */
 export const DISPUTE_WRITES_BLOCKED =
-  "A dispute came while membership changes were off, and nothing tries again. Check the dispute in Stripe. If the money is still gone, follow the dispute steps in CHECKOUT.md for all the customer's egghead plans.";
+  "A dispute came while membership changes were off, and nothing tries again. First check in Stripe that the disputed payment was for egghead and that the money is still gone. Then follow the dispute steps in CHECKOUT.md for all the customer's egghead plans, except ones bought after the money was taken.";
 
 export type DisputeCancelRequest = {
   readonly disputeId: string;
@@ -83,7 +83,7 @@ async function currentStatus(stripe: DisputeCancelStripe, id: string) {
  * member may be in the right. */
 function notEnded(): never {
   throw new FixedMessageError(
-    "A plan wasn't ended after a dispute. Check the dispute in Stripe. If the money is still gone, follow the dispute steps in CHECKOUT.md for all the customer's egghead plans.",
+    "A plan wasn't ended after a dispute. First check in Stripe that the disputed payment was for egghead and that the money is still gone. Then follow the dispute steps in CHECKOUT.md for all the customer's egghead plans, except ones bought after the money was taken.",
   );
 }
 

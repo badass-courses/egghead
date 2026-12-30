@@ -221,7 +221,7 @@ async function disputeCancelSteps(
   };
   const plan = disputePlanStepSchema.parse(
     await run("plan dispute cancel", async () => {
-      const blocked = skipBlockedDispute(deps.writesAllowed, detail);
+      const blocked = skipBlockedDispute(deps.writesAllowed, { ...detail, owner: input.owner });
       if (blocked) return blocked;
       const planned = await deps
         .planDisputeCancel(input)
@@ -293,6 +293,7 @@ async function disputeCancelSteps(
             stripeEventId: input.stripeEventId,
             disputeId: plan.disputeId,
             stripeSubscriptionId,
+            owner: input.owner,
           });
           if (blocked) return blocked;
           const request = {
@@ -654,13 +655,14 @@ export async function handleSubscriptionBillingEvent(
   const detail = { stripeEventId: stripeEvent.id, stripeSubscriptionId };
   const signal = event.name === membershipTopic(BILLING_SIGNAL_EVENT);
   const dispute = signal && event.data.signal?.type === DISPUTE_CANCEL_SIGNAL;
-  const skipBlocked = dispute ? skipBlockedDispute : skipBlockedWrites;
-  const blocked = skipBlocked(deps.writesAllowed, detail);
+  const carried = routedEventSchema.safeParse(event.data.routing);
+  const blocked = dispute
+    ? skipBlockedDispute(deps.writesAllowed, { ...detail, owner: carried.data?.stamp.owner })
+    : skipBlockedWrites(deps.writesAllowed, detail);
   if (blocked) return blocked;
   const deleted = event.name === membershipTopic(SUBSCRIPTION_DELETED_EVENT);
   // Deletions were routed at receipt; updates come from CourseBuilder's handler,
   // so they are routed here, once, in a memoized step.
-  const carried = routedEventSchema.safeParse(event.data.routing);
   const stripeCustomerId = customerOf(stripeEvent.data.object.customer);
   const routing = carried.success
     ? carried.data
@@ -692,8 +694,9 @@ export async function handleSubscriptionBillingEvent(
       owner: routing.stamp.owner,
     });
     if (cancelled.status === "skipped") return cancelled;
-    // No local row to reconcile. The end of each plan sends its own event, and the grant
-    // writer ends the access from that, for everybody on the plan.
+    // Rails billed them when the event came in, so nothing is reconciled here. The end of
+    // each plan sends its own event. Whoever owns the customer by then ends the access from
+    // that, for everybody on the plan, also if the customer has moved since.
     if (routing.stamp.owner !== "cb")
       return { status: "old-plan-dispute", outcome: cancelled.status } as const;
     // Stripe no longer has it, so there is nothing to load; the receipt says so.

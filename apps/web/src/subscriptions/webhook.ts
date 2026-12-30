@@ -145,6 +145,15 @@ export async function dispatchBillingSignal(
       });
       return "old-plan-dispute" as const;
     }
+    if (signal.type === DISPUTE_CANCEL_SIGNAL) {
+      // It wasn't for a plan, so there is none to end. The line is for support: many of
+      // these are payments to our other sites.
+      reportSubscriptionReceipt("unmatched-refund-or-dispute", {
+        ...receipt,
+        owner: routing.stamp.owner,
+      });
+      return "unmatched" as const;
+    }
     reportSubscriptionSkip("not-owner", { ...receipt, owner: routing.stamp.owner });
     // Of the rest only the receipt can be ours. Everything else stays with Rails.
     if (signal.type !== RECEIPT_SIGNAL || signal.stripeSubscriptionId === null)
