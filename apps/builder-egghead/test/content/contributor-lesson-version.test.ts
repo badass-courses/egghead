@@ -6,7 +6,7 @@ import { EggheadApiError } from "../../src/errors/egghead-api-error";
 import { generateContentHash, PostSchema, type Post } from "../../src/lib/posts";
 
 /**
- * A contributor creates a lesson and edits it, from the browser and through the
+ * A contributor creates a lesson and edits it, through the
  * API. The real writers and their legacy SQL run here, the SQL in SQLite.
  */
 const sqlite = process.getBuiltinModule("node:sqlite");
@@ -66,9 +66,7 @@ vi.mock("@/lib/posts/save-fields", () => ({
   },
 }));
 
-const { createPost, updatePost } = await import("@/lib/posts/write");
 const { POST, PUT } = await import("@/app/api/posts/route");
-const { savePost } = await import("@/app/(content)/posts/[slug]/edit/actions");
 
 const railsId = (userId: string) => ({ writer: 77, boss: 99 })[userId] ?? 88;
 const storedPost = (row: object) =>
@@ -94,7 +92,7 @@ const request = (method: string, body: unknown) =>
   new NextRequest("https://builder.test/api/posts", { method, body: JSON.stringify(body) });
 const answer = async (response: Response) => {
   if (!response.ok) throw new Error(`refused: ${response.status}`);
-  return PostSchema.pick({ id: true }).parse(await response.json());
+  return PostSchema.parse(await response.json());
 };
 
 const changes = (title: string) => ({
@@ -106,14 +104,6 @@ const changes = (title: string) => ({
 });
 
 const ways = {
-  browser: {
-    signIn: (id: string, role: RoleName = "contributor") => {
-      const { user, ability } = person(id, role);
-      mocks.session.mockResolvedValue({ session: { user }, ability });
-    },
-    create: () => createPost({ title: "First title", postType: "lesson" }),
-    edit: (id: string, title: string) => updatePost({ id, fields: changes(title) }),
-  },
   // An API token comes with no session at all.
   api: {
     signIn: (id: string, role: RoleName = "contributor") => {
@@ -237,12 +227,6 @@ describe("when the person saving can't be looked up on the old site", () => {
     const id = existingLesson();
     mocks.profile.mockRejectedValue(error);
 
-    ways.browser.signIn("writer");
-    expect(await savePost({ id, fields: changes("Second title") })).toEqual({
-      refused: expect.stringMatching(message),
-    });
-    untouched(id);
-
     ways.api.signIn("writer");
     const response = await PUT(request("PUT", { id, fields: changes("Second title") }));
     expect(response.status).toBe(status);
@@ -277,9 +261,9 @@ describe("when the person saving can't be looked up on the old site", () => {
     const post = PostSchema.parse(mocks.posts.get(id));
     mocks.posts.set(id, { ...post, currentVersionId: `version~${generateContentHash(post)}` });
     mocks.profile.mockRejectedValue(new Error("token-expired"));
-    ways.browser.signIn("writer");
+    ways.api.signIn("writer");
     const fields = { ...changes("First title"), visibility: "unlisted" as const };
-    expect(await savePost({ id, fields })).toHaveProperty("post.fields.visibility", "unlisted");
+    expect(await answer(await PUT(request("PUT", { id, fields })))).toHaveProperty("fields.visibility", "unlisted");
     expect(mocks.profile).not.toHaveBeenCalled();
     expect(versions()).toHaveLength(1);
     expect(mocks.index).toHaveBeenCalledTimes(1);
@@ -290,9 +274,9 @@ describe("a step that fails after the save", () => {
   it("doesn't stop an edit from reaching search", async () => {
     const id = existingLesson();
     legacy.exec("DROP TABLE lesson_versions");
-    ways.browser.signIn("writer");
-    expect(await savePost({ id, fields: changes("Second title") })).toHaveProperty(
-      "post.fields.title",
+    ways.api.signIn("writer");
+    expect(await ways.api.edit(id, "Second title")).toHaveProperty(
+      "fields.title",
       "Second title",
     );
     expect(mocks.index).toHaveBeenCalledTimes(1);
@@ -302,9 +286,9 @@ describe("a step that fails after the save", () => {
     const id = existingLesson();
     const log = vi.spyOn(console, "error").mockImplementation(() => {});
     mocks.version.mockRejectedValue(new Error("no version"));
-    ways.browser.signIn("writer");
-    expect(await savePost({ id, fields: changes("Second title") })).toHaveProperty(
-      "post.fields.title",
+    ways.api.signIn("writer");
+    expect(await ways.api.edit(id, "Second title")).toHaveProperty(
+      "fields.title",
       "Second title",
     );
     expect(log).toHaveBeenCalledWith(`Post ${id} saved without a new version`, expect.any(Error));
@@ -322,9 +306,9 @@ describe("a step that fails after the save", () => {
       mocks.posts.set(id, { ...mine, fields: { ...mine.fields, title: "Theirs" } });
     });
     const log = vi.spyOn(console, "error").mockImplementation(() => {});
-    ways.browser.signIn("writer");
+    ways.api.signIn("writer");
     const fields = { ...changes("First title"), visibility: "unlisted" as const };
-    expect(await savePost({ id, fields })).toHaveProperty("post.fields.title", "Theirs");
+    expect(await answer(await PUT(request("PUT", { id, fields })))).toHaveProperty("fields.title", "Theirs");
     expect(log).toHaveBeenCalledWith(expect.stringContaining("nobody was looked up"));
     expect(versions()).toHaveLength(1);
     log.mockRestore();
@@ -332,31 +316,13 @@ describe("a step that fails after the save", () => {
 
   it("doesn't turn a created post into an error", async () => {
     mocks.send.mockRejectedValue(new Error("event API down"));
-    ways.browser.signIn("writer");
-    expect(await ways.browser.create()).toMatchObject({ fields: { title: "First title" } });
-    // One event for the lesson and one for the post, and neither got through.
-    expect(mocks.send).toHaveBeenCalledTimes(2);
+    ways.api.signIn("writer");
+    expect(await ways.api.create()).toMatchObject({ fields: { title: "First title" } });
+    // The API sends only the lesson event.
+    expect(mocks.send).toHaveBeenCalledOnce();
     expect(mocks.posts.size).toBe(1);
     expect(versions()).toHaveLength(1);
   });
-});
-
-it("savePost only takes the access the author chose, not the one a page happens to send", async () => {
-  ways.browser.signIn("writer");
-  const id = existingLesson();
-  const fields = { ...changes("First title"), access: "free" as const };
-  // A page from before this rule sends no choice either.
-  await savePost({ id, fields }, "save");
-  expect(mocks.stored.mock.lastCall?.[1]).not.toHaveProperty("access");
-  expect(await savePost({ id, fields }, "save")).toHaveProperty("post.fields.access", "pro");
-  expect(await savePost({ id, fields }, "save", "free")).toHaveProperty("post.fields.access", "free");
-  expect(mocks.stored.mock.lastCall?.[1]).toMatchObject({ access: "free", isProContent: false });
-  // Picked again although it applies already: it may only apply because of a course.
-  await savePost({ id, fields }, "save", "free");
-  expect(mocks.stored.mock.lastCall?.[1]).toMatchObject({ access: "free", isProContent: false });
-  await expect(
-    Promise.resolve(Reflect.apply(savePost, undefined, [{ id, fields }, "save", "cheap"])),
-  ).rejects.toThrow("Invalid post update");
 });
 
 it("a PUT with another access than the one that applies is a choice, with the same one it isn't", async () => {
@@ -369,10 +335,4 @@ it("a PUT with another access than the one that applies is a choice, with the sa
   expect(await put(undefined)).not.toHaveProperty("access");
   expect(await put("pro")).not.toHaveProperty("access");
   expect(await put("free")).toMatchObject({ access: "free", isProContent: false });
-});
-
-it("savePost doesn't dress up other errors as a refusal", async () => {
-  const id = existingLesson();
-  ways.browser.signIn("someone-else");
-  await expect(savePost({ id, fields: changes("Second title") })).rejects.toThrow("Unauthorized");
 });

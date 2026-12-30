@@ -124,7 +124,7 @@ function cookies(response: Response) {
 }
 
 // Drive the actual route handlers, including Auth.js CSRF and link hashing.
-async function requestLink(callbackUrl = '/posts', address = email, headers: Record<string, string> = {}) {
+async function requestLink(callbackUrl = '/', address = email, headers: Record<string, string> = {}) {
 	const { GET, POST } = await import('@/server/auth')
 	const csrf = await GET(new NextRequest(origin + '/api/auth/csrf'))
 	const { csrfToken } = await csrf.json()
@@ -155,7 +155,7 @@ it('shows the same address and instructions with or without staff access', async
 	const { default: CheckYourEmail } = await import('@/app/(user)/check-your-email/page')
 	async function followLinkRequest() {
 		// next-auth/react navigates to the URL returned by the sign-in POST.
-		const response = await requestLink('/posts', email, { 'X-Auth-Return-Redirect': '1' })
+		const response = await requestLink('/', email, { 'X-Auth-Return-Redirect': '1' })
 		const { url } = await response.json()
 		const verify = new NextRequest(url)
 		expect((await proxy(verify))?.headers.get('x-middleware-next')).toBe('1')
@@ -231,15 +231,9 @@ it('logs nothing when Postmark takes the mail', async () => {
 	expect(console.error).not.toHaveBeenCalled()
 })
 
-it.each([
-	['login', async () => (await import('@/app/(user)/login/page')).default()],
-	['completed invite', async () => {
-		const { default: page } = await import('@/app/(user)/invites/[inviteId]/onboarding/completed/page')
-		return page({ params: Promise.resolve({ inviteId: 'completed' }) })
-	}],
-] as const)('renders OAuth, native and paused modes on the %s page', async (_, page) => {
+it('renders OAuth, native and paused modes on the login page', async () => {
+	const { default: page } = await import('@/app/(user)/login/page')
 	async function screen() {
-		// Wait for the async invite status inside Suspense, including its Login.
 		const stream = await renderToReadableStream(await page())
 		await stream.allReady
 		return (await new Response(stream).text()).replaceAll('<!-- -->', '')
@@ -271,7 +265,7 @@ it.each(['admin', 'contributor'])('signs in an active %s exactly once and rechec
 	expect(fixture.send).toHaveBeenCalledOnce()
 	expect(fixture.send).toHaveBeenCalledWith(expect.objectContaining({ To: email }))
 	const [first, second] = await Promise.all([redeem(), redeem()])
-	const success = [first, second].filter((result) => result.headers.get('location') === origin + '/posts')
+	const success = [first, second].filter((result) => result.headers.get('location') === origin + '/')
 	expect(success).toHaveLength(1)
 	expect(fixture.createSession).toHaveBeenCalledOnce()
 	expect(session?.userId).toBe(user.id)
@@ -283,16 +277,16 @@ it.each(['admin', 'contributor'])('signs in an active %s exactly once and rechec
 	const readSession = async () => (await GET(new NextRequest(origin + '/api/auth/session', { headers }))).json()
 	expect(await readSession()).toMatchObject({ user: { id: user.id, role: 'user', roles: [{ name: role }] } })
 	const { proxy } = await import('@/proxy')
-	const editPage = () => proxy(new NextRequest(origin + '/posts/example/edit', { headers }), {})
-	expect((await editPage())?.headers.get('x-middleware-next')).toBe('1')
+	const builderHome = () => proxy(new NextRequest(origin + '/', { headers }), {})
+	expect((await builderHome())?.headers.get('x-middleware-next')).toBe('1')
 	vi.stubEnv('EGGHEAD_BUILDER_STAFF_PAUSED', 'true')
-	expect((await editPage())?.headers.get('x-middleware-next')).toBe('1')
-	const save = new NextRequest(origin + '/posts/example/edit', { method: 'POST', headers })
+	expect((await builderHome())?.headers.get('x-middleware-next')).toBe('1')
+	const save = new NextRequest(origin + '/', { method: 'POST', headers })
 	expect((await proxy(save, {}))?.status).toBe(503)
 	vi.stubEnv('EGGHEAD_BUILDER_STAFF_PAUSED', undefined)
 	fixture.roles.mockResolvedValue([{ ...assignment(role), active: false }])
 	expect(await readSession()).toBeNull()
-	expect((await editPage())?.headers.get('location')).toContain('/login')
+	expect((await builderHome())?.headers.get('location')).toContain('/login')
 })
 
 it('refuses expired links', async () => {

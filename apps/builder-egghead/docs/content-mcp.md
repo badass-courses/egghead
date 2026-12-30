@@ -176,7 +176,13 @@ If there are no words, use `content call redo_transcript "$work/video.json"`. Th
 
 ## 6. Publish and verify
 
-Read the post again. Check the actual title, body, description, address, access, visibility, video, tags and courses. Confirm the audio, screen and text are ready. Review every warning.
+Read the post again. Check the actual title, body, description, address, access, visibility, video, tags and courses. Review each warning before publishing.
+
+- Does the title tell learners what they will take away?
+- Does the description summarize the topics covered?
+- Is the audio clear and free of background noise?
+- Is the text large enough to read, with a desktop free of distractions?
+- Does the search description include the relevant keywords and the API used?
 
 ```sh
 content call get_post "$work/post.json" > "$work/review.json"

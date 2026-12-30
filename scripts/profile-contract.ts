@@ -177,9 +177,9 @@ const checks = [
     "Instructor account",
   ),
   assertEqual(
-    "instructor accounts link to their instructor dashboard",
+    "instructor accounts link to publishing help",
     instructorAccount?.actionLabel,
-    "Open instructor dashboard",
+    "Open publishing guide and support",
   ),
   assertEqual(
     "admins are presented as administrator accounts",
