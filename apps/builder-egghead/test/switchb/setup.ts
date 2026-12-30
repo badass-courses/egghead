@@ -38,7 +38,7 @@ vi.mock('@/db/eggheadPostgres', () => ({
 
 for (const key of switches) process.env[key] = 'true'
 for (const key of pauses) delete process.env[key]
-process.env.BUILDER_TYPESENSE_STAGED_COLLECTION = 'staged_test'
+delete process.env.BUILDER_TYPESENSE_STAGED_COLLECTION
 
 const allowed = [process.env.STAFF_MYSQL_TEST_URL, process.env.INVITE_MYSQL_TEST_URL].flatMap(
 	(value) => (value ? [new URL(value)] : []),

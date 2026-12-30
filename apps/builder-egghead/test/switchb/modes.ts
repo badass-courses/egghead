@@ -1,11 +1,11 @@
+/** What is on in Production, all six. A second search collection isn't. */
 export const switches = [
 	'EGGHEAD_BUILDER_NATIVE_STAFF_LOGIN',
-	'EGGHEAD_BUILDER_LOCAL_TAGS',
-	'EGGHEAD_BUILDER_CLASSIC_EDITOR_FROZEN',
 	'EGGHEAD_BUILDER_LOCAL_PROFILES',
 	'EGGHEAD_BUILDER_CB_JOBS',
 	'BUILDER_CB_POSTS',
 	'BUILDER_CB_INDEX',
+	'BUILDER_HEADLESS_PUBLISHING',
 ]
 
 export const pauses = [

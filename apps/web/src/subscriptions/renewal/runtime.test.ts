@@ -1,3 +1,4 @@
+import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { afterEach, beforeEach, expect, expectTypeOf, it, vi } from "vitest";
 import { renewalDependencies, renewalReadDependencies } from "./runtime";
 import { dryRunRenewals } from "./dry-run";
@@ -140,4 +141,67 @@ it("obsolete boolean invocations refuse before obtaining any writer capability",
   const legacy: unknown = Reflect.apply(renewalDependencies, undefined, [{}, true]);
   await expect(legacy).rejects.toThrow("Use the read-only renewal constructor");
   expect(mocks.connect).not.toHaveBeenCalled();
+});
+const sender = {
+  RENEWAL_DATABASE_URL: readerUrl,
+  STRIPE_SECRET_TOKEN: "sk_test_synthetic_writer",
+  POSTMARK_API_KEY: "synthetic-postmark-key",
+  EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: "synthetic-suppression-key-0123456789",
+};
+it.each([
+  ["a missing key", undefined],
+  ["a key cut short", "synthetic-suppression-key"],
+  ["a key with a space after it", `${sender.EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY} `],
+])("refuses to send with %s for the block list, before any connection", async (_case, key) => {
+  await expect(
+    renewalDependencies({ ...sender, EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: key }),
+  ).rejects.toThrow("Renewal delivery configuration missing");
+  expect(mocks.connect).not.toHaveBeenCalled();
+});
+it("the check before the claim only passes when the block list gave an answer", async () => {
+  const network = vi.fn();
+  vi.stubGlobal("fetch", network);
+  const { deps, close } = await renewalDependencies(sender);
+  const owner = {
+    userId: "owner",
+    legacyUserId: "20",
+    email: "owner@example.invalid",
+    firstName: null,
+  };
+  const candidate = {
+    subscriptionId: "sub_synthetic",
+    customerId: "cus_synthetic",
+    created: 200,
+    periodEnd: 300,
+  };
+  const blocked = {
+    liftedAt: null,
+    railsReturnedAt: null,
+    railsReturnedUserId: null,
+    reErasedAt: null,
+  };
+  try {
+    mocks.execute.mockClear();
+    // Nobody by that address, or a blocked one: both are answers. The transport acts on them.
+    await expect(deps.confirmBlockListReadable(owner, candidate)).resolves.toBeUndefined();
+    mocks.execute.mockResolvedValueOnce([[blocked], []]);
+    await expect(deps.confirmBlockListReadable(owner, candidate)).resolves.toBeUndefined();
+    mocks.execute.mockRejectedValueOnce(new Error("private database details"));
+    await expect(deps.confirmBlockListReadable(owner, candidate)).rejects.toThrow(
+      /^Renewal suppression lookup unavailable$/,
+    );
+    // A plan that starts later than our clock says it is: no answer either.
+    await expect(
+      deps.confirmBlockListReadable(owner, { ...candidate, created: 99_999_999_999 }),
+    ).rejects.toThrow("Renewal suppression lookup unavailable");
+    expect(mocks.execute).toHaveBeenCalledTimes(3);
+    const hmac = await suppressionHmac(owner.email, sender.EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY);
+    for (const [sql, values] of mocks.execute.mock.calls) {
+      expect(sql).toContain("FROM egghead_ErasureSuppression");
+      expect(values).toEqual([hmac]);
+    }
+    expect(network).not.toHaveBeenCalled();
+  } finally {
+    await close();
+  }
 });

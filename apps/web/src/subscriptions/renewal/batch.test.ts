@@ -49,7 +49,7 @@ function fixture() {
       ),
   };
   const broken = new Set(["sub_synthetic_flaky"]);
-  const send = vi.fn(async () => ({ status: "sent" as const }));
+  const send = vi.fn<RenewalDeps["send"]>(async () => ({ status: "sent" }));
   const deps: RenewalDeps = {
     enabled: () => true,
     subscriptions: async () => rows,
@@ -65,6 +65,7 @@ function fixture() {
       firstName: "Owner",
     }),
     journal,
+    confirmBlockListReadable: async () => {},
     send,
     log: vi.fn(),
     catalogue: { products: ["prod_synthetic"], prices: [] },
@@ -116,6 +117,35 @@ describe("isolated collection, not replayed emission", () => {
         expect(logged).not.toContain(privateValue);
     },
   );
+  it("writes the next day to somebody whose block list check gave no answer", async () => {
+    const { run, broken, deps, send, states } = fixture();
+    broken.clear();
+    deps.confirmBlockListReadable = async () => {
+      throw new Error("private database details");
+    };
+    const first = await run(day);
+    expect(first).toMatchObject({ activationBlocked: true, counts: { failed: 2 } });
+    expect(first.alerts.map((alert) => alert.code)).toContain("renewal-failed");
+    expect(JSON.stringify(first)).not.toContain("private database details");
+    // Nobody has a row, so nobody is lost.
+    expect(states.size).toBe(0);
+    expect(send).not.toHaveBeenCalled();
+    deps.confirmBlockListReadable = async () => {};
+    expect(await run(chicagoDayOffset(day, 1))).toMatchObject({ counts: { sent: 2 } });
+    expect(send).toHaveBeenCalledTimes(2);
+  });
+  it("one person without an answer doesn't keep the notice from the next one", async () => {
+    const { run, broken, deps, send, states } = fixture();
+    broken.clear();
+    deps.confirmBlockListReadable = async (_recipient, candidate) => {
+      if (candidate.subscriptionId === "sub_synthetic_flaky") throw new Error("no answer");
+    };
+    expect(await run(day)).toMatchObject({ counts: { failed: 1, sent: 1 } });
+    expect(send.mock.calls).toMatchObject([
+      [{ email: "owner@example.invalid" }, { subscriptionId: "sub_synthetic_healthy" }],
+    ]);
+    expect([...states.values()]).toEqual(["sent"]);
+  });
   it("opens the provider circuit after one failure, leaves later rows unclaimed, and catches up after explicit recovery", async () => {
     const { input, deps, broken, states } = fixture();
     broken.clear();

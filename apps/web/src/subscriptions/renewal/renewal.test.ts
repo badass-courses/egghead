@@ -9,7 +9,7 @@ import {
 } from "./policy";
 import { attemptRenewal, renewalCandidates, type RenewalDeps } from "./handler";
 import type { JournalState, RenewalJournal } from "./journal";
-import { renewalEmail, renewalSuppression, sendRenewalNotice } from "./delivery";
+import { blockListAnswer, renewalEmail, renewalSuppression, sendRenewalNotice } from "./delivery";
 import { renewalRecipient } from "./recipient";
 import { renewalSendingEnabled } from "./runtime";
 import { RENEWAL_CRON } from "../../inngest/subscription-renewal";
@@ -86,6 +86,7 @@ function setup() {
     retrieveCustomer: async () => ({ id: "cus_synthetic", metadata: {} }),
     recipient: async () => owner,
     journal,
+    confirmBlockListReadable: async () => {},
     send,
     log,
     catalogue,
@@ -265,6 +266,67 @@ describe("durable attempt", () => {
     expect(await attemptRenewal(deps, planned, day)).toBe("duplicate");
     expect(send).toHaveBeenCalledTimes(1);
   });
+  it("asks the block list about this owner and plan before the claim", async () => {
+    const { deps, planned, states } = setup();
+    const confirm = vi.fn<RenewalDeps["confirmBlockListReadable"]>(async () => {
+      expect(states.size).toBe(0);
+    });
+    deps.confirmBlockListReadable = confirm;
+    expect(await attemptRenewal(deps, planned, day)).toBe("sent");
+    expect(confirm.mock.calls).toEqual([[owner, planned]]);
+  });
+  it("without an answer from the block list nothing is claimed, and a retry sends", async () => {
+    const { deps, planned, send, states, log } = setup();
+    deps.confirmBlockListReadable = async () => {
+      throw new Error("sensitive lookup details");
+    };
+    await expect(attemptRenewal(deps, planned, day)).rejects.toThrow("Renewal attempt unavailable");
+    expect(states.size).toBe(0);
+    expect(send).not.toHaveBeenCalled();
+    expect(log.mock.calls).toEqual([
+      [{ name: "subscription.renewal", suffix: "ynthetic", status: "blocklist-unreadable" }],
+    ]);
+    deps.confirmBlockListReadable = async () => {};
+    expect(await attemptRenewal(deps, planned, day)).toBe("sent");
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+  it.each([
+    ["ambiguous", false],
+    ["claimed", true],
+  ])(
+    "without an answer after the claim no mail leaves and the row stays %s",
+    async (state, down) => {
+      for (const [name, value] of Object.entries(sender)) vi.stubEnv(name, value);
+      vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", "synthetic-suppression-key-0123456789");
+      const { deps, planned, states, log } = setup();
+      const fetchEmail = vi.fn<typeof fetch>();
+      deps.send = (recipient, candidate) =>
+        sendRenewalNotice({
+          recipient,
+          subscriptionCreated: candidate.created,
+          db: {
+            execute: async () => {
+              throw new Error("sensitive lookup details");
+            },
+          },
+          apiKey: "synthetic-key",
+          enabled: true,
+          fetchEmail,
+        });
+      if (down)
+        deps.journal.complete = async () => {
+          throw new Error("sensitive journal details");
+        };
+      expect(await attemptRenewal(deps, planned, day)).toBe("ambiguous");
+      expect(fetchEmail).not.toHaveBeenCalled();
+      expect([...states.values()]).toEqual([state]);
+      const suffix = "ynthetic";
+      expect(log.mock.calls).toEqual([
+        [{ name: "subscription.renewal", suffix, status: "blocklist-unreadable" }],
+        [{ name: "subscription.renewal", suffix, status: "ambiguous" }],
+      ]);
+    },
+  );
   it("network failure becomes ambiguous, is surfaced, and never auto-resent", async () => {
     const { deps, planned, send, log } = setup();
     send.mockRejectedValue(new Error("sensitive provider outcome"));
@@ -447,7 +509,7 @@ describe("subscription-renewal tombstone exception", () => {
   });
   it("named transport suppresses old/active tombstones, permits a new post-lift purchase, and has no generic override", async () => {
     for (const [key, value] of Object.entries(sender)) vi.stubEnv(key, value);
-    vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", "synthetic-key");
+    vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", "synthetic-suppression-key-0123456789");
     const fetchEmail = vi.fn(async () =>
       Response.json({ ErrorCode: 0, MessageID: "synthetic-message" }),
     );
@@ -504,6 +566,58 @@ describe("subscription-renewal tombstone exception", () => {
     ])("stays blocked when %s", async (_case, row, ownerRailsUserId) => {
       expect(await older(lift(row), ownerRailsUserId)).toBe(true);
     });
+    const ahead = new Date(500_001);
+    const lateLift = lift({ liftedAt: ahead });
+    it.each<[string, unknown[], string | null, "no answer" | "blocked"]>([
+      ["a lift ahead of our clock", [lateLift], "20", "no answer"],
+      ["a return ahead of our clock", [lift({ railsReturnedAt: ahead })], "20", "no answer"],
+      ["a lift ahead of our clock for another account", [lateLift], "21", "blocked"],
+      [
+        "a lift ahead of our clock that names nobody",
+        [tombstone({ liftedAt: ahead })],
+        "20",
+        "blocked",
+      ],
+      [
+        "erased again with that lift",
+        [lift({ liftedAt: ahead, reErasedAt: ahead })],
+        "20",
+        "blocked",
+      ],
+      [
+        "erased again before a lift that is ahead of our clock",
+        [lift({ liftedAt: ahead, railsReturnedAt: ahead, reErasedAt: new Date(400_000) })],
+        "20",
+        "blocked",
+      ],
+      [
+        "erased long before a return that is ahead of our clock",
+        [lift({ railsReturnedAt: ahead, reErasedAt: new Date(50_000) })],
+        "20",
+        "no answer",
+      ],
+      ["a second row that blocks", [lateLift, tombstone({})], "20", "blocked"],
+      ["a first row that blocks", [tombstone({}), lateLift], "20", "blocked"],
+      ["a second row that's open", [lateLift, lift()], "20", "no answer"],
+    ])("asked about %s", async (_case, rows, ownerRailsUserId, answer) => {
+      let clock = now;
+      const ask = () =>
+        blockListAnswer({
+          db: { execute: async () => [rows, []] },
+          key: "synthetic-suppression-key-0123456789",
+          ownerRailsUserId,
+          subscriptionCreated: 200,
+          now: () => clock,
+          email: owner.email,
+        });
+      if (answer === "blocked") {
+        expect(await ask()).toBe(true);
+        return;
+      }
+      await expect(ask()).rejects.toThrow("Renewal suppression lookup unavailable");
+      clock = 500_001;
+      expect(await ask()).toBe(false);
+    });
     it("goes by the owner's address today, not the one that was lifted", async () => {
       const moved = "moved@example.invalid";
       const book = async (rows: Record<string, unknown>) => {
@@ -536,7 +650,7 @@ describe("subscription-renewal tombstone exception", () => {
     });
     it("re-armed between the claim and the send, the notice doesn't go out", async () => {
       for (const [key, value] of Object.entries(sender)) vi.stubEnv(key, value);
-      vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", "synthetic-key");
+      vi.stubEnv("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY", "synthetic-suppression-key-0123456789");
       const fetchEmail = vi.fn(async () =>
         Response.json({ ErrorCode: 0, MessageID: "synthetic-message" }),
       );
