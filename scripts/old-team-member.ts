@@ -324,8 +324,9 @@ async function readOwnGrants(
   const grant = z.object({ id: z.string(), sourceType: z.string() });
   const open = await select(
     db,
-    grant,
-    `SELECT id, sourceType FROM egghead_Entitlement
+    grant.extend({ live: z.coerce.number() }),
+    `SELECT id, sourceType, (expiresAt IS NULL OR expiresAt > CURRENT_TIMESTAMP(3)) AS live
+     FROM egghead_Entitlement
      WHERE organizationId = ? AND userId = ? AND deletedAt IS NULL ORDER BY id${forUpdate}`,
     [organizationId, user.id],
   );
@@ -341,6 +342,9 @@ async function readOwnGrants(
     : [];
   return { open, closed };
 }
+
+const imported = (grant: { readonly sourceType: string }) =>
+  grant.sourceType === IMPORTED_GRANT_SOURCE;
 
 type Person = PersonFacts & { readonly email: string };
 
@@ -378,9 +382,11 @@ async function readPerson(
   const rows = team.members.filter((row) => row.userId === user.id);
   if (rows.length > 1) return refuse("TEAM_RECORDS_DISAGREE");
   const [row] = rows;
+  // One whose date is over gives nobody anything. An add leaves it, and so does its undo.
+  const live = open.filter((found) => found.live === 1);
   // Something else than the import gave them this. It isn't ours to close.
-  if (!gives && open.some((found) => found.sourceType !== IMPORTED_GRANT_SOURCE))
-    return refuse("TEAM_RECORDS_DISAGREE");
+  if (!gives && !live.every(imported)) return refuse("TEAM_RECORDS_DISAGREE");
+  const closes = receipt ? live : open.filter(imported);
   const canonical = parseBetaAuthEmail(user.email);
   const readers = mysqlSignupRouteReaders(db);
   const email = normalizeSuppressionEmail(user.email);
@@ -413,10 +419,10 @@ async function readPerson(
       async () => (await readers.isSuppressed(email)) && !(await readers.isLifted(email)),
     ),
     seat: row ? seatOf(row) : null,
-    grants: (gives ? closed : open).map((found) => found.id),
+    grants: (gives ? closed : closes).map((found) => found.id),
     alsoHas: others.map((found) => found.sourceType),
     // The flag shares the team's grants, and a grant of their own needs none.
-    reached: open.length > 0 || (row !== undefined && seatOf(row).onTeam),
+    reached: live.length > 0 || (row !== undefined && seatOf(row).onTeam),
   };
 }
 

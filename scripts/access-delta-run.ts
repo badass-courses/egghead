@@ -2052,9 +2052,7 @@ export function buildReceipt(
     /** Rails' other changes for them, which this plan leaves out. One yes covers exactly these. */
     missed: analysis.missedChanges,
     sha256: railsIdListSha256(
-      analysis.missedChanges.map(
-        (change) => `${change.railsUserId}:${change.key}:${change.until ?? "no end"}`,
-      ),
+      analysis.missedChanges.map((change) => `${change.railsUserId}:${change.opSha256}`),
     ),
     acceptedSha256: gate.acceptChangedByHand,
   };
@@ -2216,7 +2214,8 @@ export function buildReceipt(
     failures.push(
       `${changedByHand.missed.length} changes in Rails don't reach people an operator changed on an old team ` +
         `(proCrossCheck.changedByHand.missed): users ${[...byPerson].join(", ")}. To let them through, undo that change ` +
-        "(pnpm old-team:member --undo), import, and make it again. Otherwise check the list, then pass --accept-changed-by-hand with its sha256",
+        "(pnpm old-team:member --undo), import, and make it again. If the change's folder is deleted there is no undo: " +
+        "then do by hand what they should have. Otherwise check the list, then pass --accept-changed-by-hand with its sha256",
     );
   }
   if (identityOps.tripped) {

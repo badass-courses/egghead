@@ -172,6 +172,8 @@ free seat, a running plan and an address that isn't blocked, like adding.
 Starting an undo leaves a file beside the receipt, named after the plan it undoes
 (`<planSha256>.undone`). From then on the change itself refuses with `ALREADY_UNDONE`, also
 with another receipt. That's why the plan and its receipt have to be in the same folder.
+**Never copy these folders or the files in them:** in a copy that file is missing, and the
+change could be made a second time.
 
 Make a new private folder, keep the old one, and do a dry run:
 
@@ -205,6 +207,8 @@ off the list.
 
 - **A finished change or undo:** keep the folder for 30 days, then delete it. After that it
   can't be undone any more. Until an undo says `undone`, keep its folder and the original one.
+  If an import later has something for this person, nobody can let it in by an undo then.
+  What they should have has to be done by hand.
 - **A refused dry run:** delete it. It changed nothing.
 - **Either person is erased:** delete every folder with their address as soon as the erasure
   pass reports a clean readback.
