@@ -1161,6 +1161,30 @@ async function lockWaited(w: World, table: string, triesLeft = 200): Promise<voi
   await lockWaited(w, table, triesLeft - 1);
 }
 
+/** Something changes after the run's last check, while it waits for the index's lock. */
+async function refusedUnderLock(
+  w: World,
+  f: Fixture,
+  apply: () => Promise<{ state: string }>,
+  change: () => Promise<unknown>,
+) {
+  const load = await fixtureConnect(f.env["ERASURE_CB_DATABASE_URL"] ?? "", "read-write");
+  try {
+    await load.beginTransaction();
+    await load.query("SELECT id FROM egghead_LegacyIdentityIndexLock WHERE id = 1 FOR UPDATE");
+    const applied = apply().then(
+      (done) => done.state,
+      (error: unknown) => errorCode(error),
+    );
+    await lockWaited(w, "egghead_LegacyIdentityIndexLock");
+    await change();
+    await load.commit();
+    assert.equal(await applied, "OLD_SITE_ROWS_CHANGED");
+  } finally {
+    await load.end();
+  }
+}
+
 const indexHash = async (email: string) =>
   legacyIdentityHmac(email, await legacyIdentityKey(INDEX_KEY));
 
@@ -1200,21 +1224,7 @@ void test("what changes while it runs is seen under the lock, or read back after
       ],
     ];
     await sequence(changes, async ([change, undo]) => {
-      const load = await fixtureConnect(f.env["ERASURE_CB_DATABASE_URL"] ?? "", "read-write");
-      try {
-        await load.beginTransaction();
-        await load.query("SELECT id FROM egghead_LegacyIdentityIndexLock WHERE id = 1 FOR UPDATE");
-        const applied = run.apply(planSha256).then(
-          (done) => done.state,
-          (error: unknown) => errorCode(error),
-        );
-        await lockWaited(w, "egghead_LegacyIdentityIndexLock");
-        await change();
-        await load.commit();
-        assert.equal(await applied, "OLD_SITE_ROWS_CHANGED");
-      } finally {
-        await load.end();
-      }
+      await refusedUnderLock(w, f, () => run.apply(planSha256), change);
       assert.deepEqual(await blocks(w), []);
       await undo();
     });
@@ -1478,6 +1488,15 @@ void test("a sign-up that ran out unpaid goes with them, as many rows as the pla
     await w.db.query(await migration("signup/migrations/0002-native-signup-intent"));
     const file = await keep(w, f, [person("101", OLD_ONLY, { contacts: [contact] })]);
     const [first = "", second = ""] = identityTokenIdentifiers(own);
+    // Planned without any, one that is there under the lock isn't left behind in silence.
+    const none = await oldSite(w, f, file);
+    const without = await none.dry();
+    assert.deepEqual([without.spentSignups, without.spentLinks], [0, 0]);
+    const applyNone = () => none.apply(without.planSha256);
+    await refusedUnderLock(w, f, applyNone, () => signup(w, own));
+    await w.db.query("DELETE FROM egghead_NativeSignupIntent");
+    await refusedUnderLock(w, f, applyNone, () => signupLink(w, first, -1));
+    await w.db.query("DELETE FROM egghead_VerificationToken");
     await sequence([own, theirs, other], async (hmac) => {
       await signup(w, hmac);
     });
@@ -1532,21 +1551,7 @@ void test("a sign-up that ran out unpaid goes with them, as many rows as the pla
       ],
     ];
     await sequence(changes, async ([change, undo]) => {
-      const load = await fixtureConnect(f.env["ERASURE_CB_DATABASE_URL"] ?? "", "read-write");
-      try {
-        await load.beginTransaction();
-        await load.query("SELECT id FROM egghead_LegacyIdentityIndexLock WHERE id = 1 FOR UPDATE");
-        const applied = run.apply(planSha256).then(
-          (done) => done.state,
-          (error: unknown) => errorCode(error),
-        );
-        await lockWaited(w, "egghead_LegacyIdentityIndexLock");
-        await change();
-        await load.commit();
-        assert.equal(await applied, "OLD_SITE_ROWS_CHANGED");
-      } finally {
-        await load.end();
-      }
+      await refusedUnderLock(w, f, () => run.apply(planSha256), change);
       await undo();
     });
     const done = await run.apply(planSha256);
