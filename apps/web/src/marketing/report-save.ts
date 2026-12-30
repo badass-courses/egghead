@@ -40,6 +40,16 @@ type Result =
 const replay = (found: { source: string }[]) =>
   found.some((row) => row.source === reportSources.conflict) ? "conflict" : "replay";
 
+// A late copy can arrive after the profile changed again. Even an ended
+// refusal proves that we already processed this exact event.
+export async function recordedReport(db: Pick<MySql2Database, "select">, key: string) {
+  const found = await db
+    .select({ source: stops.source })
+    .from(stops)
+    .where(eq(stops.eventKey, key));
+  return found.length ? replay(found) : undefined;
+}
+
 async function linkedElsewhere(tx: Tx, targets: Target[], rows: Row[]) {
   // A link can be the address row on an event that started with a contact.
   // Check in both directions, including the original IDs on that event.

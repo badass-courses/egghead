@@ -244,6 +244,11 @@ drain pending checks and unset the switch. A disabled webhook misses events.
 - A report without a recipient may repeat our own mark. Queue a fresh
   profile read for every such unsubscribe and every preference change,
   regardless of timestamp. Acknowledge only after the job is accepted.
+- If an unsubscribe without a recipient still shows mail enabled, wait
+  ten minutes and read again. Save a refusal under the original event key.
+  If both reads allow mail and the event has no saved refusal, review
+  `marketing-report-unsubscribe-unconfirmed` by event reference. Leave the
+  local choices alone. An empty topic change needs only one read.
 - The receiver never assigns an account. When addresses, proven links or
   profile IDs disagree, keep each identity in a separate event. A conflict
   repeats the `marketing-report-conflict` alert on retry. If a restart
