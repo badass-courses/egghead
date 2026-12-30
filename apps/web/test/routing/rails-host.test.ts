@@ -455,16 +455,6 @@ const publicForwards = [
   ["/courses/use-typescript-to-develop-react-applications", "/q/typescript", 307],
   ["/playlists/use-typescript-to-develop-react-applications", "/q/typescript", 307],
   [
-    "/courses/build-an-app-with-the-aws-cloud-development-kit",
-    "/full-stack-typescript-with-aws-cloud-development-kit-v2-2daa5cf1",
-    307,
-  ],
-  [
-    "/playlists/build-an-app-with-the-aws-cloud-development-kit",
-    "/full-stack-typescript-with-aws-cloud-development-kit-v2-2daa5cf1",
-    307,
-  ],
-  [
     "/lessons/react-creating-a-d3-force-layout-in-react",
     "/creating-a-d3-force-layout-in-react-eba76101",
     308,
