@@ -665,15 +665,15 @@ await test("run: nothing starts while the renewal notices go out, or would take 
   assert.ok(during.w.printed.includes(refusal));
   assert.deepEqual([during.w.writes, during.w.asked], [[], []]);
   // It takes effect 15 minutes after it's asked for, and may first wait for Stripe. If it
-  // can't be finished then, giving the team back takes as long again.
+  // can't be finished then, giving the team back takes as long again, that wait included.
   const early = await Promise.all(
-    [1, 14, 16, 30, 31, 45].map((minutes) => started(midnight - minutes * 60)),
+    [1, 14, 16, 30, 31, 45, 46, 60].map((minutes) => started(midnight - minutes * 60)),
   );
   assert.deepEqual(
     early.map(({ w, exit }) => [exit, w.writes.length]),
     early.map(() => [EXIT.refused, 0]),
   );
-  const inTime = await started(midnight - 46 * 60);
+  const inTime = await started(midnight - 61 * 60);
   assert.equal(inTime.exit, EXIT.moved);
   assert.ok(inTime.w.clock() < midnight, "and it's done before they go out");
   assert.equal((await started(midnight + 30 * 60)).exit, EXIT.moved);
@@ -694,8 +694,8 @@ await test("run: a planned handback waits for the notices, too", async () => {
   assert.equal(await runRunner(back, w.deps), EXIT.refused);
   assert.ok(w.printed.includes("refused renewal-notices-now"));
   assert.deepEqual(w.writes, ["cus_alpha:1"]);
-  // It has nothing to give back itself, so half an hour ahead is enough.
-  w.advance(Date.parse("2027-01-16T05:30:00Z") / 1000);
+  // It has nothing to give back itself, so three quarters of an hour ahead is enough.
+  w.advance(Date.parse("2027-01-16T05:15:00Z") / 1000);
   assert.equal(await runRunner(back, w.deps), EXIT.refused);
   assert.equal((await fileRunStore(w.out, "cus_alpha").load())?.batchId, "batch-1", "unsaved");
   w.advance(Date.parse("2027-01-16T06:30:00Z") / 1000);
@@ -703,11 +703,16 @@ await test("run: a planned handback waits for the notices, too", async () => {
 });
 
 await test("run: a move leaves room to give the team back before the notices", async () => {
-  // It starts in time, and its adoption fails at the last moment.
+  // The marker goes out ten minutes after it's asked for: here in the last minute that allows
+  // it. Then its adoption fails, and Stripe has to settle.
   const midnight = epoch("2027-01-15T06:00:00Z");
   const w = await world({
     people: [ALPHA],
-    startAt: midnight - 46 * 60,
+    startAt: midnight - 61 * 60,
+    mapRows: (call, ids) => {
+      if (call === 0) w.advance(midnight - 56 * 60);
+      return ids.length;
+    },
     adopt: () => ({ status: "held", holds: ["roster_drift"] }),
   });
   assert.equal(await runRunner(w.args(), w.deps), EXIT.notMoved);
@@ -717,9 +722,9 @@ await test("run: a move leaves room to give the team back before the notices", a
   // Held up on its way, it doesn't send the marker any more: the return wouldn't fit.
   const late = await world({
     people: [ALPHA],
-    startAt: midnight - 60 * 60,
+    startAt: midnight - 61 * 60,
     mapRows: (call, ids) => {
-      if (call === 0) late.advance(midnight - 30 * 60);
+      if (call === 0) late.advance(midnight - 45 * 60);
       return ids.length;
     },
   });
@@ -765,7 +770,7 @@ await test("run: a handback cut off before its marker waits for the notices like
   await mapInOrder(before, async (at) => {
     const w = await world({ people: [ALPHA] });
     assert.equal(await runRunner(w.args(), w.deps), EXIT.moved);
-    const ask = await cutBack(w, at, midnight - 40 * 60);
+    const ask = await cutBack(w, at, midnight - 46 * 60);
     w.advance(midnight - 10 * 60);
     assert.equal(await runRunner(ask, w.deps), EXIT.refused);
     assert.equal(w.printed.at(-1), "refused renewal-notices-now");
@@ -773,7 +778,7 @@ await test("run: a handback cut off before its marker waits for the notices like
   });
   const w = await world({ people: [ALPHA] });
   assert.equal(await runRunner(w.args(), w.deps), EXIT.moved);
-  const ask = await cutBack(w, (run) => run.step === "handing-back", midnight - 40 * 60);
+  const ask = await cutBack(w, (run) => run.step === "handing-back", midnight - 46 * 60);
   w.advance(midnight + 30 * 60);
   assert.equal(await runRunner(ask, w.deps), EXIT.moved, w.printed.join("\n"));
 });
@@ -789,7 +794,7 @@ await test("run: once its marker is out, neither the notices nor changed people 
       peopleSince: () => (came ? since(1, 0, "b") : since(0, 0)),
     });
     assert.equal(await runRunner(w.args(), w.deps), EXIT.moved);
-    const ask = await cutBack(w, at, midnight - 40 * 60);
+    const ask = await cutBack(w, at, midnight - 46 * 60);
     came = true;
     w.advance(midnight - 10 * 60);
     assert.equal(await runRunner(ask, w.deps), EXIT.moved, w.printed.join("\n"));
@@ -811,7 +816,7 @@ await test("run: once its marker is out, neither the notices nor changed people 
 
 await test("run: a move cut off after its marker finishes during the notices", async () => {
   const midnight = epoch("2027-01-15T06:00:00Z");
-  const w = await world({ people: [ALPHA], startAt: midnight - 60 * 60 });
+  const w = await world({ people: [ALPHA], startAt: midnight - 61 * 60 });
   const { runStore } = w.deps;
   let cut = false;
   const deps: RunnerDeps = {
@@ -836,31 +841,33 @@ await test("run: a move cut off after its marker finishes during the notices", a
   assert.ok(w.clock() < midnight);
 });
 
-await test("run: a handback undoes who came or went here, so it needs their exact numbers", async () => {
+await test("run: a handback undoes who came or went here, so it needs their exact sha256", async () => {
   const people = since(2, 1);
   const refused = "refused people-changed-since-move";
   const w = await world({ people: [ALPHA], peopleSince: () => people });
   assert.equal(await runRunner(w.args(), w.deps), EXIT.moved);
-  const back = (named?: { added: number; takenOff: number }) =>
+  const back = (named?: string) =>
     w.args({
       ask: { kind: "handback", customerId: "cus_alpha", people: named },
       batchId: "batch-2",
     });
   const before = (await w.files()).map(({ name }) => name);
+  // The last: as many came and went, but they're others.
   const wrong = [
     undefined,
-    { added: 0, takenOff: 0 },
-    { added: 2, takenOff: 0 },
-    { added: 0, takenOff: 1 },
-    { added: 1, takenOff: 2 },
+    since(0, 0).sha256,
+    since(2, 0).sha256,
+    since(1, 2).sha256,
+    since(2, 1, "b").sha256,
   ];
   await mapInOrder(wrong, async (named) => {
     assert.equal(await runRunner(back(named), w.deps), EXIT.refused);
     assert.equal(w.printed.at(-1), refused);
     assert.match(
       w.printed.at(-2) ?? "",
-      /^people changed here since the move customer=cus_alpha added=2 taken-off=1: /,
+      /^people changed here since the move customer=cus_alpha added=2 taken-off=1 people-sha256=[0-9a-f]{64}: /,
     );
+    assert.ok(w.printed.at(-2)?.includes(`people-sha256=${people.sha256}: `));
   });
   assert.deepEqual(w.writes, ["cus_alpha:1"]);
   assert.deepEqual(
@@ -868,7 +875,7 @@ await test("run: a handback undoes who came or went here, so it needs their exac
     before,
     "nothing was saved",
   );
-  const named = back({ added: 2, takenOff: 1 });
+  const named = back(people.sha256);
   assert.equal(await runRunner(named, w.deps), EXIT.moved, w.printed.join("\n"));
   const planned = (await loadReceipts(w.out)).find((r) => r.kind === "handed-back-planned");
   assert.ok(planned?.kind === "handed-back-planned");
@@ -876,7 +883,7 @@ await test("run: a handback undoes who came or went here, so it needs their exac
   assert.ok(!w.printed.some((line) => line.startsWith("desk case")));
   await assertValueFree(w);
 
-  // Naming somebody when nobody came or went is no better, and unreadable is no "nobody".
+  // Naming people when nobody came or went is no better, and unreadable is no "nobody".
   const others = [
     [() => since(0, 0), refused],
     [() => null, "refused people-since-move-unreadable"],
@@ -912,28 +919,52 @@ await test("run: somebody who comes while a handback waits for Stripe stops it b
   });
   assert.equal(await runRunner(confirm, w.deps), EXIT.notMoved);
   assert.ok(w.printed.at(-1)?.startsWith("renewal not confirmed customer=cus_alpha"));
-  // Nothing moved: with the right numbers, another batch goes.
-  const people = { added: 1, takenOff: 0 };
+  // Nothing moved: with the right people, another batch goes.
+  const people = since(1, 0).sha256;
   const next = w.args({ ask: { ...handback(), people }, batchId: "batch-3" });
   assert.equal(await runRunner(next, w.deps), EXIT.moved, w.printed.join("\n"));
 });
 
-await test("run: a handback held up until the notices stops before its marker", async () => {
-  // It starts in time. What it would ask for now takes effect while they go out.
-  const midnight = epoch("2027-01-16T06:00:00Z");
-  const w = await world({
-    people: [ALPHA],
-    peopleSince: (call) => {
-      if (call === 1) w.advance(midnight - 5 * 60);
-      return since(0, 0);
-    },
-  });
+await test("run: one person in another's place while a handback waits stops it, too", async () => {
+  // The operator said yes to who came by then. As many came and went, but it's somebody else.
+  const ann = since(1, 0, "ann");
+  const bob = since(1, 0, "bob");
+  const w = await world({ people: [ALPHA], peopleSince: (call) => (call === 0 ? ann : bob) });
   assert.equal(await runRunner(w.args(), w.deps), EXIT.moved);
-  w.advance(midnight - 40 * 60);
-  const ask = w.args({ ask: handback(), batchId: "batch-2" });
+  const saidYes = { ...handback(), people: ann.sha256 };
+  const ask = w.args({ ask: saidYes, batchId: "batch-2" });
   assert.equal(await runRunner(ask, w.deps), EXIT.notMoved);
   assert.deepEqual(w.writes, ["cus_alpha:1"]);
-  assert.ok(w.printed.includes("desk case customer=cus_alpha reasons=renewal-notices-now"));
+  assert.ok(w.printed.includes("desk case customer=cus_alpha reasons=people-changed-since-move"));
+  assert.ok(w.printed.some((line) => line.includes(`people-sha256=${bob.sha256}: `)));
+});
+
+await test("run: a handback held up until the notices stops before its marker", async () => {
+  // It starts in time. What it would ask for now is released here while they go out.
+  const midnight = epoch("2027-01-16T06:00:00Z");
+  const heldUntil = async (minutes: number) => {
+    const w = await world({
+      people: [ALPHA],
+      peopleSince: (call) => {
+        if (call === 1) w.advance(midnight - minutes * 60);
+        return since(0, 0);
+      },
+    });
+    assert.equal(await runRunner(w.args(), w.deps), EXIT.moved);
+    w.advance(midnight - 46 * 60);
+    const exit = await runRunner(w.args({ ask: handback(), batchId: "batch-2" }), w.deps);
+    return { w, exit };
+  };
+  const late = await Promise.all([5, 15, 16, 30].map(heldUntil));
+  for (const { w, exit } of late) {
+    assert.equal(exit, EXIT.notMoved);
+    assert.deepEqual(w.writes, ["cus_alpha:1"]);
+    assert.ok(w.printed.includes("desk case customer=cus_alpha reasons=renewal-notices-now"));
+  }
+  // The last minute that allows it is early enough for the release, too.
+  const inTime = await heldUntil(31);
+  assert.equal(inTime.exit, EXIT.moved, inTime.w.printed.join("\n"));
+  assert.ok(inTime.w.clock() < midnight);
 });
 
 await test("run: no renewal is confirmed while a handback is unfinished, or after one the desk has to see", async () => {
@@ -1010,7 +1041,7 @@ await test("run: a run that reaches the notices before its marker went out stops
   // It starts in time, and then something holds it up until midnight.
   const midnight = Date.parse("2027-01-15T06:00:00Z") / 1000;
   const w = await world({
-    startAt: midnight - 60 * 60,
+    startAt: midnight - 61 * 60,
     people: [ALPHA],
     mapRows: (call, ids) => {
       if (call === 0) w.advance(midnight);
@@ -1331,21 +1362,21 @@ await test("args: --handback names one Stripe customer, with nothing else to pic
     ["--handback", "cus_alpha", "--next", ...base],
     ["--handback", "cus_alpha", "--list", ...base],
     ["--handback", "cus_alpha", "--batch", "b", "--out", "/o"],
-    // Both numbers or neither, and only for a handback.
-    ["--handback", "cus_alpha", "--people-added", "1", ...base],
-    ["--handback", "cus_alpha", "--people-taken-off", "1", ...base],
-    ["--handback", "cus_alpha", "--people-added", "one", "--people-taken-off", "0", ...base],
-    ["--handback", "cus_alpha", "--people-added", "", "--people-taken-off", "0", ...base],
-    ["--next", ...teams, "--people-added", "1", "--people-taken-off", "0", ...base],
+    // A whole sha256, and only for a handback.
+    ["--handback", "cus_alpha", "--people-sha256", "1", ...base],
+    ["--handback", "cus_alpha", "--people-sha256", "", ...base],
+    ["--handback", "cus_alpha", "--people-sha256", since(1, 0).sha256.slice(1), ...base],
+    ["--next", ...teams, "--people-sha256", since(1, 0).sha256, ...base],
+    ["--confirm-renewal", "cus_alpha", "--people-sha256", since(1, 0).sha256, ...base],
   ])
     assert.ok("error" in parseRunnerArgs(bad, "/o"), bad.join(" "));
-  const numbers = ["--people-added", "2", "--people-taken-off", "0"];
-  const named = parseRunnerArgs(["--handback", "cus_alpha", ...numbers, ...base], "/o");
+  const who = since(2, 0).sha256;
+  const named = parseRunnerArgs(["--handback", "cus_alpha", "--people-sha256", who, ...base], "/o");
   assert.ok(!("error" in named));
   assert.deepEqual(named.ask, {
     kind: "handback",
     customerId: "cus_alpha",
-    people: { added: 2, takenOff: 0 },
+    people: who,
   });
 });
 

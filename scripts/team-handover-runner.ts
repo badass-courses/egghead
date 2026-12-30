@@ -110,12 +110,14 @@ export type DeskAsk =
   | {
       readonly kind: "handback";
       readonly customerId: string;
-      /** Who has come and gone here since the move, as the operator names them; default: nobody. */
-      readonly people?: NamedPeople | undefined;
+      /**
+       * The sha256 of who has come and gone here since the move, as the refusal printed it.
+       * Without it, nobody may have.
+       */
+      readonly people?: string | undefined;
     }
   /** Chunk 4c: confirm an adopted team's first renewal; read-only. */
   | { readonly kind: "confirm-renewal"; readonly customerId: string };
-export type NamedPeople = { readonly added: number; readonly takenOff: number };
 export type RunnerAsk = CanaryAsk | DeskAsk;
 
 export type RunnerArgs = {
@@ -135,18 +137,10 @@ export type RunnerArgs = {
 };
 
 const USAGE =
-  "usage: HANDOVER_RUNNER_ROOT=<dir> team:handover ((--canary 0|--canary 1|--next) --teams <path> (--teams-sha256 <reviewed>|--list)|--handback <cus> [--people-added <n> --people-taken-off <n>]|--confirm-renewal <cus>|--desk-clear <cus> --cleared-by <desk>) --batch <id> --access-read-side cb|rails --access-delta-receipt <path> --alert-drain-proven <path> [--out <root>] [--state <root>/state]";
+  "usage: HANDOVER_RUNNER_ROOT=<dir> team:handover ((--canary 0|--canary 1|--next) --teams <path> (--teams-sha256 <reviewed>|--list)|--handback <cus> [--people-sha256 <printed>]|--confirm-renewal <cus>|--desk-clear <cus> --cleared-by <desk>) --batch <id> --access-read-side cb|rails --access-delta-receipt <path> --alert-drain-proven <path> [--out <root>] [--state <root>/state]";
 const CUSTOMER_ID = /^cus_[A-Za-z0-9_]+$/;
 
 const SHA256 = /^[0-9a-f]{64}$/;
-
-/** Both numbers, or neither. Null when it's anything else. */
-function namedPeople(added: string | undefined, takenOff: string | undefined) {
-  if (added === undefined && takenOff === undefined) return undefined;
-  if (![added, takenOff].every((value) => value !== undefined && /^\d{1,3}$/.test(value)))
-    return null;
-  return { added: Number(added), takenOff: Number(takenOff) };
-}
 
 /**
  * The canonical folders from the root (HANDOVER_RUNNER_ROOT). `--out` and
@@ -192,8 +186,7 @@ export function parseRunnerArgs(
         "cleared-by": { type: "string" },
         teams: { type: "string" },
         "teams-sha256": { type: "string" },
-        "people-added": { type: "string" },
-        "people-taken-off": { type: "string" },
+        "people-sha256": { type: "string" },
       },
       strict: true,
       allowPositionals: false,
@@ -218,11 +211,9 @@ export function parseRunnerArgs(
   const clearedBy = values["cleared-by"];
   if ((clear === undefined) !== (clearedBy === undefined))
     return { error: `--desk-clear and --cleared-by go together\n${USAGE}` };
-  const people = namedPeople(values["people-added"], values["people-taken-off"]);
-  if (people === null || (people !== undefined && handback === undefined))
-    return {
-      error: `--people-added and --people-taken-off go together, as numbers, with --handback\n${USAGE}`,
-    };
+  const people = values["people-sha256"];
+  if (people !== undefined && (handback === undefined || !SHA256.test(people)))
+    return { error: `--people-sha256 goes with --handback, as that prints it\n${USAGE}` };
   let ask: RunnerAsk;
   if (clear !== undefined) {
     if (!CUSTOMER_ID.test(clear))
@@ -324,10 +315,11 @@ const NOTICES = "renewal-notices-now";
 /**
  * How far ahead of the notices each step stays, in leads (`flipLeadSeconds`). A flip takes
  * effect one lead after it's asked for. If a move then can't be finished here, the tool gives
- * the team back: that waits for Stripe to settle and takes one more. So a move leaves room
- * for its own return before it sends the marker, and a lead on top for its wait before that.
+ * the team back: that waits for Stripe to settle, which is the second lead, and takes one
+ * more. A handback is only released here once it has taken effect, so it has one to spare,
+ * too. Each also needs one on top to start, for its wait before it asks.
  */
-const LEADS = { startMove: 3, sendMove: 2, startHandback: 2, askHandback: 1 } as const;
+const LEADS = { startMove: 4, sendMove: 3, startHandback: 3, askHandback: 2 } as const;
 /** Now, or within this many leads from now. */
 const meetsNotices = (deps: Pick<RunnerDeps, "now">, policy: OwnershipPolicy, leads: number) =>
   Array.from({ length: leads + 1 }, (_, lead) => deps.now() + lead * policy.flipLeadSeconds).some(
@@ -847,28 +839,29 @@ async function oneTeam(deps: RunnerDeps, facts: TeamFacts | null): Promise<reado
 /**
  * What a planned handback needs before it asks anything at Stripe: time before the notices,
  * and the operator's word on everybody who came or went here since the move. The old site
- * knows of none of them, so the handback undoes it. Without their exact numbers it stays.
+ * knows of none of them, so the handback undoes it. The word is for exactly these people:
+ * somebody else in their place is a new question, though the numbers are the same.
  */
 async function beforeHandback(
   deps: RunnerDeps,
   policy: OwnershipPolicy,
   candidate: Candidate,
-  named: NamedPeople,
+  named: string | undefined,
   leads: number,
 ): Promise<BeforeHandback> {
   const people = await deps.peopleSinceMove(candidate.stripeSubscriptionId).catch(() => null);
   const asNamed =
-    people !== null && people.added === named.added && people.takenOff === named.takenOff;
+    people !== null &&
+    (named === undefined ? people.added + people.takenOff === 0 : people.sha256 === named);
   if (people !== null && !asNamed)
     deps.print(
-      `people changed here since the move customer=${candidate.customerId} added=${people.added} taken-off=${people.takenOff}: a handback undoes both. See docs/runbooks/team-handover.md`,
+      `people changed here since the move customer=${candidate.customerId} added=${people.added} taken-off=${people.takenOff} people-sha256=${people.sha256}: a handback undoes both. See docs/runbooks/team-handover.md`,
     );
   const late = meetsNotices(deps, policy, leads) ? [NOTICES] : [];
   if (people === null) return { ok: false, holds: [...late, "people-since-move-unreadable"] };
   if (!asNamed) return { ok: false, holds: [...late, "people-changed-since-move"] };
   return late.length > 0 ? { ok: false, holds: late } : { ok: true, people };
 }
-const NOBODY: NamedPeople = { added: 0, takenOff: 0 };
 
 /** The loop's ports for one customer, over the runner's dependencies. */
 function portsFor(
@@ -877,7 +870,7 @@ function portsFor(
   candidate: Candidate,
   runStore: Pick<RunnerPorts<AdoptionInput>, "load" | "save">,
   seen: Seen,
-  named: NamedPeople = NOBODY,
+  named?: string,
 ): RunnerPorts<AdoptionInput> {
   return {
     now: deps.now,
@@ -1067,7 +1060,7 @@ async function plannedHandback(
       candidate,
       receipts,
       role: adopted.role,
-      named: ask.people ?? NOBODY,
+      named: ask.people,
     }),
   );
 }
@@ -1103,7 +1096,7 @@ async function plannedLocked(
     readonly candidate: Candidate;
     readonly receipts: readonly HandoverReceipt[];
     readonly role: CanaryRole;
-    readonly named: NamedPeople;
+    readonly named: string | undefined;
   },
 ) {
   const { candidate, role, named, policy } = input;
