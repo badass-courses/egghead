@@ -102,6 +102,7 @@ void test("it reads every suite the workflows run, not an empty list", () => {
     "apps/builder-egghead/test/content/old-index.mysql.test.ts",
     "apps/builder-egghead/test/content/post-version-race.mysql.test.ts",
     "apps/builder-egghead/test/content/refresh-web.mysql.test.ts",
+    "apps/builder-egghead/test/content/search-check.mysql.test.ts",
     "apps/builder-egghead/test/content/site-access.mysql.test.ts",
     // A schema file the loader script gets as an argument.
     "apps/builder-egghead/test/fixtures/live-schema.sql",

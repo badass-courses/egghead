@@ -29,11 +29,18 @@ import { type Action, plan, readChanges, SearchCheckError, write, writePrivate }
 
 const ACTIONS = ['add', 'correct', 'remove'] as const satisfies Action[]
 
+function readFlags<T>(read: () => T) {
+	try {
+		return read()
+	} catch (error) {
+		throw new SearchCheckError(error instanceof Error ? error.message : 'Unknown flag')
+	}
+}
+
 function options() {
 	const file = { type: 'string' } as const
-	const { values } = parseArgs({
-		options: { list: file, save: file, restore: file, add: file, correct: file, remove: file },
-	})
+	const names = { list: file, save: file, restore: file, add: file, correct: file, remove: file }
+	const { values } = readFlags(() => parseArgs({ options: names }))
 	const path = (name?: string) =>
 		name === undefined ? undefined : resolve(process.env.INIT_CWD ?? '.', name)
 	const [action, more] = ACTIONS.filter((name) => values[name] !== undefined)

@@ -542,6 +542,7 @@ describe.skipIf(!mysqlUrl)("search:check", { timeout: 60_000 }, () => {
     ["another number", ["--save", "one", "--add", "2"], "it's 3 now"],
     ["no number", ["--save", "one", "--correct", "all"], "needs the number"],
     ["no file", ["--add", "3"], "needs --save"],
+    ["a flag it doesn't know", ["--save", "one", "--ad", "3"], "Unknown option '--ad'"],
     ["two at once", ["--save", "one", "--add", "3", "--remove", "2"], "One action"],
     ["a flag beside restore", ["--save", "one", "--restore", "one"], "stands alone"],
   ])("writes nothing with %s", async (_, args, message) => {
@@ -586,7 +587,8 @@ describe.skipIf(!mysqlUrl)("search:check", { timeout: 60_000 }, () => {
     await nothing();
   });
 
-  it.skipIf(realUrl)("stops when an entry isn't as written", async () => {
+  // Only the stand-in can do that at the right moment.
+  it("stops when an entry isn't as written", async () => {
     await everything();
     if (!fake) return;
     const { hooks, put } = fake;
