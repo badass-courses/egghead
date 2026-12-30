@@ -59,6 +59,7 @@ const facts = (overrides: Partial<CanaryFacts> = {}): CanaryFacts => ({
   people: 1,
   addedHere: 0,
   takenOffHere: 0,
+  withoutAccount: 0,
   seats: 3,
   ownerOnly: true,
   ownerIsMember: true,

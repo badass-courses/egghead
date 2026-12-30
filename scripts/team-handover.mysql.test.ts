@@ -64,6 +64,7 @@ const {
   readConnectionUser,
   readRestorationSet,
   readRoster,
+  countWithoutAccount,
 } = await import("../apps/web/src/subscriptions/handover-readback");
 const { getEggheadDatabase } = await import("../apps/web/src/db/adapter");
 const { getOwnedTeamSubscription } = await import("../apps/web/src/subscriptions/team");
@@ -1651,12 +1652,13 @@ await test("S5 runner: the read-backs run in a transaction the server keeps read
     assert.equal(await countMapRows([team.stripeSubscriptionId]), 1);
     assert.ok((await readConnectionUser()).length > 0);
     assert.ok(await readRoster(team.sourceId));
+    assert.equal(await countWithoutAccount(team.railsIds), 0);
   } finally {
     db.transaction = original;
   }
   assert.deepEqual(
     refusals,
-    Array.from({ length: 7 }, () => READ_ONLY_REFUSAL),
+    Array.from({ length: 8 }, () => READ_ONLY_REFUSAL),
     "the server refused the write in all seven, as read-only",
   );
 });
@@ -2232,6 +2234,28 @@ await test("an owner without a seat isn't on the team", async () => {
   const team = await importedTeam({ members: ["a", "b"], owners: ["owner"] });
   const roster = await readRoster(team.sourceId);
   assert.deepEqual([roster?.people, roster?.ownerIsMember], [2, false]);
+});
+
+await test("somebody deleted here whom Rails still lists holds the team, and is told apart", async () => {
+  const team = await importedTeam({ members: ["owner", "a", "b"] });
+  const [, , gone] = team.members;
+  assert.equal(await countWithoutAccount([...team.railsIds, ...team.railsIds]), 0);
+  assert.equal(await countWithoutAccount([]), 0);
+  await pool.query("DELETE FROM egghead_Entitlement WHERE userId = ?", [gone]);
+  await pool.query("DELETE FROM egghead_OrganizationMembership WHERE userId = ?", [gone]);
+  await pool.query("DELETE FROM egghead_User WHERE id = ?", [gone]);
+  assert.deepEqual(await preview(handover, team), {
+    status: "held",
+    holds: ["roster_drift", "roster_unmapped"],
+  });
+  assert.equal(await countWithoutAccount(team.railsIds), 1);
+  // Once the old site's list has them no more, the rest goes over.
+  const [first, second] = team.railsIds;
+  assert.ok(first && second);
+  assert.equal(
+    (await adopt(team, { holders: 2, railsHolderIds: [first, second] })).status,
+    "adopted",
+  );
 });
 
 await test("a mark nobody can read holds the team", async () => {

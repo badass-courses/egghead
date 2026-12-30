@@ -105,6 +105,8 @@ const READER_PIN = createHash("sha256").update(READER_USER).digest("hex");
 async function world(
   setup: {
     people?: readonly Person[];
+    /** A Rails user who isn't here any more, though Rails lists them. */
+    deletedHere?: string;
     /** Epoch seconds (default: 2 AM in Chicago). */
     startAt?: number;
     /** The team list's text (default: everybody in this world). */
@@ -305,12 +307,15 @@ async function world(
         ),
       // The import projected each team's Rails members, person for person.
       roster: async (sourceId) => ({
-        rosterIds: people.find((person) => person.sourceId === sourceId)?.holderIds ?? [],
+        rosterIds: (people.find((person) => person.sourceId === sourceId)?.holderIds ?? []).filter(
+          (railsId) => railsId !== setup.deletedHere,
+        ),
         changedIds: [],
         changed: 0,
         people: 0,
         ownerIsMember: false,
       }),
+      withoutAccount: async (railsUserIds) => railsUserIds.length,
     },
     writeMarker: async (effect) => {
       writes.push(`${effect.customerId}:${effect.generation}`);
@@ -643,6 +648,22 @@ await test("run: a run that reaches the notices before its marker went out stops
     stage: "preview",
     reasons: ["renewal-notices-now"],
   });
+});
+
+const saidDeleted = (printed: readonly string[]) =>
+  printed.filter((line) => line.includes("listed-without-account-here"));
+
+await test("run: the list says when the old site still has somebody who was deleted here", async () => {
+  const w = await world({ people: [ALPHA, GAMMA], deletedHere: "2" });
+  assert.equal(await runRunner(w.args({ listOnly: true }), w.deps), EXIT.moved);
+  const [held, why] = saidDeleted(w.printed);
+  assert.ok(held?.startsWith("  customer=cus_gamma reasons="), held);
+  assert.match(why ?? "", /most likely deleted here since.*docs\/runbooks\/team-handover\.md/);
+  assert.equal(saidDeleted(w.printed).length, 2);
+  await assertValueFree(w);
+  const everybody = await world({ people: [ALPHA, GAMMA] });
+  await runRunner(everybody.args({ listOnly: true }), everybody.deps);
+  assert.deepEqual(saidDeleted(everybody.printed), []);
 });
 
 await test("run: the list says where an operator changed a team here", async () => {

@@ -330,6 +330,28 @@ export function readRoster(
   });
 }
 
+/**
+ * How many of these Rails users have no account here. Every member the import saw
+ * got one, so it was most likely deleted here since, and Rails still lists them.
+ */
+export function countWithoutAccount(
+  railsUserIds: readonly string[],
+  ports: Pick<ReadBackPorts, "db"> = defaultPorts(),
+): Promise<number> {
+  const asked = [...new Set(railsUserIds)];
+  return readOnly(ports.db, async (db) => {
+    const rows =
+      asked.length === 0
+        ? []
+        : await db
+            .select({ legacyRailsUserId: users.legacyRailsUserId })
+            .from(users)
+            .where(inArray(users.legacyRailsUserId, asked));
+    const known = new Set(rows.map((row) => railsUserIdOf(row.legacyRailsUserId)));
+    return asked.filter((railsUserId) => !known.has(railsUserId)).length;
+  });
+}
+
 /** What a release must restore, read before it (chunk 3 r2 item 13). */
 export type RestorationSet = {
   readonly grantIds: readonly string[];

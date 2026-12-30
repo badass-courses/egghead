@@ -70,6 +70,8 @@ export type FactsPorts = {
   ) => Promise<ReadonlyMap<string, RailsSubscriptionFacts>>;
   /** Who is on the imported team here, for a Rails source; null when truncated (M1). */
   readonly roster: (railsSourceId: string) => Promise<RosterFacts | null>;
+  /** How many of these Rails users have no account here. */
+  readonly withoutAccount: (railsUserIds: readonly string[]) => Promise<number>;
   /** Stripe's clock is the marker's; this one only names the snapshot's event. */
   readonly now: () => number;
 };
@@ -190,6 +192,13 @@ async function gatherOrThrow(ports: FactsPorts, candidate: Candidate): Promise<C
     railsTeam.holderIds.filter((railsId) => !changedIds.has(railsId)),
     roster.rosterIds,
   );
+  // Why it differs, for whoever reads the list: Rails may list somebody deleted here.
+  const known = new Set(roster.rosterIds);
+  const withoutAccount = projected
+    ? 0
+    : await ports.withoutAccount(
+        railsTeam.holderIds.filter((railsId) => !changedIds.has(railsId) && !known.has(railsId)),
+      );
   // Then the team is who is on it here, not whom Rails still lists.
   const here =
     roster.changed > 0
@@ -264,6 +273,7 @@ async function gatherOrThrow(ports: FactsPorts, candidate: Candidate): Promise<C
     seats: snapshot.seatsReported === true ? snapshot.seats : null,
     ownerOnly: here.people === 0 || (here.people === 1 && here.ownerIsMember),
     ownerIsMember: here.ownerIsMember,
+    withoutAccount,
     // Every member mapped is adoption's `roster_unmapped` hold; the preview supplies it.
     membersMapped: true,
     hasDiscount:

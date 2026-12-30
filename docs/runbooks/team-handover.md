@@ -69,8 +69,17 @@ the team ever comes back.
 | `membership_malformed`    | A row on the team can't be read, or a mark on it                       | Look at the row before anything else                                                 |
 | `seats_over_capacity`     | More people than paid seats                                            | The owner buys seats, or somebody is taken off                                       |
 
-**If somebody is deleted here after the old site has stopped,** the old site's list still
-has them and the team is held. That needs a decision. Don't work around it.
+**Somebody deleted here is still on the old site's list** if that happened after it stopped,
+because nothing there takes them off any more. The team is then held with `roster_drift`,
+and `--list` says why: `listed-without-account-here`. To go on:
+
+1. Ask whoever does the deletions whether this team lost somebody that way. They have the
+   list of people deleted here.
+2. If so, have that person's deletion done in the old site's database, too. Their place on
+   the team goes with it.
+3. Run `--list` again. The reason is gone, and so is `roster_drift`.
+4. If nobody was deleted, stop. Then the account is missing for another reason, and
+   somebody may have lost their access.
 
 ## When it can run
 

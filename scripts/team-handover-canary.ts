@@ -32,6 +32,8 @@ export type CanaryFacts = {
   /** Of those, how many an operator added here, and how many Rails still lists that aren't on it. */
   readonly addedHere: number;
   readonly takenOffHere: number;
+  /** How many the old site lists who have no account here: most likely deleted here since. */
+  readonly withoutAccount: number;
   /** Seats Stripe bills; null when it doesn't say. */
   readonly seats: number | null;
   /** Nobody is on it, or exactly 1 and that is the owner. */
@@ -65,6 +67,9 @@ export const roleOf = (ask: CanaryAsk): CanaryRole =>
 /** A plan with one seat is one person's: nothing of it needs a team page here. */
 export const FEWEST_SEATS = 2;
 
+/** The old site's list has somebody without an account here. */
+export const WITHOUT_ACCOUNT = "listed-without-account-here";
+
 /** Why a customer is not eligible for an ask; empty means eligible. */
 export function ineligibleReasons(ask: CanaryAsk, facts: CanaryFacts, now: number): string[] {
   const reasons = [...facts.guards, ...facts.holds];
@@ -72,6 +77,7 @@ export function ineligibleReasons(ask: CanaryAsk, facts: CanaryFacts, now: numbe
   if (facts.railsTeams !== 1) reasons.push("not-one-rails-team");
   if (facts.mapRows !== 1) reasons.push("not-one-map-row");
   if (facts.seats === null || facts.seats < FEWEST_SEATS) reasons.push("fewer-than-two-seats");
+  if (facts.withoutAccount > 0) reasons.push(WITHOUT_ACCOUNT);
   if (ask.kind === "next") return reasons;
   if (ask.index === 0) {
     if (!facts.ownerOnly) reasons.push("not-owner-only");

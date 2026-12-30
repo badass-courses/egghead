@@ -25,6 +25,7 @@ import { reportSubscriptionAlert } from "../apps/web/src/subscriptions/alerts";
 import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
 import {
   countMapRows,
+  countWithoutAccount,
   readAdoptedPeriodEnd,
   readConnectionUser,
   readRoster,
@@ -146,6 +147,7 @@ async function main() {
       rails: (stripeSubscriptionIds) =>
         readRailsFacts({ url: railsUrl, certificate: railsCa, stripeSubscriptionIds }),
       roster: (railsSourceId) => readRoster(railsSourceId),
+      withoutAccount: (railsUserIds) => countWithoutAccount(railsUserIds),
       now,
     },
     writeMarker: (effect) => stripe.writeMarker(effect),

@@ -39,6 +39,7 @@ import {
   NOTHING_MOVED_KINDS,
   pick,
   roleOf,
+  WITHOUT_ACCOUNT,
   type CanaryAsk,
   type CanaryFacts,
   type Ranked,
@@ -547,6 +548,10 @@ function printRanked(
   deps.print(`ineligible ${ranked.ineligible.length}`);
   for (const { customerId, reasons } of ranked.ineligible)
     deps.print(`  customer=${customerId} reasons=${reasons.join(",")}`);
+  if (ranked.ineligible.some(({ reasons }) => reasons.includes(WITHOUT_ACCOUNT)))
+    deps.print(
+      `${WITHOUT_ACCOUNT}: the old site lists somebody on that team who has no account here, most likely deleted here since. The team is held until their deletion is done in the old site's database, too. See docs/runbooks/team-handover.md`,
+    );
   if (ranked.alreadyRun.length > 0) deps.print(`already run ${ranked.alreadyRun.length}`);
 }
 
