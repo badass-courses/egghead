@@ -3,7 +3,8 @@ import { connect as openSocket, type Socket } from "node:net";
 import { setTimeout as pause } from "node:timers/promises";
 
 import { BUILD_OPEN, BUILD_WAIT_MS, turns } from "./build-turns";
-import { endForSure } from "./close-connection";
+import { endForSure, inside } from "./close-connection";
+import { atPlanetScale, queryLimiter } from "./query-limit";
 
 /** The connect itself was lost, so no statement was sent and another try is safe. A
  * wrong password, an unknown database or a bad certificate has another code, and would
@@ -67,12 +68,18 @@ const takeBuildTurn = turns(BUILD_OPEN, BUILD_WAIT_MS, () =>
   ),
 );
 
+/** One for all of them, so a warning comes once and not with each connection. */
+const limitQueriesOf = queryLimiter("single");
+
 /** Open a connection, and try again if the connect is lost. In a build it waits its
- * turn first, and keeps it until the connection is closed. */
+ * turn first, and keeps it until the connection is closed. A build's statements have no
+ * limit: nobody waits for them, and one that is cut stops the deploy. */
 export async function connectMysql(options: mysql.ConnectionOptions): Promise<mysql.Connection> {
   if (!building()) {
     const connection = await connectWithRetries(options, LIVE_PLAN);
     endForSure(connection, () => {});
+    const core = inside(connection)?.inner;
+    if (core) limitQueriesOf(core, atPlanetScale(options));
     return connection;
   }
   const giveBack = await takeBuildTurn();

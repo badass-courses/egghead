@@ -1,3 +1,4 @@
+import type { Connection } from "mysql2";
 import type mysql from "mysql2/promise";
 import { EventEmitter } from "node:events";
 import { Socket } from "node:net";
@@ -5,10 +6,13 @@ import { Socket } from "node:net";
 /** How long the server may take to close after our goodbye. */
 export const GOODBYE_MS = 2000;
 
+/** No stricter than it has to be: a connection that isn't recognized here isn't closed for good. */
+const isConnection = (inner: unknown): inner is Connection => inner instanceof EventEmitter;
+
 /** The types leave out both the connection inside this one and its socket. */
-function inside(connection: object) {
+export function inside(connection: object) {
   const inner: unknown = Reflect.get(connection, "connection");
-  if (!(inner instanceof EventEmitter)) return null;
+  if (!isConnection(inner)) return null;
   const socket = socketOf(inner);
   return socket && { inner, socket };
 }
@@ -32,7 +36,7 @@ export function closeNow(connection: Pick<mysql.Connection, "destroy">) {
 }
 
 /** The same for a connection without a promise around it. */
-export function closeInnerNow(inner: EventEmitter & Pick<mysql.Connection, "destroy">) {
+export function closeInnerNow(inner: Connection) {
   const socket = socketOf(inner);
   cut(inner, socket && { inner, socket });
 }
