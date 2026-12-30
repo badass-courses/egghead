@@ -845,18 +845,21 @@ export async function buildPlan(input: {
       // refusal they were saved for and the profile say whose they are. Either is enough,
       // unless the other one is somebody else's or nobody knows whose.
       const own = new Set(selected.get(marketing));
-      // A mailbox can have been several members'. Its refusal alone doesn't say which, and
-      // neither does the copy that somebody got by signing up with it. One that has ended
-      // isn't copied any more, so nothing would name the member who had it.
+      // A mailbox can have been several members'. With another member in the event, only a
+      // refusal of their own says whose it is: not the mailbox's, not a copy that somebody
+      // got by signing up with it, and not a profile, which can have come in for either.
+      // A mailbox's refusal that has ended isn't copied any more, so nothing would name
+      // the member who had it.
       const sure = (row: Row) =>
         own.has(row) &&
-        ((row["kind"] !== "address" && !copied(row)) || !otherMembers.has(row["eventKey"])) &&
+        ((row["kind"] === "user" && !copied(row)) || !otherMembers.has(row["eventKey"])) &&
         (row["kind"] !== "address" || row["endedAt"] === null);
       const copiedFrom = new Set([...own].filter(copied).map((row) => row["originalId"]));
       const maybe = (row: Row) =>
         own.has(row) ||
         copiedFrom.has(row["id"] ?? null) ||
-        (copied(row) && events.has(row["eventKey"]));
+        ((copied(row) || row["kind"] === "contact" || row["kind"] === "cio") &&
+          events.has(row["eventKey"]));
       const unclear: string[] = [];
       selected.set(
         savedChoices,

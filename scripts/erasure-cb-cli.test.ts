@@ -8073,6 +8073,39 @@ void test("a saved choice that may be somebody else's holds the person until an 
         "old-box",
       ],
       ["a mailbox's refusal that has ended", [["ended", "box", "address", address]], "ended"],
+      [
+        "a mailbox I had, with the profile of the member who has it now in my event",
+        [
+          ["old-box", "box", "address", "b".repeat(64)],
+          ["direct", "box", "user", "target"],
+          ["copy", "box", "user", "other", "test", "old-box"],
+          ["in-mine", "box", "cio", "disputed"],
+          ["box-again", "again", "address", "b".repeat(64)],
+          ["in-theirs", "again", "cio", "disputed"],
+        ],
+        "box-again",
+      ],
+      [
+        "my profile in the event of the member who had the mailbox before me",
+        [
+          ["box", "box", "address", address],
+          ["direct", "box", "user", "other"],
+          ["copy", "box", "user", "target", "test", "box"],
+          ["in-theirs", "box", "cio", "disputed"],
+          ["by-link", "link-click", "cio", "disputed"],
+        ],
+        "by-link",
+      ],
+      [
+        "a contact in that event, and nothing about the profile",
+        [
+          ["box", "box", "address", address],
+          ["direct", "box", "user", "other"],
+          ["copy", "box", "user", "target", "test", "box"],
+          ["contact", "box", "contact", "guid"],
+        ],
+        "contact",
+      ],
     ];
     const dry = async (name: string, expected: number) => {
       const out = path.join(f.dir, `${name}.json`);
