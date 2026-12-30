@@ -3,7 +3,7 @@ import { readPreference } from "../coursebuilder/customer-io";
 import { getEggheadDatabase } from "../db/adapter";
 import { eventDigest, marketingEnabled } from "./opt-out";
 import { reportAlert, reportsEnabled, type Report } from "./report";
-import { saveReport } from "./report-save";
+import { recordedReport, saveReport } from "./report-save";
 
 // An address can be the only way to find a profile. Neither the job nor its
 // step history should expose it. Keep only the fields needed for this check.
@@ -25,7 +25,7 @@ function openPreference(payload: string): Report {
   );
 }
 
-export async function checkPreference(payload: string) {
+export async function checkPreference(payload: string, after?: "recheck" | "awaiting-refusal") {
   try {
     if (!reportsEnabled() || !marketingEnabled()) throw new Error();
     const report = openPreference(payload);
@@ -35,8 +35,16 @@ export async function checkPreference(payload: string) {
       return "missing";
     }
     if (current.status === "unchanged") {
-      if (current.conflict) reportAlert("conflict", report);
-      return "unchanged";
+      // An enabled profile can confirm a restart, but it cannot confirm an unsubscribe.
+      if (!after && report.kind === "refusal" && !report.direct) return "awaiting-refusal";
+      const prior =
+        after === "awaiting-refusal"
+          ? await recordedReport(getEggheadDatabase(), report.key)
+          : undefined;
+      if (current.conflict || prior === "conflict") reportAlert("conflict", report);
+      else if (after === "awaiting-refusal" && !prior)
+        reportAlert("unsubscribe-unconfirmed", report);
+      return prior ?? "unchanged";
     }
     const result = await saveReport(getEggheadDatabase(), current.report);
     if (result === "conflict-recheck") {
