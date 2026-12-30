@@ -11,10 +11,10 @@ import { isOldAddress, isOldAddressTarget } from "../routing/old-address";
  * the one it had without a list, never an error.
  */
 export async function oldAddressTarget(address: string): Promise<string | null> {
-  return isOldAddress(address) ? readTarget(address) : null;
+  return isOldAddress(address) ? findOldAddress(address) : null;
 }
 
-async function readTarget(address: string) {
+async function findOldAddress(address: string) {
   "use cache";
   cacheTag("egghead-content");
 
