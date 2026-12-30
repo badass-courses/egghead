@@ -1,5 +1,6 @@
 import mysql from "mysql2/promise";
 import { AUTH_QUERY_FINGERPRINTS, authQueryFingerprint } from "./auth-query-fingerprints";
+import { oldAccountsBack } from "../signup/signin-link";
 
 import { isLoginOnlyCanary, requireConstrainedAuth } from "../coursebuilder/login-only-canary";
 import { getEggheadRuntime } from "../runtime";
@@ -279,7 +280,9 @@ export function getAuthMysqlPool(purpose: AuthPoolPurpose = "request") {
       : {}),
     // Deferred transactions cannot exhaust the request eligibility pool.
     // Same principal, primary target and statement guard; no broader writer.
-    ...(purpose === "deferred-token" ? { connectionLimit: 2 } : {}),
+    // One for each place in login-only-deferred-queue.ts: two for members, and one for an
+    // old account that may come back, while that is on.
+    ...(purpose === "deferred-token" ? { connectionLimit: oldAccountsBack() ? 3 : 2 } : {}),
     // An aborted caller may release admission before an in-flight SELECT
     // finishes. Bound both driver waiting queues so aborts cannot grow them
     // without limit. Overflow is refused through the existing private signals.

@@ -4,7 +4,6 @@
  *
  * Server actions always require an editor. Non-editors can read public
  * pages and submit to designated route handlers, never POST to a page.
- * The invite forms have their own same-origin JSON handler.
  *
  * The builder is a staff and instructor tool. Everything is closed to anyone
  * without a contributor or admin role, except:
@@ -15,9 +14,6 @@
  *   callbacks go through their own handlers, the OAuth device flow checks its
  *   own tokens);
  * - API routes called with a bearer device token, which check it themselves;
- * - instructor invite pages, which invitees open before they have an account;
- *   the invite handler checks the invite itself (admin-created, unexpired,
- *   accepted only for the invited email);
  * - device-activation pages, which any signed-in account may open.
  */
 export type Access = 'allow' | 'login' | 'deny'
@@ -41,7 +37,6 @@ const PUBLIC_PREFIXES = [
 	'/_next/',
 	'/api/auth/',
 	'/oauth/',
-	'/invites/',
 	// Machine callers with their own authentication.
 	'/api/inngest',
 	'/api/mux/webhook',
@@ -107,7 +102,7 @@ export function isEditorBookmark(path: string) {
 		path === '/events/new' ||
 		/^\/admin\/(events(\/[^/]+\/edit)?|tags|instructors(\/invite)?)$/.test(path) ||
 		/^\/profile\/(account\/)?[^/]+$/.test(path) ||
-		(path !== '/invites/respond' && /^\/invites\/[^/]+(\/onboarding(\/completed)?)?$/.test(path))
+		/^\/invites\/[^/]+(\/onboarding(\/completed)?)?$/.test(path)
 }
 
 export function decideAccess(pathname: string, requester: Requester): Access {
@@ -117,7 +112,7 @@ export function decideAccess(pathname: string, requester: Requester): Access {
 
 	// A native HTML form POST can invoke a page action without that header.
 	if (requester.post && !isEditor && !pathname.startsWith('/api/') && !pathname.startsWith('/oauth/')) {
-		return pathname === '/invites/respond' ? 'allow' : 'deny'
+		return 'deny'
 	}
 
 	// Only these exact machine routes authenticate the signed request body.

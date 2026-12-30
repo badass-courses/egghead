@@ -3,7 +3,7 @@ import { VIDEO_RESOURCE_CREATED_EVENT } from '@coursebuilder/core/events/video'
 import { getAbility } from '@/ability'
 import { NextRequest } from 'next/server'
 import { afterEach, expect, it, vi } from 'vitest'
-import { pauses, switches } from './modes'
+import { pauses, retiredSettings } from './modes'
 import { paymentMatrix } from './payments'
 
 const fixture = vi.hoisted(() => ({
@@ -71,8 +71,6 @@ it('reprocesses a transcript through the shared event without the retired video 
 const blocked = [
 	['POST', '/api/auth/signin/staff'],
 	['GET', '/api/auth/callback/staff'],
-	['POST', '/api/auth/signin/egghead'],
-	['GET', '/api/auth/callback/egghead'],
 	['POST', '/activate'],
 	['POST', '/api/trpc/deviceVerification.verify'],
 	['POST', '/api/posts'],
@@ -92,7 +90,7 @@ const blocked = [
 it.each(['staff only', 'all editor writes'])(
 	'rollback: keeps payments open with broken auth and %s paused',
 	async (mode) => {
-		for (const flag of switches) expect(process.env[flag]).toBe('true')
+		for (const flag of retiredSettings) expect(process.env[flag]).toBeUndefined()
 		for (const flag of mode === 'staff only' ? ['EGGHEAD_BUILDER_STAFF_PAUSED'] : pauses)
 			vi.stubEnv(flag, 'true')
 		fixture.authImports = 0
@@ -116,10 +114,3 @@ it.each(['staff only', 'all editor writes'])(
 		expect(fixture.authImports).toBe(0)
 	},
 )
-
-it('cold-loads the real legacy bridge without constructing a Postgres pool', async () => {
-	const bridge =
-		await vi.importActual<typeof import('@/db/eggheadPostgres')>('@/db/eggheadPostgres')
-	expect(typeof bridge.eggheadPgQuery).toBe('function')
-	expect(typeof bridge.getEggheadPostgresClient).toBe('function')
-})

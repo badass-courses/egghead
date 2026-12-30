@@ -44,37 +44,20 @@ vi.mock("next/cache", () => ({ revalidatePath: vi.fn(), revalidateTag: vi.fn() }
 vi.mock("@/server/auth", () => ({ getServerAuthSession: mocks.session }));
 vi.mock("@/server/ability-for-request", () => ({ getUserAbilityForRequest: mocks.requestIdentity }));
 vi.mock("@/inngest/inngest.server", () => ({ inngest: { send: mocks.send } }));
-vi.mock("@/db/eggheadPostgres", () => ({ eggheadPgQuery: vi.fn() }));
-vi.mock("@/lib/typesense/post", () => ({ updatePostInTypeSense: vi.fn() }));
-vi.mock("@/lib/posts/read", () => ({ getPost: vi.fn(), getAllPostsForUser: vi.fn() }));
-vi.mock("@/lib/posts/write-internal", () => ({
-  deletePostFromDatabase: vi.fn(),
-  writePostUpdateToDatabase: vi.fn(),
-}));
-vi.mock("@/lib/egghead", () => ({
-  EGGHEAD_API_V1_BASE_URL: "",
-  getEggheadToken: vi.fn(),
-  getEggheadUserProfile: async () => ({ id: 7, instructor: { id: 70 } }),
-  syncEggheadResourceInstructor: vi.fn(),
-  writeLegacyTaggingsToEgghead: vi.fn(),
-}));
 vi.mock("@/lib/posts-new-query", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../src/lib/posts-new-query")>()),
   writeNewPostToDatabase: mocks.writeNewPost,
-}));
-vi.mock("@/lib/video-resource-read", () => ({
-  getPaginatedVideoResources: vi.fn(),
-}));
-vi.mock("@coursebuilder/core/providers/deepgram", () => ({
-  srtFromTranscriptResult: () => "srt",
-  wordLevelSrtFromTranscriptResult: () => "word-srt",
-  transcriptAsParagraphsWithTimestamps: () => "transcript",
 }));
 vi.mock("@/db", () => {
   const table = (t: unknown) => (t === contentResourceResource ? store.edges : [...store.rows.values()]);
   const withResources = (row: Row | undefined, opts: { with?: { resources?: boolean } }) =>
     row && opts.with?.resources
-      ? { ...row, resources: store.edges.filter((e) => e.resourceOfId === row.id) }
+      ? {
+          ...row,
+          tags: [],
+          resources: store.edges.filter((e) => e.resourceOfId === row.id)
+            .map((edge) => ({ ...edge, resource: store.rows.get(String(edge.resourceId)) })),
+        }
       : row;
   const rowsQuery = {
     findFirst: async (opts: { where?: unknown; with?: { resources?: boolean } }) =>
@@ -154,7 +137,7 @@ const signIn = (id: string, roleName: string) => {
   const user = { id, email: `${id}@example.test`, name: `Person ${id}`, roles: [role(roleName)] };
   const ability = getAbility({ user });
   mocks.session.mockResolvedValue({ session: { user }, ability });
-  mocks.requestIdentity.mockResolvedValue({ user, ability });
+  mocks.requestIdentity.mockResolvedValue({ user, ability, tokenId: "device" });
 };
 const row = (id: string, type: string, createdById: string, fields: Row = {}) => ({
   id,
@@ -168,7 +151,7 @@ const row = (id: string, type: string, createdById: string, fields: Row = {}) =>
   deletedAt: null,
   fields: { title: id, slug: `${id}~x`, state: "draft", visibility: "unlisted", ...fields },
 });
-const link = (resourceOfId: string, resourceId: string) => store.edges.push({ resourceOfId, resourceId, position: 0 });
+const link = (resourceOfId: string, resourceId: string) => store.edges.push({ resourceOfId, resourceId, position: 0, createdAt: new Date(), updatedAt: new Date(), deletedAt: null });
 
 const linksTo = (videoId: string) => store.edges.filter((e) => e.resourceId === videoId).map((e) => e.resourceOfId);
 
@@ -192,8 +175,8 @@ beforeEach(() => {
   link("post_b", "video_b");
   // createPost's writer: the new post row and, like the real one, a link to
   // the video it was given.
-  mocks.writeNewPost.mockImplementation(async (input: { createdById: string; videoResourceId?: string }) => {
-    const post = row(`post_new_${store.rows.size}`, "post", input.createdById, { postType: "lesson" });
+  mocks.writeNewPost.mockImplementation(async (input: { postId: string; createdById: string; videoResourceId?: string }) => {
+    const post = row(input.postId, "post", input.createdById, { postType: "lesson", isProContent: true });
     store.rows.set(post.id, post);
     if (input.videoResourceId) link(post.id, input.videoResourceId);
     return post;
@@ -207,7 +190,7 @@ describe("attaching someone else's video is refused, so its transcript stays the
     const response = await createPostApi(
       new NextRequest("https://builder.test/api/posts", {
         method: "POST",
-        body: JSON.stringify({ title: "Mine now", postType: "lesson", videoResourceId: "video_b" }),
+        body: JSON.stringify({ idempotencyKey: "create", title: "Mine now", postType: "lesson", videoResourceId: "video_b" }),
       }),
     );
     expect(response.status).toBe(403);
@@ -310,29 +293,19 @@ describe("fresh uploads belong to the uploader, and uploads check their parent (
     signIn("alice", "contributor");
     const upload = async (parent = "post_a", key = "same", url?: string) =>
       (await uploadThroughRoute(parent, "intro.mp4", key, url)).json();
-    try {
-      vi.stubEnv("BUILDER_HEADLESS_PUBLISHING", "false");
-      expect(await upload()).toEqual({ success: true });
-      for (const setting of [
-        "BUILDER_HEADLESS_PUBLISHING", "BUILDER_CB_POSTS", "BUILDER_CB_INDEX",
-        "EGGHEAD_BUILDER_NATIVE_STAFF_LOGIN",
-      ]) vi.stubEnv(setting, "true");
-      expect(await (await uploadThroughRoute("post_a", "intro.mp4")).json()).toEqual({ success: true });
-      expect((await uploadThroughRoute("post_a", "intro.mp4", "")).status).toBe(400);
-      const first = await upload();
-      expect(first.videoResourceId).toEqual(expect.any(String));
-      expect(await upload()).toEqual(first);
-      expect(sentUploadEvents().slice(-2).map(uploadedId)).toEqual([first.videoResourceId, first.videoResourceId]);
-      expect((await uploadThroughRoute("post_b", "intro.mp4", "same")).status).toBe(403);
-      const otherKey = await upload("post_a", "another");
-      const otherFile = await upload("post_a", "same", "https://files.test/next.mp4");
-      signIn("admin-user", "admin");
-      const otherUser = await upload();
-      const otherParent = await upload("post_b");
-      expect(new Set([first, otherKey, otherFile, otherUser, otherParent].map((reply) => reply.videoResourceId)).size).toBe(5);
-    } finally {
-      vi.unstubAllEnvs();
-    }
+    expect(await (await uploadThroughRoute("post_a", "intro.mp4")).json()).toEqual({ success: true });
+    expect((await uploadThroughRoute("post_a", "intro.mp4", "")).status).toBe(400);
+    const first = await upload();
+    expect(first.videoResourceId).toEqual(expect.any(String));
+    expect(await upload()).toEqual(first);
+    expect(sentUploadEvents().slice(-2).map(uploadedId)).toEqual([first.videoResourceId, first.videoResourceId]);
+    expect((await uploadThroughRoute("post_b", "intro.mp4", "same")).status).toBe(403);
+    const otherKey = await upload("post_a", "another");
+    const otherFile = await upload("post_a", "same", "https://files.test/next.mp4");
+    signIn("admin-user", "admin");
+    const otherUser = await upload();
+    const otherParent = await upload("post_b");
+    expect(new Set([first, otherKey, otherFile, otherUser, otherParent].map((reply) => reply.videoResourceId)).size).toBe(5);
   });
 
   it("uploadthing: a contributor's upload is stamped with their id and attaches", async () => {
@@ -392,7 +365,7 @@ describe("owner and admin attach through the device-token route", () => {
     createPostApi(
       new NextRequest("https://builder.test/api/posts", {
         method: "POST",
-        body: JSON.stringify({ title: "Through the API", postType: "lesson", videoResourceId }),
+        body: JSON.stringify({ idempotencyKey: "create", title: "Through the API", postType: "lesson", videoResourceId }),
       }),
     );
 

@@ -1,40 +1,16 @@
-# Builder Switch B rehearsal
+# Builder rehearsal without Rails
 
-`builder-schema.yml` runs this for every pull request that changes the builder or
-a package it uses, with both databases. To run it yourself, start from
-the repository root with a disposable local MySQL 8.0.37 database.
-Use UTC for both MySQL and the test process so that the expiry clock matches.
-The staff race creates randomly prefixed tables and drops them on exit.
-The invite tests use temporary tables. `whole-way.test.ts` makes a database of its
-own beside the staff one and drops it on exit, so that user may create databases.
-Both URLs must use loopback and a database name ending in `_test`.
+The builder workflow runs this suite with MySQL. Use an empty local test database on loopback with a name ending in `_test`. Keep both MySQL and the test process on UTC. The staff sign-in race creates and drops its own tables. The publishing test needs permission to create and drop a separate test database on the same server.
 
 ```sh
-TZ=UTC STAFF_MYSQL_TEST_URL="$LOCAL_TEST_URL" INVITE_MYSQL_TEST_URL="$LOCAL_TEST_URL" \
-  pnpm --filter @egghead/builder test:switchb
+TZ=UTC STAFF_MYSQL_TEST_URL="$LOCAL_TEST_URL" pnpm --filter @egghead/builder test:switchb
 pnpm --filter @egghead/builder typecheck:workshops
 ```
 
-Check that both MySQL files ran, including the double redemption race. Without
-the two URLs, Vitest skips nine database cases and the run is only a quick
-local check. The separate `pnpm --filter @egghead/builder test` gate includes
-the legacy comparisons filtered out of the outage window.
+Check that the staff sign-in race and the publishing test ran. Vitest skips the database cases when the URL is missing locally. CI requires it.
 
-Each isolated test file first denies a fetch, a Next redirect, both Postgres
-helpers, the pool constructor and a socket. The counters must match exactly
-before the worker clears them and starts the measured run. After that, even a
-caught attempt fails the run. Only the declared local MySQL endpoints are
-allowed. The settings are the ones Production has, from `modes.ts`: change them
-there together. Two of the suites, `builder-create-index` and
-`builder-publication`, add a second search collection and use the first form of
-`/api/posts`, from before `BUILDER_HEADLESS_PUBLISHING`.
+The suite clears the former mode settings and Rails credentials. Each test file checks that the worker refuses a request to Rails, a redirect there, a Postgres pool and a socket. After those controls, even a caught attempt fails the run. Only the declared local MySQL endpoint is available.
 
-A signed checkout runs alongside each case. Cases prefixed `rollback:` run their
-own full payment matrix, including the separately configured portal setup route.
-Leave the legacy writer away from CB-only records during rollback.
+A signed checkout runs alongside the product tests. The outage cases also check the portal setup route with staff work paused. The publishing test runs the registered video jobs for a lesson with an old lesson number, including the signed callback, the caption fetch and the site refresh after a second transcription.
 
-The tests use synthetic identities, simulated delivery, Stripe and Typesense,
-and in-process route handlers. Replaying saved Inngest steps proves local
-retry behavior. Operators still need to verify live queue drain, read targets,
-staff recovery, hosted payment delivery and the deployed rollback before
-stopping Rails. This command changes no production setting.
+Identities, delivery, payments, the media services and search are simulated locally. This checks application behavior. It cannot confirm which workers are registered in production or whether earlier runs have finished.

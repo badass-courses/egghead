@@ -1,4 +1,3 @@
-import { headlessPublishingEnabled } from "@/lib/content/headless";
 import { NextRequest } from "next/server";
 import { Layer } from "effect";
 import { ContentActor } from "@egghead/core/content";
@@ -28,9 +27,7 @@ export async function POST(request: NextRequest) {
         headers: { "WWW-Authenticate": 'Bearer realm="egghead-builder"' },
       },
     );
-  const publishing = headlessPublishingEnabled()
-    ? (await import("@/lib/content/publishing")).publishingStore(identity.ability)
-    : undefined;
+  const publishing = (await import("@/lib/content/publishing")).publishingStore(identity.ability);
   const server = buildContentMcpServer(
     Layer.merge(Layer.succeed(ContentActor, actor), courseBuilderContentStore(publishing)),
   );

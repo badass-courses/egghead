@@ -348,14 +348,6 @@
   {
     "capability": "apps/builder-egghead/src/server/auth.ts",
     "file": "apps/builder-egghead/src/server/auth.ts",
-    "statement": "export function getProviders(): Record<string, Provider> | null {\n    const providerKeys: (keyof Provider)[] = ['id', 'name', 'type', 'style'];\n    return authOptions.providers.reduce((acc, provider) => {\n        return {\n            ...acc,\n            [provider.id]: {\n                ...getKeyValuesFromObject<Provider>(provider, providerKeys),\n                signinUrl: `/api/auth/signin/${provider.id}`,\n            },\n        };\n    }, {});\n}",
-    "reason": "Reviewed existing Auth-owned UI metadata projection: selects id, name, type and style only, not callbacks or an adapter. Any change to this exact function requires renewed review.",
-    "bindings": [],
-    "references": []
-  },
-  {
-    "capability": "apps/builder-egghead/src/server/auth.ts",
-    "file": "apps/builder-egghead/src/server/auth.ts",
     "statement": "export function getSdkAuthConfig() {\n    return sdkAuthConfigFromSecret(authOptions.secret);\n}",
     "reason": "Installed SDK, middleware and commerce source audit proves only secret is consumed. This fixed projection preserves the actual Auth.js-selected secret, including rotation arrays, without forwarding callbacks, adapter or config. Both native flows are regression-tested.",
     "bindings": [],

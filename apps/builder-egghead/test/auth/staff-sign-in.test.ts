@@ -6,7 +6,6 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
 const fixture = vi.hoisted(() => ({
 	invite: vi.fn(),
-	csrf: vi.fn(),
 	searchParams: vi.fn(),
 	users: vi.fn(),
 	roles: vi.fn(),
@@ -48,11 +47,9 @@ vi.mock('@/db', () => ({
 }))
 vi.mock('@/coursebuilder/erasure-suppression', () => ({ isSuppressedRecipient: fixture.suppressed }))
 vi.mock('@coursebuilder/utils/send-an-email', () => ({ sendAnEmail: fixture.send }))
-vi.mock('@/lib/users', () => ({ addRoleToUser: vi.fn() }))
 vi.mock('@/inngest/inngest.server', () => ({ inngest: { send: vi.fn() } }))
 vi.mock('@/env.mjs', () => ({ env: { NEXT_PUBLIC_SITE_TITLE: 'Builder' } }))
 vi.mock('next/headers', () => ({ headers: async () => new Headers() }))
-vi.mock('@/app/(user)/login/actions', () => ({ getCsrf: fixture.csrf }))
 vi.mock('@/components/app/layout', () => ({ Layout: 'div' }))
 vi.mock('next/navigation', () => ({ useSearchParams: fixture.searchParams }))
 vi.mock('@/components/icons', () => ({ Icon: () => null }))
@@ -77,14 +74,12 @@ beforeEach(() => {
 	vi.stubEnv('AUTH_URL', undefined)
 	vi.stubEnv('NEXTAUTH_URL', undefined)
 	vi.stubEnv('COURSEBUILDER_URL', origin)
-	vi.stubEnv('EGGHEAD_BUILDER_NATIVE_STAFF_LOGIN', 'true')
 	vi.stubEnv('EGGHEAD_BUILDER_STAFF_PAUSED', undefined)
 	vi.spyOn(console, 'error').mockImplementation(() => {})
 	stored = null
 	session = null
 	delivered = ''
 	fixture.invite.mockResolvedValue({ inviteState: 'COMPLETED' })
-	fixture.csrf.mockResolvedValue('synthetic-csrf')
 	fixture.searchParams.mockReturnValue(new URLSearchParams())
 	fixture.users.mockResolvedValue([user])
 	fixture.roles.mockResolvedValue([assignment('admin')])
@@ -140,12 +135,9 @@ async function redeem(url = delivered) {
 	return GET(new NextRequest(url))
 }
 
-it('keeps Rails OAuth as the sole default and switches providers lazily', async () => {
-	vi.stubEnv('EGGHEAD_BUILDER_NATIVE_STAFF_LOGIN', undefined)
+it('offers only staff sign-in with no mode setting', async () => {
 	const { GET } = await import('@/server/auth')
 	const providers = async () => Object.keys(await (await GET(new NextRequest(origin + '/api/auth/providers'))).json())
-	expect(await providers()).toEqual(['egghead'])
-	vi.stubEnv('EGGHEAD_BUILDER_NATIVE_STAFF_LOGIN', 'true')
 	expect(await providers()).toEqual(['staff'])
 })
 
@@ -180,15 +172,6 @@ it('shows the same address and instructions with or without staff access', async
 	expect(staff).toContain('after a few minutes')
 	expect(staff).toContain('spam folder')
 	expect(staff).toContain('href="mailto:support@egghead.io"')
-})
-
-it('renders OAuth email instructions unchanged when native sign-in is off', async () => {
-	vi.stubEnv('EGGHEAD_BUILDER_NATIVE_STAFF_LOGIN', undefined)
-	const { default: CheckYourEmail } = await import('@/app/(user)/check-your-email/page')
-	const html = renderToStaticMarkup(createElement(CheckYourEmail))
-	expect(html).toContain('Check your email')
-	expect(html).toContain('A login link will be sent to your email! Use it and you&#x27;ll be able to access your account.')
-	expect(html).not.toContain('mailto:')
 })
 
 it('offers the same support link for staff sign-in errors', async () => {
@@ -231,7 +214,7 @@ it('logs nothing when Postmark takes the mail', async () => {
 	expect(console.error).not.toHaveBeenCalled()
 })
 
-it('renders OAuth, native and paused modes on the login page', async () => {
+it('renders staff and paused modes on the login page', async () => {
 	const { default: page } = await import('@/app/(user)/login/page')
 	async function screen() {
 		const stream = await renderToReadableStream(await page())
@@ -239,13 +222,6 @@ it('renders OAuth, native and paused modes on the login page', async () => {
 		return (await new Response(stream).text()).replaceAll('<!-- -->', '')
 	}
 
-	vi.stubEnv('EGGHEAD_BUILDER_NATIVE_STAFF_LOGIN', undefined)
-	const oauth = await screen()
-	expect(oauth).toContain('sign in with egghead')
-	expect(oauth).not.toContain('type="email"')
-	expect(fixture.csrf).toHaveBeenCalledOnce()
-
-	vi.stubEnv('EGGHEAD_BUILDER_NATIVE_STAFF_LOGIN', 'true')
 	const native = await screen()
 	expect(native).toContain('type="email"')
 	expect(native).not.toContain('sign in with egghead')
@@ -255,7 +231,6 @@ it('renders OAuth, native and paused modes on the login page', async () => {
 	expect(paused).toContain('temporarily paused')
 	expect(paused).not.toContain('<button')
 	expect(paused).not.toContain('type="email"')
-	expect(fixture.csrf).toHaveBeenCalledOnce()
 })
 
 it.each(['admin', 'contributor'])('signs in an active %s exactly once and rechecks the session', async (role) => {
@@ -287,6 +262,33 @@ it.each(['admin', 'contributor'])('signs in an active %s exactly once and rechec
 	fixture.roles.mockResolvedValue([{ ...assignment(role), active: false }])
 	expect(await readSession()).toBeNull()
 	expect((await builderHome())?.headers.get('location')).toContain('/login')
+})
+
+it('keeps each staff link with its own request when two sign-ins overlap', async () => {
+	const other = { ...user, id: 'second', email: 'second@example.test' }
+	function staff(row: typeof user) {
+		fixture.users.mockResolvedValue([row])
+		fixture.lookup.mockResolvedValue(row)
+		fixture.roles.mockResolvedValue([assignment('admin', row.id)])
+	}
+
+	// Finish the second request while the first is still storing its link.
+	fixture.store.mockImplementationOnce(async (value: VerificationToken) => {
+		staff(other)
+		await requestLink('/activate', other.email)
+		staff(user)
+		return value
+	})
+	await requestLink('/')
+
+	const deliveries = fixture.send.mock.calls.map(([mail]) => {
+		const link = new URL(mail.componentProps.url)
+		return [mail.To, link.searchParams.get('email'), link.searchParams.get('callbackUrl')]
+	})
+	expect(deliveries).toEqual([
+		[other.email, other.email, origin + '/activate'],
+		[email, email, origin + '/'],
+	])
 })
 
 it('refuses expired links', async () => {

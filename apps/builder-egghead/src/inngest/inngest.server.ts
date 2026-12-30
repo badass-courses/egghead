@@ -1,4 +1,3 @@
-import { slackProvider } from '@/coursebuilder/slack-provider'
 import { signedTranscriptionCallbackUrl } from '@/coursebuilder/transcription-callback-signature'
 import { courseBuilderAdapter } from '@/db'
 import { env } from '@/env.mjs'
@@ -33,39 +32,11 @@ import DeepgramProvider from '@coursebuilder/core/providers/deepgram'
 import { MockOpenAIProvider } from '@coursebuilder/core/providers/openai'
 import { MockPartykitProvider } from '@coursebuilder/core/providers/partykit'
 
-import {
-	EGGHEAD_COURSE_CREATED_EVENT,
-	EggheadCourseCreated,
-} from './events/egghead/course-created'
-import {
-	EGGHEAD_LESSON_CREATED_EVENT,
-	EggheadLessonCreated,
-} from './events/egghead/lesson-created'
-import {
-	INSTRUCTOR_INVITE_COMPLETED_EVENT,
-	InstructorInviteCompleted,
-} from './events/instructor-invite-completed'
-import {
-	INSTRUCTOR_INVITE_CREATED_EVENT,
-	InstructorInviteCreated,
-} from './events/instructor-invite-created'
-import { POST_CREATED_EVENT, PostCreated } from './events/post-created'
-import {
-	POST_UPDATED_EVENT,
-	PostUpdated,
-} from './functions/sync-post-to-egghead'
-
 // Create a client to send and receive events
 export type Events = {
 	[IMAGE_RESOURCE_CREATED_EVENT]: ImageResourceCreated
 	[RESOURCE_CHAT_REQUEST_EVENT]: ResourceChat
 	[USER_CREATED_EVENT]: UserCreated
-	[POST_UPDATED_EVENT]: PostUpdated
-	[EGGHEAD_LESSON_CREATED_EVENT]: EggheadLessonCreated
-	[POST_CREATED_EVENT]: PostCreated
-	[INSTRUCTOR_INVITE_CREATED_EVENT]: InstructorInviteCreated
-	[INSTRUCTOR_INVITE_COMPLETED_EVENT]: InstructorInviteCompleted
-	[EGGHEAD_COURSE_CREATED_EVENT]: EggheadCourseCreated
 	[VIDEO_ATTACHED_EVENT]: VideoAttached
 	[VIDEO_DETACHED_EVENT]: VideoDetached
 	[RESOURCE_CREATED_EVENT]: ResourceCreated
@@ -93,7 +64,6 @@ const middleware = createInngestMiddleware({
 		// secret the webhook checks (sec-20261214-049).
 		getCallbackUrl: signedTranscriptionCallbackUrl(() => env.NEXTAUTH_SECRET),
 	}),
-	notificationProvider: slackProvider,
 	getAuthConfig: getSdkAuthConfig,
 })
 

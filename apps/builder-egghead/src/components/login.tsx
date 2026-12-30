@@ -3,20 +3,16 @@
 import * as React from 'react'
 import { useSearchParams } from 'next/navigation'
 import { env } from '@/env.mjs'
-import type { Provider } from '@/server/auth'
 import { signIn } from 'next-auth/react'
 import toast from 'react-hot-toast'
 import Balancer from 'react-wrap-balancer'
 
 import { Button, Input, Label } from '@coursebuilder/ui'
 
-import { Icon } from './icons'
 import { StaffSupportLink } from './staff-support-link'
 
 export type LoginTemplateProps = {
-	csrfToken: string
-	mode: 'native' | 'rails' | 'paused'
-	providers: Record<string, Provider> | null
+	mode: 'native' | 'paused'
 	image?: React.ReactElement
 	title?: string
 	subtitle?: string
@@ -24,7 +20,6 @@ export type LoginTemplateProps = {
 
 export const Login: React.FC<React.PropsWithChildren<LoginTemplateProps>> = ({
 	mode,
-	providers = {},
 	image,
 	title,
 	subtitle,
@@ -33,31 +28,7 @@ export const Login: React.FC<React.PropsWithChildren<LoginTemplateProps>> = ({
 	const searchParams = useSearchParams()
 
 	const callbackUrl = searchParams.get('callbackUrl') || '/'
-	const message = searchParams.get('message')
 	const error = searchParams.get('error')
-
-	React.useEffect(() => {
-		if (mode !== 'rails') return
-		if (message) {
-			toast.error(message, {
-				icon: '⛔️',
-			})
-		}
-		if (error) {
-			switch (error) {
-				case 'OAuthAccountNotLinked':
-					toast.error(
-						'Github account NOT connected. Is it already linked? Try logging out and logging in with Github to check.',
-						{
-							icon: '⛔️',
-						},
-					)
-					break
-			}
-		}
-	}, [message, error, mode])
-
-	const eggheadProvider = providers?.egghead
 
 	return (
 		<main data-login-template="">
@@ -70,7 +41,7 @@ export const Login: React.FC<React.PropsWithChildren<LoginTemplateProps>> = ({
 			</h1>
 			{mode === 'paused' ? (
 				<p role="status">Staff sign-in is temporarily paused. Please try again later.</p>
-			) : mode === 'native' ? (
+			) : (
 				<form
 					data-providers-container=""
 					className="max-sm:px-5"
@@ -106,45 +77,6 @@ export const Login: React.FC<React.PropsWithChildren<LoginTemplateProps>> = ({
 						{sending ? 'Sending…' : 'Email me a sign-in link'}
 					</Button>
 				</form>
-			) : (
-				<>
-					{error === 'Verification' ? (
-						<p data-verification-error="">
-							<Balancer>
-								That sign in link is no longer valid. It may have been used already
-								or it may have expired. Please request a new log in link below.{' '}
-								<a
-									className="text-primary underline"
-									href={`mailto:${env.NEXT_PUBLIC_SUPPORT_EMAIL}`}
-								>
-									Click here to email us
-								</a>{' '}
-								if you need help.
-							</Balancer>
-						</p>
-					) : null}
-
-					<div data-providers-container="">
-						{eggheadProvider ? (
-							<Button
-								data-button=""
-								variant="outline"
-								onClick={() =>
-									signIn(eggheadProvider.id, {
-										callbackUrl,
-									})
-								}
-							>
-								<Icon
-									className="mr-2 flex items-center justify-center"
-									name="egghead"
-									size="32"
-								/>
-								sign in with {eggheadProvider.name}
-							</Button>
-						) : null}
-					</div>
-				</>
 			)}
 		</main>
 	)

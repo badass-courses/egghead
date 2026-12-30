@@ -17,7 +17,7 @@ export const LOGIN_ONLY_TOKEN_FAILURE = "[auth] Login-only token persistence fai
 type DeferredWork = {
   enteredAt: number;
   phase: "active" | "acknowledged" | "cancelled";
-  notSent?: SignInEmailNotSent;
+  notSent?: { readonly reason: SignInEmailNotSent; readonly email: string };
   persist?: (storage: DeferredLoginOnlyStorage) => Promise<boolean>;
   send?: (storage: DeferredLoginOnlyStorage) => void | PromiseLike<void>;
 };
@@ -37,9 +37,9 @@ export function deferLoginOnlyToken(persist: NonNullable<DeferredWork["persist"]
 /** Nobody to email: only remember why. The line is written after the response,
  * in the task every request schedules, so the answer and its timing don't change.
  */
-export function deferLoginOnlyNotSent(reason: SignInEmailNotSent) {
+export function deferLoginOnlyNotSent(reason: SignInEmailNotSent, email: string) {
   const state = current();
-  if (state.phase === "active") state.notSent = reason;
+  if (state.phase === "active") state.notSent = { reason, email };
 }
 
 export function deferLoginOnlyDelivery(send: NonNullable<DeferredWork["send"]>) {
@@ -102,8 +102,14 @@ export function cancelLoginOnlyRequest() {
  * only eligibility reads. Deferred lifecycle: persist -> render/send -> done;
  * persistence failure -> fixed signal, no mail. Admission finishes before this
  * scope acknowledges and Next starts the task after the response closes.
+ *
+ * `noAccount` gets the address when the request found no account for it, and the latest
+ * time its work may start. It runs in that task too, so the response stays the same.
  */
-export function withLoginOnlyDeferredWork<T>(operation: () => Promise<T>) {
+export function withLoginOnlyDeferredWork<T>(
+  operation: () => Promise<T>,
+  noAccount?: (email: string, latestStartAt: number) => Promise<void>,
+) {
   const state: DeferredWork = { phase: "active", enteredAt: performance.now() };
   return requests.run(state, async () => {
     try {
@@ -112,7 +118,15 @@ export function withLoginOnlyDeferredWork<T>(operation: () => Promise<T>) {
       if (state.phase !== "cancelled") {
         state.phase = "acknowledged";
         scheduleLoginOnlyEmail(async () => {
-          if (state.notSent) reportSignInEmailNotSent(state.notSent);
+          const latestStartAt =
+            state.enteredAt +
+            LOGIN_ONLY_MAX_DURATION_SECONDS * 1000 -
+            LOGIN_ONLY_PIPELINE_RESERVE_MS -
+            LOGIN_ONLY_LIFETIME_MARGIN_MS;
+          const { notSent } = state;
+          if (notSent) reportSignInEmailNotSent(notSent.reason);
+          if (notSent?.reason === "no_account" && noAccount)
+            await requests.run(state, () => noAccount(notSent.email, latestStartAt));
           if (!state.persist || !state.send) return;
           await runBoundedLoginOnlyDeferredWork(
             () =>
@@ -127,10 +141,7 @@ export function withLoginOnlyDeferredWork<T>(operation: () => Promise<T>) {
                 }
                 await state.send?.(storage);
               }),
-            state.enteredAt +
-              LOGIN_ONLY_MAX_DURATION_SECONDS * 1000 -
-              LOGIN_ONLY_PIPELINE_RESERVE_MS -
-              LOGIN_ONLY_LIFETIME_MARGIN_MS,
+            latestStartAt,
           );
         });
       }

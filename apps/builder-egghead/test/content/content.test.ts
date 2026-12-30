@@ -267,7 +267,7 @@ describe("content contract over an in-memory store", () => {
       );
     },
   );
-  it("MCP defaults to four tools and round trips a draft", async () => {
+  it("MCP lists publishing tools and requires a key when creating a draft", async () => {
     const { persistence } = memoryPersistence();
     const server = buildContentMcpServer(
       Layer.merge(contentStoreLayer(persistence), Layer.succeed(ContentActor, actor)),
@@ -283,23 +283,33 @@ describe("content contract over an in-memory store", () => {
         "get_post",
         "create_draft",
         "update_draft",
+        "create_post",
+        "update_post",
+        "attach_video",
+        "publish_post",
+        "unpublish_post",
+        "archive_post",
+        "list_tags",
+        "set_tags",
+        "get_course",
+        "set_course_lessons",
+        "delete_empty_section",
+        "set_author",
+        "get_transcript",
+        "set_transcript",
+        "redo_transcript",
       ]);
       const create = tools.find((tool) => tool.name === "create_draft");
       expect(create?.inputSchema.properties?.title).toEqual({
         type: "string",
         description: expect.stringMatching(/2 to 90.*trim/),
       });
-      const title = "a".repeat(90);
-      const created = await client.callTool({
-        name: "create_draft",
-        arguments: { ...input, title: ` ${title} ` },
-      });
-      expect(created.isError).not.toBe(true);
-      expect(created.structuredContent).toMatchObject({
-        type: "post",
-        createdById: "author",
-        fields: { state: "draft", title },
-      });
+      expect(create?.inputSchema.required).toContain("idempotencyKey");
+      const unkeyed = await client.callTool({ name: "create_draft", arguments: input });
+      expect(unkeyed.isError).toBe(true);
+      expect(unkeyed.content).toEqual([
+        expect.objectContaining({ text: expect.stringContaining("idempotencyKey") }),
+      ]);
       expect((await client.callTool({ name: "publish", arguments: {} })).isError).toBe(true);
     } finally {
       await client.close();

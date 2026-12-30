@@ -13,6 +13,8 @@ import SuperJSON from 'superjson'
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest'
 import { z } from 'zod'
 
+import { retiredSettings } from './modes'
+import { numberedVideo } from './numbered-video'
 import { fakeOldIndex } from '../content/fake-old-index'
 
 /**
@@ -90,12 +92,6 @@ const requestScope = vi.hoisted(() => () => ({
 }))
 vi.mock('next/headers', requestScope)
 vi.mock('next/headers.js', requestScope)
-vi.mock('@/coursebuilder/openai-provider', () => ({
-	openaiProvider: { id: 'openai-test', name: 'OpenAI', type: 'llm', options: {} },
-}))
-vi.mock('@/coursebuilder/stripe-provider', () => ({
-	stripeProvider: { id: 'stripe-test', name: 'Stripe', type: 'payment', options: {} },
-}))
 vi.mock('next/cache', () => ({
 	unstable_cache: (read: unknown) => read,
 	revalidateTag: () => {},
@@ -107,7 +103,18 @@ vi.mock('next/server', async (original) => ({
 }))
 vi.mock('@coursebuilder/ui', () => ({ Button: 'button' }))
 vi.mock('@coursebuilder/utils/send-an-email', () => ({ sendAnEmail: wires.mail }))
-vi.mock('@/inngest/inngest.server', () => ({ inngest: { send: wires.job } }))
+vi.mock('@/inngest/inngest.server', () => ({
+	inngest: {
+		send: wires.job,
+		createFunction: (config: unknown, trigger: unknown, handler: unknown) => ({ config, trigger, handler }),
+	},
+}))
+vi.mock('@/coursebuilder/openai-provider', () => ({
+	openaiProvider: { id: 'openai-test', name: 'OpenAI', type: 'llm', options: {} },
+}))
+vi.mock('@/coursebuilder/stripe-provider', () => ({
+	stripeProvider: { id: 'stripe-test', name: 'Stripe', type: 'payment', options: {} },
+}))
 vi.mock('@/lib/typesense/client', () => ({
 	getTypesenseCollectionName: () => 'lessons',
 	createTypesenseClient: () => ({
@@ -235,7 +242,6 @@ const routes: [path: RegExp, load: () => Promise<Route>][] = [
 	[/^\/oauth\/token$/, () => import('@/app/oauth/token/route')],
 	[/^\/oauth\/revoke$/, () => import('@/app/oauth/revoke/route')],
 	[/^\/api\/posts$/, () => import('@/app/api/posts/route')],
-	[/^\/api\/tags$/, () => import('@/app/api/tags/route')],
 	[/^\/api\/uploads\/new$/, () => import('@/app/api/uploads/new/route')],
 	[/^\/api\/content-mcp$/, () => import('@/app/api/content-mcp/route')],
 ]
@@ -340,8 +346,9 @@ const Post = z.object({
 })
 
 it.skipIf(!mysqlUrl)(
-	'a program is let in, publishes a lesson with a video, and is shut out again',
+	'without mode settings a program publishes, saves and deletes, then loses access',
 	async () => {
+		for (const key of retiredSettings) expect(process.env[key], key).toBeUndefined()
 		await pool.query('INSERT INTO egghead_User (id, email, name) VALUES (?, ?, ?)', [
 			author.id,
 			author.email,
@@ -444,11 +451,11 @@ it.skipIf(!mysqlUrl)(
 			.parse(await exchanged.json())
 		expect((await exchange()).status).toBe(403)
 
-		const program = (method: string, path: string, body?: object) =>
+		const program = (method: string, path: string, body?: object, bearer = token) =>
 			send(path, {
 				method,
 				headers: {
-					authorization: `Bearer ${token}`,
+					authorization: `Bearer ${bearer}`,
 					'content-type': 'application/json',
 					'X-Actor-Label': 'switchb-proof',
 				},
@@ -673,7 +680,7 @@ it.skipIf(!mysqlUrl)(
 		expect(await (await program('GET', `/api/posts?slug=${slug}`)).text()).not.toContain(
 			'contentMcpAudit',
 		)
-		// Four tags of our own, one of them hidden. No list has that one, and none asks Rails.
+		// The tag list omits the hidden tag and uses a stable order.
 		await pool.query('INSERT INTO egghead_Tag (id,type,fields,deletedAt) VALUES ?', [
 			[
 				['one', 'topic', 'One', null],
@@ -694,10 +701,6 @@ it.skipIf(!mysqlUrl)(
 				{ id: 'two', name: 'Two' },
 			],
 		})
-		const listed = await program('GET', '/api/tags')
-		expect(listed.status).toBe(200)
-		const Listed = z.array(z.object({ id: z.string() }))
-		expect(Listed.parse(await listed.json()).map((tag) => tag.id)).toEqual(['one', 'two'])
 		const tagging = { id, tagIds: ['two', 'one'], primaryTagId: 'one' }
 		expect(await mcp('set_tags', tagging)).toMatchObject({
 			version: publishedPost.version,
@@ -1129,9 +1132,12 @@ it.skipIf(!mysqlUrl)(
 			message: expect.stringMatching(/send .*idempotencyKey/i),
 		})
 		expect(await drafts()).toEqual(beforeDraft)
-		const keyedDraft = { ...articleInput, idempotencyKey: 'article draft' }
+		const titleAtLimit = 'a'.repeat(90)
+		const keyedDraft = { ...articleInput, title: ' ' + titleAtLimit + ' ', idempotencyKey: 'article draft' }
 		const firstDraft = await mcp('create_draft', keyedDraft)
-		expect(firstDraft.created).toBe(true)
+		expect(firstDraft).toMatchObject({
+			created: true, fields: { title: titleAtLimit, state: 'draft' },
+		})
 		const article = Post.parse(firstDraft)
 		const repeatedDraft = await mcp('create_draft', { ...keyedDraft, body: 'Different text' })
 		expect(repeatedDraft).toMatchObject({
@@ -1182,7 +1188,7 @@ it.skipIf(!mysqlUrl)(
 			url: 'https://egghead.io/' + article.fields.slug,
 		})
 		const edited = await stored(article.id)
-		const repeat = { id: article.id, fields: { title: 'An article', body: 'Second draft' } }
+		const repeat = { id: article.id, fields: { title: titleAtLimit, body: 'Second draft' } }
 		await mcp('update_post', repeat)
 		await mcp('update_post', repeat)
 		expect(await stored(article.id)).toEqual({
@@ -1200,18 +1206,12 @@ it.skipIf(!mysqlUrl)(
 			},
 		})
 
-		// The draft-only writer can edit text without adding a history entry.
+		// A different client can edit a draft without adding a version row.
 		const readDraft = await mcp('get_post', { id: article.id })
-		vi.stubEnv('BUILDER_HEADLESS_PUBLISHING', undefined)
-		try {
-			await mcp('update_draft', {
-				id: article.id,
-				body: 'A later draft',
-				fields: { description: 'New description' },
-			})
-		} finally {
-			vi.unstubAllEnvs()
-		}
+		await pool.query(
+			"UPDATE egghead_ContentResource SET fields=JSON_SET(fields,'$.body','A later draft','$.description','New description') WHERE id=?",
+			[article.id],
+		)
 		const changedDraft = await stored(article.id)
 		expect(changedDraft.versions).toEqual(edited.versions)
 		const staleDraft = await refusal('publish_post', {
@@ -1253,6 +1253,12 @@ it.skipIf(!mysqlUrl)(
 		expect(
 			await refusal('attach_video', { id: separate.id, videoResourceId: VIDEO }, other),
 		).toMatchObject({ code: 'Unauthorized' })
+		const beforeAttach = await stored(String(separate.id))
+		const foreign = await program('PUT', '/api/posts', {
+			id: separate.id, fields: { body: 'Must not be saved' }, videoResourceId: VIDEO,
+		}, other)
+		expect(foreign.status).toBe(403)
+		expect(await stored(String(separate.id))).toEqual(beforeAttach)
 		// A foreign post uses a video we own. Only the admin manages both posts.
 		const sharedVideo = 'shared-video'
 		await pool.query(
@@ -2111,33 +2117,10 @@ it.skipIf(!mysqlUrl)(
 		expect((await stored(apiLesson.id)).post?.deletedAt).toBeNull()
 
 		await Promise.all(wires.later)
-		const settings = [
-			'BUILDER_HEADLESS_PUBLISHING',
-			'BUILDER_CB_POSTS',
-			'BUILDER_CB_INDEX',
-			'EGGHEAD_BUILDER_NATIVE_STAFF_LOGIN',
-		]
-		for (const missing of settings) {
-			for (const setting of settings) vi.stubEnv(setting, setting === missing ? undefined : 'true')
-			try {
-				const legacy = await program('GET', '/api/posts?slug=' + draft.fields.slug)
-				expect(legacy.status).toBe(200)
-				expect(await legacy.json()).not.toHaveProperty('url')
-				// Stop before any legacy service calls. The original handlers return
-				// their own validation errors, including the original header list.
-				for (const method of ['POST', 'PUT', 'DELETE']) {
-					const invalid = await program(method, '/api/posts', {})
-					expect(invalid.status).toBe(400)
-					expect(invalid.headers.get('Access-Control-Allow-Headers')).toBe(
-						'Content-Type, Authorization',
-					)
-					const { error } = await invalid.json()
-					if (method === 'DELETE') expect(error).toBe('Missing post ID')
-					else expect(error).toMatchObject({ name: 'ZodError' })
-				}
-			} finally {
-				vi.unstubAllEnvs()
-			}
+		for (const method of ['POST', 'PUT', 'DELETE']) {
+			const invalid = await program(method, '/api/posts', {})
+			expect(invalid.status).toBe(400)
+			expect(invalid.headers.get('Access-Control-Allow-Headers')).toContain('X-Actor-Label')
 		}
 		// An administrator publishes a lesson for its author.
 		const videoResourceId = 'guest-video'
@@ -2503,9 +2486,14 @@ it.skipIf(!mysqlUrl)(
 		expect((await stored(guest.id)).post?.fields.contentMcpAudit.at(-1)).toMatchObject({ userId: author.id })
 		await checkUploadRetries()
 		async function checkUploadRetries() {
-			const uploadDraft = await mcp('create_post', {
+			const uploadDraft = Post.parse(await mcp('create_post', {
 				title: 'A video upload', postType: 'lesson', idempotencyKey: 'upload draft',
-			})
+			}))
+			await pool.query(
+				"UPDATE egghead_ContentResource SET fields=JSON_SET(fields,'$.eggheadLessonId',123456) WHERE id=?",
+				[uploadDraft.id],
+			)
+			const videoJobs = await numberedVideo()
 			const upload = () => program('POST', '/api/uploads/new', {
 				file: { name: 'intro.mp4', url: 'https://files.test/intro.mp4' },
 				metadata: { parentResourceId: uploadDraft.id },
@@ -2518,19 +2506,13 @@ it.skipIf(!mysqlUrl)(
 			expect(second).toEqual(first)
 			const events = wires.job.mock.calls.slice(start)
 			expect(events).toHaveLength(2)
-			const { videoUploaded } = await import('@coursebuilder/video-processing/functions/video-uploaded')
-			const { courseBuilderAdapter } = await import('@/db')
 			// Deliver both events, even if the queue would normally collapse them into one.
 			for (const [event] of events) {
 				expect(event).toMatchObject({
 					id: first.videoResourceId,
 					data: { resourceId: first.videoResourceId, fileName: first.videoResourceId, parentResourceId: uploadDraft.id },
 				})
-				await Reflect.apply(videoUploaded.handler, undefined, [{
-					event, db: courseBuilderAdapter,
-					step: { run: (_name: string, work: () => unknown) => work(), sendEvent: async () => ({}) },
-					partyProvider: { broadcastMessage: async () => ({}) },
-				}])
+				await videoJobs.deliver(event)
 			}
 			expect(await rows("SELECT id FROM egghead_ContentResource WHERE fields->>'$.originalMediaUrl'=?", ['https://files.test/intro.mp4']))
 				.toEqual([{ id: first.videoResourceId }])
@@ -2542,6 +2524,36 @@ it.skipIf(!mysqlUrl)(
 			expect(await (await upload()).json()).toEqual(first)
 			expect(wires.job.mock.calls).toHaveLength(start + 2)
 			expect(muxCalls()).toBe(assets)
+			// The queue normally delivers just one of those identical upload requests.
+			const video = { videoResourceId: first.videoResourceId }
+			const created = videoJobs.sent.filter((event) => event.name === 'video-resource/created')
+			expect(created).toHaveLength(2)
+			expect(created[0]).toEqual(created[1])
+			await Promise.all(wires.later)
+			for (const text of ['Initial', 'Replacement']) {
+				told.length = 0
+				if (text === 'Initial') {
+					await videoJobs.deliver(created[0])
+				} else {
+					expect(await mcp('redo_transcript', video)).toMatchObject({ ...video, queued: true })
+					await videoJobs.deliver(wires.job.mock.lastCall?.[0])
+				}
+				expect(told).toEqual([{ ids: [uploadDraft.id], slugs: [uploadDraft.fields.slug] }])
+				const start = wires.job.mock.calls.length
+				await videoJobs.complete(timed(text), first.videoResourceId)
+				const events = wires.job.mock.calls.slice(start)
+				expect(events).toHaveLength(2)
+				for (const [event] of events) await videoJobs.deliver(event)
+				expect(told).toEqual(Array.from({ length: 2 }, () => ({
+					ids: [uploadDraft.id], slugs: [uploadDraft.fields.slug],
+				})))
+				expect((await stored(uploadDraft.id)).linked).toEqual([{ resourceId: first.videoResourceId }])
+				for (const field of ['transcript', 'srt', 'wordLevelSrt']) {
+					expect((await stored(first.videoResourceId)).post?.fields[field]).toContain(text)
+				}
+				expect(videoJobs.captions.at(-1)).toContain(text)
+			}
+			expect(videoJobs.captions).toHaveLength(2)
 		}
 		await mcp('unpublish_post', { id: series.id })
 		await mcp('unpublish_post', { id: guest.id })

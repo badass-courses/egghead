@@ -15,11 +15,9 @@ import { isEditorRole } from './access-policy'
 import { activeRoles } from './active-roles'
 import { isSafeSignInEmail } from './sign-in-email-guard'
 
-export const nativeStaffLogin = () => process.env.EGGHEAD_BUILDER_NATIVE_STAFF_LOGIN === 'true'
-
 export function staffLoginMode() {
 	if (process.env.EGGHEAD_BUILDER_STAFF_PAUSED === 'true') return 'paused'
-	return nativeStaffLogin() ? 'native' : 'rails'
+	return 'native'
 }
 
 function refuse(): never {
@@ -43,7 +41,7 @@ export function staffUrl(url: string) {
 }
 
 async function staffIdentity(adapter: Adapter, email: string, expectedId?: string) {
-	if (!nativeStaffLogin() || !isSafeSignInEmail(email)) return null
+	if (!isSafeSignInEmail(email)) return null
 	const identifier = normalizeIdentifier(email)
 	if (await isSuppressedRecipient(identifier)) return null
 	// MySQL may return an accent-insensitive twin. Refuse ambiguity even if

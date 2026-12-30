@@ -46,7 +46,6 @@ it.skipIf(!mysqlUrl)('redeems a staff link once without changing another staff l
 	// Connection-local temporary tables would hide the competing delete.
 	const prefix = 'staff_' + randomUUID().replaceAll('-', '')
 	vi.stubEnv('NEXT_PUBLIC_APP_NAME', prefix)
-	vi.stubEnv('EGGHEAD_BUILDER_NATIVE_STAFF_LOGIN', 'true')
 	vi.stubEnv('EGGHEAD_BUILDER_STAFF_PAUSED', undefined)
 	pool = mysql.createPool({ uri: mysqlUrl, connectionLimit: 2, dateStrings: true })
 	const tables: string[] = []

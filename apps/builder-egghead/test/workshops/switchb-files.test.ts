@@ -11,9 +11,8 @@ const app = fileURLToPath(new URL("../../", import.meta.url));
 afterEach(() => vi.unstubAllEnvs());
 
 it("the rehearsal's list has every test in its folder, and no file that isn't there", async () => {
-  // In CI the config refuses to load without them. Nothing connects here.
+  // In CI the config refuses to load without a test database. Nothing connects here.
   vi.stubEnv("STAFF_MYSQL_TEST_URL", "unused");
-  vi.stubEnv("INVITE_MYSQL_TEST_URL", "unused");
   const { default: config } = await import("../../vitest.switchb.config");
   const listed = config.test?.include ?? [];
   const folder = readdirSync(`${app}test/switchb`, { encoding: "utf8", recursive: true })

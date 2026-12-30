@@ -59,7 +59,6 @@
     "canary:fixtures": "tsx --tsconfig apps/web/tsconfig.json scripts/canary-fixtures.ts",
     "canary:fixtures:mysql-test": "MYSQL_SCHEMA_URL=$CANARY_MYSQL_TEST_URL node --import tsx scripts/mysql-schema-load.ts apps/builder-egghead/test/fixtures/live-schema.sql && pnpm canary:fixtures:test",
     "auth:linking:mysql-test": "MYSQL_SCHEMA_URL=$AUTH_LINKING_MYSQL_URL node --import tsx scripts/mysql-schema-load.ts apps/builder-egghead/test/fixtures/live-schema.sql && TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test apps/web/test/auth/github-account-linking.test.ts",
-    "builder:token-refresh:mysql-test": "MYSQL_SCHEMA_URL=$AUTH_LINKING_MYSQL_URL node --import tsx scripts/mysql-schema-load.ts apps/builder-egghead/test/fixtures/live-schema.sql && pnpm --filter @egghead/builder exec vitest run --config vitest.workshops.config.ts test/auth/account-token-refresh.test.ts",
     "canary:fixtures:test": "TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test scripts/canary-fixtures.test.ts",
     "access:bridge:test": "TZ=UTC TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test scripts/access-bridge.test.ts scripts/access-bridge-new-paid.test.ts",
     "team:handover": "TZ=UTC tsx --tsconfig apps/web/tsconfig.json scripts/team-handover-run.ts",

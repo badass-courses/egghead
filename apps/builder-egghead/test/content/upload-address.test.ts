@@ -12,7 +12,6 @@ const h = vi.hoisted(() => ({ context: {} as Record<string, unknown> }));
 vi.mock("server-only", () => ({}));
 vi.mock("@/db", () => ({ courseBuilderAdapter: {}, db: {} }));
 vi.mock("@/server/auth", () => ({ getSdkAuthConfig: () => ({}) }));
-vi.mock("@/coursebuilder/slack-provider", () => ({ slackProvider: {} }));
 vi.mock("@/env.mjs", () => ({
   env: {
     NODE_ENV: "test",
