@@ -990,11 +990,11 @@ it.skipIf(!mysqlUrl)(
 			.toBe('old-words~unl2a')
 		expect(inSearch('post_unl2a')).toBeUndefined()
 		// Opened in the same save, and closed only by the old site's mark.
-		const opened = { visibility: 'public' }
-		expect(await titled('post_unl3a', { ...out, ...unlisted, slug: 'old-words~unl3a' }, opened))
+		const toEveryone = { visibility: 'public' }
+		expect(await titled('post_unl3a', { ...out, ...unlisted, slug: 'old-words~unl3a' }, toEveryone))
 			.toBe('new-words~unl3a')
-		const marked = { ...out, ...opened, visibilityState: 'private' }
-		expect(await titled('post_mark1', { ...marked, slug: 'old-words~mark1' }))
+		const closedByMark = { ...out, ...toEveryone, visibilityState: 'private' }
+		expect(await titled('post_mark1', { ...closedByMark, slug: 'old-words~mark1' }))
 			.toBe('old-words~mark1')
 
 		// Taken back through the tool, it keeps its address too.
@@ -1055,6 +1055,9 @@ it.skipIf(!mysqlUrl)(
 		const beforePublishing = Date.now()
 		await titled('post_shelved', { state: 'draft', slug: 'old-words~h4nd5' })
 		await mcp('archive_post', { id: 'post_shelved' })
+		expect((await stored('post_shelved')).post?.fields).toMatchObject({
+			state: 'archived', firstPublishedAt: null, publishedAt: null,
+		})
 		await pool.query("UPDATE egghead_ContentResource SET createdAt=FROM_UNIXTIME(?) WHERE id='post_shelved'", [
 			Date.parse(MADE) / 1000,
 		])
