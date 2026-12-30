@@ -131,7 +131,7 @@ function usage(message?: string): never {
       "[--accept-first-backing <sourceType>=<count>]... [--accept-stale-legacy <sha256>] [--accept-stale-managed <sha256>] [--only-users <file>] [--accept-orphan-grants <sha256>] [--accept-held-org-reach <sha256>] [--accept-covered-by-account-grant <sha256>] [--accept-managed-ends <sha256>] " +
       "[--accept-legacy-not-given <sha256>] [--give-legacy-grant <legacySubscriptionId>:<railsUserId>]... " +
       "[--exhausted <exhausted-retry.json>] [--mapped-plan <railsAccountSubscriptionId>=rails|writer]... " +
-      "[--carry-bare-pro <file>] [--accept-carry-not-signed-in <sha256>] [--accept-active-without-access <sha256>] [--accept-blocked-people <sha256>] [--accept-no-block-list-match <key mark>] " +
+      "[--carry-bare-pro <file>] [--accept-carry-not-signed-in <sha256>] [--accept-active-without-access <sha256>] [--accept-blocked-people <sha256>] [--accept-changed-by-hand <sha256>] [--accept-no-block-list-match <key mark>] " +
       "[--max-identity-ops 50] [--legacy-stale-days 45] [--bare-pro-active-days 365] " +
       "[--max-export-age 2h] [--now <iso>] [--snapshot-transaction|--no-snapshot-transaction] [--json]",
   );
@@ -342,6 +342,7 @@ async function main() {
       "accept-carry-not-signed-in": { type: "string" },
       "accept-active-without-access": { type: "string" },
       "accept-blocked-people": { type: "string" },
+      "accept-changed-by-hand": { type: "string" },
       "accept-no-block-list-match": { type: "string" },
       "max-identity-ops": { type: "string" },
       "legacy-stale-days": { type: "string" },
@@ -441,6 +442,7 @@ async function main() {
     acceptCarryNotSignedIn,
     acceptActiveWithoutAccess: values["accept-active-without-access"] ?? null,
     acceptBlockedPeople: values["accept-blocked-people"] ?? null,
+    acceptChangedByHand: values["accept-changed-by-hand"] ?? null,
     acceptNoBlockListMatch: values["accept-no-block-list-match"] ?? null,
     acceptFirstBacking: firstBackingAcceptances(values["accept-first-backing"] ?? []),
     previousReceiptSha256: previousBacking?.sha256 ?? null,
@@ -832,7 +834,8 @@ async function main() {
     const { changedByHand } = built.proCrossCheck;
     if (changedByHand.count > 0)
       console.error(
-        `access-delta: changed_by_hand ${changedByHand.count} left alone (pnpm old-team:member)`,
+        `access-delta: changed_by_hand ${changedByHand.count} left alone (pnpm old-team:member), ` +
+          `${changedByHand.missed.length} other changes in Rails don't reach them (sha256 ${changedByHand.sha256})`,
       );
     if (pass === "full") {
       console.error(

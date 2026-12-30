@@ -2836,7 +2836,8 @@ export function computeDeltaPlan(
     listed: carryList.keys(),
     userIds: new Set(fullExport.users.map((user) => user.railsUserId)),
     orphanIds: orphanRailsUserIds,
-    blockedIds: blocked,
+    blockedIds: new Set(snapshot.blocked.railsUserIds),
+    changedByHandIds: changedByHandPeople(fullExport, snapshot),
     signedInLately: proHoldersSignedIn(railsExport.proHolders, nowMs, options.bareProActiveDays),
     plansOf: carryPlansOf(carryList, {
       snapshot,
@@ -3150,14 +3151,19 @@ export function computeDeltaPlan(
   // A Rails-sourced seat flag that Rails no longer backs would keep granting
   // through organization-level entitlements; clear it.
   let activeRailsSeatFlags = 0;
+  const railsIdByAccount = new Map(snapshot.users.map((user) => [user.id, user.legacyRailsUserId]));
   for (const membership of snapshot.memberships) {
     const source = membership.fields["source"];
     // Put on the team by an operator. Rails may never have had them, so no hold names them,
-    // but the team's grant reaches them all the same.
+    // but the team's grant reaches them all the same. Somebody Rails deleted isn't kept,
+    // and a team that is billed here is out of this.
     if (
       source === OLD_TEAM_MEMBER_SOURCE &&
       changedByHand(membership.fields) &&
-      membershipGrants(membership)
+      membershipGrants(membership) &&
+      !inAdoptedTeam(membership.organizationId) &&
+      !isOrphan(membership.fields["legacyRailsUserId"]) &&
+      !isOrphan(railsIdByAccount.get(membership.userId))
     )
       heldMembershipIds.add(membership.id);
     if (typeof source !== "string" || !RAILS_MEMBERSHIP_SOURCES.has(source)) continue;

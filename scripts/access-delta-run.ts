@@ -96,6 +96,7 @@ import {
   type BlockedOps,
   type BlockedPerson,
 } from "./access-delta-blocked";
+import { missedChanges, type MissedChange } from "./access-delta-changed-by-hand";
 import type { CarryList, CarryProblem } from "../apps/web/src/access/bare-pro-carry";
 import { subscriptionBoundaryLoss } from "../apps/web/src/access/subscription-boundary-loss";
 
@@ -226,7 +227,9 @@ export interface DeltaAnalysis {
   readonly blockedPeople: readonly BlockedPerson[];
   /** Rails ids of whoever an operator put on an old team or took off one: left alone too. */
   readonly changedByHand: readonly string[];
-  /** Ops that touch one of them anyway, or an account an erasure emptied. The gate fails on any. */
+  /** What Rails changed for them beside that team, which this plan leaves out. */
+  readonly missedChanges: readonly MissedChange[];
+  /** Ops that touch anybody left alone, or an account an erasure emptied. The gate fails on any. */
   readonly blockedOps: BlockedOps;
   /** The moment it was made for. */
   readonly nowMs: number;
@@ -913,12 +916,16 @@ export function analysisForUsers(
       onlyUsers.includes(person.railsUserId),
     ),
     changedByHand: analysis.changedByHand.filter((railsUserId) => onlyUsers.includes(railsUserId)),
+    missedChanges: analysis.missedChanges.filter((change) =>
+      onlyUsers.includes(change.railsUserId),
+    ),
     blockedOps: {
       onBlocked: inRun(analysis.blockedOps.onBlocked),
       onShared: analysis.blockedOps.onShared.map((account) =>
         Object.assign({}, account, { opKeys: inRun(account.opKeys) }),
       ),
       onEmptied: inRun(analysis.blockedOps.onEmptied),
+      onChangedByHand: inRun(analysis.blockedOps.onChangedByHand),
     },
     // Of this run's ops alone, for everybody on the list: a team's renewal can reach them.
     blockedAccess: blockedAccess(
@@ -1197,6 +1204,9 @@ export function analyze(
     blockedPeople: blockedPeople(railsExport, snapshot, nowMs, options.bareProActiveDays),
     changedByHand: [...changedByHandPeople(railsExport, snapshot)].toSorted(
       (a, b) => Number(a) - Number(b),
+    ),
+    missedChanges: missedChanges(railsExport, snapshot, nowMs, planOptions).filter(
+      (change) => pass === "full" || IDENTITY_OP_KINDS.has(change.kind),
     ),
     blockedOps: blockedOps(railsExport, plan.ops, snapshot),
     nowMs,
@@ -1599,6 +1609,7 @@ export function defaultGateInputs(overrides: Partial<GateInputs> = {}): GateInpu
       acceptCarryNotSignedIn: null,
       acceptActiveWithoutAccess: null,
       acceptBlockedPeople: null,
+      acceptChangedByHand: null,
       acceptNoBlockListMatch: null,
       acceptFirstBacking: {},
       previousReceiptSha256: null,
@@ -2035,6 +2046,18 @@ export function buildReceipt(
       railsUserIds: blockList.liftedRailsUserIds,
     },
   };
+  const changedByHand = {
+    count: analysis.changedByHand.length,
+    railsUserIds: analysis.changedByHand,
+    /** Rails' other changes for them, which this plan leaves out. One yes covers exactly these. */
+    missed: analysis.missedChanges,
+    sha256: railsIdListSha256(
+      analysis.missedChanges.map(
+        (change) => `${change.railsUserId}:${change.key}:${change.until ?? "no end"}`,
+      ),
+    ),
+    acceptedSha256: gate.acceptChangedByHand,
+  };
   const identityOps = {
     ...analysis.identityOps,
     max: gate.maxIdentityOps,
@@ -2089,6 +2112,12 @@ export function buildReceipt(
   if (analysis.blockedOps.onBlocked.length > 0) {
     failures.push(
       `${analysis.blockedOps.onBlocked.length} ops touch people on the block list. This is a bug: do not apply, and report it`,
+    );
+  }
+  if (analysis.blockedOps.onChangedByHand.length > 0) {
+    failures.push(
+      `${analysis.blockedOps.onChangedByHand.length} ops touch people an operator changed on an old team ` +
+        "(proCrossCheck.blocked.ops.onChangedByHand). This is a bug: do not apply, and report it",
     );
   }
   if (sharedInPlan.length > 0) {
@@ -2180,6 +2209,14 @@ export function buildReceipt(
                 .map((change) => `${change.railsUserId} from ${change.at}`)
                 .join(", ")}; `
         }check the list, then pass --accept-blocked-people with its sha256`,
+    );
+  }
+  if (changedByHand.missed.length > 0 && changedByHand.sha256 !== changedByHand.acceptedSha256) {
+    const byPerson = new Set(changedByHand.missed.map((change) => change.railsUserId));
+    failures.push(
+      `${changedByHand.missed.length} changes in Rails don't reach people an operator changed on an old team ` +
+        `(proCrossCheck.changedByHand.missed): users ${[...byPerson].join(", ")}. To let them through, undo that change ` +
+        "(pnpm old-team:member --undo), import, and make it again. Otherwise check the list, then pass --accept-changed-by-hand with its sha256",
     );
   }
   if (identityOps.tripped) {
@@ -2464,10 +2501,7 @@ export function buildReceipt(
       activeWithoutAccess: withoutAccess,
       partlyServed,
       blocked,
-      changedByHand: {
-        count: analysis.changedByHand.length,
-        railsUserIds: analysis.changedByHand,
-      },
+      changedByHand,
     },
     backingGrants: {
       ...backing,

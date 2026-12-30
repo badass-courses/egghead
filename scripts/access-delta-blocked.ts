@@ -1,6 +1,7 @@
 // What a person has to know about the people an import leaves alone because they
 // are on the block list, and a second look that the plan really does.
 import { isEmptiedAccount, isEmptiedAddress } from "../apps/web/src/access/blocked-people";
+import { changedByHand } from "../apps/web/src/access/old-team-mark";
 import {
   accountsOf,
   opPerson,
@@ -108,7 +109,7 @@ export function blockedPeople(
 }
 
 /** Keys of the ops for these people or accounts, or that close or change a row or seat of theirs. */
-function opsTouching(
+export function opsTouching(
   ops: readonly DeltaOp[],
   snapshot: CbSnapshot,
   accounts: ReadonlySet<string>,
@@ -148,6 +149,8 @@ export interface BlockedOps {
   readonly onShared: readonly SharedAccount[];
   /** Ops for an account an erasure emptied, or with the address it leaves. */
   readonly onEmptied: readonly string[];
+  /** Ops that touch somebody `pnpm old-team:member` changed. There must be none either. */
+  readonly onChangedByHand: readonly string[];
 }
 
 /** An account here that somebody blocked could be, with everybody in the export who could. */
@@ -186,9 +189,32 @@ const bringsPlaceholder = (op: DeltaOp) =>
   (op.kind === "user_create" && isEmptiedAddress(op.user.email)) ||
   (op.kind === "user_email_update" && isEmptiedAddress(op.email));
 
+/** By the mark alone. Somebody Rails deleted isn't held, so ops may touch them. */
+function opsOnChangedByHand(
+  railsExport: Pick<RailsAccessExport, "orphanRailsUserIds">,
+  ops: readonly DeltaOp[],
+  snapshot: CbSnapshot,
+): readonly string[] {
+  const deleted = new Set(railsExport.orphanRailsUserIds);
+  const linkedTo = new Map(snapshot.users.map((user) => [user.id, user.legacyRailsUserId]));
+  const theirs = snapshot.memberships.flatMap((row) => {
+    if (!changedByHand(row.fields)) return [];
+    const named = [row.fields["legacyRailsUserId"], linkedTo.get(row.userId)];
+    const railsUserIds = named.filter((id) => typeof id === "string");
+    return railsUserIds.some((id) => deleted.has(id)) ? [] : [{ userId: row.userId, railsUserIds }];
+  });
+  if (theirs.length === 0) return [];
+  return opsTouching(
+    ops,
+    snapshot,
+    new Set(theirs.map((person) => person.userId)),
+    new Set(theirs.flatMap((person) => person.railsUserIds)),
+  );
+}
+
 /** Written apart from the plan's own hold, so a slip there shows here. */
 export function blockedOps(
-  railsExport: Pick<RailsAccessExport, "users">,
+  railsExport: Pick<RailsAccessExport, "users" | "orphanRailsUserIds">,
   ops: readonly DeltaOp[],
   snapshot: CbSnapshot,
 ): BlockedOps {
@@ -215,6 +241,7 @@ export function blockedOps(
     onEmptied: ops
       .filter((op) => onEmptied.has(op.key) || bringsPlaceholder(op))
       .map((op) => op.key),
+    onChangedByHand: opsOnChangedByHand(railsExport, ops, snapshot),
   };
 }
 
