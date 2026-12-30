@@ -1,6 +1,6 @@
 import { normalizeSuppressionEmail } from "@egghead/core/erasure-suppression";
 import { z } from "zod";
-import { reportId, reportsEnabled, type Report } from "../marketing/report";
+import { reportAddress, reportId, reportsEnabled, type Report } from "../marketing/report";
 import { marketingEnabled, maySendMarketing, type MarketingPerson } from "../marketing/opt-out";
 
 export const reportSources = {
@@ -27,20 +27,22 @@ export async function identifyCustomerIo<T>(
   return { status: "identified", result: await input.identify() } as const;
 }
 
+const flag = z.union([z.boolean(), z.enum(["true", "false"])]);
 const customer = z.object({
+  unsubscribed: flag.nullish(),
   id: z.string().nullish(),
   cio_id: z.string().nullish(),
   email: z.string().nullish(),
   attributes: z.object({
+    unsubscribed: flag.nullish(),
     email: z.string().nullish(),
     cio_subscription_preferences: z.unknown().optional(),
   }),
 });
 const results = z.object({ results: z.array(z.object({ cio_id: z.string() })) });
 const preferences = z.object({
-  channels: z
-    .object({ email: z.union([z.boolean(), z.enum(["true", "false"])]).optional() })
-    .optional(),
+  channels: z.object({ email: flag.optional() }).optional(),
+  topics: z.object({ topic_5: flag.optional(), topic_6: flag.optional() }).optional(),
 });
 
 async function readCustomer(path: string): Promise<unknown> {
@@ -57,44 +59,91 @@ async function readCustomer(path: string): Promise<unknown> {
   return response.json();
 }
 
-async function profile(id: string, providerId: boolean) {
+async function profile(id: string, providerId: boolean): Promise<z.infer<typeof customer> | null> {
   if (!id) return null;
   if (!reportId(id)) throw new Error("Invalid profile");
   const result = await readCustomer(
     "/" + encodeURIComponent(id) + "/attributes" + (providerId ? "?id_type=cio_id" : ""),
   );
-  return result === null ? null : z.object({ customer }).parse(result).customer;
+  if (result === null) return null;
+  const found = z.object({ customer }).parse(result).customer;
+  return { ...found, cio_id: found.cio_id ?? (providerId ? id : undefined) };
 }
 
 async function byEmail([email, ...others]: string[]): Promise<z.infer<typeof customer> | null> {
   if (!email) return null;
-  const list = results.parse(await readCustomer("?email=" + encodeURIComponent(email))).results;
+  const result = await readCustomer("?email=" + encodeURIComponent(email));
+  if (result === null) return byEmail(others);
+  const list = results.parse(result).results;
   if (list.length > 1) throw new Error("Ambiguous address");
   const match = list[0];
   return match ? profile(match.cio_id, true) : byEmail(others);
 }
 
-/** A preference notice doesn't say which channel or topic changed. Read only. */
-export async function emailOff(report: Report) {
-  const found =
-    (await profile(report.contact, false)) ??
-    (await profile(report.profile, true)) ??
-    (await byEmail([
-      ...new Set(report.addresses.flatMap((value) => [value, normalizeSuppressionEmail(value)])),
-    ]));
-  if (!found) return null;
+function choice(found: z.infer<typeof customer>) {
+  if (
+    [found.unsubscribed, found.attributes.unsubscribed].some(
+      (value) => value === true || value === "true",
+    )
+  )
+    return "off";
   const raw = found.attributes.cio_subscription_preferences;
-  if (raw == null || raw === "") return null;
-  const flag = preferences.parse(typeof raw === "string" ? JSON.parse(raw) : raw).channels?.email;
-  if (flag !== false && flag !== "false") return null;
-  const email = found.email ?? found.attributes.email;
+  if (raw == null || raw === "") return "unchanged";
+  const { channels, topics } = preferences.parse(typeof raw === "string" ? JSON.parse(raw) : raw);
+  if (channels?.email === false || channels?.email === "false") return "off";
+  const count = [topics?.topic_5, topics?.topic_6].filter(
+    (value) => value === false || value === "false",
+  ).length;
+  if (count === 2) return "off";
+  return count === 1 ? "partial" : "unchanged";
+}
+
+/** Read the named profile too if the contact lookup doesn't confirm it. */
+export async function readPreference(report: Report) {
+  const contactMatch = await profile(report.contact, false);
+  const profileMatch =
+    report.profile && contactMatch?.cio_id !== report.profile
+      ? await profile(report.profile, true)
+      : null;
+  const matches = [contactMatch, profileMatch].filter((found) => found !== null);
+  if (!matches.length) {
+    const fallback = await byEmail([
+      ...new Set(report.addresses.flatMap((value) => [value, normalizeSuppressionEmail(value)])),
+    ]);
+    if (!fallback) return { status: "missing" } as const;
+    matches.push(fallback);
+  }
+  const contacts = [
+    ...new Set([report.contact, ...matches.map((found) => reportId(found.id))].filter(Boolean)),
+  ];
+  const profiles = [
+    ...new Set([report.profile, ...matches.map((found) => reportId(found.cio_id))].filter(Boolean)),
+  ];
+  const addresses = [
+    ...report.addresses,
+    ...matches.flatMap((found) =>
+      [reportAddress(found.email), reportAddress(found.attributes.email)].filter(Boolean),
+    ),
+  ];
+  const choices = new Set(matches.map(choice));
+  const conflict =
+    contacts.length > 1 ||
+    profiles.length > 1 ||
+    new Set(addresses.map(normalizeSuppressionEmail)).size > 1;
+  if (!choices.has("off")) {
+    if (choices.has("partial")) console.info("marketing_report count=1 single_topic_off");
+    return { status: "unchanged", conflict } as const;
+  }
   return {
-    ...report,
-    contact: reportId(found.id, report.contact).toLowerCase(),
-    profile: reportId(found.cio_id, report.profile),
-    addresses:
-      email && email.includes("@") && email.length <= 254
-        ? [...report.addresses, email]
-        : report.addresses,
-  };
+    status: "refused",
+    report: {
+      ...report,
+      kind: "preferences",
+      contacts,
+      profiles,
+      addresses,
+      contact: contacts[0] ?? "",
+      profile: profiles[0] ?? "",
+    },
+  } as const;
 }

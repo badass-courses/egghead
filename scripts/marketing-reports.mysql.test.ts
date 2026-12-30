@@ -4,9 +4,10 @@ import { after, beforeEach, test } from "node:test";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { drizzle } from "drizzle-orm/mysql2";
 import { ne } from "drizzle-orm";
-import mysql from "mysql2/promise";
+import mysql, { type PoolConnection, type RowDataPacket } from "mysql2/promise";
 import { assertLocalDockerDatabaseUrl } from "../apps/web/src/db/local-docker";
 import { marketingOptOut as stops } from "../apps/web/src/db/marketing-opt-out";
+import { readPreference } from "../apps/web/src/coursebuilder/customer-io";
 import { markerRow } from "../apps/web/src/marketing/marker";
 import { parseReport } from "../apps/web/src/marketing/report";
 import { saveReport } from "../apps/web/src/marketing/report-save";
@@ -29,7 +30,7 @@ const email = "member@example.invalid";
 const hash = await suppressionHmac(email, key);
 const data = { customer_id: contact, email_address: email, cio_id: "provider" };
 const now = Math.floor(Date.now() / 1000);
-const click = new Date(now * 1000 + 100);
+const click = new Date((now - 5) * 1000 + 100);
 const rows = () => db.select().from(stops).where(ne(stops.kind, "key")).orderBy(stops.kind);
 await pool.query(
   readFileSync(
@@ -111,26 +112,91 @@ void test("an older direct unsubscribe for a known recipient counts even if it a
   assert.equal(await saveReport(db, report({ ...data, recipient: email }, now - 86400)), "saved");
   assert.equal((await rows()).filter((r) => !r.endedAt).length, 3);
 });
-void test("without a matched recipient an earlier echo cannot overturn the last click", async () => {
+void test("only an earlier echo without a recipient can be ignored after a click", async () => {
   await clicked();
-  assert.equal(await saveReport(db, report(data, now - 1)), "older");
-  assert.equal(
-    await saveReport(
-      db,
-      report({ recipient: "unknown@example.invalid", customer_id: contact }, now - 1),
-    ),
-    "older",
-  );
+  assert.equal(await saveReport(db, report(data, now - 6)), "older");
   assert.equal((await rows()).length, 1);
+  await mapInOrder(["unknown@example.invalid", "malformed"], async (recipient) => {
+    const event = report({ recipient, customer_id: contact }, now - 6, recipient);
+    assert.equal(await saveReport(db, event), "saved");
+  });
+  assert.equal((await rows()).filter((r) => !r.endedAt).length, 3);
 });
-for (const timestamp of [now, 1, now + 86400, null, "not-a-time", true]) {
+void test("an unknown recipient counts even if the contact already has a refusal", async () => {
+  await saveReport(db, report({ customer_id: contact }));
+  const recipient = "unknown@example.invalid";
+  const event = report(
+    { recipient, customer_id: contact.toUpperCase(), cio_id: "new" },
+    now,
+    "direct",
+  );
+  assert.equal(await saveReport(db, event), "saved");
+  assert.deepEqual(
+    (await rows()).filter((r) => r.eventKey === event.key).map((r) => r.identifier),
+    [await suppressionHmac(recipient, key), "new", contact],
+  );
+});
+for (const complete of [false, true]) {
   void test(
-    "an echo in the click second or without a reliable time counts (" + String(timestamp) + ")",
-    async () => {
-      await clicked();
-      assert.equal(await saveReport(db, report(data, timestamp)), "saved");
+    "global unsubscribe with empty choices when every identity is covered: " + String(complete),
+    async (t) => {
+      process.env["CUSTOMERIO_APP_API_KEY"] = "synthetic-reader";
+      t.mock.method(globalThis, "fetch", async () =>
+        Response.json({
+          customer: {
+            id: contact,
+            cio_id: "provider",
+            unsubscribed: true,
+            attributes: { email, cio_subscription_preferences: {} },
+          },
+        }),
+      );
+      await saveReport(db, report(complete ? data : { customer_id: contact }));
+      const event = await readPreference(
+        report(data, now, "second", "cio_subscription_preferences_changed"),
+      );
+      assert.equal(event.status, "refused");
+      assert.equal(await saveReport(db, event.report), complete ? "covered" : "saved");
+      assert.equal((await rows()).length, complete ? 3 : 4);
     },
   );
+}
+
+void test("a case mismatch on lookup stays separate even though contacts are stored lowercase", async () => {
+  const event = {
+    ...report(data, now, "case", "cio_subscription_preferences_changed"),
+    contacts: [contact, contact.toUpperCase()],
+  };
+  assert.equal(await saveReport(db, event), "conflict");
+  const saved = await rows();
+  assert.deepEqual(
+    saved.map((row) => row.identifier),
+    [hash, "provider", contact],
+  );
+  assert.equal(new Set(saved.map((row) => row.eventKey)).size, 3);
+});
+
+for (const offset of [0, 1]) {
+  void test("an echo " + offset + " seconds after a click needs a delayed read", async () => {
+    await clicked();
+    assert.equal(await saveReport(db, report(data, now - 5 + offset)), "recheck");
+    assert.equal((await rows()).length, 1);
+  });
+}
+void test("a late echo still checks a click near its timestamp, while a later refusal counts", async () => {
+  await clicked();
+  await db
+    .update(stops)
+    .set({ endedAt: new Date((now - 3600) * 1000) })
+    .where(ne(stops.kind, "key"));
+  assert.equal(await saveReport(db, report(data, now - 3001)), "recheck");
+  assert.equal(await saveReport(db, report(data, now - 2999)), "saved");
+});
+for (const timestamp of [1, now + 86400, null, "not-a-time", true]) {
+  void test("an echo without a reliable time counts (" + String(timestamp) + ")", async () => {
+    await clicked();
+    assert.equal(await saveReport(db, report(data, timestamp)), "saved");
+  });
 }
 for (const [kind, identifier] of [
   ["user", "member"],
@@ -151,23 +217,32 @@ for (const [kind, identifier] of [
     assert.equal((await rows()).length, 1);
   });
 }
-void test("a preference check waits after a recent click, then asks about the current channel again", async () => {
+void test("an unconfirmed click still waits after ten minutes and only its own confirmation counts", async () => {
   await clicked();
   const event = report(data, now - 86400, "preference", "cio_subscription_preferences_changed");
-  assert.equal(await saveReport(db, event), "recent");
+  assert.equal(await saveReport(db, event), "recheck");
   await db
     .update(stops)
     .set({ endedAt: new Date(Date.now() - 601000) })
     .where(ne(stops.kind, "key"));
-  assert.equal(await saveReport(db, event), "saved");
+  assert.equal(await saveReport(db, event), "recheck");
+  assert.equal(await saveReport(db, event, undefined, { confirmedRestartKey: "other" }), "recheck");
+  assert.equal((await rows()).length, 1);
+  assert.equal(await saveReport(db, event, undefined, { confirmedRestartKey: "earlier" }), "saved");
+  assert.equal((await rows()).filter((row) => !row.endedAt).length, 3);
 });
-void test("conflicting addresses stay apart from the contact and return one conflict on repeated delivery", async () => {
+void test("a later unsubscribe with a recipient takes effect while a restart is pending", async () => {
+  await clicked();
+  assert.equal(await saveReport(db, report({ ...data, recipient: email })), "saved");
+  assert.equal((await rows()).filter((row) => !row.endedAt).length, 3);
+});
+void test("conflicting addresses stay apart from the contact and repeat the alert without adding records", async () => {
   const event = report({ ...data, recipient: "other@example.invalid" });
   const outcomes = await mapInOrder(Array.from({ length: 5 }), () => saveReport(db, event));
-  assert.deepEqual(outcomes, ["conflict", "replay", "replay", "replay", "replay"]);
+  assert.deepEqual(outcomes, Array(5).fill("conflict"));
   const saved = await rows();
   assert.equal(saved.length, 4);
-  assert.equal(new Set(saved.map((r) => r.eventKey)).size, 3);
+  assert.equal(new Set(saved.map((r) => r.eventKey)).size, 4);
   assert.ok(saved.every((r) => r.source === "customerio-conflict" && r.kind !== "user"));
 });
 void test("a failed address write rolls back the whole conflict and a retry can save it", async () => {
@@ -235,3 +310,141 @@ void test("a disabled list, wrong key or expired request cannot leave a partial 
   await assert.rejects(saveReport(db, event, AbortSignal.abort()));
   assert.deepEqual(await rows(), []);
 });
+
+void test("an address linked to other numbers keeps each reported identity separate", async () => {
+  await db.insert(stops).values([
+    {
+      id: "linked",
+      kind: "address",
+      identifier: hash,
+      source: "customerio-link",
+      eventKey: "old",
+      refusedAt: new Date(),
+    },
+    {
+      id: "other",
+      kind: "contact",
+      identifier: "different",
+      source: "mail-page",
+      eventKey: "old",
+      refusedAt: new Date(),
+    },
+  ]);
+  const event = report({ ...data, recipient: email });
+  assert.equal(await saveReport(db, event), "conflict");
+  assert.equal(await saveReport(db, event), "conflict");
+  const saved = (await rows()).filter((r) => r.source === "customerio-conflict");
+  assert.deepEqual(
+    saved.map((r) => r.identifier),
+    [hash, "provider", contact],
+  );
+  assert.equal(new Set(saved.map((r) => r.eventKey)).size, 3);
+});
+
+void test("a preference read with different IDs keeps all identities separate, even on retry", async () => {
+  const event = {
+    ...report(data, now, "notice", "cio_subscription_preferences_changed"),
+    contacts: [contact, "another"],
+    profiles: ["provider", "different"],
+  };
+  assert.equal(await saveReport(db, event), "conflict");
+  assert.equal(await saveReport(db, event), "conflict");
+  const saved = await rows();
+  assert.deepEqual(
+    saved.map((r) => r.identifier).toSorted(),
+    [hash, "provider", "different", contact, "another"].toSorted(),
+  );
+  assert.equal(new Set(saved.map((r) => r.eventKey)).size, 5);
+  assert.ok(saved.every((r) => r.source === "customerio-conflict"));
+});
+
+async function waitForUserLock(owner: PoolConnection, receiver: PoolConnection) {
+  const deadline = Date.now() + 5000;
+  async function observe(): Promise<string> {
+    const [waiting] = await owner.execute<RowDataPacket[]>(
+      "SELECT trx_isolation_level AS level FROM information_schema.innodb_trx WHERE trx_mysql_thread_id=? AND trx_state='LOCK WAIT'",
+      [receiver.threadId],
+    );
+    if (waiting[0]) return String(waiting[0]["level"]);
+    if (Date.now() > deadline) assert.fail("Expected the receiver to wait for the second member");
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    return observe();
+  }
+  return observe();
+}
+
+for (const isolation of ["READ COMMITTED", "REPEATABLE READ"]) {
+  void test("different events can be inserted together under " + isolation, async () => {
+    const connections = await Promise.all(Array.from({ length: 5 }, () => pool.getConnection()));
+    try {
+      const outcomes = await Promise.all(
+        connections.map(async (connection, index) => {
+          await connection.query("SET SESSION TRANSACTION ISOLATION LEVEL " + isolation);
+          return saveReport(
+            drizzle(connection),
+            report({ customer_id: "contact-" + index }, now, "event-" + index),
+            undefined,
+            { retries: 0 },
+          );
+        }),
+      );
+      assert.deepEqual(outcomes, Array(5).fill("saved"));
+      assert.equal((await rows()).length, 5);
+    } finally {
+      for (const connection of connections) connection.destroy();
+    }
+  });
+
+  void test(
+    "two addresses lock both members before checking deletion under " + isolation,
+    async () => {
+      const second = "second@example.invalid";
+      const owner = await pool.getConnection();
+      const receiver = await pool.getConnection();
+      const log: string[] = [];
+      const reporting = drizzle(receiver, {
+        logger: {
+          logQuery: (query) => {
+            log.push(query);
+          },
+        },
+      });
+      let delivery;
+      try {
+        await owner.query("INSERT INTO egghead_User VALUES ('second', ?)", [second]);
+        await Promise.all(
+          [owner, receiver].map((connection) =>
+            connection.query("SET SESSION TRANSACTION ISOLATION LEVEL " + isolation),
+          ),
+        );
+        await owner.beginTransaction();
+        await owner.query("SELECT id FROM egghead_User WHERE email=? FOR UPDATE", [second]);
+        delivery = saveReport(reporting, report({ ...data, recipient: second }), undefined, {
+          retries: 0,
+        });
+        const level = await waitForUserLock(owner, receiver);
+        assert.equal(level, "READ COMMITTED");
+        assert.equal(log.filter((line) => line.includes("egghead_User")).length, 2);
+        assert.equal(
+          log.some((line) => line.includes("egghead_ErasureSuppression")),
+          false,
+        );
+        await owner.execute("INSERT INTO egghead_ErasureSuppression VALUES (?,NULL)", [
+          await suppressionHmac(second, block),
+        ]);
+        await owner.commit();
+        assert.equal(await delivery, "conflict");
+        assert.deepEqual(
+          (await rows()).map((r) => r.identifier),
+          [hash, "provider", contact],
+        );
+      } finally {
+        await owner.rollback();
+        await delivery?.catch(() => undefined);
+        await owner.query("DELETE FROM egghead_User WHERE id='second'");
+        owner.destroy();
+        receiver.destroy();
+      }
+    },
+  );
+}

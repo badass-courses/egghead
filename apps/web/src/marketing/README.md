@@ -208,7 +208,12 @@ Read-only hosts always refuse it. This setting never opens the mail pages,
 changes a provider profile or enables sends.
 
 Before enabling, check the list switch, marker, erasure key and database
-permissions. Use a separate reporting webhook with its own
+permissions. Stop the old service's writes to Customer.io and drain pending
+writes first. Otherwise automated marks from past deletions can look like
+new choices. An earlier start requires a separate review path for those
+recipientless reports. This receiver has no such path yet.
+
+Use a separate reporting webhook with its own
 `CUSTOMERIO_WEBHOOK_SIGNING_KEY` and a read-only `CUSTOMERIO_APP_API_KEY`.
 Set `EGGHEAD_MARKETING_CIO_REPORTS=true`, verify that Inngest registered
 `marketing-preference-check`, then direct the second webhook here. Keep the
@@ -223,21 +228,36 @@ drain pending checks and unset the switch. A disabled webhook misses events.
   first failure's deadline, even if later attempts give a later date.
 - A missing or blank metric counts as an unsubscribe. Save a contact ID,
   a profile ID or a keyed address hash even if there is no member.
-  A direct unsubscribe for a known recipient counts even when it predates
-  a click to resume and arrives later. Without that match, an existing
-  refusal covers an echo. Ignore an older echo only for a reliable time
-  strictly before the second of a recorded click. Ties favor the refusal.
-  A retry of the same saved event never reopens it.
-- The receiver never assigns an account. Conflicting addresses or a
-  conflict with a proven link get separate records and one
-  `marketing-report-conflict` alert. Check the provider before linking.
-  An event without usable identity or with an unhandled metric gets 200
-  and an `identity` or `unknown` alert. Look up the event by its reference.
-  Never copy a report body into a log.
-- An unsaved refusal or failed preference handoff gets 500 for retry.
-  A committed refusal needs no job for acknowledgement. The request
-  budget is 3.5 seconds. The preference job uses an encrypted lookup,
-  reads by contact ID, provider ID or address, and saves only if the
-  email channel is off. After a recent click it waits ten minutes and
-  reads again. On `marketing-report-preference`, check the reader and
-  retry the job. A topic change alone neither stops nor restarts mail.
+  A recipient makes it a direct unsubscribe, even for an unknown address
+  or a late report that predates a click to resume. Store every usable
+  identifier. A retry of the same saved event never reopens it.
+- A report without a recipient may repeat our own mark. An open refusal
+  covers that echo. Ignore an older echo only for a reliable time before
+  the second of the last recorded click. From that second through the next
+  ten minutes, queue a fresh check after ten minutes, even on late delivery.
+  An uncertain timestamp alone never cancels a refusal.
+- The receiver never assigns an account. When addresses, proven links or
+  profile IDs disagree, keep each identity in a separate event. A conflict
+  repeats the `marketing-report-conflict` alert on retry. Review by event
+  reference. Never link those rows automatically or log the report body.
+- A report with no usable identity or an unhandled metric gets 200 and a
+  `marketing-report-identity` or `marketing-report-unknown` alert. A missing
+  profile also raises the identity alert. On `marketing-report-blocked`,
+  check the deletion record. Leave the address out of the list.
+- An unsaved refusal or failed job handoff gets 500 for retry. A committed
+  refusal needs no job for acknowledgement. The request budget is 3.5
+  seconds. Bodies over 256 KiB get 413 without an alert.
+- The job receives an encrypted lookup and a safe event reference. It
+  reads the current profile by contact ID, profile ID or address. A global
+  unsubscribe, a disabled email channel or both topics explicitly off
+  counts as a refusal. One disabled topic alone adds a count to the log.
+  Missing and empty choices alone change nothing. These checks never
+  restart mail. A preference refusal is covered only when every identifier
+  already has an open row.
+- After a click to resume, a provider flag may still reflect our last
+  write. The job waits ten minutes and checks again. Only confirmation
+  of that specific restart can settle it. This draft supplies no such
+  confirmation. If retries run out, review `marketing-restart-unconfirmed`
+  by event reference. Direct unsubscribes still count immediately.
+  For other job failures, check the reader and retry the event named by
+  `marketing-report-preference`.

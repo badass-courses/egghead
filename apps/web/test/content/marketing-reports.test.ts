@@ -11,13 +11,22 @@ const api = vi.hoisted(() => ({
   db: vi.fn(),
   fetch: vi.fn(),
   alarm: vi.fn(),
+  info: vi.fn(),
+  after: vi.fn(),
+  failure: async (_input: unknown) => {
+    throw new Error("Missing failure handler");
+  },
 }));
+vi.mock("next/server", () => ({ after: api.after }));
 vi.mock("../../src/db/adapter", () => ({ getEggheadDatabase: api.db }));
 vi.mock("../../src/marketing/report-save", () => ({ saveReport: api.save }));
 vi.mock("../../src/inngest/client", () => ({
   inngest: {
     send: api.send,
-    createFunction: (_opts: unknown, _trigger: unknown, run: unknown) => run,
+    createFunction: (opts: { onFailure: typeof api.failure }, _trigger: unknown, run: unknown) => {
+      api.failure = opts.onFailure;
+      return run;
+    },
   },
 }));
 
@@ -52,13 +61,14 @@ beforeEach(() => {
   vi.stubEnv("CUSTOMERIO_WEBHOOK_SIGNING_KEY", signingKey);
   vi.stubEnv("CUSTOMERIO_APP_API_KEY", "fixture-reader");
   vi.stubGlobal("fetch", api.fetch);
+  vi.spyOn(console, "info").mockImplementation(api.info);
   vi.spyOn(console, "error").mockImplementation(api.alarm);
   api.send.mockResolvedValue({ ids: ["queued"] });
   api.save.mockResolvedValue("saved");
   api.db.mockReturnValue({});
 });
 afterEach(() => {
-  const logs = JSON.stringify(api.alarm.mock.calls);
+  const logs = JSON.stringify([api.alarm.mock.calls, api.info.mock.calls]);
   vi.restoreAllMocks();
   vi.resetAllMocks();
   vi.unstubAllEnvs();
@@ -155,6 +165,7 @@ it("answers inside four seconds when the database stalls", async () => {
   await vi.advanceTimersByTimeAsync(3900);
   expect((await answer).status).toBe(500);
   expect(api.save.mock.calls[0]?.[2].aborted).toBe(true);
+  expect(api.after).toHaveBeenCalledWith(expect.any(Promise));
 });
 it("also bounds a stalled upload and a stalled preference handoff", async () => {
   vi.useFakeTimers();
@@ -167,13 +178,56 @@ it("also bounds a stalled upload and a stalled preference handoff", async () => 
   expect(api.save).not.toHaveBeenCalled();
   expect(api.send).toHaveBeenCalledOnce();
 });
-it("reports a conflict on the first save alone", async () => {
-  api.save.mockResolvedValueOnce("conflict").mockResolvedValue("replay");
+it("a conflict retried after a lost commit acknowledgement still raises the alarm", async () => {
+  api.save.mockRejectedValueOnce(new Error("lost acknowledgement")).mockResolvedValue("conflict");
+  expect((await POST(signed(base))).status).toBe(500);
   expect((await POST(signed(base))).status).toBe(200);
-  expect((await POST(signed(base))).status).toBe(200);
-  expect(api.alarm).toHaveBeenCalledExactlyOnceWith(
+  expect(api.alarm).toHaveBeenCalledWith(
     expect.stringContaining("marketing-report-conflict event=test-notice"),
   );
+});
+it("alerts for a blocked address in both the request and the worker", async () => {
+  api.save.mockResolvedValue("blocked");
+  const onlyAddress = { recipient: address };
+  expect((await POST(signed({ ...base, data: onlyAddress }))).status).toBe(200);
+  api.fetch
+    .mockResolvedValueOnce(Response.json({ results: [{ cio_id: profile }] }))
+    .mockResolvedValueOnce(
+      Response.json({ customer: { attributes: { email: address, unsubscribed: true } } }),
+    );
+  await POST(signed({ ...preferences, data: onlyAddress }));
+  await checkPreference(api.send.mock.calls[0]?.[0].data.payload);
+  expect(api.alarm).toHaveBeenCalledTimes(2);
+  expect(api.alarm).toHaveBeenNthCalledWith(
+    1,
+    expect.stringContaining("marketing-report-blocked event=test-notice"),
+  );
+  expect(api.alarm).toHaveBeenNthCalledWith(
+    2,
+    expect.stringContaining("marketing-report-blocked event=test-notice"),
+  );
+});
+it("rejects both declared and streamed oversized bodies without an alarm", async () => {
+  const size = 256 * 1024;
+  const declared = signed(base);
+  declared.headers.set("content-length", String(size + 1));
+  declared.headers.delete("x-cio-signature");
+  const streamed = signed(base);
+  Object.defineProperty(streamed, "body", {
+    value: new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(size));
+        controller.enqueue(new Uint8Array(1));
+        controller.close();
+      },
+    }),
+  });
+  expect((await POST(declared)).status).toBe(413);
+  expect((await POST(streamed)).status).toBe(413);
+  expect(api.alarm).not.toHaveBeenCalled();
+  expect(api.save).not.toHaveBeenCalled();
+  expect(api.send).not.toHaveBeenCalled();
+  expect((await POST(signed(JSON.stringify(base).padEnd(size)))).status).toBe(200);
 });
 it("preference checks need durable acceptance and never put readable identity in the job", async () => {
   api.send.mockRejectedValueOnce(new Error("private")).mockResolvedValueOnce({ ids: [] });
@@ -183,7 +237,13 @@ it("preference checks need durable acceptance and never put readable identity in
   expect(api.db).not.toHaveBeenCalled();
   expect(api.fetch).not.toHaveBeenCalled();
   expect(api.send.mock.calls[0]?.[0].id).toBe(api.send.mock.calls[2]?.[0].id);
-  expect(JSON.stringify(api.send.mock.calls)).not.toMatch(/@|co_abc|synthetic-profile|test-notice/);
+  expect(JSON.stringify(api.send.mock.calls)).not.toMatch(/@|co_abc|synthetic-profile/);
+  const event = api.send.mock.calls[2]?.[0];
+  expect(event.data.reference).toBe("test-notice");
+  await api.failure({ event: { data: { event } }, error: new Error("private") });
+  expect(api.alarm).toHaveBeenCalledWith(
+    expect.stringContaining("marketing-report-preference event=test-notice"),
+  );
 });
 
 function attributes(setting: unknown) {
@@ -191,6 +251,7 @@ function attributes(setting: unknown) {
     customer: {
       id: contact,
       cio_id: profile,
+      unsubscribed: false,
       attributes: { email: address, cio_subscription_preferences: setting },
     },
   });
@@ -201,12 +262,15 @@ it.each([
   { channels: { email: true } },
   { topics: { one: false } },
   { channels: { email: "true" } },
-])("only email off counts, never a topic change (%j)", async (setting) => {
-  api.fetch.mockResolvedValueOnce(attributes(setting));
-  await POST(signed(preferences));
-  await checkPreference(api.send.mock.calls[0]?.[0].data.payload);
-  expect(api.save).not.toHaveBeenCalled();
-});
+])(
+  "an enabled channel without two explicit topic refusals stays unchanged (%j)",
+  async (setting) => {
+    api.fetch.mockResolvedValueOnce(attributes(setting));
+    await POST(signed(preferences));
+    await checkPreference(api.send.mock.calls[0]?.[0].data.payload);
+    expect(api.save).not.toHaveBeenCalled();
+  },
+);
 it.each([off, JSON.stringify({ channels: { email: "false" } })])(
   "reads by contact then profile and saves a full refusal for email off (%j)",
   async (setting) => {
@@ -248,7 +312,7 @@ it("waits after a recent click and reads again, without saving a now enabled cha
   api.fetch
     .mockResolvedValueOnce(attributes(off))
     .mockResolvedValueOnce(attributes({ channels: { email: true } }));
-  api.save.mockResolvedValueOnce("recent");
+  api.save.mockResolvedValueOnce("recheck");
   await POST(signed(preferences));
   const step = { run: (_name: string, work: () => unknown) => work(), sleep: vi.fn() };
   const run: unknown = marketingPreferenceCheck;
@@ -267,3 +331,155 @@ it("retries failed profile reads with a fixed error and rejects changed job data
   expect(api.fetch).toHaveBeenCalledOnce();
   expect(api.save).not.toHaveBeenCalled();
 });
+
+it("preserves contact case on lookup and distinguishes a missing profile from mail enabled", async () => {
+  api.fetch
+    .mockResolvedValueOnce(new Response(null, { status: 404 }))
+    .mockResolvedValueOnce(new Response(null, { status: 404 }))
+    .mockImplementation(async () => Response.json({ results: [] }));
+  const mixed = "co_MixedCase";
+  await POST(signed({ ...preferences, data: { identifiers: { ...data.identifiers, id: mixed } } }));
+  expect(await checkPreference(api.send.mock.calls[0]?.[0].data.payload)).toBe("missing");
+  expect(String(api.fetch.mock.calls[0]?.[0])).toContain("/" + mixed + "/attributes");
+  expect(api.alarm).toHaveBeenCalledExactlyOnceWith(
+    expect.stringContaining("marketing-report-identity event=test-notice"),
+  );
+  expect(api.save).not.toHaveBeenCalled();
+});
+
+it.each([
+  { unsubscribed: true, attributes: {} },
+  { attributes: { unsubscribed: "true" } },
+  {
+    attributes: {
+      unsubscribed: false,
+      cio_subscription_preferences: {
+        channels: { email: true },
+        topics: { topic_5: false, topic_6: "false" },
+      },
+    },
+  },
+])("records a global stop or both explicit topic refusals (%j)", async (customer) => {
+  api.fetch.mockResolvedValueOnce(Response.json({ customer: { cio_id: profile, ...customer } }));
+  await POST(signed(preferences));
+  expect(await checkPreference(api.send.mock.calls[0]?.[0].data.payload)).toBe("saved");
+  expect(api.save).toHaveBeenCalledOnce();
+});
+
+it.each([{ topic_5: false }, { topic_6: "false", topic_5: true }])(
+  "counts a single disabled topic without saving (%j)",
+  async (topics) => {
+    api.fetch.mockResolvedValueOnce(attributes({ topics }));
+    await POST(signed(preferences));
+    expect(await checkPreference(api.send.mock.calls[0]?.[0].data.payload)).toBe("unchanged");
+    expect(api.info).toHaveBeenCalledExactlyOnceWith("marketing_report count=1 single_topic_off");
+    expect(api.save).not.toHaveBeenCalled();
+  },
+);
+
+it("a recent echo requires acceptance and a fresh read after the wait, even if the first read would allow mail", async () => {
+  api.save.mockResolvedValueOnce("recheck").mockResolvedValueOnce("recheck");
+  api.send.mockResolvedValueOnce({ ids: [] });
+  expect((await POST(signed(base))).status).toBe(500);
+  expect((await POST(signed(base))).status).toBe(200);
+  const step = {
+    run: (_name: string, work: () => unknown) => work(),
+    sleep: vi.fn(async () => {
+      expect(api.fetch).not.toHaveBeenCalled();
+      api.fetch.mockResolvedValueOnce(
+        Response.json({ customer: { cio_id: profile, unsubscribed: true, attributes: {} } }),
+      );
+    }),
+  };
+  const run: unknown = marketingPreferenceCheck;
+  if (typeof run !== "function") throw new Error("Missing worker");
+  expect(await run({ event: api.send.mock.calls[1]?.[0], step })).toBe("saved");
+  expect(step.sleep).toHaveBeenCalledWith(expect.any(String), "10m");
+  expect(api.save).toHaveBeenLastCalledWith({}, expect.objectContaining({ kind: "preferences" }));
+});
+
+it("checks the reported profile even when the contact returns a different enabled one", async () => {
+  api.fetch
+    .mockResolvedValueOnce(
+      Response.json({
+        customer: { id: contact, cio_id: "other", attributes: { unsubscribed: false } },
+      }),
+    )
+    .mockResolvedValueOnce(attributes(off));
+  api.save.mockResolvedValueOnce("conflict");
+  await POST(signed(preferences));
+  expect(await checkPreference(api.send.mock.calls[0]?.[0].data.payload)).toBe("conflict");
+  expect(String(api.fetch.mock.calls[1]?.[0])).toContain(
+    "/" + profile + "/attributes?id_type=cio_id",
+  );
+  expect(api.save).toHaveBeenCalledWith(
+    {},
+    expect.objectContaining({ profiles: [profile, "other"] }),
+  );
+  expect(api.alarm).toHaveBeenCalledWith(
+    expect.stringContaining("marketing-report-conflict event=test-notice"),
+  );
+});
+
+it("keeps a different contact found through the address alongside the reported IDs", async () => {
+  api.fetch
+    .mockResolvedValueOnce(new Response(null, { status: 404 }))
+    .mockResolvedValueOnce(new Response(null, { status: 404 }))
+    .mockResolvedValueOnce(Response.json({ results: [{ cio_id: "other" }] }))
+    .mockResolvedValueOnce(
+      Response.json({
+        customer: { id: "different", cio_id: "other", attributes: { unsubscribed: true } },
+      }),
+    );
+  await POST(signed(preferences));
+  await checkPreference(api.send.mock.calls[0]?.[0].data.payload);
+  expect(api.save).toHaveBeenCalledWith(
+    {},
+    expect.objectContaining({ contacts: [contact, "different"], profiles: [profile, "other"] }),
+  );
+});
+
+it.each(["", null, {}, { topics: {}, channels: {} }, "{}"])(
+  "empty preference choices never change the list (%j)",
+  async (setting) => {
+    api.fetch.mockResolvedValueOnce(attributes(setting));
+    await POST(signed(preferences));
+    expect(await checkPreference(api.send.mock.calls[0]?.[0].data.payload)).toBe("unchanged");
+    expect(api.db).not.toHaveBeenCalled();
+    expect(api.info).not.toHaveBeenCalled();
+  },
+);
+it("a disagreement without a refusal alerts without writing", async () => {
+  api.fetch.mockResolvedValueOnce(
+    Response.json({ customer: { id: "other", cio_id: profile, attributes: {} } }),
+  );
+  await POST(signed(preferences));
+  expect(await checkPreference(api.send.mock.calls[0]?.[0].data.payload)).toBe("unchanged");
+  expect(api.db).not.toHaveBeenCalled();
+  expect(api.alarm).toHaveBeenCalledExactlyOnceWith(
+    expect.stringContaining("marketing-report-conflict event=test-notice"),
+  );
+});
+
+it.each([base, preferences])(
+  "a restart still pending after the wait retries and then alerts with a reference",
+  async (input) => {
+    api.fetch.mockImplementation(async () =>
+      Response.json({ customer: { cio_id: profile, unsubscribed: true, attributes: {} } }),
+    );
+    api.save.mockResolvedValue("recheck");
+    expect((await POST(signed(input))).status).toBe(200);
+    const step = { run: (_name: string, work: () => unknown) => work(), sleep: vi.fn() };
+    const run: unknown = marketingPreferenceCheck;
+    if (typeof run !== "function") throw new Error("Missing worker");
+    const event = api.send.mock.calls[0]?.[0];
+    const error: unknown = await run({ event, step }).catch((reason: unknown) => reason);
+    expect(error).toBeInstanceOf(Error);
+    expect(step.sleep).toHaveBeenCalledWith(expect.any(String), "10m");
+    expect(api.alarm).not.toHaveBeenCalled();
+    await api.failure({ event: { data: { event } }, error });
+    expect(api.alarm).toHaveBeenCalledExactlyOnceWith(
+      expect.stringContaining("alert=marketing-restart-unconfirmed event=test-notice"),
+    );
+  },
+);

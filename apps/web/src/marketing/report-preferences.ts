@@ -1,5 +1,5 @@
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
-import { emailOff } from "../coursebuilder/customer-io";
+import { readPreference } from "../coursebuilder/customer-io";
 import { getEggheadDatabase } from "../db/adapter";
 import { eventDigest, marketingEnabled } from "./opt-out";
 import { reportAlert, reportsEnabled, type Report } from "./report";
@@ -28,10 +28,18 @@ function openPreference(payload: string): Report {
 export async function checkPreference(payload: string) {
   try {
     if (!reportsEnabled() || !marketingEnabled()) throw new Error();
-    const report = await emailOff(openPreference(payload));
-    if (!report) return "unchanged";
-    const result = await saveReport(getEggheadDatabase(), report);
-    if (result === "conflict") reportAlert("conflict", report);
+    const report = openPreference(payload);
+    const current = await readPreference(report);
+    if (current.status === "missing") {
+      reportAlert("identity", report);
+      return "missing";
+    }
+    if (current.status === "unchanged") {
+      if (current.conflict) reportAlert("conflict", report);
+      return "unchanged";
+    }
+    const result = await saveReport(getEggheadDatabase(), current.report);
+    if (result === "conflict" || result === "blocked") reportAlert(result, report);
     return result;
   } catch {
     // HTTP and database errors may contain the address or the full query.

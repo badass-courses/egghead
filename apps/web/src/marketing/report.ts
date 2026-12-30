@@ -1,4 +1,3 @@
-import { normalizeSuppressionEmail } from "@egghead/core/erasure-suppression";
 import { isReadOnlyBeta } from "../runtime";
 import { eventDigest, validIdentifier } from "./opt-out";
 
@@ -6,7 +5,9 @@ export const reportsEnabled = () =>
   process.env["EGGHEAD_MARKETING_CIO_REPORTS"] === "true" && !isReadOnlyBeta();
 
 export type MarketingReportEvents = {
-  "egghead/marketing.preferences": { data: { payload: string } };
+  "egghead/marketing.preferences": {
+    data: { payload: string; reference: string; delayed: boolean };
+  };
 };
 
 function fields(value: unknown): Record<string, unknown> {
@@ -27,7 +28,7 @@ export function reportId(...values: unknown[]) {
   return values.map(text).find((id) => validIdentifier.test(id) && id !== "." && id !== "..") ?? "";
 }
 
-function address(value: unknown) {
+export function reportAddress(value: unknown) {
   const email = text(value).trim();
   return email.length <= 254 && /^[^\s@,;]+@[^\s@,;]+$/.test(email) ? email : "";
 }
@@ -68,25 +69,29 @@ export function parseReport(raw: Buffer) {
   const reference = /^[a-zA-Z0-9_-]{1,100}$/.test(event) ? event : key;
   const data = fields(report["data"]);
   const ids = fields(data["identifiers"]);
-  const recipient = address(data["recipient"]);
+  const recipient = reportAddress(data["recipient"]);
   const addresses = [
-    ...new Set([recipient, address(data["email_address"]), address(ids["email"])].filter(Boolean)),
+    ...new Set(
+      [recipient, reportAddress(data["email_address"]), reportAddress(ids["email"])].filter(
+        Boolean,
+      ),
+    ),
   ];
-  const contact = reportId(ids["id"], data["customer_id"]).toLowerCase();
+  const contact = reportId(ids["id"], data["customer_id"]);
   const profile = reportId(ids["cio_id"], data["cio_id"]);
   return {
     key,
     reference,
     contact,
     profile,
-    recipient: normalizeSuppressionEmail(recipient),
+    direct: Boolean(text(data["recipient"]).trim()),
     addresses,
     time: eventTime(report["timestamp"]),
     kind: kind(report["metric"]),
   };
 }
 
-export function reportAlert(reason: string, report: Report) {
+export function reportAlert(reason: string, report: Pick<Report, "reference">) {
   console.error(
     "marketing_report count=1 alert=marketing-report-" + reason + " event=" + report.reference,
   );
