@@ -192,6 +192,7 @@ function database() {
       users: {
         findFirst: () => ({
           id: "next",
+          name: "Next Author",
           roles: [
             {
               active: true,
@@ -687,7 +688,11 @@ describe("CourseBuilder publication and device edits", () => {
       },
       writePostInstructor: async () => {
         signIn("staff", "admin");
-        await writePostInstructor("lesson", "next");
+        await writePostInstructor("lesson", "next", {
+          userId: "staff",
+          tokenId: "device",
+          actorLabel: "test",
+        });
       },
       deleteCourseBuilderResource: () => deletePost("lesson"),
     };
@@ -780,6 +785,20 @@ describe("CourseBuilder publication and device edits", () => {
     mocks.remove.mockRejectedValueOnce(new Error("index offline"));
     expect((await remove("lesson")).status).toBe(500);
     expect(resource("lesson")?.deletedAt).toBeInstanceOf(Date);
+  });
+
+  it("uses the same post list and permissions for HEAD as GET without an id or slug", async () => {
+    // Next routes HEAD to GET and drops the body when it sends the response.
+    const list = (method: "GET" | "HEAD") =>
+      GET(new NextRequest("https://builder.test/api/posts", { method }));
+    const get = await list("GET");
+    const head = await list("HEAD");
+    expect(get.status).toBe(200);
+    expect(head.status).toBe(get.status);
+    expect(head.headers.get("content-type")).toBe(get.headers.get("content-type"));
+    signIn("reader", "learner");
+    expect((await list("GET")).status).toBe(401);
+    expect((await list("HEAD")).status).toBe(401);
   });
 
   it("pauses publication and structure independently and still allows device reads", async () => {

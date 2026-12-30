@@ -264,6 +264,33 @@ it.each(['admin', 'contributor'])('signs in an active %s exactly once and rechec
 	expect((await builderHome())?.headers.get('location')).toContain('/login')
 })
 
+it('keeps each staff link with its own request when two sign-ins overlap', async () => {
+	const other = { ...user, id: 'second', email: 'second@example.test' }
+	function staff(row: typeof user) {
+		fixture.users.mockResolvedValue([row])
+		fixture.lookup.mockResolvedValue(row)
+		fixture.roles.mockResolvedValue([assignment('admin', row.id)])
+	}
+
+	// Finish the second request while the first is still storing its link.
+	fixture.store.mockImplementationOnce(async (value: VerificationToken) => {
+		staff(other)
+		await requestLink('/activate', other.email)
+		staff(user)
+		return value
+	})
+	await requestLink('/')
+
+	const deliveries = fixture.send.mock.calls.map(([mail]) => {
+		const link = new URL(mail.componentProps.url)
+		return [mail.To, link.searchParams.get('email'), link.searchParams.get('callbackUrl')]
+	})
+	expect(deliveries).toEqual([
+		[other.email, other.email, origin + '/activate'],
+		[email, email, origin + '/'],
+	])
+})
+
 it('refuses expired links', async () => {
 	await requestLink()
 	if (!stored) throw new Error('Missing verification row')

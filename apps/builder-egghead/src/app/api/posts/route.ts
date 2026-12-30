@@ -22,7 +22,8 @@ async function posts(request: NextRequest) {
   if (!identity.user) return unauthorized();
 
   const { searchParams } = request.nextUrl;
-  if (request.method === "GET" && !searchParams.has("id") && !searchParams.has("slug")) {
+  const read = request.method === "GET" || request.method === "HEAD";
+  if (read && !searchParams.has("id") && !searchParams.has("slug")) {
     if (identity.ability.cannot("read", "Content")) return unauthorized();
     return NextResponse.json(await getAllPostsForUser(identity.user.id), { headers: corsHeaders });
   }

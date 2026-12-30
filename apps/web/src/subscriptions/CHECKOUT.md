@@ -470,14 +470,9 @@ change DNS, grant team seats or replace imported subscription grants.
 ### Payment service and cancellation
 
 The Stripe write credential stays in the existing CourseBuilder builder
-project. Keep Vercel protection enabled. Both instructor forms use the
-same-origin `/invites/respond` handler. Page actions require an editor.
-Anyone with an invitation already open during the deploy may need to reload
-the original link and reenter unsaved fields. Acceptance is single-use.
-The handler checks the invited address and expiry. The profile event has
-a stable ID and the worker checks the verified state again.
+project. Keep Vercel protection enabled. Page actions require an editor.
 
-After verifying sign-in, invitation handling and the staff access rules, allow the
+After verifying sign-in and the staff access rules, allow the
 egghead-web production project to call the builder production project.
 Verify the rule scope, including rejection of preview sources. The rule
 spans the project. The staff area must keep its editor check. Removing

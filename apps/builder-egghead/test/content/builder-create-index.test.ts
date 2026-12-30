@@ -65,6 +65,7 @@ vi.mock("@/db", () => ({
   courseBuilderAdapter: {},
 }));
 
+const staffAudit = { userId: "staff", tokenId: "device", actorLabel: "test" };
 const now = new Date("2026-12-01T00:00:00Z");
 const defaults = {
   createdAt: now,
@@ -412,20 +413,23 @@ describe("Builder creation", () => {
       ...defaults,
     };
     const coauthor = { ...editor, id: "co", userId: "guest", contributionTypeId: "author" };
-    rows(contentContributions).push(editor, coauthor);
+    rows(contentContributions).push(coauthor, editor);
     signIn("staff", "admin");
-    await expect(writePostInstructor(post.id, "revoked")).rejects.toThrow("Ineligible");
+    await expect(writePostInstructor(post.id, "revoked", staffAudit)).rejects.toThrow("Ineligible");
+    await expect(writePostInstructor(post.id, "next", staffAudit)).rejects.toThrow("other credits");
+    expect(rows(contentContributions).at(-1)).toEqual(editor);
+    expect(rows(contentResource)[0]?.createdById).toBe("writer");
+    rows(contentContributions).pop();
     failWrite = contentResource;
-    await expect(writePostInstructor(post.id, "next")).rejects.toThrow("update failed");
+    await expect(writePostInstructor(post.id, "next", staffAudit)).rejects.toThrow("update failed");
     expect(rows(contentContributions)[0]?.userId).toBe("writer");
     failWrite = undefined;
-    await writePostInstructor(post.id, "next");
-    expect(rows(contentResource)[0]?.createdById).toBe("next");
-    expect(rows(contentContributions)).toEqual([
-      expect.objectContaining({ userId: "next" }),
-      editor,
-      coauthor,
-    ]);
+    await writePostInstructor(post.id, "next", staffAudit);
+    expect(rows(contentResource)[0]).toMatchObject({
+      createdById: "next",
+      fields: { contentMcpAudit: [expect.anything(), expect.objectContaining(staffAudit)] },
+    });
+    expect(rows(contentContributions)).toEqual([expect.objectContaining({ userId: "next" }), coauthor]);
   });
 
   it("hands an imported post's one teacher record over, and refuses several", async () => {
@@ -445,26 +449,26 @@ describe("Builder creation", () => {
     const kept = () => rows(contentContributions).map(({ userId }) => userId);
     // "writer" made the row. The record says that somebody else taught it.
     start(credit("a", "guest", "instructor"));
-    await writePostInstructor("post_stable", "next");
+    await writePostInstructor("post_stable", "next", staffAudit);
     expect(rows(contentContributions)).toEqual([credit("a", "next", "instructor")]);
     // Several, and one of them imported: nobody can tell which one to replace.
     start(credit("a", "guest"), credit("b", "next", "instructor"));
-    await expect(writePostInstructor("post_stable", "next")).rejects.toThrow("several teachers");
+    await expect(writePostInstructor("post_stable", "next", staffAudit)).rejects.toThrow("several teachers");
     expect(kept()).toEqual(["guest", "next"]);
     expect(rows(contentResource)[0]?.createdById).toBe("writer");
     // Coauthors.
     start(credit("a", "guest"), credit("b", "revoked"));
-    await writePostInstructor("post_stable", "next");
+    await writePostInstructor("post_stable", "next", staffAudit);
     expect(kept()).toEqual(["guest", "revoked", "next"]);
     // Someone who was a coauthor already takes over from the owner, and has one record.
     start(credit("a", "writer"), credit("b", "next"), credit("c", "guest"));
-    await writePostInstructor("post_stable", "next");
+    await writePostInstructor("post_stable", "next", staffAudit);
     expect(kept()).toEqual(["next", "guest"]);
     // Chosen again: nothing to hand over.
-    await writePostInstructor("post_stable", "next");
+    await writePostInstructor("post_stable", "next", staffAudit);
     expect(kept()).toEqual(["next", "guest"]);
     start(credit("a", "guest"), credit("b", "next"));
-    await writePostInstructor("post_stable", "next");
+    await writePostInstructor("post_stable", "next", staffAudit);
     expect(kept()).toEqual(["guest", "next"]);
     expect(rows(contentResource)[0]?.createdById).toBe("next");
   });
@@ -652,7 +656,7 @@ describe("staged search writes", () => {
     await replaceCourseBuilderTags(post.id, ["red"]);
     expect(documents.get(post.id)).toMatchObject({ _tags: ["red"], primaryTagId: "red" });
     signIn("staff", "admin");
-    await writePostInstructor(post.id, "next");
+    await writePostInstructor(post.id, "next", staffAudit);
     expect(documents.get(post.id)?.instructorNames).toEqual(["Next Author"]);
     const currentParent = rows(contentResource).find((row) => row.id === parent.id);
     if (!currentParent) throw new Error("Missing parent fixture");
@@ -861,13 +865,15 @@ describe("staged search writes", () => {
     vi.stubEnv("BUILDER_POST_CREATION_PAUSED", "true");
     expect((await api(input)).status).toBe(503);
     signIn("staff", "admin");
-    await expect(writePostInstructor(post.id, "next")).rejects.toThrow("paused");
+    await expect(writePostInstructor(post.id, "next", staffAudit)).rejects.toThrow("paused");
     expect(rows(contentResource)).toMatchObject([{ createdById: "writer" }]);
     expect(mocks.send).not.toHaveBeenCalled();
     await refreshPostInTypeSense(post.id);
     expect(documents.has(post.id)).toBe(true);
     vi.stubEnv("BUILDER_POST_CREATION_PAUSED", "false");
     vi.stubEnv("BUILDER_INDEX_PAUSED", "true");
+    await expect(writePostInstructor(post.id, "next", staffAudit)).rejects.toThrow("indexing paused");
+    expect(rows(contentResource)).toMatchObject([{ createdById: "writer" }]);
     signIn();
     expect((await api(input)).status).toBe(201);
     await expect(upsertPostToTypeSense(post)).rejects.toThrow("paused");
