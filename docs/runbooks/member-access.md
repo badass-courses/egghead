@@ -102,6 +102,8 @@ Each row in `list.json` has a `sourceType` and a `sourceId`. The request names t
    | Give everything                     | `"action": "give", "email": "…", "opens": "everything", "lastDay": "2027-05-31"`                        |
    | Give one course                     | `"action": "give", "email": "…", "opens": "course", "course": "123", "lastDay": "none"`                 |
    | Put somebody on a company team      | `"action": "give", "email": "…", "opens": "company_team", "companyTeam": "7"`                           |
+   - **To end a whole team, name the team, not its people one by one.** Once the last one is
+     off, the script takes the team for ended, and no single person can be put back.
    - **`paidTo` is the day the team has paid to, by Stripe.** The script adds the usual 30
      days of grace. `lastDay` gets nothing on top.
    - They have access until the end of `lastDay`, in UTC. `"none"` means it never ends.

@@ -496,9 +496,12 @@ export function draftPlan(
   )
     .filter(({ row, before, after }) => {
       if (companyTeam === null || !before?.closed || after.closed) return true;
-      const person = facts.people.find(({ userId }) => userId === row.userId);
+      // Whose it is now. The receipt only knows whose it was.
+      const today = facts.rows.find((found) => found.id === row.id)?.userId ?? null;
+      const userId = today ?? row.userId;
+      if (userId === null) return true;
+      const person = facts.people.find((found) => found.userId === today);
       if (person && !person.blocked && !person.unavailable) return true;
-      const userId = row.userId ?? row.id;
       leftOut.set(userId, person ?? { userId, email: "", blocked: false, unavailable: true });
       return false;
     })

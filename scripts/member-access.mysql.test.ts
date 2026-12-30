@@ -674,24 +674,50 @@ void test("a team comes back without those who may not have access any more", as
   const [stays, blocked, banned, gone] = await mapInOrder([1, 2, 3, 4], () => person());
   assert(stays && blocked && banned && gone);
   const rows = await mapInOrder([stays, blocked, banned, gone], (who) => seat(who, "81"));
-  // A row without a person has nobody to check, so it stays closed.
-  const nobody = await row(null, "rails_managed_subscription", "81:0");
   const ended = await done({ action: "end", companyTeam: "81" });
   await block(blocked.email);
   await db.query("UPDATE egghead_User SET role = 'banned' WHERE id = ?", [banned.userId]);
   await db.query("DELETE FROM egghead_User WHERE id = ?", [gone.userId]);
   const undo = await undone(ended);
-  assert.deepEqual([undo.result["people"], undo.result["leftOut"]], [1, 4]);
+  assert.deepEqual([undo.result["people"], undo.result["leftOut"]], [1, 3]);
   const plan = parsePlanText(await readFile(undo.files.plan, "utf8"), undo.sha);
   assert.deepEqual(plan.leftOut, [
     { userId: blocked.userId, email: blocked.email },
     { userId: banned.userId, email: banned.email },
     { userId: gone.userId, email: "" },
-    { userId: nobody, email: "" },
   ]);
-  assert.equal(await isClosed(nobody), true);
   assert.deepEqual(await mapInOrder(rows, isClosed), [false, true, true, true]);
   assert.equal((await applyUndo(ended, undo))["already"], true);
+});
+
+void test("a team comes back by whose rows they are today", async () => {
+  const [left, blocked, joined] = [await person(), await person(), await person()];
+  const team = (n: number, who: Person | null) => row(who, "rails_managed_subscription", `87:${n}`);
+  const nobody = await team(1, null);
+  const hers = await team(2, left);
+  const theirs = await team(3, null);
+  const blockedNow = await team(4, await person());
+  const ended = await done({ action: "end", companyTeam: "87" });
+  const now = (id: string, who: Person | null) =>
+    db.query("UPDATE egghead_Entitlement SET userId = ? WHERE id = ?", [who?.userId ?? null, id]);
+  await now(hers, null);
+  await now(theirs, joined);
+  await now(blockedNow, blocked);
+  await block(blocked.email);
+  const undo = await undone(ended);
+  const plan = parsePlanText(await readFile(undo.files.plan, "utf8"), undo.sha);
+  assert.deepEqual(plan.people, [{ userId: joined.userId, email: joined.email }]);
+  assert.deepEqual(plan.leftOut, [
+    { userId: left.userId, email: "" },
+    { userId: blocked.userId, email: blocked.email },
+  ]);
+  assert.deepEqual(await mapInOrder([nobody, hers, theirs, blockedNow], isClosed), [
+    false,
+    true,
+    false,
+    true,
+  ]);
+  assert.deepEqual([await opens(joined), await opens(blocked)], [true, false]);
 });
 
 void test("somebody blocked between an undo's dry run and its apply stops it", async () => {
