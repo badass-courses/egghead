@@ -276,6 +276,7 @@ void test("real MySQL receipt failure and unknown provider result never reclaim 
       firstName: null,
     }),
     journal,
+    confirmBlockListReadable: async () => {},
     catalogue: { products: ["prod_synthetic"], prices: [] },
     send: async () => {
       sends++;

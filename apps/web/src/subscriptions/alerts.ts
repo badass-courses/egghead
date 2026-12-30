@@ -166,6 +166,7 @@ export const KNOWN_FIXED_ERROR_MESSAGES: ReadonlySet<string> = new Set([
   "Receipt provider refused the request; claim released",
   // Renewal delivery, journal and handler
   "Renewal attempt unavailable",
+  "Renewal suppression lookup unavailable",
   "Renewal Postmark key missing",
   "Renewal provider acceptance unproved",
   "Renewal journal claim unavailable",
