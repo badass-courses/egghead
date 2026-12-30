@@ -3,6 +3,7 @@ import type { RowDataPacket } from "mysql2";
 import { cacheLife, cacheTag } from "next/cache";
 
 import { createLocalMysqlConnection } from "../db/local-docker";
+import { type CodeLinks, codeLinksFromFields, NO_CODE } from "./code-links";
 import { descriptionField, fieldsFromJson, markdownField, stringField } from "./fields";
 import { instructorsForPage, type RecordedInstructor } from "./instructors";
 import { isUnlisted, publishedResourceSql } from "./publication";
@@ -41,6 +42,8 @@ export type PublicContentResource = {
   datePublished?: string | undefined;
   dateModified?: string | undefined;
   body: string | null;
+  /** Of an article or a talk. The old site showed none on the other kinds. */
+  codeLinks: CodeLinks;
   /** Who is recorded for it. Never who created the entry, and nobody for a kind without a title. */
   people: RecordedInstructor[];
   canonicalPath: string;
@@ -144,6 +147,10 @@ export async function getPublicContentBySlug(
           }
         : {}),
       body: markdownField(fields),
+      codeLinks:
+        resource.family === "article" || resource.family === "talk"
+          ? codeLinksFromFields(fields)
+          : NO_CODE,
       people,
       canonicalPath:
         resource.family === "podcast"
