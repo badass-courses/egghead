@@ -94,10 +94,26 @@ asks once who has the plan. So nothing may change from 00:00 to 00:30.
   starts itself after a failed step, goes on: a team between two owners is worse.
 - `--list` and `--confirm-renewal` work at any time.
 
+**On a day the old site sends notices, first see that its run has finished.** It asks who has
+a plan at the moment it gets to it. If its job is late and a team moves before that, both
+sites could write to the owner, or neither. The tool can't see this, so look before every
+run and every handback that starts after midnight Chicago time:
+
+- Its log has `subscription.renewal_batch_started` for that day.
+- The job (`AccountSubscriptionRenewalWorker`) is no longer running, waiting or due for a
+  retry in Sidekiq.
+
+If one of the two is missing, wait. On days when only we send, there's nothing to look at:
+its log then has `subscription.renewal_batch_skipped`. The two settings that say whose day it
+is are in `apps/web/src/subscriptions/renewal/README.md`.
+
 It also stays away from a team's own renewal: not within 24 hours of it.
 
 ## Before a run
 
+- **The old site leaves out the plans we own only with `EGGHEAD_OWNERSHIP_ROUTING=1`,** on
+  every one of its services. Read that back before the first team moves. Without it, the old
+  site goes on treating a moved team as its own.
 - `HANDOVER_RUNNER_ROOT` is one private folder on durable storage. It holds every receipt
   and the state of each run. **Always use the same one.** Another folder means another
   history, and the order of the first teams can't be checked.
