@@ -125,9 +125,10 @@ that day:
    or our catch-up mails everybody Rails has already written to. In Rails, take the yearly
    plans that are enabled, not cancelled, and renew 15 days after the missed day. Leave out
    the ids that have a line, and those that have moved to us. Send
-   `RenewalMailer.reminder` for each one left, except to an address on the block list. The settings stop only the nightly job, not
-   this mailer. Compare the list with `pnpm renewal:dry-run` for that day first, and have a
-   second person look at it. This is a send to customers, so it needs its own approval.
+   `RenewalMailer.reminder` for each one left, except to an address on the block list.
+   The settings stop only the nightly job, not this mailer. Compare the list with
+   `pnpm renewal:dry-run` for that day first, and have a second person look at it. This is
+   a send to customers, so it needs its own approval.
 
 ## Recipient evidence
 

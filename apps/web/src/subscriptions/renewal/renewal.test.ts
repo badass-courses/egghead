@@ -587,7 +587,7 @@ describe("subscription-renewal tombstone exception", () => {
       ["a second row that blocks", [lateLift, tombstone({})], "20", "blocked"],
       ["a first row that blocks", [tombstone({}), lateLift], "20", "blocked"],
       ["a second row that's open", [lateLift, lift()], "20", "no answer"],
-    ])("%s, owned by the account it's asked for", async (_case, rows, ownerRailsUserId, answer) => {
+    ])("asked about %s", async (_case, rows, ownerRailsUserId, answer) => {
       let clock = now;
       const ask = () =>
         blockListAnswer({
