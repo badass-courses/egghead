@@ -8,6 +8,7 @@ import { mkdir, mkdtemp, readdir, readFile, rmdir, unlink, writeFile } from "nod
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
 import { strictPaidThroughRule } from "../apps/web/src/subscriptions/ownership/access-rule";
 import { suggestedOwnershipPolicy } from "../apps/web/src/subscriptions/ownership/machine";
 import { readOwnerMarker } from "@egghead/core/owner-timeline";
@@ -18,6 +19,7 @@ import {
   fileRunStore,
   listRunRecords,
   type ReleaseFacts,
+  type RunRecord,
   RootCorruptError,
 } from "./team-handover-loop";
 import {
@@ -27,6 +29,7 @@ import {
   buildRunReceipt,
   fileKey,
   loadReceipts,
+  outcomeReasons,
   ReceiptExistsError,
   parseReceipt,
   recordReceipt,
@@ -34,6 +37,8 @@ import {
 import {
   EXIT,
   parseRunnerArgs,
+  parseTeamList,
+  duringNotices,
   closingAfter,
   readerProblems,
   runRunner,
@@ -76,7 +81,7 @@ const ALPHA: Person = {
   holderIds: ["1"],
   ownerHolders: 1,
 };
-/** A two-member monthly team: canary 1's kind, never canary 0's. */
+/** A two-member monthly team: canary 1's kind, and canary 0's if nobody is alone on theirs. */
 const GAMMA: Person = {
   customerId: "cus_gamma",
   subscriptionId: "sub_C",
@@ -96,6 +101,16 @@ const BETA: Person = {
   ownerHolders: 1,
 };
 
+const handback = (customerId = "cus_alpha") => ({ kind: "handback", customerId }) as const;
+/** Who came and went here since a move; `who` tells two such answers apart. */
+const since = (added: number, takenOff: number, who = "a") => ({
+  added,
+  takenOff,
+  sha256: createHash("sha256")
+    .update(JSON.stringify([added, takenOff, who]))
+    .digest("hex"),
+});
+
 const READER_USER = "reader@%";
 const READER_PIN = createHash("sha256").update(READER_USER).digest("hex");
 
@@ -103,6 +118,20 @@ const READER_PIN = createHash("sha256").update(READER_USER).digest("hex");
 async function world(
   setup: {
     people?: readonly Person[];
+    /** A Rails user who isn't here any more, though Rails lists them. */
+    deletedHere?: string;
+    /** Epoch seconds (default: 2 AM in Chicago). */
+    startAt?: number;
+    /** The team list's text (default: everybody in this world). */
+    teamList?: string;
+    /** What an operator changed on a team, as the preview says (default: nothing). */
+    changedHere?: { readonly addedHere: number; readonly takenOffHere: number };
+    /** Who came and went here since the move, by read (default: nobody). */
+    peopleSince?: (call: number) => Awaited<ReturnType<RunnerDeps["peopleSinceMove"]>> | "throws";
+    /** Teams Stripe answers nothing for, so they never become candidates. */
+    unreadableTeams?: number;
+    /** The seats Stripe says a team has (default 3). */
+    seatsOf?: (person: Person) => number | undefined;
     preconditions?: "ok" | "refused";
     writes?: { membership: boolean; team: boolean };
     sweepFails?: boolean;
@@ -136,7 +165,7 @@ async function world(
 ) {
   const people = setup.people ?? [ALPHA, BETA];
   const out = await mkdtemp(path.join(os.tmpdir(), "handover-runner-"));
-  let clock = T0;
+  let clock = setup.startAt ?? T0;
   const metadata = new Map<string, Record<string, string>>();
   const events = new Map<string, number>();
   const log: string[] = [];
@@ -148,9 +177,15 @@ async function world(
     if (!person) throw new Error("unknown customer");
     return person;
   };
+  /** Which subscriptions each candidate read asked for. */
+  const asked: string[][] = [];
   const adopted = new Set<string>();
   /** The store's adoption stamps, ms, by customer. */
   const stamps = new Map<string, number>();
+  const listText =
+    setup.teamList ??
+    JSON.stringify({ version: 1, teams: people.map((person) => person.subscriptionId) });
+  let peopleReads = 0;
   let mapRowCalls = 0;
   let readBacks = 0;
   let readerReads = 0;
@@ -201,17 +236,27 @@ async function world(
       if (setup.sweepFails) throw new Error("db down");
       return { overCapacity: ["sub_row_over"] };
     },
-    candidates: async () => ({
-      candidates: people.map(
-        (person): Candidate => ({
-          customerId: person.customerId,
-          stripeSubscriptionId: person.subscriptionId,
-          railsSourceId: person.sourceId,
-          productId: "pro",
-        }),
-      ),
-      unreadable: 0,
-    }),
+    teamList: async (file) => {
+      assert.equal(file, "/teams.json");
+      return listText;
+    },
+    candidates: async (ids) => {
+      asked.push([...ids]);
+      return {
+        candidates: people
+          .filter((person) => ids.includes(person.subscriptionId))
+          .map(
+            (person): Candidate => ({
+              customerId: person.customerId,
+              stripeSubscriptionId: person.subscriptionId,
+              railsSourceId: person.sourceId,
+              productId: "pro",
+            }),
+          ),
+        unreadable: setup.unreadableTeams ?? 0,
+        unmapped: ids.filter((id) => !people.some((person) => person.subscriptionId === id)),
+      };
+    },
     facts: {
       now: () => clock,
       stripe: {
@@ -242,7 +287,7 @@ async function world(
               items: {
                 data: [
                   {
-                    quantity: 3,
+                    quantity: setup.seatsOf ? setup.seatsOf(person) : 3,
                     price: {
                       id: "price_m",
                       unit_amount: 1999,
@@ -283,8 +328,16 @@ async function world(
             ]),
         ),
       // The import projected each team's Rails members, person for person.
-      rosterRailsIds: async (sourceId) =>
-        people.find((person) => person.sourceId === sourceId)?.holderIds ?? [],
+      roster: async (sourceId) => ({
+        rosterIds: (people.find((person) => person.sourceId === sourceId)?.holderIds ?? []).filter(
+          (railsId) => railsId !== setup.deletedHere,
+        ),
+        changedIds: [],
+        changed: 0,
+        people: 0,
+        ownerIsMember: false,
+      }),
+      withoutAccount: async (railsUserIds) => railsUserIds.length,
     },
     writeMarker: async (effect) => {
       writes.push(`${effect.customerId}:${effect.generation}`);
@@ -311,6 +364,7 @@ async function world(
           grantsWritten: person.holders,
           grantsClosed: person.holders + 1,
           membershipsCleared: person.holders,
+          ...(setup.changedHere ?? { addedHere: 0, takenOffHere: 0 }),
         };
       },
       adoptHandedOver: async (input) => {
@@ -366,6 +420,11 @@ async function world(
         return renewal.rowPeriodEnd;
       },
     },
+    peopleSinceMove: async () => {
+      const read = setup.peopleSince ? setup.peopleSince(peopleReads++) : since(0, 0);
+      if (read === "throws") throw new Error("db down");
+      return read;
+    },
     restorationSet: async (stripeSubscriptionId) => {
       log.push(`restore:${stripeSubscriptionId}`);
       return { grantIds: [`grant_${stripeSubscriptionId}`], membershipIds: [] };
@@ -413,6 +472,8 @@ async function world(
     accessDeltaReceipt: "/receipts/delta.json",
     alertDrainProven: "/receipts/drain.json",
     accessReadSide: "cb",
+    teams: "/teams.json",
+    teamsSha256: createHash("sha256").update(listText).digest("hex"),
     ...overrides,
   });
   /** Every file the run left in its folder. */
@@ -433,10 +494,16 @@ async function world(
     files,
     renewal,
     releaseExpected,
+    asked,
     readerReads: () => readerReads,
+    advance: (to: number) => {
+      clock = to;
+    },
     clock: () => clock,
   };
 }
+
+const teams = ["--teams", "/teams.json", "--teams-sha256", "a".repeat(64)];
 
 /** Nothing the run printed, alerted or wrote holds a value. */
 async function assertValueFree(w: Awaited<ReturnType<typeof world>>) {
@@ -453,21 +520,580 @@ async function assertValueFree(w: Awaited<ReturnType<typeof world>>) {
 
 await test("args: exactly one ask, a batch id, an --out folder and the access read side", () => {
   const ok = parseRunnerArgs(
-    ["--canary", "0", "--batch", "b-1", "--out", "/o", "--access-read-side", "cb"],
+    ["--canary", "0", ...teams, "--batch", "b-1", "--out", "/o", "--access-read-side", "cb"],
     "/o",
   );
   assert.ok(!("error" in ok));
   assert.deepEqual(ok.ask, { kind: "canary", index: 0 });
   assert.equal(ok.state, "/o/state");
+  assert.equal(ok.teams, "/teams.json");
+  assert.equal(ok.teamsSha256, "a".repeat(64));
+  // Looking needs no review: it's where the sha256 comes from.
+  const look = parseRunnerArgs(
+    ["--next", "--teams", "/t", "--list", "--batch", "b", "--access-read-side", "cb"],
+    "/o",
+  );
+  assert.ok(!("error" in look));
+  assert.equal(look.teamsSha256, undefined);
   for (const bad of [
-    ["--batch", "b", "--out", "/o", "--access-read-side", "cb"],
-    ["--canary", "0", "--next", "--batch", "b", "--out", "/o", "--access-read-side", "cb"],
-    ["--canary", "2", "--batch", "b", "--out", "/o", "--access-read-side", "cb"],
-    ["--next", "--batch", "b c", "--out", "/o", "--access-read-side", "cb"],
-    ["--next", "--batch", "b", "--out", "/o"],
-    ["--next", "--batch", "b", "--out", "/o", "--access-read-side", "cb", "--force"],
+    ["--next", "--teams", "/t", "--batch", "b", "--access-read-side", "cb"],
+    ["--next", ...teams.slice(0, 3), "abc", "--batch", "b", "--access-read-side", "cb"],
+    ["--handback", "cus_a", ...teams.slice(2), "--batch", "b", "--access-read-side", "cb"],
+    ["--batch", "b", ...teams, "--out", "/o", "--access-read-side", "cb"],
+    ["--canary", "0", "--next", ...teams, "--batch", "b", "--access-read-side", "cb"],
+    ["--canary", "2", ...teams, "--batch", "b", "--out", "/o", "--access-read-side", "cb"],
+    ["--next", ...teams, "--batch", "b c", "--out", "/o", "--access-read-side", "cb"],
+    ["--next", ...teams, "--batch", "b", "--out", "/o"],
+    ["--next", ...teams, "--batch", "b", "--access-read-side", "cb", "--force"],
+    // Whatever picks a team needs the list of teams, and nothing else takes one.
+    ["--canary", "0", "--batch", "b", "--access-read-side", "cb"],
+    ["--next", "--list", "--batch", "b", "--access-read-side", "cb"],
+    ["--next", "--teams", "", "--batch", "b", "--access-read-side", "cb"],
+    ["--handback", "cus_alpha", "--teams", "/t", "--batch", "b", "--access-read-side", "cb"],
   ])
     assert.ok("error" in parseRunnerArgs(bad, "/o"), bad.join(" "));
+});
+
+await test("teams: exactly a list of Stripe subscriptions, each once", () => {
+  const text = JSON.stringify({ version: 1, teams: ["sub_A", "sub_B"] });
+  assert.deepEqual(parseTeamList(text), {
+    ids: ["sub_A", "sub_B"],
+    sha256: createHash("sha256").update(text).digest("hex"),
+  });
+  for (const bad of [
+    "",
+    "sub_A",
+    JSON.stringify(["sub_A"]),
+    JSON.stringify({ version: 1, teams: [] }),
+    JSON.stringify({ version: 1, teams: ["sub_A", "sub_A"] }),
+    JSON.stringify({ version: 1, teams: ["cus_A"] }),
+    JSON.stringify({ version: 2, teams: ["sub_A"] }),
+    JSON.stringify({ version: 1, teams: ["sub_A"], note: "x" }),
+  ])
+    assert.equal(parseTeamList(bad), null, bad);
+});
+
+await test("run: only a named team is read or moved, and a file nobody can read refuses", async () => {
+  // BETA alone, though ALPHA would come first.
+  const w = await world({ teamList: JSON.stringify({ version: 1, teams: ["sub_A", "sub_gone"] }) });
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.moved);
+  assert.deepEqual(w.writes, ["cus_beta:1"]);
+  assert.deepEqual(w.asked, [["sub_A", "sub_gone"]]);
+  assert.ok(w.printed.some((line) => /^teams 2 sha256=[0-9a-f]{64}$/.test(line)));
+  assert.ok(w.printed.includes("  not in the map subscription=sub_gone"));
+  assert.equal(
+    w.log.some((line) => line.includes("cus_alpha")),
+    false,
+    "nobody else's team is even read",
+  );
+  await assertValueFree(w);
+  // The list as it was reviewed, and no other. Looking at another one is fine.
+  const edited = await world();
+  const other = { teamsSha256: "0".repeat(64) };
+  assert.equal(await runRunner(edited.args(other), edited.deps), EXIT.refused);
+  assert.ok(edited.printed.includes("refused teams-not-reviewed"));
+  assert.deepEqual([edited.asked, edited.writes, await loadReceipts(edited.out)], [[], [], []]);
+  const unsaid = edited.args({ teamsSha256: undefined });
+  assert.equal(await runRunner(unsaid, edited.deps), EXIT.refused);
+  const looking = { ...unsaid, listOnly: true };
+  assert.equal(await runRunner(looking, edited.deps), EXIT.moved);
+  assert.equal(await runRunner({ ...looking, ...other }, edited.deps), EXIT.refused);
+  const broken = await world({ teamList: "{}" });
+  assert.equal(await runRunner(broken.args(), broken.deps), EXIT.refused);
+  assert.ok(broken.printed.includes("refused teams-unreadable"));
+  assert.deepEqual(broken.asked, []);
+});
+
+await test("run: a handback and a resumed run read their own team, whatever the list says", async () => {
+  const w = await world();
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.moved);
+  w.asked.length = 0;
+  const back = w.args({
+    ask: { kind: "handback", customerId: "cus_alpha" },
+    batchId: "batch-2",
+    teams: undefined,
+  });
+  assert.equal(await runRunner(back, w.deps), EXIT.moved);
+  assert.deepEqual(w.asked, [["sub_B"]]);
+  // The receipt names the list the team was picked from; a handback is picked from none.
+  const lists = (await loadReceipts(w.out)).flatMap((receipt) =>
+    receipt.kind === "run" ? [receipt.teamsSha256] : [],
+  );
+  assert.deepEqual(lists, [w.args().teamsSha256]);
+
+  // A run that goes on keeps its own list, whichever its command names by then.
+  const v = await world({ people: [ALPHA] });
+  assert.equal(await runRunner(v.args(), v.deps), EXIT.moved);
+  const store = fileRunStore(v.out, "cus_alpha");
+  const done = await store.load();
+  assert.ok(done);
+  await unlink(path.join(v.out, "receipt-run-cus__alpha-batch-1.json"));
+  await store.save({ ...done, step: "adopting", outcome: null, history: [] });
+  const again = v.args({ teamsSha256: "0".repeat(64) });
+  assert.equal(await runRunner(again, v.deps), EXIT.moved, v.printed.join("\n"));
+  const [receipt] = await loadReceipts(v.out);
+  assert.ok(receipt?.kind === "run");
+  assert.equal(receipt.teamsSha256, v.args().teamsSha256);
+});
+
+const epoch = (iso: string) => Date.parse(iso) / 1000;
+
+await test("the notices' half hour is Chicago's, in summer and winter", () => {
+  // Central time is six hours behind in January, five in July.
+  for (const [iso, during] of [
+    ["2027-01-15T05:59:59Z", false],
+    ["2027-01-15T06:00:00Z", true],
+    ["2027-01-15T06:29:59Z", true],
+    ["2027-01-15T06:30:00Z", false],
+    ["2027-01-15T18:10:00Z", false],
+    ["2027-07-15T05:00:00Z", true],
+    ["2027-07-15T06:10:00Z", false],
+  ] as const)
+    assert.equal(duringNotices(epoch(iso)), during, iso);
+});
+
+await test("run: nothing starts while the renewal notices go out, or would take effect then", async () => {
+  const midnight = Date.parse("2027-01-15T06:00:00Z") / 1000;
+  const refusal = "refused renewal-notices-now";
+  const started = async (startAt: number) => {
+    const w = await world({ startAt });
+    const exit = await runRunner(w.args(), w.deps);
+    return { w, exit };
+  };
+  const during = await started(midnight + 10 * 60);
+  assert.equal(during.exit, EXIT.refused);
+  assert.ok(during.w.printed.includes(refusal));
+  assert.deepEqual([during.w.writes, during.w.asked], [[], []]);
+  // It takes effect 15 minutes after it's asked for, and may first wait for Stripe. If it
+  // can't be finished then, giving the team back takes as long again, that wait included.
+  const early = await Promise.all(
+    [1, 14, 16, 30, 31, 45, 46, 60].map((minutes) => started(midnight - minutes * 60)),
+  );
+  assert.deepEqual(
+    early.map(({ w, exit }) => [exit, w.writes.length]),
+    early.map(() => [EXIT.refused, 0]),
+  );
+  const inTime = await started(midnight - 61 * 60);
+  assert.equal(inTime.exit, EXIT.moved);
+  assert.ok(inTime.w.clock() < midnight, "and it's done before they go out");
+  assert.equal((await started(midnight + 30 * 60)).exit, EXIT.moved);
+  // Only looking is fine at any time.
+  const look = await world({ startAt: midnight });
+  assert.equal(await runRunner(look.args({ listOnly: true }), look.deps), EXIT.moved);
+});
+
+await test("run: a planned handback waits for the notices, too", async () => {
+  const w = await world();
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.moved);
+  const back = w.args({
+    ask: { kind: "handback", customerId: "cus_alpha" },
+    batchId: "batch-2",
+    teams: undefined,
+  });
+  w.advance(Date.parse("2027-01-16T06:05:00Z") / 1000);
+  assert.equal(await runRunner(back, w.deps), EXIT.refused);
+  assert.ok(w.printed.includes("refused renewal-notices-now"));
+  assert.deepEqual(w.writes, ["cus_alpha:1"]);
+  // It has nothing to give back itself, so three quarters of an hour ahead is enough.
+  w.advance(Date.parse("2027-01-16T05:15:00Z") / 1000);
+  assert.equal(await runRunner(back, w.deps), EXIT.refused);
+  assert.equal((await fileRunStore(w.out, "cus_alpha").load())?.batchId, "batch-1", "unsaved");
+  w.advance(Date.parse("2027-01-16T06:30:00Z") / 1000);
+  assert.equal(await runRunner(back, w.deps), EXIT.moved);
+});
+
+await test("run: a move leaves room to give the team back before the notices", async () => {
+  // The marker goes out ten minutes after it's asked for: here in the last minute that allows
+  // it. Then its adoption fails, and Stripe has to settle.
+  const midnight = epoch("2027-01-15T06:00:00Z");
+  const w = await world({
+    people: [ALPHA],
+    startAt: midnight - 61 * 60,
+    mapRows: (call, ids) => {
+      if (call === 0) w.advance(midnight - 56 * 60);
+      return ids.length;
+    },
+    adopt: () => ({ status: "held", holds: ["roster_drift"] }),
+  });
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.notMoved);
+  const [receipt] = await loadReceipts(w.out);
+  assert.ok(receipt?.kind === "run" && receipt.outcome.kind === "handed-back");
+  assert.ok(receipt.outcome.window.to < midnight, "Rails has it again before they go out");
+  // Held up on its way, it doesn't send the marker any more: the return wouldn't fit.
+  const late = await world({
+    people: [ALPHA],
+    startAt: midnight - 61 * 60,
+    mapRows: (call, ids) => {
+      if (call === 0) late.advance(midnight - 45 * 60);
+      return ids.length;
+    },
+  });
+  assert.equal(await runRunner(late.args(), late.deps), EXIT.notMoved);
+  assert.deepEqual(late.writes, []);
+});
+
+/** Cut a finished handback back to an earlier moment of itself, as a crash leaves it. */
+async function cutBack(
+  w: Awaited<ReturnType<typeof world>>,
+  at: (run: RunRecord) => boolean,
+  startAt: number,
+) {
+  const runStore = w.deps.runStore;
+  let cut = false;
+  const deps: RunnerDeps = {
+    ...w.deps,
+    runStore: (customerId) => {
+      const store = runStore(customerId);
+      return {
+        load: store.load,
+        save: async (run) => {
+          await store.save(run);
+          if (cut || run.purpose !== "planned-handback" || !at(run)) return;
+          cut = true;
+          throw new Error("cut off");
+        },
+      };
+    },
+  };
+  const ask = w.args({ ask: handback(), batchId: "batch-2" });
+  w.advance(startAt);
+  await assert.rejects(runRunner(ask, deps), /cut off/);
+  return ask;
+}
+
+await test("run: a handback cut off before its marker waits for the notices like a new one", async () => {
+  const midnight = epoch("2027-01-16T06:00:00Z");
+  const before = [
+    (run: RunRecord) => run.step === "handing-back",
+    (run: RunRecord) => run.ownership.state === "handback_pending",
+  ];
+  await mapInOrder(before, async (at) => {
+    const w = await world({ people: [ALPHA] });
+    assert.equal(await runRunner(w.args(), w.deps), EXIT.moved);
+    const ask = await cutBack(w, at, midnight - 46 * 60);
+    w.advance(midnight - 10 * 60);
+    assert.equal(await runRunner(ask, w.deps), EXIT.refused);
+    assert.equal(w.printed.at(-1), "refused renewal-notices-now");
+    assert.deepEqual(w.writes, ["cus_alpha:1"], "Stripe was asked for nothing");
+  });
+  const w = await world({ people: [ALPHA] });
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.moved);
+  const ask = await cutBack(w, (run) => run.step === "handing-back", midnight - 46 * 60);
+  w.advance(midnight + 30 * 60);
+  assert.equal(await runRunner(ask, w.deps), EXIT.moved, w.printed.join("\n"));
+});
+
+await test("run: once its marker is out, neither the notices nor changed people hold a handback", async () => {
+  const midnight = epoch("2027-01-16T06:00:00Z");
+  const after = [(run: RunRecord) => run.writeLeft, (run: RunRecord) => run.step === "releasing"];
+  await mapInOrder(after, async (at) => {
+    // Somebody new comes to the team while it's cut off.
+    let came = false;
+    const w = await world({
+      people: [ALPHA],
+      peopleSince: () => (came ? since(1, 0, "b") : since(0, 0)),
+    });
+    assert.equal(await runRunner(w.args(), w.deps), EXIT.moved);
+    const ask = await cutBack(w, at, midnight - 46 * 60);
+    came = true;
+    w.advance(midnight - 10 * 60);
+    assert.equal(await runRunner(ask, w.deps), EXIT.moved, w.printed.join("\n"));
+    assert.deepEqual(w.writes, ["cus_alpha:1", "cus_alpha:2"]);
+    // It says so, and leaves the desk a case.
+    assert.ok(w.printed.includes("desk case customer=cus_alpha reasons=people-changed-meanwhile"));
+    assert.ok(w.alerts.some((line) => line.startsWith("alert=handover-people-changed-meanwhile")));
+    const receipts = await loadReceipts(w.out);
+    const planned = receipts.find((receipt) => receipt.kind === "handed-back-planned");
+    assert.ok(planned?.kind === "handed-back-planned");
+    assert.deepEqual(planned.people, { added: 1, takenOff: 0 });
+    // It did go back, so canary 0 can take it over again.
+    assert.equal(await runRunner(w.args({ batchId: "batch-3" }), w.deps), EXIT.refused);
+    w.advance(midnight + 30 * 60);
+    assert.equal(await runRunner(w.args({ batchId: "batch-3" }), w.deps), EXIT.moved);
+    await assertValueFree(w);
+  });
+});
+
+await test("run: a move cut off after its marker finishes during the notices", async () => {
+  const midnight = epoch("2027-01-15T06:00:00Z");
+  const w = await world({ people: [ALPHA], startAt: midnight - 61 * 60 });
+  const { runStore } = w.deps;
+  let cut = false;
+  const deps: RunnerDeps = {
+    ...w.deps,
+    runStore: (customerId) => {
+      const store = runStore(customerId);
+      return {
+        load: store.load,
+        save: async (run) => {
+          await store.save(run);
+          if (cut || !run.writeLeft) return;
+          cut = true;
+          throw new Error("cut off");
+        },
+      };
+    },
+  };
+  await assert.rejects(runRunner(w.args(), deps), /cut off/);
+  assert.deepEqual(w.writes, ["cus_alpha:1"]);
+  w.advance(midnight - 10 * 60);
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.moved, w.printed.join("\n"));
+  assert.ok(w.clock() < midnight);
+});
+
+await test("run: a handback undoes who came or went here, so it needs their exact sha256", async () => {
+  const people = since(2, 1);
+  const refused = "refused people-changed-since-move";
+  const w = await world({ people: [ALPHA], peopleSince: () => people });
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.moved);
+  const back = (named?: string) =>
+    w.args({
+      ask: { kind: "handback", customerId: "cus_alpha", people: named },
+      batchId: "batch-2",
+    });
+  const before = (await w.files()).map(({ name }) => name);
+  // The last: as many came and went, but they're others.
+  const wrong = [
+    undefined,
+    since(0, 0).sha256,
+    since(2, 0).sha256,
+    since(1, 2).sha256,
+    since(2, 1, "b").sha256,
+  ];
+  await mapInOrder(wrong, async (named) => {
+    assert.equal(await runRunner(back(named), w.deps), EXIT.refused);
+    assert.equal(w.printed.at(-1), refused);
+    assert.match(
+      w.printed.at(-2) ?? "",
+      /^people changed here since the move customer=cus_alpha added=2 taken-off=1 people-sha256=[0-9a-f]{64}: /,
+    );
+    assert.ok(w.printed.at(-2)?.includes(`people-sha256=${people.sha256}: `));
+  });
+  assert.deepEqual(w.writes, ["cus_alpha:1"]);
+  assert.deepEqual(
+    (await w.files()).map(({ name }) => name),
+    before,
+    "nothing was saved",
+  );
+  const named = back(people.sha256);
+  assert.equal(await runRunner(named, w.deps), EXIT.moved, w.printed.join("\n"));
+  const planned = (await loadReceipts(w.out)).find((r) => r.kind === "handed-back-planned");
+  assert.ok(planned?.kind === "handed-back-planned");
+  assert.deepEqual(planned.people, { added: 2, takenOff: 1 });
+  assert.ok(!w.printed.some((line) => line.startsWith("desk case")));
+  await assertValueFree(w);
+
+  // One who came is enough to ask, and so is one who went.
+  await mapInOrder([since(1, 0), since(0, 1)], async (one) => {
+    const v = await world({ people: [ALPHA], peopleSince: () => one });
+    assert.equal(await runRunner(v.args(), v.deps), EXIT.moved);
+    const ask = v.args({ ask: handback(), batchId: "batch-2" });
+    assert.equal(await runRunner(ask, v.deps), EXIT.refused);
+    assert.equal(v.printed.at(-1), refused);
+    assert.deepEqual(v.writes, ["cus_alpha:1"]);
+  });
+
+  // Naming people when nobody came or went is no better, and unreadable is no "nobody".
+  const others = [
+    [() => since(0, 0), refused],
+    [() => null, "refused people-since-move-unreadable"],
+    [() => "throws" as const, "refused people-since-move-unreadable"],
+  ] as const;
+  await mapInOrder(others, async ([peopleSince, reason]) => {
+    const v = await world({ people: [ALPHA], peopleSince });
+    assert.equal(await runRunner(v.args(), v.deps), EXIT.moved);
+    assert.equal(
+      await runRunner(v.args({ ask: named.ask, batchId: "batch-2" }), v.deps),
+      EXIT.refused,
+    );
+    assert.equal(v.printed.at(-1), reason);
+    assert.deepEqual(v.writes, ["cus_alpha:1"]);
+  });
+});
+
+await test("run: somebody who comes while a handback waits for Stripe stops it before its marker", async () => {
+  // The first read is the runner's own; the next is right before it asks.
+  const w = await world({
+    people: [ALPHA],
+    peopleSince: (call) => (call === 0 ? since(0, 0) : since(1, 0)),
+  });
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.moved);
+  const ask = w.args({ ask: handback(), batchId: "batch-2" });
+  assert.equal(await runRunner(ask, w.deps), EXIT.notMoved);
+  assert.deepEqual(w.writes, ["cus_alpha:1"]);
+  assert.ok(w.printed.includes("desk case customer=cus_alpha reasons=people-changed-since-move"));
+  // It's still ours, so its renewal can still be confirmed: it says what's missing, no more.
+  const confirm = w.args({
+    ask: { kind: "confirm-renewal", customerId: "cus_alpha" },
+    batchId: "renewal-1",
+  });
+  assert.equal(await runRunner(confirm, w.deps), EXIT.notMoved);
+  assert.ok(w.printed.at(-1)?.startsWith("renewal not confirmed customer=cus_alpha"));
+  // Nothing moved: with the right people, another batch goes.
+  const people = since(1, 0).sha256;
+  const next = w.args({ ask: { ...handback(), people }, batchId: "batch-3" });
+  assert.equal(await runRunner(next, w.deps), EXIT.moved, w.printed.join("\n"));
+});
+
+await test("run: one person in another's place while a handback waits stops it, too", async () => {
+  // The operator said yes to who came by then. As many came and went, but it's somebody else.
+  const ann = since(1, 0, "ann");
+  const bob = since(1, 0, "bob");
+  const w = await world({ people: [ALPHA], peopleSince: (call) => (call === 0 ? ann : bob) });
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.moved);
+  const saidYes = { ...handback(), people: ann.sha256 };
+  const ask = w.args({ ask: saidYes, batchId: "batch-2" });
+  assert.equal(await runRunner(ask, w.deps), EXIT.notMoved);
+  assert.deepEqual(w.writes, ["cus_alpha:1"]);
+  assert.ok(w.printed.includes("desk case customer=cus_alpha reasons=people-changed-since-move"));
+  assert.ok(w.printed.some((line) => line.includes(`people-sha256=${bob.sha256}: `)));
+});
+
+await test("run: a handback held up until the notices stops before its marker", async () => {
+  // It starts in time. What it would ask for now is released here while they go out.
+  const midnight = epoch("2027-01-16T06:00:00Z");
+  const heldUntil = async (minutes: number) => {
+    const w = await world({
+      people: [ALPHA],
+      peopleSince: (call) => {
+        if (call === 1) w.advance(midnight - minutes * 60);
+        return since(0, 0);
+      },
+    });
+    assert.equal(await runRunner(w.args(), w.deps), EXIT.moved);
+    w.advance(midnight - 46 * 60);
+    const exit = await runRunner(w.args({ ask: handback(), batchId: "batch-2" }), w.deps);
+    return { w, exit };
+  };
+  const late = await Promise.all([5, 15, 16, 30].map(heldUntil));
+  for (const { w, exit } of late) {
+    assert.equal(exit, EXIT.notMoved);
+    assert.deepEqual(w.writes, ["cus_alpha:1"]);
+    assert.ok(w.printed.includes("desk case customer=cus_alpha reasons=renewal-notices-now"));
+  }
+  // The last minute that allows it is early enough for the release, too.
+  const inTime = await heldUntil(31);
+  assert.equal(inTime.exit, EXIT.moved, inTime.w.printed.join("\n"));
+  assert.ok(inTime.w.clock() < midnight);
+});
+
+await test("run: no renewal is confirmed while a handback is unfinished, or after one the desk has to see", async () => {
+  const confirm = {
+    ask: { kind: "confirm-renewal", customerId: "cus_alpha" },
+    batchId: "renewal-1",
+  } as const;
+  const cut = await world({ people: [ALPHA] });
+  assert.equal(await runRunner(cut.args(), cut.deps), EXIT.moved);
+  await cutBack(cut, (run) => run.step === "handing-back", cut.clock());
+  const refused = await world({ people: [ALPHA] });
+  assert.equal(await runRunner(refused.args(), refused.deps), EXIT.moved);
+  // Too close to its renewal: the handback is refused, and the team is still ours.
+  refused.renewal.stripePeriodEnd = refused.clock() + 60 * 60;
+  const ask = refused.args({ ask: handback(), batchId: "batch-2" });
+  assert.equal(await runRunner(ask, refused.deps), EXIT.notMoved);
+  assert.deepEqual(refused.writes, ["cus_alpha:1"]);
+  await mapInOrder([cut, refused], async (w) => {
+    assert.equal(await runRunner(w.args(confirm), w.deps), EXIT.refused);
+    assert.equal(w.printed.at(-1), "refused not-cb-owned-since-adoption");
+  });
+});
+
+await test("receipts: people nobody could count, or who changed, open a desk case beside any mismatch", () => {
+  const facts = { rowReleased: true, importedGrantsReopened: true, memberFlagsRestored: true };
+  const reasonsOf = (
+    check: "as-asked" | "changed" | "unread",
+    kind: "released" | "release-mismatch" = "released",
+  ) =>
+    outcomeReasons({
+      kind,
+      generation: 2,
+      flipAt: T0,
+      facts: kind === "released" ? facts : { ...facts, importedGrantsReopened: false },
+      people: { added: 0, takenOff: 0, check },
+    });
+  assert.deepEqual(reasonsOf("as-asked"), []);
+  assert.deepEqual(reasonsOf("changed"), ["people-changed-meanwhile"]);
+  assert.deepEqual(reasonsOf("unread"), ["people-since-move-unreadable"]);
+  assert.deepEqual(reasonsOf("changed", "release-mismatch"), [
+    "imported-grants-closed",
+    "people-changed-meanwhile",
+  ]);
+});
+
+await test("run: a released team whose people changed on the way settles only with its run receipt", async () => {
+  const w = await world({
+    people: [ALPHA],
+    // The runner's own read, one before each of its two requests, and one after the release.
+    peopleSince: (call) => (call < 3 ? since(0, 0) : since(1, 0)),
+  });
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.moved);
+  const ask = w.args({ ask: handback(), batchId: "batch-2" });
+  assert.equal(await runRunner(ask, w.deps), EXIT.moved);
+  await unlink(path.join(w.out, "receipt-handed-back-planned-cus__alpha-batch-2.json"));
+  await unlink(path.join(w.out, "receipt-run-cus__alpha-batch-2.json"));
+  // Its receipts are lost: the fallback, then the desk has both rebuilt.
+  assert.equal(await runRunner(ask, w.deps), EXIT.notMoved);
+  const clear = w.args({
+    ask: { kind: "desk-clear", customerId: "cus_alpha", clearedBy: "egghead-desk" },
+  });
+  assert.equal(await runRunner(clear, w.deps), EXIT.moved, w.printed.join("\n"));
+  const rebuilt = (await loadReceipts(w.out)).filter(
+    (receipt) => "batchId" in receipt && receipt.batchId === "batch-2",
+  );
+  assert.deepEqual(rebuilt.map((receipt) => receipt.kind).toSorted(), [
+    "handed-back-planned",
+    "receipt-failed",
+    "run",
+  ]);
+});
+
+await test("run: a run that reaches the notices before its marker went out stops, and nothing moved", async () => {
+  // It starts in time, and then something holds it up until midnight.
+  const midnight = Date.parse("2027-01-15T06:00:00Z") / 1000;
+  const w = await world({
+    startAt: midnight - 61 * 60,
+    people: [ALPHA],
+    mapRows: (call, ids) => {
+      if (call === 0) w.advance(midnight);
+      return ids.length;
+    },
+  });
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.notMoved);
+  assert.deepEqual(w.writes, []);
+  const [receipt] = await loadReceipts(w.out);
+  assert.ok(receipt?.kind === "run");
+  assert.deepEqual(receipt.outcome, {
+    kind: "held-before-marker",
+    stage: "preview",
+    reasons: ["renewal-notices-now"],
+  });
+});
+
+const saidDeleted = (printed: readonly string[]) =>
+  printed.filter((line) => line.includes("listed-without-account-here"));
+
+await test("run: the list says when the old site still has somebody who was deleted here", async () => {
+  const w = await world({ people: [ALPHA, GAMMA], deletedHere: "2" });
+  assert.equal(await runRunner(w.args({ listOnly: true }), w.deps), EXIT.moved);
+  const [held, why] = saidDeleted(w.printed);
+  assert.ok(held?.startsWith("  customer=cus_gamma reasons="), held);
+  assert.match(why ?? "", /most likely deleted here since.*docs\/runbooks\/team-handover\.md/);
+  assert.equal(saidDeleted(w.printed).length, 2);
+  await assertValueFree(w);
+  const everybody = await world({ people: [ALPHA, GAMMA] });
+  await runRunner(everybody.args({ listOnly: true }), everybody.deps);
+  assert.deepEqual(saidDeleted(everybody.printed), []);
+});
+
+await test("run: the list says where an operator changed a team here", async () => {
+  const w = await world({ changedHere: { addedHere: 1, takenOffHere: 2 } });
+  assert.equal(await runRunner(w.args({ listOnly: true }), w.deps), EXIT.moved);
+  assert.ok(
+    w.printed.includes(
+      "  1. customer=cus_alpha subscription=sub_B people=changed-here added=1 taken-off=2",
+    ),
+    w.printed.join("\n"),
+  );
 });
 
 await test("run: canary 0 moves the first customer by rule, then writes a value-free receipt", async () => {
@@ -509,7 +1135,7 @@ await test("run: --list prints the ordered list and writes nothing, not even pre
   assert.deepEqual(w.writes, []);
   assert.equal(w.log.includes("preconditions"), false);
   assert.deepEqual(await w.files(), []);
-  assert.deepEqual(w.printed.slice(0, 3), [
+  assert.deepEqual(w.printed.slice(1, 4), [
     "eligible 2",
     "  1. customer=cus_alpha subscription=sub_B",
     "  2. customer=cus_beta subscription=sub_A",
@@ -736,20 +1362,32 @@ await test("run: --desk-clear clears one customer's desk stop with a value-free 
 // ---------------------------------------------------------------------------
 // Chunk 4: the planned handback
 
-const handback = (customerId = "cus_alpha") => ({ kind: "handback", customerId }) as const;
-
 await test("args: --handback names one Stripe customer, with nothing else to pick", () => {
   const base = ["--batch", "b-1", "--out", "/o", "--access-read-side", "cb"];
   const ok = parseRunnerArgs(["--handback", "cus_alpha", ...base], "/o");
   assert.ok(!("error" in ok));
-  assert.deepEqual(ok.ask, { kind: "handback", customerId: "cus_alpha" });
+  assert.deepEqual(ok.ask, { kind: "handback", customerId: "cus_alpha", people: undefined });
   for (const bad of [
     ["--handback", "ada@example.com", ...base],
     ["--handback", "cus_alpha", "--next", ...base],
     ["--handback", "cus_alpha", "--list", ...base],
     ["--handback", "cus_alpha", "--batch", "b", "--out", "/o"],
+    // A whole sha256, and only for a handback.
+    ["--handback", "cus_alpha", "--people-sha256", "1", ...base],
+    ["--handback", "cus_alpha", "--people-sha256", "", ...base],
+    ["--handback", "cus_alpha", "--people-sha256", since(1, 0).sha256.slice(1), ...base],
+    ["--next", ...teams, "--people-sha256", since(1, 0).sha256, ...base],
+    ["--confirm-renewal", "cus_alpha", "--people-sha256", since(1, 0).sha256, ...base],
   ])
     assert.ok("error" in parseRunnerArgs(bad, "/o"), bad.join(" "));
+  const who = since(2, 0).sha256;
+  const named = parseRunnerArgs(["--handback", "cus_alpha", "--people-sha256", who, ...base], "/o");
+  assert.ok(!("error" in named));
+  assert.deepEqual(named.ask, {
+    kind: "handback",
+    customerId: "cus_alpha",
+    people: who,
+  });
 });
 
 await test("run: --handback releases canary 0 at flipAt, proves it, and canary 0 completes", async () => {
@@ -783,6 +1421,7 @@ await test("run: --handback releases canary 0 at flipAt, proves it, and canary 0
       rowReleased: true,
       importedGrantsReopened: true,
       memberFlagsRestored: true,
+      people: { added: 0, takenOff: 0 },
     },
   );
   // A proven release writes no run receipt and opens no desk case.
@@ -797,6 +1436,60 @@ await test("run: --handback releases canary 0 at flipAt, proves it, and canary 0
     await runRunner(w.args({ ask: { kind: "canary", index: 1 }, batchId: "batch-4" }), w.deps),
     EXIT.refused,
   );
+  assert.equal(w.alerts.at(-1), 'alert=handover-runner-refused {"reasons":"none-eligible"}');
+  await assertValueFree(w);
+});
+
+await test("run: a team of two goes first if no other is left, over, back and over again", async () => {
+  const line = "no team on the list has only its owner: a team of two may go first";
+  const both = await world({ people: [ALPHA, GAMMA] });
+  assert.equal(await runRunner(both.args(), both.deps), EXIT.moved);
+  assert.deepEqual(both.writes, ["cus_alpha:1"]);
+  assert.ok(!both.printed.includes(line));
+
+  // A team that wasn't read could be one with only its owner. So could one without a seat count.
+  const unsure = "not every team on the list was read: a team of two can't go first";
+  const missing = JSON.stringify({ version: 1, teams: ["sub_C", "sub_gone"] });
+  const partly: readonly (Parameters<typeof world>[0] & { gone?: string })[] = [
+    { teamList: missing },
+    { unreadableTeams: 1 },
+    { people: [ALPHA, GAMMA], gone: "cus_alpha" },
+  ];
+  await mapInOrder(partly, async ({ gone, ...setup }) => {
+    const v = await world({ people: [GAMMA], ...setup });
+    const { stripe } = v.deps.facts;
+    const deps: RunnerDeps = {
+      ...v.deps,
+      facts: {
+        ...v.deps.facts,
+        stripe: {
+          ...stripe,
+          subscriptions: async (customerId) => {
+            if (customerId === gone) throw new Error("stripe down");
+            return stripe.subscriptions(customerId);
+          },
+        },
+      },
+    };
+    assert.equal(await runRunner(v.args(), deps), EXIT.refused);
+    assert.ok(v.printed.includes(unsure), v.printed.join("\n"));
+    assert.ok(!v.printed.includes(line));
+    assert.ok(v.printed.includes("  customer=cus_gamma reasons=not-owner-only"));
+    assert.deepEqual(v.writes, []);
+  });
+
+  const w = await world({ people: [GAMMA] });
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.moved);
+  assert.ok(w.printed.includes(line), w.printed.join("\n"));
+  const back = { kind: "handback", customerId: "cus_gamma" } as const;
+  assert.equal(await runRunner(w.args({ ask: back, batchId: "batch-2" }), w.deps), EXIT.moved);
+  assert.equal(await runRunner(w.args({ batchId: "batch-3" }), w.deps), EXIT.moved);
+  assert.deepEqual(w.writes, ["cus_gamma:1", "cus_gamma:2", "cus_gamma:3"]);
+  // Proven: it runs once, and canary 1's gate is open.
+  assert.equal(await runRunner(w.args({ batchId: "batch-4" }), w.deps), EXIT.refused);
+  assert.equal(w.alerts.at(-1), 'alert=handover-runner-refused {"reasons":"canary-0-complete"}');
+  const one = w.args({ ask: { kind: "canary", index: 1 }, batchId: "batch-5" });
+  assert.equal(await runRunner(one, w.deps), EXIT.refused);
   assert.equal(w.alerts.at(-1), 'alert=handover-runner-refused {"reasons":"none-eligible"}');
   await assertValueFree(w);
 });
@@ -864,7 +1557,7 @@ await test("run: a release read-back with a false fact is on the record and open
 // Chunk 3 r1: one canonical root, the runner's lock, and a gate that trusts only settled runs
 
 await test("args: the root comes from HANDOVER_RUNNER_ROOT; --out and --state may only repeat it", () => {
-  const base = ["--canary", "0", "--batch", "b-1", "--access-read-side", "cb"];
+  const base = ["--canary", "0", ...teams, "--batch", "b-1", "--access-read-side", "cb"];
   const ok = parseRunnerArgs(base, "/srv/handover");
   assert.ok(!("error" in ok));
   assert.equal(ok.out, "/srv/handover");
@@ -946,6 +1639,7 @@ await test("run: a forged receipt with no run record is never counted, and is al
       batchId: "forged",
       writtenAt: T0,
       accessReadSide: "cb",
+      teamsSha256: null,
       organizationId: "org_1",
       railsSourceId: "9001",
       before: { state: "rails_owned", generation: 0 },
@@ -999,7 +1693,7 @@ await test("run: a customer with two map rows is not eligible, and nothing moves
 // Chunk 3 r1 items 5–9
 
 await test("args: a batch id follows the code rule, so no uppercase letter or dot", () => {
-  const base = ["--canary", "0", "--out", "/o", "--access-read-side", "cb"];
+  const base = ["--canary", "0", ...teams, "--out", "/o", "--access-read-side", "cb"];
   for (const bad of ["S5.canary0", "Batch-1", "b.1", ""])
     assert.ok("error" in parseRunnerArgs([...base, "--batch", bad], "/o"), bad);
   for (const good of ["s5-canary0", "b_1", "b:1"])
@@ -1087,6 +1781,7 @@ await test("receipts: a run with no record says after: null, never a state nobod
     batchId: "batch-1",
     writtenAt: T0,
     accessReadSide: "cb",
+    teamsSha256: null,
     organizationId: null,
     railsSourceId: "9001",
     before: null,

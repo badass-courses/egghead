@@ -20,6 +20,7 @@ import { link, mkdir, open, readdir, readFile, rename, unlink } from "node:fs/pr
 import path from "node:path";
 import { z } from "zod";
 import {
+  PEOPLE_CHECKS,
   releaseMismatches,
   RUN_ROLES,
   type RunOutcome,
@@ -40,6 +41,7 @@ const opaqueId = z.string().regex(/^[A-Za-z0-9_:.-]{1,191}$/);
 const code = z.string().regex(/^[a-z0-9_:-]{1,80}$/);
 const codes = z.array(code).max(64);
 const epoch = z.number().int().nonnegative();
+const count = z.number().int().nonnegative();
 const machineState = z.enum([
   "rails_owned",
   "cb_owned",
@@ -106,6 +108,7 @@ const outcomeSchema = z.discriminatedUnion("kind", [
             memberFlagsRestored: z.boolean(),
           })
           .strict(),
+        people: z.object({ added: count, takenOff: count, check: z.enum(PEOPLE_CHECKS) }).strict(),
       })
       .strict(),
   ),
@@ -128,6 +131,11 @@ const runReceiptSchema = z
     kind: z.literal("run"),
     /** The access read side the operator stated with `--access-read-side`. */
     accessReadSide: z.enum(["cb", "rails"]),
+    /** The reviewed team list it was picked from; null for a handback, which needs none. */
+    teamsSha256: z
+      .string()
+      .regex(/^[0-9a-f]{64}$/)
+      .nullable(),
     organizationId: opaqueId.nullable(),
     railsSourceId: opaqueId.nullable(),
     before: machineSide.nullable(),
@@ -173,6 +181,8 @@ const handedBackPlannedSchema = z
     rowReleased: z.boolean(),
     importedGrantsReopened: z.boolean(),
     memberFlagsRestored: z.boolean(),
+    /** Who had come and gone here since the move: the handback undid both. */
+    people: z.object({ added: count, takenOff: count }).strict(),
   })
   .strict();
 
@@ -274,6 +284,11 @@ function outcomeOnly(outcome: RunOutcome): RunReceipt["outcome"] {
           importedGrantsReopened: outcome.facts.importedGrantsReopened,
           memberFlagsRestored: outcome.facts.memberFlagsRestored,
         },
+        people: {
+          added: outcome.people.added,
+          takenOff: outcome.people.takenOff,
+          check: outcome.people.check,
+        },
       };
     default:
       return { kind: outcome.kind, reason: outcome.reason, reasons: [...outcome.reasons] };
@@ -300,6 +315,7 @@ export function buildRunReceipt(input: RunReceiptInput): RunReceipt {
     batchId: input.batchId,
     writtenAt: input.writtenAt,
     accessReadSide: input.accessReadSide,
+    teamsSha256: input.teamsSha256,
     organizationId: input.organizationId,
     railsSourceId: input.railsSourceId,
     before: input.before && { state: input.before.state, generation: input.before.generation },
@@ -340,6 +356,7 @@ export function buildHandedBackPlannedReceipt(
     | "rowReleased"
     | "importedGrantsReopened"
     | "memberFlagsRestored"
+    | "people"
   > & { readonly outcome: Extract<RunOutcome, { kind: "released" | "release-mismatch" }> },
 ): HandedBackPlannedReceipt {
   return handedBackPlannedSchema.parse({
@@ -355,6 +372,7 @@ export function buildHandedBackPlannedReceipt(
     rowReleased: input.outcome.facts.rowReleased,
     importedGrantsReopened: input.outcome.facts.importedGrantsReopened,
     memberFlagsRestored: input.outcome.facts.memberFlagsRestored,
+    people: { added: input.outcome.people.added, takenOff: input.outcome.people.takenOff },
   });
 }
 
@@ -599,6 +617,7 @@ const deskCaseSchema = z
       "aborted-before-write",
       "write-not-landed",
       "handed-back",
+      "released",
       "release-mismatch",
       "needs-operator",
     ]),
@@ -616,14 +635,22 @@ const deskCaseSchema = z
   .strict();
 export type DeskCase = z.infer<typeof deskCaseSchema>;
 
+/** A released team whose people changed after the marker went out: somebody has to look. */
+const PEOPLE_REASONS = {
+  "as-asked": [],
+  changed: ["people-changed-meanwhile"],
+  unread: ["people-since-move-unreadable"],
+} as const;
+
 /** Every reason an outcome names, in order, without repeats. */
 export function outcomeReasons(outcome: RunOutcome): readonly string[] {
   switch (outcome.kind) {
     case "adopted":
-    case "released":
       return [];
+    case "released":
+      return PEOPLE_REASONS[outcome.people.check];
     case "release-mismatch":
-      return releaseMismatches(outcome.facts);
+      return [...releaseMismatches(outcome.facts), ...PEOPLE_REASONS[outcome.people.check]];
     case "readback-mismatch":
       return outcome.mismatches;
     case "handed-back":
@@ -638,7 +665,8 @@ export function outcomeReasons(outcome: RunOutcome): readonly string[] {
 /** The desk case for a run, or null when the customer moved cleanly. */
 export function deskCaseFor(receipt: RunReceipt): DeskCase | null {
   const { outcome } = receipt;
-  if (outcome.kind === "adopted" || outcome.kind === "released") return null;
+  if (outcome.kind === "adopted") return null;
+  if (outcome.kind === "released" && outcomeReasons(outcome).length === 0) return null;
   return deskCaseSchema.parse({
     format: DESK_CASE_FORMAT,
     customerId: receipt.customerId,

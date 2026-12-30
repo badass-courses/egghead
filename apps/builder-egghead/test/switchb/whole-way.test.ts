@@ -406,6 +406,8 @@ it.skipIf(!mysqlUrl)(
 			form({ email: author.email, csrfToken, callbackUrl: back }),
 		)
 		expect(mailed.headers.get('location')).toContain('/api/auth/verify-request')
+		// The mail goes out once the answer is there.
+		await Promise.all(wires.later.splice(0))
 		expect(wires.mail).toHaveBeenCalledOnce()
 		const mail = z
 			.object({ To: z.string(), componentProps: z.object({ url: z.url() }) })
@@ -1048,8 +1050,20 @@ it.skipIf(!mysqlUrl)(
 				title: 'Old words', postType: 'article', state: 'draft', slug: 'old-words~h4nd4', publishedAt: MADE,
 			})],
 		)
+		// An import wrote no version, and a repair by hand doesn't either. The next save keeps
+		// the text it finds, as a version before its own. Nothing else has it afterwards.
+		const texts = async () => (await stored('post_olddate')).versions.map(
+			({ versionNumber, fields }) => [versionNumber, fields.title, fields.body],
+		)
+		expect(await texts()).toEqual([])
 		await mcp('update_post', { id: 'post_olddate', fields: { body: 'Text' } })
+		const kept = [[1, 'Old words', undefined], [2, 'Old words', 'Text']]
+		expect(await texts()).toEqual(kept)
+		await pool.query(
+			"UPDATE egghead_ContentResource SET fields=JSON_SET(fields,'$.body','By hand') WHERE id='post_olddate'",
+		)
 		await mcp('update_post', { id: 'post_olddate', fields: { title: 'New words' } })
+		expect(await texts()).toEqual([...kept, [3, 'Old words', 'By hand'], [4, 'New words', 'By hand']])
 		expect((await stored('post_olddate')).post?.fields).toMatchObject({
 			title: 'New words', slug: 'old-words~h4nd4', firstPublishedAt: MADE, publishedAt: null,
 		})
@@ -1065,6 +1079,18 @@ it.skipIf(!mysqlUrl)(
 			Date.parse(MADE) / 1000,
 		])
 		expect(Date.parse(String(await publishNow('post_shelved')))).toBeGreaterThanOrEqual(beforePublishing)
+
+		// While search is paused, nothing is deleted. It would stay in search otherwise.
+		const beforeDelete = await stored('post_shelved')
+		vi.stubEnv('BUILDER_INDEX_PAUSED', 'true')
+		try {
+			expect((await program('DELETE', '/api/posts?id=post_shelved')).status).toBe(503)
+		} finally {
+			vi.unstubAllEnvs()
+		}
+		expect(await stored('post_shelved')).toEqual(beforeDelete)
+		expect(beforeDelete.post?.deletedAt).toBeNull()
+		expect(inSearch('post_shelved')).toBeDefined()
 
 		// Renamed by somebody else between our reading and our saving, which sends no title.
 		wires.beforeLock.mockImplementationOnce(async () => {

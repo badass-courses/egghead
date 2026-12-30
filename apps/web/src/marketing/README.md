@@ -186,6 +186,13 @@ with test recipients before the release operator sets
 the list as well as insert rows. This setting requires the existing list
 switch and keys. It never enables marketing sends.
 
+The pages setting only opens the way out. `EGGHEAD_MARKETING_CONFIRM=true`
+also opens the way back: the undo button on the receipt, the offer on
+`/confirmed` and `POST /api/marketing/confirm`. It does nothing while the
+pages are off. Without it the receipt and `/confirmed` name Support, and the
+POST refuses every receipt, including one issued before the setting changed.
+Unset it on its own to close the way back and keep unsubscribing open.
+
 An ordinary link shows a form. The script submits it as soon as the page
 is active, even if the logo is still loading. Without the script or for a
 topic that needs confirmation, the visitor clicks the button. The link names a

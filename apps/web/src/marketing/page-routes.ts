@@ -3,7 +3,7 @@ import { getEggheadDatabase } from "../db/adapter";
 import { getEggheadRuntime } from "../runtime";
 import { EGGHEAD_ORIGIN } from "../routing/rails-host";
 import { confirm, offerConfirmation, unsubscribe } from "./page-choices";
-import { mailPagesEnabled } from "./page-enabled";
+import { mailPagesEnabled, mailRestartEnabled } from "./page-enabled";
 import { mailPage, privateHeaders } from "./page-html";
 
 const closed = () => new Response(null, { status: 404, headers: privateHeaders });
@@ -39,6 +39,7 @@ export async function confirmationPage(request: Request) {
   // Only the current account can authorize its choices. Ignore unsigned link ids.
   const url = new URL(request.url);
   if (!mailPagesEnabled() || url.pathname !== "/confirmed") return closed();
+  if (!mailRestartEnabled()) return mailPage({ view: "closed" });
   try {
     const userId = await member();
     return mailPage(
@@ -70,6 +71,8 @@ async function fields(request: Request) {
 
 export async function mailPost(request: Request, operation: "confirm" | "unsubscribe") {
   if (!mailPagesEnabled()) return closed();
+  // Check before reading anything. A receipt from before the switch went off is refused too.
+  if (operation === "confirm" && !mailRestartEnabled()) return mailPage({ view: "closed" }, 403);
   const refuse = (status: number) =>
     mailPage({ view: operation === "unsubscribe" ? "missing" : "support" }, status);
   const origin =
@@ -87,7 +90,11 @@ export async function mailPost(request: Request, operation: "confirm" | "unsubsc
   try {
     const userId = await member();
     const db = getEggheadDatabase();
-    if (contact) return mailPage(await unsubscribe(db, contact, userId));
+    if (contact) {
+      const saved = await unsubscribe(db, contact, userId);
+      if (!mailRestartEnabled()) delete saved.proof;
+      return mailPage(saved);
+    }
     const done = await confirm(db, proof ?? "", userId);
     return mailPage({ view: done ? "confirmed" : "support" });
   } catch {

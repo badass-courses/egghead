@@ -24,6 +24,7 @@ import { normalizeStripeBillingSnapshot } from "../apps/web/src/subscriptions/st
 import type { CanaryFacts } from "./team-handover-canary";
 import type { Gathered } from "./team-handover-loop";
 import { rosterDrift } from "../apps/web/src/subscriptions/handover-adoption";
+import type { RosterFacts } from "../apps/web/src/subscriptions/handover-adoption";
 import { RailsReadError, type RailsSubscriptionFacts } from "./team-handover-rails";
 import { RunnerStripeReadError, type RunnerStripe } from "./team-handover-stripe";
 
@@ -46,7 +47,10 @@ export type AdoptionInput = {
 };
 
 /** The canary facts this gather can know; the preview adds guards and holds. */
-export type CanaryBase = Omit<CanaryFacts, "guards" | "holds" | "mapRows">;
+export type CanaryBase = Omit<
+  CanaryFacts,
+  "guards" | "holds" | "mapRows" | "addedHere" | "takenOffHere"
+>;
 
 export type CustomerFacts = Gathered<AdoptionInput> & { readonly canary?: CanaryBase };
 
@@ -64,8 +68,10 @@ export type FactsPorts = {
   readonly rails: (
     stripeSubscriptionIds: readonly string[],
   ) => Promise<ReadonlyMap<string, RailsSubscriptionFacts>>;
-  /** The imported roster's Rails user ids for a Rails source; null when truncated (M1). */
-  readonly rosterRailsIds: (railsSourceId: string) => Promise<readonly (string | null)[] | null>;
+  /** Who is on the imported team here, for a Rails source; null when truncated (M1). */
+  readonly roster: (railsSourceId: string) => Promise<RosterFacts | null>;
+  /** How many of these Rails users have no account here. */
+  readonly withoutAccount: (railsUserIds: readonly string[]) => Promise<number>;
   /** Stripe's clock is the marker's; this one only names the snapshot's event. */
   readonly now: () => number;
 };
@@ -177,10 +183,27 @@ async function gatherOrThrow(ports: FactsPorts, candidate: Candidate): Promise<C
   if (!railsTeam) return { ok: false, missing: "rails-row-missing" };
   if (railsTeam.sourceId !== candidate.railsSourceId)
     return { ok: false, missing: "rails-source-mismatch" };
-  const rosterRailsIds = await ports.rosterRailsIds(candidate.railsSourceId);
-  if (rosterRailsIds === null) return { ok: false, missing: "roster-truncated" };
-  // The roster CourseBuilder would adopt is Rails' members, by identity (M1).
-  const projected = !rosterDrift(railsTeam.holderIds, rosterRailsIds);
+  const roster = await ports.roster(candidate.railsSourceId);
+  if (roster === null) return { ok: false, missing: "roster-truncated" };
+  // The roster CourseBuilder would adopt is Rails' members, by identity (M1). Whoever an
+  // operator changed here is left out on both sides, as adoption does: Rails doesn't know.
+  const changedIds = new Set(roster.changedIds);
+  const projected = !rosterDrift(
+    railsTeam.holderIds.filter((railsId) => !changedIds.has(railsId)),
+    roster.rosterIds,
+  );
+  // Why it differs, for whoever reads the list: Rails may list somebody deleted here.
+  const known = new Set(roster.rosterIds);
+  const withoutAccount = projected
+    ? 0
+    : await ports.withoutAccount(
+        railsTeam.holderIds.filter((railsId) => !changedIds.has(railsId) && !known.has(railsId)),
+      );
+  // Then the team is who is on it here, not whom Rails still lists.
+  const here =
+    roster.changed > 0
+      ? { people: roster.people, ownerIsMember: roster.ownerIsMember }
+      : { people: railsTeam.holders, ownerIsMember: railsTeam.ownerHolders > 0 };
 
   const facts: SubscriptionFacts[] = subscriptions.map(({ raw, parsed }) => {
     if (!isStatus(parsed.status)) throw new RunnerStripeReadError("status-unknown");
@@ -192,8 +215,9 @@ async function gatherOrThrow(ports: FactsPorts, candidate: Candidate): Promise<C
       subscriptionId: parsed.id,
       status: parsed.status,
       paidThroughAt: getStripeSubscriptionCurrentPeriodEnd(raw),
-      // Holders on the side that owns it now: Rails' account_member users.
-      seats: { quantity, holders: railsRow?.holders ?? 0 },
+      // Holders on the side that owns it now: Rails' account_member users, or for
+      // this team the people on it here, once an operator changed one of them.
+      seats: { quantity, holders: isTeam ? here.people : (railsRow?.holders ?? 0) },
       // No Rails row means Rails grants nothing from it.
       railsEnabled: railsRow?.railsEnabled ?? false,
       team: isTeam
@@ -245,9 +269,11 @@ async function gatherOrThrow(ports: FactsPorts, candidate: Candidate): Promise<C
   const canary: CanaryBase = {
     customerId,
     subscriptionId: stripeSubscriptionId,
-    railsHolders: railsTeam.holders,
-    ownerOnly: railsTeam.holders === 0 || (railsTeam.holders === 1 && railsTeam.ownerHolders === 1),
-    ownerIsMember: railsTeam.ownerHolders > 0,
+    people: here.people,
+    seats: snapshot.seatsReported === true ? snapshot.seats : null,
+    ownerOnly: here.people === 0 || (here.people === 1 && here.ownerIsMember),
+    ownerIsMember: here.ownerIsMember,
+    withoutAccount,
     // Every member mapped is adoption's `roster_unmapped` hold; the preview supplies it.
     membersMapped: true,
     hasDiscount:

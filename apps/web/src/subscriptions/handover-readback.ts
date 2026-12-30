@@ -16,6 +16,7 @@
 // `readBackRelease` is the same for a planned handback's release (chunk 4): the
 // record decodes as `released`, every imported grant adoption closed is live
 // again, and every member flag adoption cleared is set again. Booleans only.
+import { createHash } from "node:crypto";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import { getEggheadDatabase } from "../db/adapter";
@@ -29,10 +30,13 @@ import {
 import { STRIPE_SUBSCRIPTION_SOURCE } from "./access";
 import {
   IMPORTED_SUBSCRIPTION_SOURCE,
+  comparedWithRails,
+  handoverRoster,
+  peopleSinceAdoption,
   railsUserIdOf,
-  rosterRailsIds,
-  rosterUserIds,
+  type RosterFacts,
 } from "./handover-adoption";
+import { membershipFacts } from "./handover-membership";
 import { subscriptionBeneficiaries, subscriptionStateSchema } from "./lifecycle";
 import { getOwnedTeamSubscription } from "./team";
 import { handoverRecordSchema, MAX_TEAM_SEATS } from "./team-contracts";
@@ -267,19 +271,19 @@ export function readConnectionUser(
 }
 
 /**
- * The imported roster's Rails user ids for a Rails source (PR 189 M1, r1): the
- * live member grants' people, by adoption's own `rosterRailsIds`, each from the
- * user's `egghead_User.legacyRailsUserId`, null where it has none. Null when the
- * read hits its limit. The runner's facts compare these with Rails' holders
- * (`rosterDrift`), as adoption does in its transaction.
+ * The imported roster for a Rails source (PR 189 M1, r1), by adoption's own
+ * `handoverRoster`, each Rails id from the user's
+ * `egghead_User.legacyRailsUserId`. Null when a read hits its limit. The runner's
+ * facts compare it with Rails' holders (`rosterDrift`), as adoption does in its
+ * transaction.
  */
-export function readRosterRailsIds(
+export function readRoster(
   railsSourceId: string,
   ports: Pick<ReadBackPorts, "db"> = defaultPorts(),
-): Promise<readonly (string | null)[] | null> {
+): Promise<RosterFacts | null> {
   return readOnly(ports.db, async (db) => {
     const grants = await db
-      .select({ userId: entitlements.userId })
+      .select({ userId: entitlements.userId, organizationId: entitlements.organizationId })
       .from(entitlements)
       .where(
         and(
@@ -291,18 +295,62 @@ export function readRosterRailsIds(
       .orderBy(entitlements.id)
       .limit(READ_LIMIT);
     if (grants.length >= READ_LIMIT) return null;
-    const roster = rosterUserIds(grants);
+    const organizationId = grants[0]?.organizationId ?? null;
+    const seats =
+      organizationId === null
+        ? []
+        : await db
+            .select({
+              id: organizationMemberships.id,
+              userId: organizationMemberships.userId,
+              fields: organizationMemberships.fields,
+            })
+            .from(organizationMemberships)
+            .where(eq(organizationMemberships.organizationId, organizationId))
+            .orderBy(organizationMemberships.id)
+            .limit(READ_LIMIT);
+    if (seats.length >= READ_LIMIT) return null;
+    const memberships = seats.map(membershipFacts);
+    const roster = handoverRoster(grants, memberships);
+    const asked = [...new Set([...roster.people, ...roster.changed])];
     const rows =
-      roster.length === 0
+      asked.length === 0
         ? []
         : await db
             .select({ id: users.id, legacyRailsUserId: users.legacyRailsUserId })
             .from(users)
-            .where(inArray(users.id, [...roster]));
-    return rosterRailsIds(
-      grants,
-      new Map(rows.map((row) => [row.id, railsUserIdOf(row.legacyRailsUserId)] as const)),
-    );
+            .where(inArray(users.id, asked));
+    return {
+      ...comparedWithRails(
+        roster,
+        new Map(rows.map((row) => [row.id, railsUserIdOf(row.legacyRailsUserId)] as const)),
+      ),
+      changed: roster.changed.length,
+      people: roster.people.length,
+      ownerIsMember: memberships.some(({ roles }) => roles?.owner === true && roles.member),
+    };
+  });
+}
+
+/**
+ * How many of these Rails users have no account here. Every member the import saw
+ * got one, so it was most likely deleted here since, and Rails still lists them.
+ */
+export function countWithoutAccount(
+  railsUserIds: readonly string[],
+  ports: Pick<ReadBackPorts, "db"> = defaultPorts(),
+): Promise<number> {
+  const asked = [...new Set(railsUserIds)];
+  return readOnly(ports.db, async (db) => {
+    const rows =
+      asked.length === 0
+        ? []
+        : await db
+            .select({ legacyRailsUserId: users.legacyRailsUserId })
+            .from(users)
+            .where(inArray(users.legacyRailsUserId, asked));
+    const known = new Set(rows.map((row) => railsUserIdOf(row.legacyRailsUserId)));
+    return asked.filter((railsUserId) => !known.has(railsUserId)).length;
   });
 }
 
@@ -330,6 +378,38 @@ export function readRestorationSet(
     return {
       grantIds: record.data.closedGrants.map((grant) => grant.id),
       membershipIds: record.data.clearedMemberships.map((membership) => membership.id),
+    };
+  });
+}
+
+/**
+ * How many people have come to a moved team here since the move, and how many have gone.
+ * The sha256 tells whether they are still the same ones. A release leaves the roster as it
+ * was, so this reads the same after it. Null unless the row is there and can be read.
+ */
+export function readPeopleSinceMove(
+  stripeSubscriptionId: string,
+  ports: Pick<ReadBackPorts, "db"> = defaultPorts(),
+): Promise<{
+  readonly added: number;
+  readonly takenOff: number;
+  readonly sha256: string;
+} | null> {
+  return readOnly(ports.db, async (db) => {
+    const row = await handoverRow(db, stripeSubscriptionId);
+    if (!row) return null;
+    const fields = z.record(z.string(), z.unknown()).safeParse(row.fields ?? {});
+    if (!fields.success) return null;
+    const record = handoverRecordSchema.safeParse(fields.data["handover"]);
+    const state = subscriptionStateSchema.safeParse(fields.data["membershipState"]);
+    if (!record.success || !state.success) return null;
+    const { added, takenOff } = peopleSinceAdoption(record.data, state.data);
+    return {
+      added: added.length,
+      takenOff: takenOff.length,
+      sha256: createHash("sha256")
+        .update(JSON.stringify([added, takenOff]))
+        .digest("hex"),
     };
   });
 }

@@ -581,6 +581,40 @@ void test("comparison explains each source by person, reports both directions pr
   assert.equal((await load()).exit, 2);
   assert.equal((await compare()).exit, 2);
 });
+void test("comparison knows our own page and the link of a report, and still counts an unknown source", async () => {
+  await input([member]);
+  assert.equal((await apply(await plan())).exit, 0);
+  await saveMarketingOptOut(db, {
+    source: "mail-page",
+    eventId: "page",
+    refusedAt: new Date(),
+    contactGuids: ["co_page"],
+  });
+  await saveMarketingOptOut(db, {
+    source: "customerio-link",
+    eventId: "report",
+    refusedAt: new Date(),
+    cioIds: ["linked"],
+  });
+  const known = await compare();
+  assert.equal(known.exit, 0, known.output);
+  assert.equal(known.result["unexplained"], 0);
+  await saveMarketingOptOut(db, {
+    source: "mail-pages",
+    eventId: "stranger",
+    refusedAt: new Date(),
+    contactGuids: ["co_stranger"],
+  });
+  const stranger = (await rows()).find((row) => row.source === "mail-pages");
+  const path = join(dir, "stranger");
+  const mixed = await compare(path);
+  assert.equal(mixed.exit, 1, mixed.output);
+  assert.equal(mixed.result["unexplained"], 1);
+  assert.deepEqual(JSON.parse(await readFile(path, "utf8")), {
+    row: stranger?.id,
+    reason: "source",
+  });
+});
 void test("explicit links require a live member and never assign the same profile to two owners", async () => {
   await marker();
   assert.equal((await link("unknown", "--apply")).exit, 2);

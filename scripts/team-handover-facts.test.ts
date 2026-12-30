@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ownerMarkerMetadata } from "@egghead/core/owner-timeline";
+import type { RosterFacts } from "../apps/web/src/subscriptions/handover-adoption";
 import { gatherCustomer, type FactsPorts } from "./team-handover-facts";
 import type { WriteEffect } from "./team-handover-loop";
 import {
@@ -345,6 +346,10 @@ function gatherPorts(
     rails?: ReadonlyMap<string, RailsSubscriptionFacts>;
     /** The imported roster's Rails user ids (default: the Rails holder, "1"). */
     roster?: readonly (string | null)[] | null;
+    /** What an operator changed on the team here (default: nothing). */
+    here?: Pick<RosterFacts, "changedIds" | "changed" | "people" | "ownerIsMember">;
+    /** Rails users who have an account here (default: all). */
+    accounts?: readonly string[];
     customer?: unknown;
     fail?: "live" | "rails";
     /** Stripe sent no Date header with the live read. */
@@ -381,7 +386,13 @@ function gatherPorts(
         refunds: emptyList,
       },
     },
-    rosterRailsIds: async () => (setup.roster === undefined ? ["1"] : setup.roster),
+    roster: async () => {
+      const rosterIds = setup.roster === undefined ? ["1"] : setup.roster;
+      const here = setup.here ?? { changedIds: [], changed: 0, people: 99, ownerIsMember: false };
+      return rosterIds && { rosterIds, ...here };
+    },
+    withoutAccount: async (railsUserIds) =>
+      railsUserIds.filter((railsId) => setup.accounts?.includes(railsId) === false).length,
     rails: async () => {
       if (setup.fail === "rails") throw new Error("connection refused for reader@rails");
       return (
@@ -433,7 +444,9 @@ await test("gather: one fresh snapshot feeds the machine, adoption and the canar
   assert.deepEqual(facts.canary, {
     customerId: CUSTOMER,
     subscriptionId: SUB,
-    railsHolders: 1,
+    people: 1,
+    withoutAccount: 0,
+    seats: 3,
     ownerOnly: true,
     ownerIsMember: true,
     membersMapped: true,
@@ -510,7 +523,7 @@ await test("gather: an owner who isn't one of the members is canary 1's owner-no
   const facts = await gatherCustomer(gatherPorts({ rails }), CANDIDATE);
   assert.ok(facts.ok);
   assert.equal(facts.canary?.ownerIsMember, false);
-  assert.equal(facts.canary?.railsHolders, 2);
+  assert.equal(facts.canary?.people, 2);
 });
 
 await test("gather: a discount, a schedule, an owner with members and an unpaid invoice show in the canary facts", async () => {
@@ -862,6 +875,85 @@ await test("facts: seatsProjectedToCb is the roster-by-identity comparison, not 
   assert.equal(await projected([null]), false, "a roster member with no Rails id");
   assert.equal(await projected([]), false, "nobody imported");
   assert.equal(await projected(null), "roster-truncated");
+});
+
+await test("facts: a member Rails lists who has no account here is counted, and only then", async () => {
+  const count = async (setup: Parameters<typeof gatherPorts>[0]) =>
+    (await gatherCustomer(gatherPorts(setup), CANDIDATE)).canary?.withoutAccount;
+  const rails = new Map([
+    [
+      SUB,
+      {
+        sourceId: "9001",
+        stripeSubscriptionId: SUB,
+        railsEnabled: true,
+        holders: 3,
+        holderIds: ["1", "2", "3"],
+        ownerHolders: 1,
+      },
+    ],
+  ]);
+  assert.equal(await count({ rails, roster: ["1", "2"], accounts: ["1", "2"] }), 1);
+  assert.equal(await count({ rails, roster: ["1", "2"], accounts: ["1", "2", "3"] }), 0);
+  assert.equal(await count({ rails, roster: ["1", "2", "3"], accounts: [] }), 0, "nobody asks");
+  // Whoever an operator took off has an account, and isn't what the lists differ on.
+  const here = { changedIds: ["3"], changed: 1, people: 1, ownerIsMember: true };
+  assert.equal(await count({ rails, roster: ["1"], here, accounts: ["1"] }), 1);
+});
+
+await test("facts: seats Stripe doesn't say are no seats", async () => {
+  const silent = teamSubscription({
+    items: { data: [{ price: { id: "price_m", recurring: { interval: "month" } } }] },
+  });
+  const facts = await gatherCustomer(gatherPorts({ subscriptions: [silent] }), CANDIDATE);
+  assert.ok(facts.ok);
+  assert.equal(facts.canary?.seats, null);
+});
+
+await test("facts: whoever an operator changed here is left out on both sides, and counted here", async () => {
+  const two = new Map([
+    [
+      SUB,
+      {
+        sourceId: "9001",
+        stripeSubscriptionId: SUB,
+        railsEnabled: true,
+        holders: 2,
+        holderIds: ["1", "2"],
+        ownerHolders: 1,
+      },
+    ],
+  ]);
+  const gathered = async (here: Parameters<typeof gatherPorts>[0]) => {
+    const facts = await gatherCustomer(gatherPorts({ rails: two, ...here }), CANDIDATE);
+    assert.ok(facts.ok);
+    const [team] = facts.transition.subscriptions;
+    return {
+      projected: team?.team?.seatsProjectedToCb,
+      holders: team?.seats.holders,
+      ownerOnly: facts.canary?.ownerOnly,
+      ownerIsMember: facts.canary?.ownerIsMember,
+      people: facts.canary?.people,
+    };
+  };
+  // 2 was taken off here, and two others Rails never heard of were added.
+  const here = { changedIds: ["2"], changed: 3, people: 3, ownerIsMember: true };
+  assert.deepEqual(await gathered({ roster: ["1"], here }), {
+    projected: true,
+    holders: 3,
+    ownerOnly: false,
+    ownerIsMember: true,
+    people: 3,
+  });
+  // The one who is left is the owner, or isn't.
+  const alone = { changedIds: ["2"], changed: 1, people: 1, ownerIsMember: true };
+  assert.equal((await gathered({ roster: ["1"], here: alone })).ownerOnly, true);
+  const mate = { ...alone, ownerIsMember: false };
+  assert.equal((await gathered({ roster: ["1"], here: mate })).ownerOnly, false);
+  // Somebody without a change still has to match Rails.
+  assert.equal((await gathered({ roster: ["3"], here })).projected, false);
+  // Without any change the numbers are Rails'.
+  assert.equal((await gathered({ roster: ["1", "2"] })).people, 2);
 });
 
 // ---------------------------------------------------------------------------
