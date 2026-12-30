@@ -84,6 +84,7 @@ import {
   carryProblems,
   type ActiveWithoutAccess,
 } from "./access-delta-active-access";
+import { canonicalBridge } from "../apps/web/src/access/access-bridge-model";
 import { noneMatches } from "../apps/web/src/access/blocked-people";
 import {
   blockedAccess,
@@ -2051,9 +2052,7 @@ export function buildReceipt(
     railsUserIds: analysis.changedByHand,
     /** Rails' other changes for them, which this plan leaves out. One yes covers exactly these. */
     missed: analysis.missedChanges,
-    sha256: railsIdListSha256(
-      analysis.missedChanges.map((change) => `${change.railsUserId}:${change.opSha256}`),
-    ),
+    sha256: railsIdListSha256(analysis.missedChanges.map(canonicalBridge)),
     acceptedSha256: gate.acceptChangedByHand,
   };
   const identityOps = {

@@ -303,6 +303,47 @@ void describe("somebody put on an old team", () => {
     }
   });
 
+  void test("of two Rails ids one is deleted: the seat stays, whichever of them it names", () => {
+    const living = "303";
+    const lines = [team(at(60), [OTHER]), ownPlan(60)];
+    const before = imported();
+    const flagged = (seatId: string, accountId: string, by: OldTeamMark | null): CbSnapshot => ({
+      ...taken(before),
+      users: before.users.map((user) =>
+        user.id === own() ? Object.assign({}, user, { legacyRailsUserId: accountId }) : user,
+      ),
+      memberships: taken(before, by).memberships.map((row) =>
+        row.userId === own()
+          ? Object.assign({}, row, {
+              fields: Object.assign({}, row.fields, {
+                legacyRailsUserId: seatId,
+                hasAccountMemberRole: true,
+              }),
+            })
+          : row,
+      ),
+    });
+    const seatsAfter = (from: CbSnapshot) => {
+      const { source, analysis, after } = run(lines, from, { people: [OTHER, living], pro: [] });
+      assert.deepEqual(source.orphanRailsUserIds, [PERSON]);
+      return { analysis, seats: rowsOf(after).seats };
+    };
+    for (const [seatId, accountId] of [
+      [PERSON, living],
+      [living, PERSON],
+    ] as const) {
+      const marked = flagged(seatId, accountId, mark("added"));
+      const { analysis, seats } = seatsAfter(marked);
+      assert.deepEqual(analysis.changedByHand, [living]);
+      assert.deepEqual(seats, rowsOf(marked).seats, seatId);
+      assert.notDeepEqual(
+        seatsAfter(flagged(seatId, accountId, null)).seats,
+        rowsOf(marked).seats,
+        "without the mark it goes",
+      );
+    }
+  });
+
   void test("a team that is billed here now is out of it", () => {
     const before = imported();
     const seated = {
@@ -673,6 +714,61 @@ void describe("what else Rails has for them", () => {
       );
     assert.deepEqual(grants([giftUntil(120)], pro), [["changes", at(120)]]);
     assert.deepEqual(grants([], []), [["closes", null]]);
+  });
+
+  void test("the yes covers all the list says, and doesn't depend on when it's asked", () => {
+    const third = "303";
+    const second = (on: readonly string[]) =>
+      subscription(
+        "9601",
+        "7601",
+        "active",
+        5,
+        at(30),
+        on.map((person) =>
+          member(`91${person}`, person, { member: true, owner: person === third }),
+        ),
+      );
+    const everybody = [...people, third];
+    const imports = (lines: readonly Line[], from: CbSnapshot) =>
+      run(lines, from, { people: everybody, pro: [] });
+    const first = imports([team(at(30)), second([PERSON, third])], EMPTY).after;
+    const isSecond = (row: CbMembership) =>
+      row.userId === own() && row.organizationId === ids.org("7601");
+    const before = (runsIt: boolean): CbSnapshot => ({
+      ...first,
+      memberships: first.memberships.map((row) => {
+        if (row.userId !== own()) return row;
+        const marked = taken(first).memberships.find(({ id }) => id === row.id) ?? row;
+        return isSecond(row)
+          ? Object.assign({}, row, {
+              fields: Object.assign({}, row.fields, { hasAccountOwnerRole: runsIt }),
+            })
+          : marked;
+      }),
+    });
+    // Rails takes them off another team, and by the next run they run that team here.
+    const lines = [team(at(60)), second([third])];
+    const seatOf = (runsIt: boolean) => {
+      const { analysis, source } = imports(lines, before(runsIt));
+      const { missed, sha256 } = receipt({ analysis, source }).proCrossCheck.changedByHand;
+      return { sha256, seat: missed.find(({ kind }) => kind === "membership_revoke") };
+    };
+    const [member1, owner1] = [seatOf(false), seatOf(true)];
+    assert.equal(member1.seat?.opSha256, owner1.seat?.opSha256, "the op is the same");
+    assert.deepEqual([member1.seat?.owner, owner1.seat?.owner], [null, "stops"]);
+    assert.notEqual(member1.sha256, owner1.sha256);
+
+    // The same export an hour later is the same list.
+    const gift = backingGrant("gift", "12", PERSON, { expiresAt: at(90) });
+    const source = railsExport([...lines, gift], NOW, everybody, [PERSON]);
+    const shaAt = (nowMs: number) => {
+      const analysis = analyze(source, before(false), nowMs);
+      const { missed, sha256 } = receipt({ source, analysis }).proCrossCheck.changedByHand;
+      assert.ok(missed.length > 1);
+      return sha256;
+    };
+    assert.equal(shaAt(NOW), shaAt(NOW + 60 * 60 * 1000));
   });
 
   void test("an identity pass asks only about their address", () => {
