@@ -33,6 +33,9 @@ export const PostTypeSchema = z.union([
 	z.literal('course'),
 ])
 
+/** A title somebody types. Spaces around it go, and don't count towards its length. */
+export const PostTitleSchema = z.string().trim().min(2).max(90)
+
 export const PostSchema = ContentResourceSchema.merge(
 	z.object({
 		fields: z.object({
@@ -60,11 +63,11 @@ export const PostSchema = ContentResourceSchema.merge(
 )
 
 export const EditPostSchema = PostSchema.extend({
-  fields: PostSchema.shape.fields.extend({ title: z.string().min(2).max(90) }),
+  fields: PostSchema.shape.fields.extend({ title: PostTitleSchema }),
 })
 
 export const NewPostSchema = z.object({
-	title: z.string().min(2).max(90),
+	title: PostTitleSchema,
 	postType: PostTypeSchema.default('lesson'),
 	videoResourceId: z.string().min(4, 'Please upload a video').nullish(),
 })
@@ -72,7 +75,7 @@ export const NewPostSchema = z.object({
 export const PostUpdateSchema = z.object({
 	id: z.string(),
 	fields: z.object({
-		title: z.string().min(2).max(90),
+		title: PostTitleSchema,
 		postType: PostTypeSchema.optional().default('lesson'),
 		body: z.string().optional().nullable(),
 		description: z.string().optional().nullable(),

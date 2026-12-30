@@ -1,7 +1,7 @@
 'use client'
 
 import * as React from 'react'
-import { NewPost, PostType, PostTypeSchema } from '@/lib/posts'
+import { NewPost, PostTitleSchema, PostType, PostTypeSchema } from '@/lib/posts'
 import { formResolver as zodResolver } from '@/utils/form-resolver'
 import { useForm } from 'react-hook-form'
 import { z } from 'zod'
@@ -33,7 +33,7 @@ import { submitCreate, type CreateProblem } from './submit-create'
 import { VideoUploadFormItem } from './video-upload-form-item'
 
 const NewResourceWithVideoSchema = z.object({
-	title: z.string().min(2).max(90),
+	title: PostTitleSchema,
 	videoResourceId: z.string().min(4, 'Please upload a video'),
 })
 

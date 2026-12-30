@@ -43,12 +43,15 @@ type IdentityRow = RowDataPacket & {
 
 // One unlocked scan per plan or apply. The input has already rejected duplicate
 // lesson and playback ids, so inserts within this batch cannot collide here.
+// Podcasts and success stories were counted on their own in Rails, so their
+// legacySourceId is no lesson's number. Any other post's may be one.
 export async function readCatalog(db: Connection) {
   const [rows] = await db.query<IdentityRow[]>(`
     SELECT fields->>'$.legacyRailsId' AS legacyId,
            fields->>'$.legacyRailsLessonId' AS lessonId,
            CASE WHEN type IN ('lesson','post') THEN fields->>'$.eggheadLessonId' END AS eggheadId,
-           CASE WHEN type IN ('lesson','post') THEN fields->>'$.legacySourceId' END AS sourceId,
+           CASE WHEN type = 'post' AND fields->>'$.postType' IN ('podcast','success-story') THEN NULL
+                WHEN type IN ('lesson','post') THEN fields->>'$.legacySourceId' END AS sourceId,
            fields->>'$.muxPlaybackId' AS playbackId
     FROM egghead_ContentResource`);
   const railsIds = new Set<string>();

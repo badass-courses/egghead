@@ -4,7 +4,7 @@ import { teamPricing, type TeamSelection } from "../subscriptions/team-pricing";
 import type { ProInterval } from "../subscriptions/public-offer";
 import { discountQuery } from "@egghead/core/membership-offer";
 import { classicPricing, individualPricing } from "../subscriptions/individual-pricing";
-import type { LimitedEmail } from "../coursebuilder/send-window";
+import type { HoldLift, LimitedEmail } from "../coursebuilder/send-window";
 import type { IssueCheckoutLink } from "./native-signup-intent-store";
 import type { SignupLinkEmailKind } from "./signup-emails";
 import type { RailsRouteReason, SignupRoute } from "./signup-route";
@@ -34,6 +34,8 @@ export type SignupStartPlanDeps = {
   readonly emailSent: () => Promise<void>;
   /** This start's email certainly didn't go, so it doesn't count. Never throws. */
   readonly giveBackEmail: () => Promise<void>;
+  /** Today's one lift of Postmark's hold on this address. */
+  readonly liftHold: HoldLift;
   readonly issueCheckoutLink: (input: {
     readonly identityHmac: string;
     readonly quote?: SignupQuote;

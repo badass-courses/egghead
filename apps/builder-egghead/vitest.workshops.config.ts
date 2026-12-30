@@ -22,6 +22,7 @@ export default defineConfig({
       "test/auth/**/*.test.ts",
       "test/schema/**/*.test.ts",
       "test/content/**/*.test.ts",
+      "src/**/*.test.ts",
       "../web/test/workshops/**/*.test.ts",
     ],
   },

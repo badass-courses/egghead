@@ -8,6 +8,8 @@ import {
 	getAllMinimalPostsForUser,
 } from '../read'
 
+vi.mock('server-only', () => ({}))
+
 // Mock the database
 vi.mock('@/db', () => {
 	const mockDb: any = {

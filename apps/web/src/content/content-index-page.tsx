@@ -1,3 +1,4 @@
+import { StructuredData, sitePage } from "./page-head";
 import Link from "next/link";
 import { Container } from "@egghead/ui/container";
 import { SectionHeader } from "@egghead/ui/structure";
@@ -19,6 +20,7 @@ export async function ContentIndexPage({ index }: { index: ContentIndex }) {
 
   return (
     <Container as="main" size="wide">
+      <StructuredData page={sitePage(index.title, index.description, index.canonicalPath)} />
       <SectionHeader
         description={countDescription(index)}
         eyebrow={index.eyebrow}

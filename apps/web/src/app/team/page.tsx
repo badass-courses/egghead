@@ -24,6 +24,9 @@ import {
 } from "./actions";
 import { TeamInviteLink } from "./team-invite-link";
 
+// Server Actions inherit their page duration, including after() work.
+export const maxDuration = 300;
+
 export const metadata: Metadata = {
   title: "Your team | egghead",
   description: "Assign and manage seats on your egghead team membership.",

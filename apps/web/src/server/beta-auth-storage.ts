@@ -165,6 +165,8 @@ export function createDeferredLoginOnlyStorage() {
     },
     /** The email certainly didn't go, so it doesn't count. */
     giveBackEmail: limit.giveBack,
+    /** Today's one lift of Postmark's hold on this address. */
+    liftHold: (email: string) => limit.liftHold(email),
   };
 }
 export type DeferredLoginOnlyStorage = ReturnType<typeof createDeferredLoginOnlyStorage>;

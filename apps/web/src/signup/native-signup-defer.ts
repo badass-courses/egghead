@@ -7,7 +7,9 @@ import {
   deferLoginOnlyToken,
   withLoginOnlyDeferredWork,
 } from "../coursebuilder/login-only-deferred-work";
-import { EmailUnansweredError, sendAccountEmail, sendEmail } from "../coursebuilder/email-delivery";
+import { sendAccountEmail, sendEmail } from "../coursebuilder/email-delivery";
+import { EmailUnansweredError, logEmailFailureCause } from "../coursebuilder/email-failure";
+import type { HoldLift } from "../coursebuilder/send-window";
 import { getEnv } from "../env";
 import type { ProInterval } from "../subscriptions/public-offer";
 import {
@@ -54,21 +56,29 @@ export function acceptSignupStart(
   return { ok: true, emailNormalized: normalized, ...(press ? { press } : {}) };
 }
 
-export type SignupStartSend = (plan: SignupStartPlan, to: string) => Promise<void>;
+export type SignupStartSend = (
+  plan: SignupStartPlan,
+  to: string,
+  liftHold: HoldLift,
+) => Promise<void>;
 
 /** For someone who has an account or has paid. A lifted address gets these two at most: its
  * route finds the account first, or there is no email. */
 const ACCOUNT_MAIL: ReadonlySet<SignupStartPlan["kind"]> = new Set(["sign_in", "payment_received"]);
 
 /** Postmark through the shared delivery path, which re-checks suppression. */
-export const deliverSignupStartEmail = (plan: SignupStartPlan, to: string) => {
+export const deliverSignupStartEmail = (plan: SignupStartPlan, to: string, liftHold: HoldLift) => {
   const from = getEnv("POSTMARK_FROM_EMAIL") ?? "egghead <no-reply@egghead.local>";
   const send = ACCOUNT_MAIL.has(plan.kind) ? sendAccountEmail : sendEmail;
-  return send(signupEmail({ ...plan, to, from }), { apiKey: getEnv("POSTMARK_API_KEY") });
+  return send(signupEmail({ ...plan, to, from }), {
+    apiKey: getEnv("POSTMARK_API_KEY"),
+    // The note without a link isn't what they asked for.
+    liftHold: "url" in plan ? liftHold : undefined,
+  });
 };
 
-export const sendSignupStartEmail: SignupStartSend = async (plan, to) => {
-  await deliverSignupStartEmail(plan, to);
+export const sendSignupStartEmail: SignupStartSend = async (plan, to, liftHold) => {
+  await deliverSignupStartEmail(plan, to, liftHold);
 };
 
 /** A start whose email certainly didn't go doesn't use up one of the few this address
@@ -90,6 +100,7 @@ async function deliverStart<T>(deps: SignupStartPlanDeps, deliver: () => Promise
   try {
     return await deliver();
   } catch (error) {
+    logEmailFailureCause(error);
     // After no answer the email may have gone, so it still counts.
     if (!(error instanceof EmailUnansweredError)) await deps.giveBackEmail();
     throw error;
@@ -102,8 +113,8 @@ async function deliverStart<T>(deps: SignupStartPlanDeps, deliver: () => Promise
  * email went. `sent` only for a checkout link that delivery sent, or logged
  * where delivery is switched off. Anything else is `refused` and the buyer
  * starts again from pricing, which routes them afresh: another route, an
- * erased or held address, a route that needs the account database (that runs
- * only deferred), or a failed send (which throws to the caller).
+ * erased or held address, or the limit on emails. A failure throws to the caller.
+ * `deps` must use the request's pool, inside withLoginOnlyRequestPhase.
  */
 export async function sendSignupStartNow(
   input: {
@@ -117,11 +128,14 @@ export async function sendSignupStartNow(
   deliver: (
     plan: SignupStartPlan,
     to: string,
+    liftHold: HoldLift,
   ) => Promise<{ readonly status: string }> = deliverSignupStartEmail,
 ): Promise<"sent" | "refused"> {
   const planned = await planStart(input, deps);
   if (planned?.kind === "continue_checkout") {
-    const { status } = await deliverStart(deps, () => deliver(planned, input.emailNormalized));
+    const { status } = await deliverStart(deps, () =>
+      deliver(planned, input.emailNormalized, deps.liftHold),
+    );
     if (status === "sent" || status === "suppressed") return "sent";
   }
   // Nothing went, so it doesn't count against what the pricing page sends them next.
@@ -164,7 +178,7 @@ export async function deferSignupStart(
       const { plan, deps: own } = start;
       if (!plan || !own) return;
       try {
-        await deliverStart(own, () => send(plan, input.emailNormalized));
+        await deliverStart(own, () => send(plan, input.emailNormalized, own.liftHold));
       } catch {
         console.error(SIGNUP_EMAIL_FAILURE);
       }
