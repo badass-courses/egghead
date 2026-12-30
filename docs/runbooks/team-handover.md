@@ -104,6 +104,10 @@ after 00:10 Chicago time that day:
 
 - `"event":"job.completed"` with `"worker":"AccountSubscriptionRenewalWorker"`
 
+Search for the name in the field `worker`. Other lines, like `worker.execute`, have it in
+`worker_class`. Whoever searches that one finds no `job.completed` and thinks the run is
+still going. The line normally comes within a second of 00:10.
+
 **Without that line, don't start.** Not for `subscription.renewal_batch_started` alone either:
 that one only says that it began. If there is `job.failed` for the same worker, it will be
 tried again, so wait for its `job.completed`. On days when only we send, the line comes too,
