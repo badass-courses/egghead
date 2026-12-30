@@ -17,10 +17,6 @@ import { describe, expect, it } from 'vitest'
 
 /** Callable without an editor session, and why that is safe. */
 const PUBLIC_ACTIONS: Record<string, string> = {
-	'app/(content)/posts/[slug]/edit/actions.ts#onPostPublish':
-		'Only writes a fixed line to the log.',
-	'app/(content)/prompts/[slug]/edit/actions.ts#onPromptSave':
-		'Only redirects, to the prompt the caller names.',
 	'app/(user)/login/actions.ts#getCsrf':
 		"The sign-in pages run it before anyone is signed in. It returns the caller's own token.",
 }
@@ -154,11 +150,12 @@ describe("every export of a 'use server' file", () => {
 	it('is found, through re-exports too (inventory sanity)', () => {
 		expect([...actions.keys()]).toEqual(
 			expect.arrayContaining([
-				'lib/events-query.ts#updateEvent',
-				'lib/posts-query.ts#removePostFromCoursePost',
-				'lib/posts-query.ts#searchLessons',
-				'lib/posts/write.ts#addTagToPost',
-				'lib/video-resource-query.ts#getVideoResource',
+				'app/(user)/login/actions.ts#getCsrf',
+				'lib/products-query.ts#addResourceToProduct',
+				'lib/products-query.ts#archiveProduct',
+				'lib/products-query.ts#updateProduct',
+				'lib/products-query.ts#createProduct',
+				'lib/products-query.ts#removeResourceFromProduct',
 			]),
 		)
 	})

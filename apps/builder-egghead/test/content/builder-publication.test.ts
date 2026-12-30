@@ -14,24 +14,9 @@ import {
   tag,
 } from "../../src/db/schema";
 import { generateContentHash, PostSchema, PostUpdateSchema } from "../../src/lib/posts";
-import { getAllPosts, getAllPostsForUser, getPost, getPostTags } from "../../src/lib/posts/read";
-import {
-  addTagToPost,
-  deletePost as deleteOnScreen,
-  removeTagFromPost,
-  setPrimaryTagToPost,
-  updatePost as saveOnScreen,
-  updatePostInstructor,
-} from "../../src/lib/posts/write";
-import {
-  addEggheadLessonToPlaylist,
-  addResourceToResource,
-  removeEggheadLessonFromPlaylist,
-  removePostFromCoursePost,
-  removeSection,
-  updateResourcePosition,
-  updateResourcePositions,
-} from "../../src/lib/posts/playlists";
+import { getAllPostsForUser, getPost } from "../../src/lib/posts/read";
+import { writePostInstructor } from "../../src/lib/posts/write-instructor";
+import { deletePostFromDatabase } from "../../src/lib/posts/write-internal";
 import { fakeOldIndex } from "./fake-old-index";
 import { TELLS_EGGHEAD } from "./post-writers";
 import { courseAccessFromFields } from "../../../web/src/content/course-access";
@@ -62,7 +47,6 @@ vi.mock("server-only", () => ({}));
 vi.mock("next/cache", () => ({
   unstable_cache: (read: unknown) => read,
   revalidateTag: mocks.invalidate,
-  revalidatePath: mocks.invalidate,
 }));
 vi.mock("@/lib/pricing-query", () => ({}));
 vi.mock("@/lib/utils/logger", () => ({ logger: {} }));
@@ -353,43 +337,17 @@ async function answerOf(answering: Promise<Response>) {
   if (!response.ok) throw new Error(`${response.status} ${await response.text()}`);
   return response.json();
 }
-/**
- * The two ways to save and delete. They share the writer below them, so every case
- * runs through both. The first one goes when the screens do.
- */
-const WAYS = {
-  "a screen": {
-    updatePost: saveOnScreen,
-    deletePost: deleteOnScreen,
-    failed: (reason: string) => reason,
-  },
-  "/api/posts": {
-    updatePost: async (...[post, action = "save"]: Parameters<typeof saveOnScreen>) =>
-      PostSchema.parse(await answerOf(put(action, post))),
-    deletePost: async (id: string) =>
-      answerOf(
-        DELETE(
-          new NextRequest("https://builder.test/api/posts?id=" + id, { method: "DELETE" }),
-        ),
-      ),
-    // A program isn't told the reason. Once its changes are saved, it hears that,
-    // in the words of the screen.
-    failed: () => "500 ",
-  },
-};
+const updatePost = async (post: object, action = "save") =>
+  PostSchema.parse(await answerOf(put(action, post)));
+const deletePost = (id: string) =>
+  answerOf(
+    DELETE(new NextRequest("https://builder.test/api/posts?id=" + id, { method: "DELETE" })),
+  );
 const edit = (id = "lesson", extra: Row = {}) =>
   PostUpdateSchema.parse({
     id,
     fields: { title: id, postType: fields(id).postType, ...extra },
   });
-const add = () => addResourceToResource({ parentResourceId: "course", resource: { id: "lesson" } });
-const remove = () => removePostFromCoursePost({ resourceOfId: "course", postId: "lesson" });
-const move = {
-  currentParentResourceId: "course",
-  parentResourceId: "next",
-  resourceId: "lesson",
-  position: 2,
-};
 const bulk = (tags: Row[]) =>
   replaceTags(
     new NextRequest("https://builder.test/api/tags/lesson", {
@@ -454,20 +412,8 @@ afterEach(() => {
   expect(mocks.blocked).not.toHaveBeenCalled();
 });
 
-it("leaves the old site's courses alone, also through its two helpers", async () => {
-  link("course", "lesson");
-  const item = { parentResourceId: "course", resourceId: "lesson" };
-  expect(await addEggheadLessonToPlaylist(item)).toBeNull();
-  expect(await removeEggheadLessonFromPlaylist(item)).toBeNull();
-  expect(legacy.getEggheadToken).not.toHaveBeenCalled();
-});
 
-describe.each([
-  "a screen",
-  "/api/posts",
-] as const)("CourseBuilder publication with Rails and PG blocked, through %s,", (way) => {
-  const { updatePost, deletePost, failed } = WAYS[way];
-
+describe("CourseBuilder publication through /api/posts", () => {
   it("initializes once, versions changes, and reuses the pointer on unchanged and reverted saves", async () => {
     seed("video", "lesson", {}, "videoResource");
     link("lesson", "video");
@@ -489,7 +435,7 @@ describe.each([
     expect((await getPost("lesson"))?.resources?.[0]?.resourceId).toBe("video");
   });
 
-  it("publishes by action, preserves the time on device save, hides, unpublishes and archives by CB ID", async () => {
+  it("publishes by API, preserves the time on device save, hides, unpublishes and archives by CB ID", async () => {
     link("course", "lesson");
     await updatePost(edit(), "publish");
     const publishedAt = fields("lesson").publishedAt;
@@ -518,8 +464,8 @@ describe.each([
       eggheadLessonId: 10,
     });
     expect(fields("lesson").primaryTagId).toBeUndefined();
-    expect(mocks.invalidate).toHaveBeenCalledWith("/lesson~abc");
-    expect(mocks.invalidate).toHaveBeenCalledWith("/new-title~abc");
+    expect(mocks.invalidate).toHaveBeenCalledWith("lesson", "max");
+    expect(mocks.refreshWeb).toHaveBeenCalledWith(["lesson"], ["lesson~abc"]);
     expect((await api("save", { visibility: "private" })).status).toBe(200);
     expect(documents.has("lesson")).toBe(false);
     expect((await api("save", { visibility: "public" })).status).toBe(200);
@@ -535,7 +481,7 @@ describe.each([
     expect(fields("lesson")).toMatchObject({ state: "archived", publishedAt: null });
     expect(documents.has("lesson")).toBe(false);
     expect(links()).toHaveLength(1);
-    expect(mocks.invalidate).toHaveBeenCalledWith("/posts", "layout");
+    expect(mocks.invalidate).toHaveBeenCalledWith("posts", "max");
   });
 
   it.each(["publishedAt", "published_at"])(
@@ -617,8 +563,8 @@ describe.each([
     expect(documents.has("course")).toBe(false);
     expect(documents.get("lesson")).toMatchObject({ path: "/lesson~abc", parentResources: [] });
     expect(await getPost("course")).toBeNull();
-    expect(await getPostTags("course")).toEqual([]);
-    for (const posts of [await getAllPosts(), await getAllPostsForUser("writer")]) {
+    {
+      const posts = await getAllPostsForUser("writer");
       expect(posts.map((post) => post.id)).toEqual(["lesson", "next"]);
     }
   });
@@ -749,39 +695,23 @@ describe.each([
         // The route answers a failed write with a 500.
         if ((await bulk(rows(tag).slice(1, 2))).status !== 200) throw new Error("write failed");
       },
-      addTagToPost: () => addTagToPost("lesson", "other"),
-      setPrimaryTagToPost: () => setPrimaryTagToPost("lesson", "topic"),
-      removeTagFromPost: () => removeTagFromPost("lesson", "topic"),
       writePostInstructor: async () => {
         signIn("staff", "admin");
-        await updatePostInstructor("lesson", "next");
+        await writePostInstructor("lesson", "next");
       },
-      addResourceToResource: add,
-      updateResourcePosition: () => updateResourcePosition(move),
-      updateResourcePositions: () => updateResourcePositions([move]),
-      removePostFromCoursePost: remove,
-      removeSection: () => removeSection("section", "/posts"),
       deletePostFromDatabase: () => deletePost("lesson"),
     };
     const lesson = [["lesson"]];
-    const both = [["course", "next"]];
     const told: Record<string, unknown[]> = {
       // The address follows the title, so the old one goes along.
       writePostUpdateToDatabase: [["lesson"], ["lesson~abc"]],
-      addResourceToResource: [["course"]],
-      updateResourcePosition: both,
-      updateResourcePositions: both,
-      // Nothing leads from the course to a lesson that was taken out.
-      removePostFromCoursePost: [["course", "lesson"]],
-      // The old mode removes the row, so its pages were read before.
-      removeSection: old ? [["section"], [], [page]] : [["section"]],
       deletePostFromDatabase: old ? [["lesson"], ["lesson~abc"], [page]] : lesson,
     };
 
     const stored = () => JSON.stringify(tables.map(rows));
 
     it.each(TELLS_EGGHEAD)("once, after it's stored: %s", async (name) => {
-      if (name !== "addResourceToResource") link("course", "lesson");
+      link("course", "lesson");
       const before = stored();
       let then = before;
       mocks.refreshWeb.mockImplementation(() => {
@@ -795,7 +725,7 @@ describe.each([
     it.each(TELLS_EGGHEAD)("nothing when the write fails: %s", async (name) => {
       failWrites = true;
       const entered = name === "writePostUpdateToDatabase" || name === "deletePostFromDatabase";
-      const reason = entered ? failed("write failed") : "write failed";
+      const reason = entered ? "500 " : "write failed";
       await expect(savers[name]()).rejects.toThrow(reason);
       expect(mocks.refreshWeb).not.toHaveBeenCalled();
     });
@@ -821,15 +751,7 @@ describe.each([
     );
     expect(fields("lesson").title).toBe("Renamed");
     const tags = legacy.writeLegacyTaggingsToEgghead.mockRejectedValue(down);
-    await failsLate(() => addTagToPost("lesson", "topic"), tags);
-    await failsLate(() => removeTagFromPost("lesson", "topic"), tags);
     await failsLate(() => bulk(rows(tag).slice(0, 1)), tags);
-    const http = vi.fn(async () => new Response(null, { status: 500 }));
-    vi.stubGlobal("fetch", http);
-    await failsLate(remove, http);
-    await failsLate(add, http);
-    legacy.eggheadPgQuery.mockRejectedValue(down);
-    await failsLate(() => updateResourcePositions([move]), legacy.eggheadPgQuery);
   });
 
   describe("changing the instructor with Rails", () => {
@@ -852,7 +774,7 @@ describe.each([
     it.each(["post", "lesson"])("moves the record of a %s along, and search follows", async (type) => {
       Object.assign(resource("lesson") ?? {}, { type });
       // The new index takes only posts. The old one has its own tests.
-      await updatePostInstructor("lesson", "next");
+      await writePostInstructor("lesson", "next");
       expect(state()).toEqual(["next", "next"]);
       expect(legacy.syncEggheadResourceInstructor.mock.calls).toEqual([["lesson", "next"]]);
       if (type === "post") expect(documents.get("lesson")?.instructorNames).toEqual(["next"]);
@@ -869,7 +791,7 @@ describe.each([
         id: 7,
         instructor: { full_name: `Teacher ${id}` },
       }));
-      await updatePostInstructor("lesson", "next");
+      await writePostInstructor("lesson", "next");
       expect(documents.get("10")?.instructor_name).toBe("Teacher next");
     });
 
@@ -877,7 +799,7 @@ describe.each([
 
     it("changes nothing here when Rails refuses, and doesn't say more than that", async () => {
       legacy.syncEggheadResourceInstructor.mockRejectedValue(new Error("Rails is down"));
-      await expect(updatePostInstructor("lesson", "next")).rejects.toThrow("Rails is down");
+      await expect(writePostInstructor("lesson", "next")).rejects.toThrow("Rails is down");
       expect(state()).toEqual(["writer", "writer"]);
       expect(logged()).toBe(
         "Instructor next for post lesson: nothing changed here, egghead.io may have",
@@ -893,10 +815,10 @@ describe.each([
         userId: "other",
         contributionTypeId: "instructor",
       });
-      await expect(updatePostInstructor("lesson", "next")).rejects.toThrow("several teachers");
+      await expect(writePostInstructor("lesson", "next")).rejects.toThrow("several teachers");
       rows(contentContributions).pop();
       authorType = undefined;
-      await expect(updatePostInstructor("lesson", "next")).rejects.toThrow("contribution type");
+      await expect(writePostInstructor("lesson", "next")).rejects.toThrow("contribution type");
       expect(legacy.syncEggheadResourceInstructor).not.toHaveBeenCalled();
       expect(state()).toEqual(["writer", "writer"]);
     });
@@ -905,13 +827,13 @@ describe.each([
       mocks.refreshWeb.mockImplementation(() => {
         Object.assign(resource("lesson") ?? {}, { deletedAt: new Date() });
       });
-      await updatePostInstructor("lesson", "next");
+      await writePostInstructor("lesson", "next");
       expect(logged()).toBe("Post lesson has a new instructor, but not in search");
     });
 
     it("changes both or neither, and says what Rails has by then", async () => {
       failUpdate = contentResource;
-      await expect(updatePostInstructor("lesson", "next")).rejects.toThrow("write failed");
+      await expect(writePostInstructor("lesson", "next")).rejects.toThrow("write failed");
       expect(state()).toEqual(["writer", "writer"]);
       expect(legacy.syncEggheadResourceInstructor).toHaveBeenCalledTimes(1);
       expect(logged()).toBe(
@@ -922,7 +844,7 @@ describe.each([
 
     it("stays changed when search is down", async () => {
       mocks.upsert.mockRejectedValue(new Error("index offline"));
-      await updatePostInstructor("lesson", "next");
+      await writePostInstructor("lesson", "next");
       expect(state()).toEqual(["next", "next"]);
       expect(mocks.refreshWeb.mock.calls).toEqual([[["lesson"]]]);
     });
@@ -932,8 +854,8 @@ describe.each([
     useRails();
     legacy.updateEggheadLesson.mockRejectedValue(new Error("Rails is down"));
     legacy.endEggheadLesson.mockRejectedValue(new Error("Rails is down"));
-    await expect(updatePost(edit("lesson", { title: "Renamed" }))).rejects.toThrow(failed("Rails is down"));
-    await expect(deletePost("lesson")).rejects.toThrow(failed("Rails is down"));
+    await expect(updatePost(edit("lesson", { title: "Renamed" }))).rejects.toThrow("500 ");
+    await expect(deletePost("lesson")).rejects.toThrow("500 ");
     expect(fields("lesson").title).toBe("lesson");
     expect(mocks.refreshWeb).not.toHaveBeenCalled();
   });
@@ -949,7 +871,6 @@ describe.each([
     signIn("other");
     await expect(updatePost(edit())).rejects.toThrow("Unauthorized");
     await expect(deletePost("lesson")).rejects.toThrow("Unauthorized");
-    await expect(add()).rejects.toThrow("Unauthorized");
     expect(mocks.refreshWeb).not.toHaveBeenCalled();
   });
 
@@ -980,62 +901,6 @@ describe.each([
     expect(rows(contentResourceTag)).toHaveLength(0);
     expect(fields("lesson").primaryTagId).toBeNull();
     expect(documents.get("lesson")).toMatchObject({ _tags: [], primaryTagId: null });
-  });
-
-  it("replays a failed refresh without duplicating an edge, then removes the last parent", async () => {
-    await updatePost(edit(), "publish");
-    mocks.upsert.mockRejectedValueOnce(new Error("index offline"));
-    await expect(add()).rejects.toThrow("index offline");
-    await add();
-    expect(links()).toHaveLength(1);
-    expect(documents.get("lesson")?.path).toBe("/course~abc/lesson~abc");
-    await remove();
-    expect(links()).toHaveLength(0);
-    expect(documents.get("lesson")?.path).toBe("/lesson~abc");
-  });
-
-  it("refuses a foreign nested destination before committing the first valid move", async () => {
-    seed("foreign", "lesson", {}, "section");
-    const foreign = resource("foreign");
-    if (!foreign) throw new Error("Missing section");
-    foreign.createdById = "other";
-    link("course", "lesson");
-    const original = structuredClone(links());
-    await expect(updateResourcePositions([
-      { ...move, children: [{ ...move, parentResourceId: "foreign" }] },
-    ])).rejects.toThrow("Unauthorized");
-    expect(mocks.transaction).not.toHaveBeenCalled();
-    expect(links()).toEqual(original);
-    expect(documents.size).toBe(0);
-  });
-
-  it("returns committed nested ordering and refreshes both sides of the move", async () => {
-    seed("section", "lesson", {}, "section");
-    seed("sibling", "lesson");
-    link("course", "lesson");
-    link("course", "sibling", 1);
-    link("next", "section");
-    await updatePost(edit(), "publish");
-    const batch = [
-      {
-        ...move,
-        currentParentResourceId: "next",
-        resourceId: "section",
-        position: 0,
-        children: [{ ...move, parentResourceId: "section" }],
-      },
-    ];
-    expect(await updateResourcePositions(batch)).toBe(true);
-    expect(links()).toContainEqual(
-      expect.objectContaining({ resourceOfId: "section", resourceId: "lesson", position: 2 }),
-    );
-    expect(documents.get("lesson")?.path).toBe("/next~abc/lesson~abc");
-    expect(documents.get("sibling")?.path).toBe("/course~abc/sibling~abc");
-    await removeSection("section", "/posts");
-    expect(documents.get("lesson")?.path).toBe("/lesson~abc");
-    expect(resource("section")?.deletedAt).toBeInstanceOf(Date);
-    expect((await getPost("next"))?.resources).toEqual([]);
-    expect(documents.get("next")?.id).toBe("next");
   });
 
   it("logs a staged index failure without failing the committed legacy lesson save", async () => {
@@ -1071,7 +936,7 @@ describe.each([
     expect(await result.json()).toMatchObject({ code: "post_saved_update_incomplete" });
     expect(documents.has("lesson")).toBe(false);
     mocks.remove.mockRejectedValueOnce(new Error("index offline"));
-    await expect(deletePost("lesson")).rejects.toThrow(failed("index offline"));
+    await expect(deletePost("lesson")).rejects.toThrow("500 ");
     expect(resource("lesson")?.deletedAt).toBeInstanceOf(Date);
   });
 
@@ -1079,30 +944,24 @@ describe.each([
     await getPost("lesson");
     const before = structuredClone(fields("lesson"));
     vi.stubEnv("BUILDER_PUBLISHING_PAUSED", "true");
-    await expect(updatePost(edit(), "publish")).rejects.toThrow(failed("Publishing paused"));
-    await expect(deletePost("lesson")).rejects.toThrow(failed("Publishing paused"));
+    await expect(updatePost(edit(), "publish")).rejects.toThrow("500 ");
+    await expect(deletePost("lesson")).rejects.toThrow("500 ");
     expect((await api("publish")).status).toBe(500);
     expect((await bulk([])).status).toBe(500);
     expect(fields("lesson")).toEqual(before);
-    await add();
     vi.stubEnv("BUILDER_PUBLISHING_PAUSED", "false");
     vi.stubEnv("BUILDER_STRUCTURE_PAUSED", "true");
     await updatePost(edit(), "publish");
-    await expect(add()).rejects.toThrow("Structure writes paused");
-    await expect(remove()).rejects.toThrow("Structure writes paused");
-    await expect(updateResourcePosition(move)).rejects.toThrow("Structure writes paused");
-    await expect(updateResourcePositions([move])).rejects.toThrow("Structure writes paused");
-    expect(links()).toHaveLength(1);
     expect((await GET(new NextRequest("https://builder.test/api/posts?slug=lesson"))).status).toBe(200);
   });
 
   it("refuses a missing or paused staged index before writing", async () => {
     const before = structuredClone(fields("lesson"));
     vi.stubEnv("BUILDER_CB_INDEX", undefined);
-    await expect(updatePost(edit())).rejects.toThrow(failed("indexing required"));
+    await expect(updatePost(edit())).rejects.toThrow("500 ");
     vi.stubEnv("BUILDER_CB_INDEX", "true");
     vi.stubEnv("BUILDER_INDEX_PAUSED", "true");
-    await expect(add()).rejects.toThrow("indexing paused");
+    await expect(updatePost(edit())).rejects.toThrow("500 ");
     expect(fields("lesson")).toEqual(before);
     expect(links()).toHaveLength(0);
   });
@@ -1113,14 +972,14 @@ describe.each(["the old mode", "the new mode"])("the address of a lesson's code,
     if (mode === "the old mode") useRails();
     const codeUrl = "https://codesandbox.io/s/example";
     fields("lesson").body = "First";
-    // Somebody has the form open when the address comes in, and saves it afterwards.
+    // A client sends back a copy read before the address came in.
     const early = await getPost("lesson");
     fields("lesson").codeUrl = codeUrl;
     const now = await getPost("lesson");
     expect(now?.fields.codeUrl).toBe(codeUrl);
     for (const [body, post] of [["Second", early], ["Third", now]] as const) {
       const form = { ...post?.fields, codeUrl: post?.fields.codeUrl ?? "", body };
-      await saveOnScreen(PostUpdateSchema.parse({ id: "lesson", fields: form }));
+      await updatePost(PostUpdateSchema.parse({ id: "lesson", fields: form }));
       expect(fields("lesson")).toMatchObject({ body, codeUrl });
     }
     // Nobody can point it elsewhere with a save.
@@ -1152,13 +1011,13 @@ describe("when search fails for one after a saved change", () => {
     seed("first", "lesson");
     link("course", "first");
     link("course", "lesson", 1);
-    await saveOnScreen(edit("course"));
+    await updatePost(edit("course"));
     expect([coursesOf("first"), coursesOf("lesson")]).toEqual([inCourse, inCourse]);
   });
 
   it("a deleted course's lessons are still told", async () => {
     breaks("course");
-    await expect(deleteOnScreen("course")).rejects.toThrow("course is broken");
+    await expect(deletePostFromDatabase("course")).rejects.toThrow("course is broken");
     expect(resource("course")?.deletedAt).toBeInstanceOf(Date);
     expect([coursesOf("first"), coursesOf("lesson")]).toEqual([[], []]);
   });
@@ -1166,35 +1025,9 @@ describe("when search fails for one after a saved change", () => {
   it("every course of a deleted lesson still gets its turn", async () => {
     link("next", "lesson");
     breaks("course");
-    await expect(deleteOnScreen("lesson")).rejects.toThrow("course is broken");
+    await expect(deletePostFromDatabase("lesson")).rejects.toThrow("course is broken");
     expect(resource("lesson")?.deletedAt).toBeInstanceOf(Date);
     expect([documents.has("lesson"), documents.has("next")]).toEqual([false, true]);
-  });
-
-  it("the course a lesson moved to still gets its turn", async () => {
-    breaks("first");
-    await expect(updateResourcePosition(move)).rejects.toThrow("first is broken");
-    expect(coursesOf("lesson")).toEqual([expect.objectContaining({ id: "next" })]);
-  });
-
-  it("a lesson that left its course is still told", async () => {
-    breaks("first");
-    await expect(remove()).rejects.toThrow("first is broken");
-    expect(coursesOf("lesson")).toEqual([]);
-  });
-
-  it("a section that left its course is still told", async () => {
-    seed("section", "lesson", {}, "section");
-    seed("nested", "lesson");
-    link("course", "section", 2);
-    link("section", "nested");
-    await saveOnScreen(edit("course"));
-    expect(coursesOf("nested")).toEqual(inCourse);
-    breaks("first");
-    await expect(
-      removePostFromCoursePost({ resourceOfId: "course", postId: "section" }),
-    ).rejects.toThrow("first is broken");
-    expect(coursesOf("nested")).toEqual([]);
   });
 
   describe("goes from quick to slow, so that being cut off costs least", () => {
@@ -1206,7 +1039,7 @@ describe("when search fails for one after a saved change", () => {
       seed("nested", "lesson");
       link("course", "section", 2);
       link("section", "nested");
-      await saveOnScreen(edit("course"));
+      await updatePost(edit("course"));
       mocks.invalidate.mockClear();
       mocks.refreshWeb.mockClear();
       told = [];
@@ -1222,72 +1055,12 @@ describe("when search fails for one after a saved change", () => {
       mocks.remove.mockImplementation((id: string) => tell(id));
     });
 
-    it("a deleted section's course is invalidated before any lesson is refreshed", async () => {
-      await removeSection("section", "/posts");
-      expect(before?.invalidated).toEqual(expect.arrayContaining(["section", "course"]));
-      expect(before?.web).toEqual(["section"]);
-      expect(told).toEqual(["nested", "course"]);
-    });
-
     it("a deleted lesson goes before its course", async () => {
-      await deleteOnScreen("lesson");
+      await deletePostFromDatabase("lesson");
       expect(before?.invalidated).toEqual(expect.arrayContaining(["lesson", "course"]));
       expect(told).toEqual(["lesson", "course"]);
     });
 
-    it("a section is still finished when its courses can't be looked up", async () => {
-      const write = mocks.transaction.getMockImplementation();
-      mocks.transaction.mockImplementationOnce(async (run) => {
-        const result = await write?.(run);
-        failLinks = true;
-        return result;
-      });
-      await expect(removeSection("section", "/posts")).rejects.toThrow("lookup failed");
-      expect(resource("section")?.deletedAt).toBeInstanceOf(Date);
-      expect(told).toEqual(["nested"]);
-    });
-
-    it.each<[string, () => Promise<unknown>, string[], string[]]>([
-      ["a removed lesson", remove, ["course", "lesson"], ["lesson", "first", "nested"]],
-      [
-        "a removed section's lesson",
-        () => removePostFromCoursePost({ resourceOfId: "course", postId: "section" }),
-        ["course", "section"],
-        ["nested", "first", "lesson"],
-      ],
-      [
-        "a lesson that is added",
-        () => {
-          seed("added", "lesson");
-          return addResourceToResource({ parentResourceId: "course", resource: { id: "added" } });
-        },
-        ["course"],
-        ["added", "first", "lesson", "added", "nested"],
-      ],
-      [
-        "a lesson that moves",
-        () => updateResourcePosition(move),
-        ["course", "next"],
-        ["lesson", "first", "nested", "lesson"],
-      ],
-      [
-        "a lesson that moves in a batch",
-        () => updateResourcePositions([move]),
-        ["course", "next"],
-        ["lesson", "first", "nested", "lesson"],
-      ],
-      [
-        "nobody, when only the order changes,",
-        () => updateResourcePosition({ ...move, parentResourceId: "course" }),
-        ["course"],
-        ["first", "lesson", "nested"],
-      ],
-    ])("%s goes before the others, and after the pages", async (_, act, web, order) => {
-      await act();
-      expect(before?.web).toEqual(web);
-      expect(before?.invalidated).toContain("course");
-      expect(told).toEqual(order);
-    });
   });
 
   it("reports the first failure of several", async () => {
@@ -1297,6 +1070,6 @@ describe("when search fails for one after a saved change", () => {
     mocks.remove.mockImplementation(async (id: string) => {
       throw new Error(`${id} stays`);
     });
-    await expect(deleteOnScreen("course")).rejects.toThrow("course stays");
+    await expect(deletePostFromDatabase("course")).rejects.toThrow("course stays");
   });
 });

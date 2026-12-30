@@ -101,17 +101,14 @@ const topic = (name: string) => ({
 });
 const HIDDEN_AT = "2026-01-02 00:00:00.000";
 
-describe.skipIf(!mysqlUrl)("hidden tags in the editor, on MySQL", () => {
-  let getTags: typeof import("@/lib/tags-query").getTags;
+describe.skipIf(!mysqlUrl)("topics for programs, on MySQL", () => {
   let getTopics: typeof import("@/lib/tags-query").getTopics;
-  let addTagToPost: typeof import("@/lib/posts/write").addTagToPost;
 
   beforeAll(async () => {
     vi.stubEnv("NEXT_PUBLIC_APP_NAME", prefix);
     vi.stubEnv("SKIP_ENV_VALIDATION", "true");
     for (const name of [
       "BUILDER_CB_POSTS",
-      "EGGHEAD_BUILDER_TAG_WRITES_PAUSED",
     ])
       vi.stubEnv(name, undefined);
     pool = mysql.createPool({ uri: mysqlUrl, connectionLimit: 4, dateStrings: true });
@@ -127,8 +124,7 @@ describe.skipIf(!mysqlUrl)("hidden tags in the editor, on MySQL", () => {
       await pool.query(statement.replace("egghead_", prefix + "_"));
       tables.push(`${prefix}_${name}`);
     }
-    ({ getTags, getTopics } = await import("@/lib/tags-query"));
-    ({ addTagToPost } = await import("@/lib/posts/write"));
+    ({ getTopics } = await import("@/lib/tags-query"));
   });
   afterAll(async () => {
     vi.unstubAllEnvs();
@@ -158,51 +154,9 @@ describe.skipIf(!mysqlUrl)("hidden tags in the editor, on MySQL", () => {
     statements.length = 0;
   });
 
-  it("offers every tag but the hidden one", async () => {
-    expect((await getTags()).map((tag) => tag.id).toSorted()).toEqual(["tag_1", "tag_3"]);
-  });
-
-  // MySQL happens to read these rows by id anyway, so only the statement can tell.
-  it("asks for both lists in a fixed order", async () => {
-    await getTags();
-    await getTopics();
-    expect(statements).toHaveLength(2);
-    for (const sql of statements) expect(sql).toMatch(/ order by .*`id` asc$/);
-  });
-
-  it("gives a program the topics but the hidden one", async () => {
+  it("reads topics in a fixed order and leaves hidden ones out", async () => {
     expect((await getTopics()).map((tag) => tag.id)).toEqual(["tag_1"]);
-    expect(statements.filter((sql) => !sql.startsWith("select"))).toEqual([]);
-  });
-
-  it.each([
-    ["is hidden", "tag_2"],
-    ["doesn't exist", "tag_9"],
-    ["only differs in case from one that does", "TAG_1"],
-  ])("refuses a tag that %s, before it writes anything", async (_, id) => {
-    await expect(addTagToPost("lesson", id)).rejects.toThrow("Unknown tag");
-    expect(statements.filter((sql) => !sql.startsWith("select"))).toEqual([]);
-    expect(await attached()).toEqual([]);
-    expect(mocks.refreshWeb).not.toHaveBeenCalled();
-    expect(mocks.taggings).not.toHaveBeenCalled();
-  });
-
-  it("still adds a visible one, in Rails as well, and makes the first one primary", async () => {
-    await addTagToPost("lesson", "tag_1");
-    await addTagToPost("lesson", "tag_3");
-    expect(await attached()).toEqual(["tag_1", "tag_3"]);
-    expect(mocks.refreshWeb).toHaveBeenCalledTimes(2);
-    expect(mocks.taggings.mock.calls).toEqual([["lesson"], ["lesson"]]);
-    const [post] = await rows(
-      `SELECT fields->>'$.primaryTagId' AS primaryTagId FROM ${prefix}_ContentResource`,
-    );
-    expect(post).toEqual({ primaryTagId: "tag_1" });
-  });
-
-  it("doesn't tell somebody who can't edit the post whether a tag exists", async () => {
-    signIn("other");
-    for (const id of ["tag_1", "tag_2"])
-      await expect(addTagToPost("lesson", id)).rejects.toThrow("Unauthorized");
-    expect(await attached()).toEqual([]);
+    expect(statements).toHaveLength(1);
+    expect(statements[0]).toMatch(/ order by .*id. asc$/);
   });
 });
