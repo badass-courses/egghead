@@ -194,6 +194,54 @@ await test("canary 0: owner-only, no discount, no schedule, not billing in fligh
   assert.deepEqual(ranked.ineligible, [{ customerId: "cus_x", reasons: ["not-owner-only"] }]);
 });
 
+await test("canary 0: a team of two only if no team on the list has just its owner", () => {
+  const two = facts({
+    customerId: "cus_two",
+    subscriptionId: "sub_2",
+    people: 2,
+    ownerOnly: false,
+  });
+  const ids = (list: readonly CanaryFacts[], receipts: readonly HandoverReceipt[] = []) =>
+    rankCandidates(ZERO, list, receipts, NOW).eligible.map((f) => f.customerId);
+  assert.deepEqual(ids([two]), ["cus_two"]);
+  assert.equal(rankCandidates(ZERO, [two], [], NOW).twoAllowed, true);
+  // One person's plan isn't a team, so it doesn't count.
+  for (const seats of [1, null]) assert.deepEqual(ids([two, facts({ seats })]), ["cus_two"]);
+  // A team with only its owner goes first, and is waited for if it can't go now.
+  assert.deepEqual(ids([two, facts()]), ["cus_a"]);
+  assert.deepEqual(ids([two, facts({ guards: ["renewal_window"] })]), []);
+  const stopped = run({
+    outcome: { kind: "held-before-marker", stage: "gather", reasons: ["renewal_window"] },
+  });
+  assert.deepEqual(ids([two, facts()], [stopped]), []);
+  // Exactly the owner and one more, both with an account here.
+  for (const other of [
+    { people: 3 },
+    { people: 1 },
+    { ownerIsMember: false },
+    { membersMapped: false },
+  ])
+    assert.deepEqual(rankCandidates(ZERO, [{ ...two, ...other }], [], NOW).ineligible, [
+      { customerId: "cus_two", reasons: ["not-owner-only-or-two"] },
+    ]);
+  assert.deepEqual(
+    ineligibleReasons(ZERO, { ...two, hasDiscount: true, billingInFlight: true }, NOW, true),
+    ["has-discount", "billing-in-flight"],
+  );
+  // The other asks never say so.
+  for (const ask of [ONE, NEXT])
+    assert.equal(rankCandidates(ask, [two], [], NOW).twoAllowed, false);
+  // Its second handover is its own, whoever else is on the list by then.
+  const again = [
+    run({ customerId: "cus_two", subscriptionId: "sub_2" }),
+    handback({ customerId: "cus_two", subscriptionId: "sub_2" }),
+  ];
+  const second = pick(ZERO, [facts(), two], again, NOW);
+  assert.ok(second.ok);
+  assert.equal(second.facts.customerId, "cus_two");
+  assert.equal(pick(ZERO, [{ ...two, people: 3 }], again, NOW).ok, false);
+});
+
 await test("a one-seat plan, or one whose seats Stripe doesn't say, is never picked", () => {
   for (const ask of [ZERO, ONE, NEXT])
     for (const [seats, refused] of [

@@ -540,6 +540,8 @@ function printRanked(
     deps.print(`  customer=${customerId} reason=${reason}`);
   if (unlisted > 0) deps.print(`candidates unreadable ${unlisted}`);
   if (!ranked) return;
+  if (ranked.twoAllowed)
+    deps.print("no team on the list has only its owner: a team of two may go first");
   deps.print(`eligible ${ranked.eligible.length}`);
   for (const [index, facts] of ranked.eligible.entries())
     deps.print(

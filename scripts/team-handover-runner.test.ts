@@ -78,7 +78,7 @@ const ALPHA: Person = {
   holderIds: ["1"],
   ownerHolders: 1,
 };
-/** A two-member monthly team: canary 1's kind, never canary 0's. */
+/** A two-member monthly team: canary 1's kind, and canary 0's if nobody is alone on theirs. */
 const GAMMA: Person = {
   customerId: "cus_gamma",
   subscriptionId: "sub_C",
@@ -1004,6 +1004,29 @@ await test("run: --handback releases canary 0 at flipAt, proves it, and canary 0
     await runRunner(w.args({ ask: { kind: "canary", index: 1 }, batchId: "batch-4" }), w.deps),
     EXIT.refused,
   );
+  assert.equal(w.alerts.at(-1), 'alert=handover-runner-refused {"reasons":"none-eligible"}');
+  await assertValueFree(w);
+});
+
+await test("run: a team of two goes first if no other is left, over, back and over again", async () => {
+  const line = "no team on the list has only its owner: a team of two may go first";
+  const both = await world({ people: [ALPHA, GAMMA] });
+  assert.equal(await runRunner(both.args(), both.deps), EXIT.moved);
+  assert.deepEqual(both.writes, ["cus_alpha:1"]);
+  assert.ok(!both.printed.includes(line));
+
+  const w = await world({ people: [GAMMA] });
+  assert.equal(await runRunner(w.args(), w.deps), EXIT.moved);
+  assert.ok(w.printed.includes(line), w.printed.join("\n"));
+  const back = { kind: "handback", customerId: "cus_gamma" } as const;
+  assert.equal(await runRunner(w.args({ ask: back, batchId: "batch-2" }), w.deps), EXIT.moved);
+  assert.equal(await runRunner(w.args({ batchId: "batch-3" }), w.deps), EXIT.moved);
+  assert.deepEqual(w.writes, ["cus_gamma:1", "cus_gamma:2", "cus_gamma:3"]);
+  // Proven: it runs once, and canary 1's gate is open.
+  assert.equal(await runRunner(w.args({ batchId: "batch-4" }), w.deps), EXIT.refused);
+  assert.equal(w.alerts.at(-1), 'alert=handover-runner-refused {"reasons":"canary-0-complete"}');
+  const one = w.args({ ask: { kind: "canary", index: 1 }, batchId: "batch-5" });
+  assert.equal(await runRunner(one, w.deps), EXIT.refused);
   assert.equal(w.alerts.at(-1), 'alert=handover-runner-refused {"reasons":"none-eligible"}');
   await assertValueFree(w);
 });

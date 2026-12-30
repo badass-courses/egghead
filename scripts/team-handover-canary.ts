@@ -70,8 +70,26 @@ export const FEWEST_SEATS = 2;
 /** The old site's list has somebody without an account here. */
 export const WITHOUT_ACCOUNT = "listed-without-account-here";
 
+/** The owner has a seat, and one more person does. */
+const ownerAndOne = (facts: CanaryFacts) =>
+  facts.people === 2 && facts.ownerIsMember && facts.membersMapped;
+
+/**
+ * Canary 0 is a team with only its owner on it. If the reviewed list has none, it may be a
+ * team of two. One that can't go right now still counts: it's waited for, or taken off the list.
+ */
+const mayBeTwo = (ask: CanaryAsk, listed: readonly CanaryFacts[]) =>
+  ask.kind === "canary" &&
+  ask.index === 0 &&
+  !listed.some((facts) => facts.ownerOnly && facts.seats !== null && facts.seats >= FEWEST_SEATS);
+
 /** Why a customer is not eligible for an ask; empty means eligible. */
-export function ineligibleReasons(ask: CanaryAsk, facts: CanaryFacts, now: number): string[] {
+export function ineligibleReasons(
+  ask: CanaryAsk,
+  facts: CanaryFacts,
+  now: number,
+  twoAllowed = false,
+): string[] {
   const reasons = [...facts.guards, ...facts.holds];
   // One marker routes all of a customer's events: a second team would flip with no row.
   if (facts.railsTeams !== 1) reasons.push("not-one-rails-team");
@@ -80,7 +98,8 @@ export function ineligibleReasons(ask: CanaryAsk, facts: CanaryFacts, now: numbe
   if (facts.withoutAccount > 0) reasons.push(WITHOUT_ACCOUNT);
   if (ask.kind === "next") return reasons;
   if (ask.index === 0) {
-    if (!facts.ownerOnly) reasons.push("not-owner-only");
+    if (!facts.ownerOnly && !(twoAllowed && ownerAndOne(facts)))
+      reasons.push(twoAllowed ? "not-owner-only-or-two" : "not-owner-only");
     if (facts.hasDiscount) reasons.push("has-discount");
     if (facts.scheduleAttached) reasons.push("schedule-attached");
     if (facts.billingInFlight) reasons.push("billing-in-flight");
@@ -124,6 +143,8 @@ export type Ranked = {
    * moved nothing is still waiting on the desk (PR 189 M3).
    */
   readonly alreadyRun: readonly string[];
+  /** Nobody on the list is alone on their team, so canary 0 may be a team of two. */
+  readonly twoAllowed: boolean;
 };
 
 /** Run outcomes that moved nothing: the marker never flipped and nothing was written (r3 G3). */
@@ -192,7 +213,11 @@ export function rankCandidates(
 ): Ranked {
   const seen = leftOut(receipts);
   const fresh = candidates.filter((facts) => !seen.has(facts.customerId));
-  const judged = fresh.map((facts) => ({ facts, reasons: ineligibleReasons(ask, facts, now) }));
+  const twoAllowed = mayBeTwo(ask, candidates);
+  const judged = fresh.map((facts) => ({
+    facts,
+    reasons: ineligibleReasons(ask, facts, now, twoAllowed),
+  }));
   return {
     eligible: judged
       .filter(({ reasons }) => reasons.length === 0)
@@ -202,6 +227,7 @@ export function rankCandidates(
       .filter(({ reasons }) => reasons.length > 0)
       .map(({ facts, reasons }) => ({ customerId: facts.customerId, reasons })),
     alreadyRun: candidates.filter((facts) => seen.has(facts.customerId)).map((f) => f.customerId),
+    twoAllowed,
   };
 }
 
@@ -330,7 +356,8 @@ export function pick(
   if (gate.pinned !== null) {
     // Canary 0's second handover: the same customer, still clearing every guard and hold.
     const facts = candidates.find((candidate) => candidate.customerId === gate.pinned);
-    if (!facts || ineligibleReasons(ask, facts, now).length > 0)
+    // It was picked by rule the first time, so a team of two is right whatever the list says now.
+    if (!facts || ineligibleReasons(ask, facts, now, true).length > 0)
       return { ok: false, refusal: "pinned-not-eligible", ranked: null };
     return { ok: true, facts, ranked: null };
   }

@@ -116,7 +116,9 @@ It also stays away from a team's own renewal: not within 24 hours of it.
 The tool checks this order in its receipts and refuses anything else.
 
 1. `--list`: read who would be next and why others aren't. It writes nothing.
-2. `--canary 0`: a team with nobody on it but its owner.
+2. `--canary 0`: a team with nobody on it but its owner. **If the list has none, a team of
+   two:** the owner and one more. The list then says so in its first line. A team with only
+   its owner that can't go right now still counts. Wait for it, or take it off the list.
 3. `--handback <customer>` for that team, then `--canary 0` again.
 4. `--canary 1`: a team of two or three. Wait for its renewal, then
    `--confirm-renewal <customer>`.
