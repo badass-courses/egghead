@@ -107,7 +107,8 @@ after 00:10 Chicago time that day:
 **Without that line, don't start.** Not for `subscription.renewal_batch_started` alone either:
 that one only says that it began. If there is `job.failed` for the same worker, it will be
 tried again, so wait for its `job.completed`. On days when only we send, the line comes too,
-right after `subscription.renewal_batch_skipped`.
+right after `subscription.renewal_batch_skipped`. After the old site has stopped, it sends
+nothing any more and there's nothing to look for.
 
 It also stays away from a team's own renewal: not within 24 hours of it.
 
