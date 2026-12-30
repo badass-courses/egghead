@@ -35,7 +35,7 @@ export function ViewCode({ kind, links }: { kind: string; links: CodeLinks }) {
   if (!links.github && !links.playground) return null;
 
   return (
-    <div className="flex flex-wrap gap-x-6">
+    <div className="-my-3 flex flex-wrap gap-x-6">
       {links.playground ? (
         <CodeLink href={links.playground} icon={ANGLES}>
           {`View code for this ${kind}`}
