@@ -144,6 +144,7 @@ jobs:
           node -e "require('mysql2/promise').createConnection('mysql://root:root@127.0.0.1:3306/').then(async (c) => { await c.query('CREATE DATABASE marketing_test'); await c.end(); })"
           TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test scripts/marketing-opt-out.mysql.test.ts
           TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test scripts/marketing-import.mysql.test.ts
+          TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test scripts/marketing-pages.mysql.test.ts
       - name: Operator email changes (native MySQL)
         env:
           MEMBER_EMAIL_CHANGE_MYSQL_URL: mysql://root:root@127.0.0.1:3306/
