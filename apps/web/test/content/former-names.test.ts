@@ -7,6 +7,7 @@ const io = vi.hoisted(() => ({
   show: vi.fn(),
   episode: vi.fn(),
   content: vi.fn(),
+  list: vi.fn(),
 }));
 vi.mock("../../src/content/lesson", () => ({
   getLessonBySlug: io.lesson,
@@ -16,6 +17,7 @@ vi.mock("../../src/content/course", () => ({
   getCourseBySlug: io.course,
   getCourseStaticParams: vi.fn(),
 }));
+vi.mock("../../src/content/old-address", () => ({ oldAddressTarget: io.list }));
 vi.mock("../../src/content/old-lesson-address", () => ({ otherContentPath: io.other }));
 vi.mock("../../src/content/podcast", () => ({
   getPodcastShowBySlug: io.show,
@@ -145,6 +147,14 @@ it("a name in use today wins over a former one", async () => {
   expect(await thrown("talks", lessonName)).toBe("a page");
 });
 
+it("a talk that is gone doesn't lead to itself", async () => {
+  io.list.mockResolvedValue("/talks/a-talk");
+  expect(await thrown("talks", "a-talk")).toBe(NOT_FOUND);
+  expect(await thrown("talks", "A-Talk")).toBe(NOT_FOUND);
+  expect(await thrown("talks", "older-talk")).toBe(goes("/talks/a-talk"));
+  expect(await thrown("lessons", "a-talk")).toBe(goes("/talks/a-talk"));
+});
+
 it("a talk, article or podcast with the name today wins over the lesson that had it", async () => {
   io.other.mockResolvedValue("/in-use");
   expect(await thrown("lessons", lessonName)).toBe(goes("/in-use"));
@@ -161,3 +171,61 @@ it.each(["nothing-here", "constructor", "__proto__", "abcs-of-d"])(
     expect(await thrown("courses", slug)).toBe(NOT_FOUND);
   },
 );
+
+describe("a former name that only the list in the database has", () => {
+  const asked = {
+    lessons: "/lessons/",
+    talks: "/lessons/",
+    courses: "/courses/",
+    podcasts: "/podcasts/",
+  };
+  const pages = ["lessons", "talks", "courses", "podcasts"] as const;
+
+  it.each(pages)("leads from /%s/ to the page it has now", async (page) => {
+    io.list.mockResolvedValue("/a-page-of-today");
+    expect(await thrown(page, "A-Name-Of-Then")).toBe(goes("/a-page-of-today"));
+    expect(io.list.mock.calls).toEqual([[`${asked[page]}a-name-of-then`]]);
+  });
+
+  it.each(["/", "/q", "/q/react"])("leads to %s for now only", async (path) => {
+    io.list.mockResolvedValue(path);
+    const answers = await Promise.all(pages.map((page) => thrown(page, "a-name-of-then")));
+    expect(answers).toEqual(pages.map(() => goes(path, 307)));
+  });
+
+  it.each(pages)("stays a 404 under /%s/ when the list has nothing", async (page) => {
+    expect(await thrown(page, "a-name-of-then")).toBe(NOT_FOUND);
+    expect(io.list).toHaveBeenCalledOnce();
+  });
+
+  it("isn't looked up when the repo knows the name", async () => {
+    io.list.mockResolvedValue("/somewhere-else");
+    expect(await thrown("lessons", lessonName)).toBe(goes(lessonPath));
+    expect(io.list).not.toHaveBeenCalled();
+  });
+
+  it("isn't looked up when a page has that name today", async () => {
+    io.list.mockResolvedValue("/somewhere-else");
+    io.lesson.mockResolvedValue({ canonicalPath: "/a-lesson" });
+    io.course.mockResolvedValue({ canonicalPath: "/a-course" });
+    io.show.mockResolvedValue({ canonicalPath: "/a-show" });
+    io.content.mockResolvedValue({ canonicalPath: "/a-talk" });
+    expect(await thrown("lessons", "a-lesson")).toBe(goes("/a-lesson"));
+    expect(await thrown("courses", "a-course")).toBe(goes("/a-course"));
+    expect(await thrown("podcasts", "a-show")).toBe(goes("/a-show"));
+    await thrown("talks", "a-talk");
+    expect(io.list).not.toHaveBeenCalled();
+  });
+
+  it("opens the player of the lesson, and nothing else, in somebody else's page", async () => {
+    io.list.mockResolvedValue("/a-course/a-lesson");
+    expect(await thrown("embed", "a-name-of-then")).toBe(NOT_FOUND);
+    io.lesson.mockImplementation(async (slug: string) => (slug === "a-lesson" ? { slug } : null));
+    expect(await thrown("embed", "a-name-of-then")).toBe(goes("/lessons/a-lesson/embed", 307));
+    io.list.mockResolvedValue("/q/react");
+    expect(await thrown("embed", "a-name-of-then")).toBe(NOT_FOUND);
+    // A course, and a lesson that happens to have its name.
+    io.list.mockResolvedValue("/courses/a-lesson");
+    expect(await thrown("embed", "a-name-of-then")).toBe(NOT_FOUND);
+  });
+});

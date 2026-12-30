@@ -34,11 +34,11 @@ export const yearlySubscriptionRenewal = inngest.createFunction(
             await runtime.close();
           }
         }),
-      attempt: (candidate, day) =>
+      attempt: (candidate, day, ownPlansOnly) =>
         step.run(`renewal-${candidate.subscriptionId}-${candidate.periodEnd}`, async () => {
           const runtime = await renewalDependencies();
           try {
-            return await attemptRenewal(runtime.deps, candidate, day);
+            return await attemptRenewal(runtime.deps, candidate, day, ownPlansOnly);
           } finally {
             await runtime.close();
           }

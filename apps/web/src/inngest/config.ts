@@ -1,5 +1,6 @@
 import { isReadOnlyBeta } from "../runtime";
 import { inngest } from "./client";
+import { disputePathCheck } from "./dispute-path-check";
 import { marketingPreferenceCheck } from "./marketing-preferences";
 import { reportsEnabled } from "../marketing/report";
 import { grantConfigurationRecovery } from "./grant-configuration-recovery";
@@ -25,6 +26,7 @@ export const inngestConfig = {
         yearlySubscriptionRenewal,
         subscriptionPaymentReceipt,
         subscriptionReceiptCheck,
+        disputePathCheck,
         grantConfigurationRecovery,
         nativeSignupRetention,
         teamOverCapacitySweep,

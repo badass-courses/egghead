@@ -150,5 +150,6 @@ export function replacedLessonDestination(pathname: string): string | undefined 
   const embedded = embedPath.exec(pathname)?.[1];
   const slug = embedded ?? lessonPath.exec(pathname)?.[1];
   const newer = slug && REPLACED_LESSONS.get(slug.toLowerCase());
-  return newer && embedded ? `/lessons${newer}/embed` : newer;
+  // A lesson in a course has the course in its address. Its player doesn't.
+  return newer && embedded ? `/lessons${newer.slice(newer.lastIndexOf("/"))}/embed` : newer;
 }

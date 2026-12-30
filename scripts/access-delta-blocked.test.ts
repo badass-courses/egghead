@@ -885,7 +885,7 @@ void describe("the gate says who is left out", () => {
       for (const key of closes) assert.ok(found.includes(key));
       const analysis = {
         ...analyze(from, hold(snapshot), NOW),
-        blockedOps: { onBlocked: found, onShared: [], onEmptied: [] },
+        blockedOps: { onBlocked: found, onShared: [], onEmptied: [], onChangedByHand: [] },
       };
       assert.match(failures({ source: from, analysis }, accept).join(), /ops touch people/);
     }
