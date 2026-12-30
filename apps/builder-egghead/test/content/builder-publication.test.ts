@@ -458,7 +458,8 @@ describe("CourseBuilder publication through /api/posts", () => {
       ).status,
     ).toBe(200);
     expect(fields("lesson")).toMatchObject({
-      slug: "new-title~abc",
+      // Published, and the ending isn't its id, so the address stays.
+      slug: "lesson~abc",
       state: "published",
       publishedAt,
       eggheadLessonId: 10,
@@ -617,7 +618,6 @@ describe("CourseBuilder publication through /api/posts", () => {
       ...before,
       ...text,
       title: "Edited title",
-      slug: "edited-title~abc",
       visibilityState: "public",
       firstPublishedAt: expect.any(String),
       publishedAt: expect.any(String),

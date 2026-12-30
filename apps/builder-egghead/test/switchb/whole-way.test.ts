@@ -890,7 +890,11 @@ it.skipIf(!mysqlUrl)(
 		expect(inSearch(apiLesson.id)).not.toMatchObject({ title: 'Updated lesson' })
 		const savedVersions = (await stored(apiLesson.id)).versions
 		await mcp('update_post', { id: apiLesson.id })
-		expect(inSearch(apiLesson.id)).toMatchObject({ title: 'Updated lesson' })
+		// It has been public, and nothing finds a hand-made post by its ending.
+		expect(inSearch(apiLesson.id)).toMatchObject({
+			title: 'Updated lesson', slug: apiLesson.fields.slug,
+		})
+		expect((await stored(apiLesson.id)).post?.fields.slug).toBe(apiLesson.fields.slug)
 		expect((await stored(apiLesson.id)).versions).toEqual(savedVersions)
 
 		// A video that's still processing cannot stop a correction or taking a page down.
@@ -942,6 +946,151 @@ it.skipIf(!mysqlUrl)(
 		expect((await stored('padded')).post?.fields).toMatchObject({
 			title: 'Title with padding', slug: oldSlug, body: 'Another edit',
 		})
+
+		// A new title. Only an address nobody can have yet, or one whose ending is the
+		// post's id, follows it.
+		const PUBLIC_SINCE = '2026-01-01T00:00:00.000Z'
+		const titled = async (id: string, fields: object, sent: object = {}) => {
+			await pool.query(
+				"INSERT INTO egghead_ContentResource (id,type,createdById,fields) VALUES (?,'post',?,?)",
+				[id, author.id, JSON.stringify({ title: 'Old words', postType: 'article', ...fields })],
+			)
+			told.length = wires.later.length = 0
+			const answer = Post.parse(await mcp('update_post', {
+				id, fields: { title: 'New words', ...sent },
+			}))
+			expect((await stored(id)).post?.fields).toMatchObject({
+				title: 'New words', slug: answer.fields.slug,
+			})
+			const page = await mcp('get_post', { id })
+			expect(page.url).toBe('https://egghead.io/' + answer.fields.slug)
+			await Promise.all(wires.later)
+			expect(told.at(-1)).toMatchObject({
+				ids: [id], slugs: expect.arrayContaining([answer.fields.slug]),
+			})
+			return answer.fields.slug
+		}
+		const out = { state: 'published', publishedAt: PUBLIC_SINCE }
+		expect(await titled('oldcourse', { ...out, postType: 'course', slug: 'old-course' }))
+			.toBe('old-course')
+		expect(inSearch('oldcourse')).toMatchObject({ title: 'New words', slug: 'old-course' })
+		expect(await titled('post_e1d1t', { ...out, slug: 'old-words~e1d1t' })).toBe('new-words~e1d1t')
+		expect(inSearch('post_e1d1t')).toMatchObject({ slug: 'new-words~e1d1t' })
+		expect(await titled('post_byhandlive', { ...out, slug: 'old-words~h4nd1' }))
+			.toBe('old-words~h4nd1')
+		expect(inSearch('post_byhandlive')).toMatchObject({ title: 'New words', slug: 'old-words~h4nd1' })
+		expect(await titled('post_byhanddraft', { state: 'draft', slug: 'old-words~h4nd2' }))
+			.toBe('new-words~h4nd2')
+
+		// Only those who were given the address have it, and nothing leads them on.
+		const unlisted = { visibility: 'unlisted' }
+		expect(await titled('post_unl1a', { ...out, ...unlisted, slug: 'old-words~unl1a' }))
+			.toBe('old-words~unl1a')
+		expect(await titled('post_unl2a', { ...out, slug: 'old-words~unl2a' }, unlisted))
+			.toBe('old-words~unl2a')
+		expect(inSearch('post_unl2a')).toBeUndefined()
+		// Opened in the same save, and closed only by the old site's mark.
+		const toEveryone = { visibility: 'public' }
+		expect(await titled('post_unl3a', { ...out, ...unlisted, slug: 'old-words~unl3a' }, toEveryone))
+			.toBe('new-words~unl3a')
+		const closedByMark = { ...out, ...toEveryone, visibilityState: 'private' }
+		expect(await titled('post_mark1', { ...closedByMark, slug: 'old-words~mark1' }))
+			.toBe('old-words~mark1')
+
+		// Taken back through the tool, it keeps its address too.
+		await mcp('unpublish_post', { id: 'post_byhandlive' })
+		await mcp('update_post', { id: 'post_byhandlive', fields: { title: 'Newer words' } })
+		expect((await stored('post_byhandlive')).post?.fields).toMatchObject({
+			title: 'Newer words', state: 'draft', firstPublishedAt: PUBLIC_SINCE, slug: 'old-words~h4nd1',
+		})
+		await mcp('update_draft', { id: 'post_byhandlive', title: 'Newest words' })
+		expect((await stored('post_byhandlive')).post?.fields.slug).toBe('old-words~h4nd1')
+
+		// Out for years, without a date. The feeds then take the day the row was made.
+		const MADE = '2021-03-04T05:06:07.000Z'
+		expect(await titled('post_undated', { state: 'published', slug: 'old-words~h4nd3' }))
+			.toBe('old-words~h4nd3')
+		await pool.query(
+			"UPDATE egghead_ContentResource SET createdAt=FROM_UNIXTIME(?), fields=JSON_REMOVE(fields,'$.firstPublishedAt','$.publishedAt','$.published_at') WHERE id='post_undated'",
+			[Date.parse(MADE) / 1000],
+		)
+		const undated = async () => (await stored('post_undated')).post?.fields
+		await mcp('update_post', { id: 'post_undated', fields: { body: 'A typo less' } })
+		expect(await undated()).toMatchObject({
+			body: 'A typo less', state: 'published',
+			firstPublishedAt: MADE, publishedAt: MADE, published_at: MADE,
+		})
+		await pool.query(
+			"UPDATE egghead_ContentResource SET fields=JSON_REMOVE(fields,'$.firstPublishedAt','$.publishedAt','$.published_at') WHERE id='post_undated'",
+		)
+		await mcp('unpublish_post', { id: 'post_undated' })
+		await mcp('update_post', { id: 'post_undated', fields: { title: 'Newer words' } })
+		expect(await undated()).toMatchObject({
+			title: 'Newer words', slug: 'old-words~h4nd3', state: 'draft',
+			firstPublishedAt: MADE, publishedAt: null,
+		})
+		const publishNow = async (id: string) => {
+			const { version, fields } = z.object({
+				version: z.string(), fields: z.object({ state: z.string() }),
+			}).parse(await mcp('get_post', { id }))
+			await mcp('publish_post', { id, version, lastKnownState: fields.state })
+			return (await stored(id)).post?.fields.publishedAt
+		}
+		expect(await publishNow('post_undated')).toBe(MADE)
+
+		// Only an older date says that this one was out. A save without a title comes first.
+		await pool.query(
+			"INSERT INTO egghead_ContentResource (id,type,createdById,fields) VALUES ('post_olddate','post',?,?)",
+			[author.id, JSON.stringify({
+				title: 'Old words', postType: 'article', state: 'draft', slug: 'old-words~h4nd4', publishedAt: MADE,
+			})],
+		)
+		await mcp('update_post', { id: 'post_olddate', fields: { body: 'Text' } })
+		await mcp('update_post', { id: 'post_olddate', fields: { title: 'New words' } })
+		expect((await stored('post_olddate')).post?.fields).toMatchObject({
+			title: 'New words', slug: 'old-words~h4nd4', firstPublishedAt: MADE, publishedAt: null,
+		})
+
+		// A first publication is dated now, also from the archive.
+		const beforePublishing = Date.now()
+		await titled('post_shelved', { state: 'draft', slug: 'old-words~h4nd5' })
+		await mcp('archive_post', { id: 'post_shelved' })
+		expect((await stored('post_shelved')).post?.fields).toMatchObject({
+			state: 'archived', firstPublishedAt: null, publishedAt: null,
+		})
+		await pool.query("UPDATE egghead_ContentResource SET createdAt=FROM_UNIXTIME(?) WHERE id='post_shelved'", [
+			Date.parse(MADE) / 1000,
+		])
+		expect(Date.parse(String(await publishNow('post_shelved')))).toBeGreaterThanOrEqual(beforePublishing)
+
+		// Renamed by somebody else between our reading and our saving, which sends no title.
+		wires.beforeLock.mockImplementationOnce(async () => {
+			await pool.query(
+				"UPDATE egghead_ContentResource SET fields=JSON_SET(fields,'$.title','Their words','$.slug','their-words~h4nd2') WHERE id='post_byhanddraft'",
+			)
+		})
+		await mcp('update_post', { id: 'post_byhanddraft', fields: { summary: 'Ours' } })
+		expect((await stored('post_byhanddraft')).post?.fields).toMatchObject({
+			title: 'Their words', summary: 'Ours', slug: 'their-words~h4nd2',
+		})
+
+		// Published by somebody else in the same moment.
+		wires.beforeLock.mockImplementationOnce(async () => {
+			await pool.query(
+				"UPDATE egghead_ContentResource SET fields=JSON_SET(fields,'$.state','published') WHERE id='post_byhanddraft'",
+			)
+		})
+		await mcp('update_post', { id: 'post_byhanddraft', fields: { title: 'Newer words' } })
+		expect((await stored('post_byhanddraft')).post?.fields).toMatchObject({
+			title: 'Newer words', state: 'published', slug: 'their-words~h4nd2',
+		})
+		for (const id of [
+			'oldcourse', 'post_e1d1t', 'post_byhandlive', 'post_byhanddraft', 'post_unl1a', 'post_unl2a',
+			'post_unl3a', 'post_mark1', 'post_undated', 'post_olddate', 'post_shelved',
+		]) {
+			await pool.query('DELETE FROM egghead_ContentResource WHERE id=?', [id])
+			searched.entries.delete(entryId(id))
+		}
 
 		const articleInput = {
 			title: 'An article',
