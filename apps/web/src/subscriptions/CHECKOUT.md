@@ -123,16 +123,24 @@ deletion itself never reads this setting.
 - **`alert=dispute-path-check`:** until it's fixed, assume that a real dispute ends no plan.
   Then the steps by hand above apply to every dispute. `reason` says where it stopped:
   - `builder-refused`: four tries, no usable answer. Look at builder's `[dispute] No plan
-ended` line. Without one, look at `SUBSCRIPTION_BUILDER_HMAC_KEY` on both sides and
-    at `EGGHEAD_MEMBERSHIP_ADAPTER` on builder.
+ended` line. If its reason is `dispute`, `money`, `charge`, `plan` or `not-egghead`, the
+    ids in the setting may simply be wrong, and the way itself fine. Without a line, look at
+    `SUBSCRIPTION_BUILDER_HMAC_KEY` on both sides and at `EGGHEAD_MEMBERSHIP_ADAPTER` on
+    builder. It can also be web's identity token from Vercel, or the network.
+  - `writes-blocked`: membership changes are off on web (`EGGHEAD_SUBSCRIPTION_WRITER_ENABLED`),
+    so nobody asked builder, and a real dispute ends no plan either. During a planned pause
+    this comes every morning, and it's true then too.
   - `plan-unread`: web couldn't read the plan in Stripe, or the id is wrong.
   - `web-not-ready`: web's own membership settings are incomplete.
   - `setting-malformed`, `plan-not-over` or `money-returned`: the setting names the wrong
     thing, and the way itself may be fine. Put in other ids.
   - `cancelled`: builder ended a plan. That must never happen. Look at that plan first.
   - `unknown`: the run failed in some other way. Look at it in Inngest.
-- `skipped reason=writes-blocked` with this function's name: membership changes are off, so
-  nobody asked.
+- **Neither line in a day is a fault too:** the setting is gone, or Inngest doesn't start the
+  job. The job can't report that itself, so something outside it has to watch for the receipt.
+
+**It doesn't prove that a real dispute arrives.** Neither Stripe's message nor web's own
+search through the customer's plans is tried.
 
 **It doesn't prove that builder may end a plan.** Nothing is cancelled, so a key without that
 right passes. Nor does it read customers or products while the plan's product is in our

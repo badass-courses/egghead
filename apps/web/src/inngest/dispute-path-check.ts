@@ -55,11 +55,14 @@ function writesAllowed() {
 
 /** Says what it found itself, unless another try could still help: then it throws. */
 async function checkDisputePath(setting: string) {
-  if (skipBlockedWrites(writesAllowed, { function: DISPUTE_PATH_FUNCTION_ID })) return "skipped";
   const alert = (reason: string) => {
     reportSubscriptionAlert(CODE, { reason });
     return reason;
   };
+  // Every other job only waits then. But a real dispute would end nothing, so somebody has
+  // to hear it, during a planned pause too.
+  if (skipBlockedWrites(writesAllowed, { function: DISPUTE_PATH_FUNCTION_ID }))
+    return alert("writes-blocked");
   const ids = settingSchema.safeParse(setting.split(",").map((id) => id.trim()));
   if (!ids.success) return alert("setting-malformed");
   const [disputeId, customerId, subscriptionId] = ids.data;

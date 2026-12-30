@@ -207,10 +207,11 @@ it("reads the setting with spaces after the commas, too", async () => {
   expect(await job()).toEqual({ status: "works" });
 });
 
-it("skips without an alarm while membership changes are off", async () => {
+it("asks nobody while membership changes are off, and raises the alarm", async () => {
   vi.stubEnv("EGGHEAD_SUBSCRIPTION_WRITER_ENABLED", undefined);
-  expect(await job()).toEqual({ status: "skipped" });
-  expect(lines.map(({ level }) => level)).toEqual(["warn"]);
+  expect(await job()).toEqual({ status: "writes-blocked" });
+  expect(alerts()).toEqual(alarm("writes-blocked"));
+  expect(lines.map(({ level }) => level)).toEqual(["warn", "error"]);
   expect(inspect(lines)).toContain("skipped reason=writes-blocked");
   expect([toStripe, toBuilder]).toEqual([[], 0]);
 });
