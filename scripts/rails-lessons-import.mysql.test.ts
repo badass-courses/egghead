@@ -158,6 +158,7 @@ void test("existing post slug, reserved ids and legacy ids survive apply and und
     ('other-id', 'lesson', 'sample-creator', '{"legacyRailsId":"9"}'),
     ('rails-lesson-video-10', 'videoResource', 'sample-creator', '{}'),
     ('old-video','videoResource','sample-creator','{"legacyRailsLessonId":19}'),
+    ('old-video-user','post','sample-creator','{"videoResourceId":"old-video"}'),
     ('old-post','post','sample-creator','{"eggheadLessonId":"20"}'),
     ('old-lesson','lesson','sample-creator','{"legacySourceId":21}')`);
   const original = await snapshot();
@@ -219,6 +220,79 @@ void test("the own number of a podcast or success story is no lesson's", async (
     (await run("--undo")).actions.slice(0, 2).map((x) => x.action),
     ["removed", "removed"],
   );
+  assert.deepEqual(await snapshot(), original);
+});
+
+const videoOf = (railsId: number) => ({
+  legacyRailsLessonId: railsId,
+  muxPlaybackId: fixture(railsId).video.muxPlaybackId,
+});
+const outcomes = (free: string) => [
+  [51, free],
+  ...[52, 53, 54, 55, 56, 57, 58].map((id) => [id, "existing_legacyRailsId"]),
+  [59, free],
+  [60, "existing_playback"],
+];
+const seenFrom51 = (actions: ReadonlyArray<{ line: number; action: string }>) =>
+  actions.map((entry) => [entry.line + 50, entry.action]);
+
+void test("a video row that nothing uses takes neither the lesson's number nor its film", async (t) => {
+  const row = async (id: string, type: string, fields: object) =>
+    db.query(
+      "INSERT INTO egghead_ContentResource (id,type,createdById,fields) VALUES (?,?,'sample-creator',?)",
+      [id, type, JSON.stringify(fields)],
+    );
+  const link = async (parent: string, child: string, deletedAt: string | null = null) =>
+    db.query(
+      "INSERT INTO egghead_ContentResourceResource (resourceOfId,resourceId,deletedAt) VALUES (?,?,?)",
+      [parent, child, deletedAt],
+    );
+  await row("loose-51", "videoResource", videoOf(51));
+  await row("linked-52", "videoResource", videoOf(52));
+  await link("user", "linked-52");
+  await row("unlinked-53", "videoResource", videoOf(53));
+  await link("user", "unlinked-53", "2026-01-01 00:00:00");
+  await row("parent-54", "videoResource", videoOf(54));
+  await link("parent-54", "part");
+  await row("named-55", "videoResource", videoOf(55));
+  await row("names-55", "post", { videoResourceId: "Named-55" });
+  await row("loose-lesson-56", "lesson", videoOf(56));
+  await row("loose-post-57", "post", videoOf(57));
+  await row("loose-58", "videoResource", videoOf(58));
+  await row("used-58", "videoResource", videoOf(58));
+  await link("user", "used-58");
+  // Used or not, only the film is the same here.
+  await row("loose-film-59", "videoResource", { muxPlaybackId: videoOf(59).muxPlaybackId });
+  await row("used-film-60", "videoResource", { muxPlaybackId: videoOf(60).muxPlaybackId });
+  await link("user", "used-film-60");
+  const original = await snapshot();
+
+  const { plan, run } = await review(
+    t,
+    [51, 52, 53, 54, 55, 56, 57, 58, 59, 60].map((id) => fixture(id)),
+  );
+  assert.deepEqual(seenFrom51(plan.actions), outcomes("insert"));
+  const applied = await run("--apply");
+  assert.equal(applied.failed, false);
+  assert.deepEqual(seenFrom51(applied.actions), outcomes("inserted"));
+  assert.deepEqual(seenFrom51((await run("--apply")).actions), outcomes("already_imported"));
+  assert.deepEqual(seenFrom51((await run("--undo")).actions), outcomes("removed"));
+  assert.deepEqual(await snapshot(), original);
+});
+
+void test("a video that gets a user after the review blocks the insert", async (t) => {
+  await db.query(
+    "INSERT INTO egghead_ContentResource (id,type,createdById,fields) VALUES ('loose-61','videoResource','sample-creator','{\"legacyRailsLessonId\":61}')",
+  );
+  const batch = await review(t, [fixture(61)]);
+  assert.equal(batch.plan.actions[0]?.action, "insert");
+  await db.query(
+    "INSERT INTO egghead_ContentResourceResource (resourceOfId,resourceId) VALUES ('user','loose-61')",
+  );
+  const original = await snapshot();
+  const applied = await batch.run("--apply");
+  assert.equal(applied.actions[0]?.action, "existing_legacyRailsId");
+  assert.equal(applied.failed, true);
   assert.deepEqual(await snapshot(), original);
 });
 

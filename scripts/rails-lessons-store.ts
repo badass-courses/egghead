@@ -34,6 +34,8 @@ async function linksFor(db: Connection, row: Lesson, lock: string) {
 }
 
 type IdentityRow = RowDataPacket & {
+  id: string;
+  type: string;
   legacyId: string | null;
   lessonId: string | null;
   eggheadId: string | null;
@@ -45,24 +47,44 @@ type IdentityRow = RowDataPacket & {
 // lesson and playback ids, so inserts within this batch cannot collide here.
 // Podcasts and success stories were counted on their own in Rails, so their
 // legacySourceId is no lesson's number. Any other post's may be one.
+// An earlier media import left video rows that nothing uses. Such a row takes
+// neither its lesson number nor its film. A removed link still counts as use.
 export async function readCatalog(db: Connection) {
   const [rows] = await db.query<IdentityRow[]>(`
-    SELECT fields->>'$.legacyRailsId' AS legacyId,
+    SELECT id, type,
+           fields->>'$.legacyRailsId' AS legacyId,
            fields->>'$.legacyRailsLessonId' AS lessonId,
            CASE WHEN type IN ('lesson','post') THEN fields->>'$.eggheadLessonId' END AS eggheadId,
            CASE WHEN type = 'post' AND fields->>'$.postType' IN ('podcast','success-story') THEN NULL
                 WHEN type IN ('lesson','post') THEN fields->>'$.legacySourceId' END AS sourceId,
            fields->>'$.muxPlaybackId' AS playbackId
     FROM egghead_ContentResource`);
+  // Each read is short on its own, and comes after the rows, so that a video
+  // used in the meantime counts. The database ignores case in these ids.
+  const [links] = await db.query<Array<RowDataPacket & { parent: string; child: string }>>(
+    "SELECT resourceOfId AS parent, resourceId AS child FROM egghead_ContentResourceResource",
+  );
+  const [names] = await db.query<Array<RowDataPacket & { video: string }>>(`
+    SELECT fields->>'$.videoResourceId' AS video FROM egghead_ContentResource
+    WHERE fields->>'$.videoResourceId' IS NOT NULL`);
+  const used = new Set(
+    [...links.flatMap((link) => [link.parent, link.child]), ...names.map((row) => row.video)].map(
+      (id) => id.toLowerCase(),
+    ),
+  );
   const railsIds = new Set<string>();
   const playbackIds = new Set<string>();
+  // Public text may not name any film, not even that of an unused row.
+  const allPlaybackIds = new Set<string>();
   for (const row of rows) {
+    if (row.playbackId) allPlaybackIds.add(row.playbackId);
+    if (row.type === "videoResource" && !used.has(row.id.toLowerCase())) continue;
     for (const id of [row.legacyId, row.lessonId, row.eggheadId, row.sourceId]) {
       if (id) railsIds.add(id);
     }
     if (row.playbackId) playbackIds.add(row.playbackId);
   }
-  return { railsIds, playbackIds };
+  return { railsIds, playbackIds, allPlaybackIds };
 }
 
 type Catalog = Awaited<ReturnType<typeof readCatalog>>;
