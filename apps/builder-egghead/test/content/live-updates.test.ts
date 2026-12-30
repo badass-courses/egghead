@@ -62,8 +62,9 @@ const video = {
   type: "videoResource",
   transcript: "words",
   muxPlaybackId: "playback",
+  createdById: "user_1",
   // A Mux asset id keeps the upload job from calling Mux.
-  fields: { muxAssetId: "asset" },
+  fields: { muxAssetId: "asset", originalMediaUrl: "https://files.test/v.mp4" },
 };
 const adapter = {
   createContentResource: vi.fn(async () => video),
@@ -81,6 +82,7 @@ const jobs = {
   "video-uploaded": {
     handler: coreHandler("video-uploaded"),
     data: {
+      resourceId: "video_1",
       fileName: "video_1",
       originalMediaUrl: "https://files.test/v.mp4",
       parentResourceId: "post_1",

@@ -426,8 +426,13 @@ const runUploadHandler = async (event: unknown) =>
   );
 const sentUploadEvents = () =>
   mocks.send.mock.calls.map(([event]) => event).filter((event) => isRecord(event) && event.name === VIDEO_UPLOADED_EVENT);
-const uploadedId = (event: unknown) =>
-  isRecord(event) && isRecord(event.data) ? String(event.data.fileName) : "";
+const uploadedId = (event: unknown) => {
+  const data = isRecord(event) && isRecord(event.data) ? event.data : {};
+  // The handler takes the id from resourceId. Without one it makes up another id
+  // than the upload was told.
+  expect(data).toMatchObject({ resourceId: expect.any(String), fileName: data.resourceId });
+  return String(data.resourceId);
+};
 
 const uploadThroughRoute = (parentResourceId: string, name: string, idempotencyKey?: string, url = "https://files.test/upload.mp4") =>
   uploadNew(

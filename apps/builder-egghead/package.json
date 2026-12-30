@@ -40,7 +40,7 @@
 		"@coursebuilder/server": "0.2.3",
 		"@coursebuilder/ui": "2.5.5",
 		"@coursebuilder/utils": "1.1.6",
-		"@coursebuilder/video-processing": "0.1.6",
+		"@coursebuilder/video-processing": "0.2.1",
 		"@heroicons/react": "^2.0.18",
 		"@hookform/resolvers": "^5.9.1",
 		"@internationalized/date": "3.12.2",

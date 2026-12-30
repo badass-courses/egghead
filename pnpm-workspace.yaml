@@ -14,6 +14,14 @@ overrides:
   # both equal to the apps' versions, or pnpm installs the old ones as well.
   "@coursebuilder/next>next-auth": "5.0.0-beta.32"
   "@coursebuilder/ui>@auth/core": "0.41.3"
+  # The video jobs run from @coursebuilder/server, which asks for exactly
+  # 0.1.6. 0.2.1 signs the address Mux and the transcriber read an upload from.
+  # It asks for a newer core and utils in turn, but only uses their event names
+  # and logger, which are the same in ours. Remove all three when the CB stack
+  # moves to server 0.3.5 or later.
+  "@coursebuilder/server>@coursebuilder/video-processing": "0.2.1"
+  "@coursebuilder/video-processing>@coursebuilder/core": "3.1.2"
+  "@coursebuilder/video-processing>@coursebuilder/utils": "1.1.6"
 
 onlyBuiltDependencies:
   - "@swc/core"

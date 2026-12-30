@@ -141,7 +141,7 @@
     "@coursebuilder/server": "0.2.3",
     "@coursebuilder/ui": "2.5.5",
     "@coursebuilder/utils": "1.1.6",
-    "@coursebuilder/video-processing": "0.1.6"
+    "@coursebuilder/video-processing": "0.2.1"
   },
   "devDependencies": {
     "@effect/vitest": "4.0.0",

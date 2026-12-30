@@ -83,14 +83,15 @@ export const ourFileRouter = {
 					key: opts.file.key,
 				})
 
-				// The handler uses fileName as the new row's id: mint it here, never
-				// from the client's file name. The name stays as the title.
+				// The handler uses resourceId as the new row's id: mint it here,
+				// never from the client's file name. The name stays as the title.
 				const videoResourceId = newUploadedVideoId(opts.file.name)
 
 				await inngest.send({
 					name: VIDEO_UPLOADED_EVENT,
 					data: {
 						originalMediaUrl: opts.file.url,
+						resourceId: videoResourceId,
 						fileName: videoResourceId,
 						title: opts.file.name || 'untitled',
 						parentResourceId: opts.metadata.parentResourceId,
