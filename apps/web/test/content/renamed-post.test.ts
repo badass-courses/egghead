@@ -197,6 +197,9 @@ describe("the old address of a post with a new title", () => {
     expect(await thrown("lessons/…/embed", "written-down")).toBe(
       goes("/lessons/new-words~abc12/embed", 307),
     );
+    published("article", "/new-words~abc12");
+    io.lesson.mockResolvedValue(null);
+    expect(await thrown("lessons/…/embed", "written-down")).toBe(NOT_FOUND);
   });
 });
 
