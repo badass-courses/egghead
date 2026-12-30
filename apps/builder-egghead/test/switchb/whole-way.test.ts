@@ -406,6 +406,8 @@ it.skipIf(!mysqlUrl)(
 			form({ email: author.email, csrfToken, callbackUrl: back }),
 		)
 		expect(mailed.headers.get('location')).toContain('/api/auth/verify-request')
+		// The mail goes out once the answer is there.
+		await Promise.all(wires.later.splice(0))
 		expect(wires.mail).toHaveBeenCalledOnce()
 		const mail = z
 			.object({ To: z.string(), componentProps: z.object({ url: z.url() }) })
