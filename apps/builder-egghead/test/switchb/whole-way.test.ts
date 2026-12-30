@@ -989,6 +989,13 @@ it.skipIf(!mysqlUrl)(
 		expect(await titled('post_unl2a', { ...out, slug: 'old-words~unl2a' }, unlisted))
 			.toBe('old-words~unl2a')
 		expect(inSearch('post_unl2a')).toBeUndefined()
+		// Opened in the same save, and closed only by the old site's mark.
+		const opened = { visibility: 'public' }
+		expect(await titled('post_unl3a', { ...out, ...unlisted, slug: 'old-words~unl3a' }, opened))
+			.toBe('new-words~unl3a')
+		const marked = { ...out, ...opened, visibilityState: 'private' }
+		expect(await titled('post_mark1', { ...marked, slug: 'old-words~mark1' }))
+			.toBe('old-words~mark1')
 
 		// Taken back through the tool, it keeps its address too.
 		await mcp('unpublish_post', { id: 'post_byhandlive' })
@@ -1076,7 +1083,7 @@ it.skipIf(!mysqlUrl)(
 		})
 		for (const id of [
 			'oldcourse', 'post_e1d1t', 'post_byhandlive', 'post_byhanddraft', 'post_unl1a', 'post_unl2a',
-			'post_undated', 'post_olddate', 'post_shelved',
+			'post_unl3a', 'post_mark1', 'post_undated', 'post_olddate', 'post_shelved',
 		]) {
 			await pool.query('DELETE FROM egghead_ContentResource WHERE id=?', [id])
 			searched.entries.delete(entryId(id))
