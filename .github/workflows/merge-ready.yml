@@ -148,6 +148,7 @@ jobs:
               "scripts/feeds-mysql-test.ts" \
               "scripts/grant-fill-map*" \
               "scripts/mysql-schema-load.ts" \
+              "scripts/old-addresses.ts" \
               ".github/workflows/db-tests.yml" \
               "package.json" \
               "pnpm-lock.yaml" \

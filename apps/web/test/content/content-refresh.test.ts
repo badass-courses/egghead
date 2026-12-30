@@ -119,6 +119,7 @@ const NOT_CLEARED = {
     "StaticMarkdownPage",
   ],
   "holds only an address, and has shared tags so that random ones add none": [
+    "findOldAddress",
     "findOtherContent",
     "suffixedArticleSlug",
   ],
