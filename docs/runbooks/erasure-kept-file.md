@@ -167,8 +167,9 @@ An account that somebody makes at another address of theirs while the command ru
 
 `OLD_SITE_SIGNUP_STARTED` says that a sign-up at the address isn't over, or that we wrote to the address about one in the last hours. Ask the person if it was them. Then:
 
-- **They never went to the checkout:** it holds until its link has run out, a day after the last one was sent, and the daily clean-up has run after that (1:23 AM PT). So **wait two days, then do the dry run again.** From then on it holds nobody, and goes with them.
-- **It still holds after two days:** they went to the checkout, or paid. That holds for as long as the row is there, whatever its age. Page Piston. Never delete the row by hand.
+- **Do the dry run again after two days.** The link works for a day, and the daily clean-up runs at 1:23 AM PT. With an ordinary link that nobody clicked, the sign-up holds nobody from then on, and goes with the person.
+- **If it still holds, wait until ten days after the first dry run that held, and do it again.** A link with a discount or a regional price holds even if nobody clicked it, and so does a visit to the checkout without a payment. Or they asked for another link, or the daily clean-up didn't run. The daily clean-up deletes such a row a week after it ran out. If somebody signs up with the address again in the meantime, the ten days start over.
+- **If it still holds then, page Piston:** there can be a payment. Page Piston earlier if the person can't wait that long. Never delete the row by hand.
 
 `OLD_SITE_OTHER_ADDRESS_HERE` follows the same rule for a sign-up at another address of theirs.
 

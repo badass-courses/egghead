@@ -65,9 +65,10 @@ const FEED_TOKEN_TABLE = "egghead_LegacyFeedToken";
 const MOVES_TABLE = "egghead_MemberEmailChange";
 const TOKEN_TABLE = "egghead_VerificationToken";
 /**
- * A sign-up that has run out and that nobody ever took to a checkout. The daily clean-up
- * has emptied its address, and deletes the row a week later. Anything else holds, however
- * old it is: it can have a payment.
+ * A sign-up that has run out and that nobody took to a checkout. The daily clean-up has
+ * emptied its address, and deletes the row a week later. Anything else holds, however old
+ * it is: it can have a payment. This is about the current sign-up only: an earlier one that
+ * was paid may have used the same row, and a new link overwrote what it said about that.
  */
 const SPENT_INTENT =
   "state = 'started' AND expiresAt <= UTC_TIMESTAMP(3) AND email IS NULL AND attempt = 0 AND attemptStartedAt IS NULL AND attemptOrder IS NULL AND sessionId IS NULL AND sessionExpiresAt IS NULL AND userId IS NULL";
