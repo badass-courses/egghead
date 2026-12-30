@@ -36,7 +36,11 @@ The report contains the reference, reason and time. A reference only locates a r
 
 When a dispute's money is withdrawn, every running egghead plan of that customer
 ends at once: no refund, no credit, no final invoice, no email. Plans of other
-sites run on. Customers Rails still bills are left to Rails.
+sites run on.
+
+This goes for customers Rails still bills, too. Rails ends their plans itself as long as
+it hears about disputes, so both act on the same one. Whoever comes second finds the plan
+over, and nothing happens twice. In our log `owner` says `rails` for them.
 
 Web finds the plans. Builder ends them, one signed request for each, after it has
 checked the dispute in Stripe itself. Its answers, its log line and the Stripe
@@ -60,8 +64,8 @@ asks builder again until a person does.
   read.
 - **`alert=dispute-cancel-writes-blocked`:** the dispute came while membership changes
   were off. It counts as handled, so nothing tries again, and nobody has looked at whose
-  payment it was. Follow the steps by hand below. If it has only an event id, the
-  customer may be one that Rails still bills; then Rails handles it.
+  payment it was. Follow the steps by hand below, for a customer Rails still bills as
+  well. A plan that Rails has ended by then needs nothing more.
 - `alert=dispute-cancel-disputed-unresolved`, `-siblings-skipped` or
   `-siblings-unlisted`: we couldn't tell whose plan it is, or list the others.
   Check the customer's plans in Stripe.

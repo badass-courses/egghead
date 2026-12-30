@@ -27,6 +27,7 @@ import {
   type ResolvedBillingSignal,
 } from "./billing-signals";
 import { recordDeletedCustomer } from "./deleted-customers";
+import { DISPUTE_CANCEL_SIGNAL } from "./dispute-cancel";
 import { decideEventOwnership, type RoutedEvent } from "./ownership-seam";
 import { oldPlanReceiptSender, RECEIPT_SIGNAL } from "./receipt/old-plans";
 import { membershipWritesAllowed } from "./write-policy";
@@ -105,7 +106,8 @@ export function stripeWebhookVerifier(adapter: unknown) {
 
 /**
  * Route a dunning, refund or dispute event at receipt and publish it only when CB
- * owns it (ADR-0001 §14 L4). A CB-owned event for a charge or invoice with no
+ * owns it (ADR-0001 §14 L4). Two exceptions for a plan Rails still bills: its receipt,
+ * and a dispute whose money is withdrawn. A CB-owned event for a charge or invoice with no
  * subscription gets an unmatched receipt for support (§12). Receipts carry Stripe
  * ids only. Stripe reads and routing throw, so the route answers non-2xx.
  */
@@ -131,8 +133,20 @@ export async function dispatchBillingSignal(
     stripeSubscriptionId: signal.stripeSubscriptionId,
   };
   if (routing.stamp.owner !== "cb") {
+    // The plan ends wherever it's billed. Rails ends it too, for as long as it's running.
+    if (signal.type === DISPUTE_CANCEL_SIGNAL && signal.stripeSubscriptionId !== null) {
+      reportSubscriptionReceipt("billing-signal-receipt", {
+        ...receipt,
+        owner: routing.stamp.owner,
+      });
+      await boundary.publish({
+        name: BILLING_SIGNAL_EVENT,
+        data: signalPayload(signal, signal.stripeSubscriptionId, routing),
+      });
+      return "old-plan-dispute" as const;
+    }
     reportSubscriptionSkip("not-owner", { ...receipt, owner: routing.stamp.owner });
-    // Only the receipt can be ours. The plan and everything else about it stay with Rails.
+    // Of the rest only the receipt can be ours. Everything else stays with Rails.
     if (signal.type !== RECEIPT_SIGNAL || signal.stripeSubscriptionId === null)
       return "not-owner" as const;
     const sender = oldPlanReceiptSender(signal.created);

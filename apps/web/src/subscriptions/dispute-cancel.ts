@@ -10,7 +10,7 @@ import {
 } from "./alerts";
 
 // Policy (Piston, 2026-12-18, under Joel's JFDI; desk card egghead#bfe3f7cb): when
-// the funds of a dispute on a CB-owned customer are withdrawn, CB cancels at once,
+// the funds of a dispute on an egghead plan are withdrawn, CB cancels at once,
 // matching hard_cancel! (all live subscriptions on the customer): Rails'
 // `Account#hard_cancel!` from `ChargeDisputeFundsWithdrawnHandler` cancels every
 // subscription on the account. So a customer who re-subscribed after the disputed
@@ -18,9 +18,15 @@ import {
 // no proration credit, no final invoice and no customer email. Access then ends
 // through the ordinary reconcile, because each status is terminal.
 //
+// Since 2026-12-30 that includes customers Rails still bills (Piston). Rails may end the
+// same plan at the same moment. Whoever comes second finds it over, and that's fine.
+//
 // Web finds the plans. Builder ends them, one signed request for each, after it has
 // proved the dispute, its money, the customer and the plan from Stripe itself
 // (apps/builder-egghead/src/server/membership/dispute-cancel.ts).
+
+/** The signal that a dispute's money has left us. */
+export const DISPUTE_CANCEL_SIGNAL = "charge.dispute.funds_withdrawn";
 
 /** The slice of the pinned Stripe client the plan needs. Reads only. */
 export interface DisputeCancelStripe {
@@ -350,7 +356,7 @@ export async function disputeIdOf(
   try {
     const event = disputeEventSchema.parse(await stripe.events.retrieve(input.stripeEventId));
     return event.id === input.stripeEventId &&
-      event.type === "charge.dispute.funds_withdrawn" &&
+      event.type === DISPUTE_CANCEL_SIGNAL &&
       DISPUTE_ID.test(event.data.object.id)
       ? event.data.object.id
       : UNRESOLVED_DISPUTE_ID;
@@ -365,6 +371,8 @@ export type DisputeCancelReceipt = {
   readonly stripeSubscriptionId: string;
   readonly stripeCustomerId: string | null;
   readonly outcome: DisputeCancelOutcome;
+  /** Who bills the customer. For `rails`, Rails handles the same dispute itself. */
+  readonly owner: "rails" | "cb";
 };
 
 /** The structured line's `event`. A missing subscription counts as already gone. */
@@ -377,8 +385,9 @@ export function disputeCancelEventName(outcome: Exclude<DisputeCancelOutcome, "m
 /**
  * One support receipt and one structured JSON line per subscription, Stripe ids
  * only. Yolk's alarm joins the line to Rails' `egghead.ownership.dispute_cb_owned`
- * on `dispute_id`. A plan that runs on because the money came back gets an alert
- * instead, and no line that says it ended.
+ * on `dispute_id`. Rails writes that one only for a customer we own, so `owner` tells the
+ * alarm which lines have a partner. A plan that runs on because the money came back gets
+ * an alert instead, and no line that says it ended.
  */
 export function reportDisputeCancel(receipt: DisputeCancelReceipt) {
   const ids = {
@@ -386,6 +395,7 @@ export function reportDisputeCancel(receipt: DisputeCancelReceipt) {
     dispute_id: receipt.disputeId,
     stripe_subscription_id: receipt.stripeSubscriptionId,
     stripe_customer_id: receipt.stripeCustomerId,
+    owner: receipt.owner,
   };
   if (receipt.outcome === "money-returned") {
     reportSubscriptionAlert("dispute-money-returned", { ...ids, message: DISPUTE_MONEY_RETURNED });

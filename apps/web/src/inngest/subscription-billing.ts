@@ -9,6 +9,7 @@ import {
 } from "../coursebuilder/stripe-provider";
 import {
   DISPUTE_CANCEL_OUTCOMES,
+  DISPUTE_CANCEL_SIGNAL,
   DISPUTE_WRITES_BLOCKED,
   notRead,
   reportDisputeCancel,
@@ -176,12 +177,6 @@ export const defaultSubscriptionBillingDeps: SubscriptionBillingDeps = {
   },
 };
 
-/**
- * The signal whose funds leave us. CB cancels, matching hard_cancel! (all live
- * subscriptions on the customer).
- */
-export const DISPUTE_CANCEL_SIGNAL = "charge.dispute.funds_withdrawn";
-
 const blockedSchema = z.object({
   status: z.literal("skipped"),
   reason: z.literal("writes-blocked"),
@@ -217,6 +212,7 @@ async function disputeCancelSteps(
     objectId: string | undefined;
     disputedSubscriptionId: string;
     stripeCustomerId: string | null;
+    owner: RoutedEvent["stamp"]["owner"];
   },
 ) {
   const detail = {
@@ -312,7 +308,12 @@ async function disputeCancelSteps(
             });
             throw error;
           });
-          reportDisputeCancel({ stripeEventId: input.stripeEventId, ...request, outcome });
+          reportDisputeCancel({
+            stripeEventId: input.stripeEventId,
+            ...request,
+            outcome,
+            owner: input.owner,
+          });
           return { status: outcome };
         }).catch((error: unknown) => {
           failures.push(error);
@@ -638,7 +639,8 @@ function customerOf(value: unknown) {
 
 /**
  * Handles `customer.subscription.updated`, the app-owned final cancellation, and
- * CB-owned dunning, refund and dispute signals (ADR-0001 §14 L4).
+ * CB-owned dunning, refund and dispute signals (ADR-0001 §14 L4). For a plan Rails still
+ * bills it does one thing only: end it when a dispute's money is withdrawn.
  */
 export async function handleSubscriptionBillingEvent(
   event: SubscriptionBillingEvent,
@@ -651,10 +653,8 @@ export async function handleSubscriptionBillingEvent(
   const stripeSubscriptionId = stripeEvent.data.object.id;
   const detail = { stripeEventId: stripeEvent.id, stripeSubscriptionId };
   const signal = event.name === membershipTopic(BILLING_SIGNAL_EVENT);
-  const skipBlocked =
-    signal && event.data.signal?.type === DISPUTE_CANCEL_SIGNAL
-      ? skipBlockedDispute
-      : skipBlockedWrites;
+  const dispute = signal && event.data.signal?.type === DISPUTE_CANCEL_SIGNAL;
+  const skipBlocked = dispute ? skipBlockedDispute : skipBlockedWrites;
   const blocked = skipBlocked(deps.writesAllowed, detail);
   if (blocked) return blocked;
   const deleted = event.name === membershipTopic(SUBSCRIPTION_DELETED_EVENT);
@@ -677,18 +677,25 @@ export async function handleSubscriptionBillingEvent(
           ? (attempt) => waitForDeletedCustomer(stripeCustomerId, attempt)
           : undefined,
       );
-  const notOwned = skipNotOwned(routing, detail);
-  if (notOwned) return notOwned;
+  if (!dispute) {
+    const notOwned = skipNotOwned(routing, detail);
+    if (notOwned) return notOwned;
+  }
   // Before the snapshot, so the reconcile below reads the terminal status and
   // retires access. Dispatch only publishes a signal that names a subscription.
-  if (signal && event.data.signal?.type === DISPUTE_CANCEL_SIGNAL) {
+  if (dispute) {
     const cancelled = await disputeCancelSteps(run, deps, {
       stripeEventId: stripeEvent.id,
-      objectId: event.data.signal.objectId,
+      objectId: event.data.signal?.objectId,
       disputedSubscriptionId: stripeSubscriptionId,
       stripeCustomerId: routing.stripeCustomerId,
+      owner: routing.stamp.owner,
     });
     if (cancelled.status === "skipped") return cancelled;
+    // No local row to reconcile. The end of each plan sends its own event, and the grant
+    // writer ends the access from that, for everybody on the plan.
+    if (routing.stamp.owner !== "cb")
+      return { status: "old-plan-dispute", outcome: cancelled.status } as const;
     // Stripe no longer has it, so there is nothing to load; the receipt says so.
     if (cancelled.status === "missing")
       return { status: "skipped", reason: "dispute-subscription-missing" } as const;
