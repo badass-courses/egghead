@@ -14,6 +14,7 @@ import { parseReport } from "../apps/web/src/marketing/report";
 import { saveReport } from "../apps/web/src/marketing/report-save";
 import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
 import { runPreferenceJob } from "../apps/web/test/content/marketing-preference-job";
+import { liftColumns, suppressionTable } from "./marketing-lift-fixture";
 
 process.env["EGGHEAD_RUNTIME"] = "local";
 const url = process.env["MARKETING_MYSQL_URL"];
@@ -46,9 +47,8 @@ await pool.query(
   "CREATE TABLE egghead_User (id VARCHAR(255) PRIMARY KEY, email VARCHAR(255) UNIQUE)",
 );
 await pool.query("INSERT INTO egghead_User (id,email) VALUES (?,?)", ["member", email]);
-await pool.query(
-  "CREATE TABLE egghead_ErasureSuppression (hmac CHAR(64) PRIMARY KEY, liftedAt DATETIME)",
-);
+await pool.query(suppressionTable);
+await pool.query(liftColumns);
 beforeEach(async () => {
   process.env["CUSTOMERIO_APP_API_KEY"] = "synthetic-reader";
   process.env["EGGHEAD_MARKETING_CIO_REPORTS"] = "true";
@@ -67,13 +67,17 @@ function report(
 ) {
   return parseReport(Buffer.from(JSON.stringify({ event_id, data: fields, timestamp, metric })));
 }
-async function clicked(kind: "user" | "contact" | "cio" = "contact", identifier = contact) {
+async function clicked(
+  kind: "user" | "contact" | "cio" = "contact",
+  identifier = contact,
+  endedAt = click,
+) {
   await db.insert(stops).values({
     id: "original",
     kind,
     identifier,
     refusedAt: new Date(0),
-    endedAt: click,
+    endedAt,
     endReason: "click",
     endingKey: "earlier",
     eventKey: "original",
@@ -262,6 +266,55 @@ void test("the same delayed unsubscribe saves one refusal, even if mail is on ag
   assert.equal(read.mock.callCount(), 6);
   assert.deepEqual(await rows(), saved);
   assert.equal(alarm.mock.callCount(), 0);
+});
+
+for (const metric of ["unsubscribed", "cio_subscription_preferences_changed"]) {
+  void test(
+    "a delayed profile change is saved once for a recipient with no time: " + metric,
+    async (t) => {
+      const event = report({ ...data, recipient: email }, null, "delayed", metric);
+      let stopped = false;
+      const read = t.mock.method(globalThis, "fetch", async () =>
+        Response.json({ customer: customer(contact, "provider", email, stopped) }),
+      );
+      const alarm = t.mock.method(console, "error", () => {});
+      const run = () =>
+        runPreferenceJob(event, async () => {
+          stopped = true;
+        });
+      assert.equal((await run()).result, "saved");
+      assert.equal(read.mock.callCount(), 2);
+      const saved = await rows();
+      assert.deepEqual(
+        saved.map((row) => row.identifier),
+        [hash, "provider", contact],
+      );
+      assert.ok(saved.every((row) => row.eventKey === event.key));
+      stopped = false;
+      assert.equal((await run()).result, "replay");
+      assert.deepEqual(await rows(), saved);
+      assert.equal(alarm.mock.callCount(), 0);
+    },
+  );
+}
+
+void test("a fast sender clock cannot overwrite a later restart", async (t) => {
+  // A noon refusal stamped 12:04 arrives at 12:02, after a 12:01 restart.
+  const noon = Math.floor(Date.now() / 1000) - 120;
+  await clicked("contact", contact, new Date((noon + 60) * 1000));
+  const before = await rows();
+  const event = report({ ...data, recipient: email }, noon + 240);
+  assert.equal(event.time, null);
+  let stopped = true;
+  const read = t.mock.method(globalThis, "fetch", async () =>
+    Response.json({ customer: customer(contact, "provider", email, stopped) }),
+  );
+  const run = await runPreferenceJob(event, async () => {
+    stopped = false;
+  });
+  assert.equal(run.result, "unchanged");
+  assert.equal(read.mock.callCount(), 2);
+  assert.deepEqual(await rows(), before);
 });
 
 void test("a click during the profile wait still has to be confirmed", async (t) => {
@@ -484,17 +537,82 @@ void test("a proven conflicting link does not let a covered ID hide the other ad
     (await rows()).some((r) => r.identifier === hash && r.source === "customerio-conflict"),
   );
 });
-void test("a deletion block still stands after a lift and never puts the address back", async () => {
-  await pool.execute("INSERT INTO egghead_ErasureSuppression VALUES (?,NOW())", [
+void test("a block protects every identifier while the account still exists", async () => {
+  await pool.execute("INSERT INTO egghead_ErasureSuppression (hmac,source) VALUES (?,'fixture')", [
     await suppressionHmac(email, block),
   ]);
-  await saveReport(db, report());
-  assert.deepEqual(
-    (await rows()).map((r) => r.kind),
-    ["cio", "contact"],
-  );
-  assert.equal(await saveReport(db, report({ recipient: email }, now, "blocked")), "blocked");
+  const event = report({ ...data, recipient: email });
+  assert.equal(await saveReport(db, event), "blocked");
+  assert.deepEqual(await rows(), []);
 });
+
+async function lift(address = email, source = "fixture") {
+  await pool.execute(
+    `INSERT INTO egghead_ErasureSuppression (hmac,source,liftedAt,liftedSource)
+     VALUES (?,?,'2020-02-01','self sign-in')`,
+    [await suppressionHmac(address, block), source],
+  );
+}
+
+for (const method of ["self sign-in", "returned on rails"]) {
+  void test(
+    "a lift keeps the contact and profile but omits the address after " + method,
+    async () => {
+      if (method === "self sign-in") await lift();
+      else
+        await pool.execute(
+          `INSERT INTO egghead_ErasureSuppression
+       (hmac,source,liftedAt,liftedSource,railsReturnedAt,railsReturnedUserId)
+       VALUES (?,'fixture','2020-02-01','returned on rails','2020-01-01','42')`,
+          [await suppressionHmac(email, block)],
+        );
+      const event = report({ ...data, recipient: email });
+      assert.equal(await saveReport(db, event), "saved");
+      assert.equal(await saveReport(db, event), "replay");
+      assert.deepEqual(
+        (await rows()).map((r) => [r.kind, r.identifier]),
+        [
+          ["cio", "provider"],
+          ["contact", contact],
+        ],
+      );
+    },
+  );
+}
+
+void test("a lifted address on its own still needs review", async () => {
+  await lift();
+  assert.equal(await saveReport(db, report({ recipient: email })), "blocked");
+  assert.deepEqual(await rows(), []);
+});
+
+void test("a lift without a current member keeps the whole report blocked", async () => {
+  await lift(otherAddress);
+  assert.equal(
+    await saveReport(
+      db,
+      report({ customer_id: contact, cio_id: "provider", recipient: otherAddress }),
+    ),
+    "blocked",
+  );
+  assert.deepEqual(await rows(), []);
+});
+
+void test("a second erasure closes the lift for the whole report", async () => {
+  await lift();
+  await pool.execute("UPDATE egghead_ErasureSuppression SET reErasedAt='2020-02-02' WHERE hmac=?", [
+    await suppressionHmac(email, block),
+  ]);
+  assert.equal(await saveReport(db, report({ ...data, recipient: email })), "blocked");
+  assert.deepEqual(await rows(), []);
+});
+
+void test("a request to Support for no contact still blocks every identifier after a lift", async () => {
+  await lift(email, "support_do_not_contact");
+  assert.equal(await saveReport(db, report({ ...data, recipient: email })), "blocked");
+  assert.deepEqual(await rows(), []);
+});
+
 void test("a disabled list, wrong key or expired request cannot leave a partial choice", async () => {
   const event = report();
   process.env["EGGHEAD_MARKETING_OPT_OUT"] = "false";
@@ -625,15 +743,13 @@ for (const isolation of ["READ COMMITTED", "REPEATABLE READ"]) {
           log.some((line) => line.includes("egghead_ErasureSuppression")),
           false,
         );
-        await owner.execute("INSERT INTO egghead_ErasureSuppression VALUES (?,NULL)", [
-          await suppressionHmac(second, block),
-        ]);
-        await owner.commit();
-        assert.equal(await delivery, "conflict");
-        assert.deepEqual(
-          (await rows()).map((r) => r.identifier),
-          [hash, "provider", contact],
+        await owner.execute(
+          "INSERT INTO egghead_ErasureSuppression (hmac,source) VALUES (?,'fixture')",
+          [await suppressionHmac(second, block)],
         );
+        await owner.commit();
+        assert.equal(await delivery, "blocked");
+        assert.deepEqual(await rows(), []);
       } finally {
         await owner.rollback();
         await delivery?.catch(() => undefined);

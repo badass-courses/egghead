@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { liftColumns, suppressionTable } from "./marketing-lift-fixture";
 import { closeEggheadDatabase } from "../apps/web/src/db/adapter";
 import { runDeliveryJob } from "../apps/web/test/content/marketing-delivery-job";
 import { readFileSync } from "node:fs";
@@ -53,9 +54,8 @@ await pool.query(migration("signup/migrations/0004-member-email-change.sql"));
 await pool.query(
   "CREATE TABLE egghead_User (id VARCHAR(255) PRIMARY KEY, email VARCHAR(255) UNIQUE, createdAt DATETIME(3))",
 );
-await pool.query(
-  "CREATE TABLE egghead_ErasureSuppression (hmac CHAR(64) PRIMARY KEY, liftedAt DATETIME)",
-);
+await pool.query(suppressionTable);
+await pool.query(liftColumns);
 const jobs: unknown[] = [];
 beforeEach(async (t) => {
   Object.assign(process.env, {
@@ -418,11 +418,11 @@ void test("an address replay cannot send a different, blocked or ended address",
   assert.equal(await sendReport({ recipient: email }), "saved");
   jobs.length = 0;
   assert.equal(await sendReport({ recipient: "different@example.invalid" }), "replay");
-  await pool.execute("INSERT INTO egghead_ErasureSuppression VALUES (?,NOW())", [
+  await pool.execute("INSERT INTO egghead_ErasureSuppression (hmac,source) VALUES (?,'fixture')", [
     await suppressionHmac(email, block),
   ]);
   assert.equal(await sendReport({ recipient: email }), "blocked");
-  assert.equal(await sendReport({ recipient: email, customer_id: contact }), "replay");
+  assert.equal(await sendReport({ recipient: email, customer_id: contact }), "blocked");
   await pool.query("DELETE FROM egghead_ErasureSuppression");
   await pool.query("UPDATE egghead_MarketingOptOut SET endedAt=NOW() WHERE kind='address'");
   assert.equal(await sendReport({ recipient: email }), "replay");
@@ -559,12 +559,83 @@ void test("conflicting reports never deliver or link", async (t) => {
   assert.deepEqual(reads, []);
 });
 
-void test("a deleted address is never sent with a report's other identifiers", async (t) => {
+void test("a report naming a deleted address saves nothing and sends no job", async (t) => {
   const { reads, writes } = provider(t);
-  await pool.execute("INSERT INTO egghead_ErasureSuppression VALUES (?, NOW())", [
+  await pool.execute("INSERT INTO egghead_ErasureSuppression (hmac,source) VALUES (?,'fixture')", [
     await suppressionHmac(email, block),
   ]);
-  assert.equal(await sendReport({ recipient: email, customer_id: contact }), "saved");
+  assert.equal(await sendReport({ recipient: email, customer_id: contact }), "blocked");
+  assert.deepEqual(await rows(), []);
+  assert.deepEqual(jobs, []);
+  assert.deepEqual(reads, []);
+  assert.deepEqual(writes, []);
+});
+
+void test("an account lift keeps a refusal without sending the address or opening delivery", async (t) => {
+  const { writes } = provider(t);
+  await pool.execute(
+    `INSERT INTO egghead_ErasureSuppression (hmac,source,liftedAt,liftedSource)
+     VALUES (?,'fixture',NOW(3),'self sign-in')`,
+    [await suppressionHmac(email, block)],
+  );
+  assert.equal(
+    await sendReport({ recipient: email, customer_id: contact, cio_id: "profile-A" }),
+    "saved",
+  );
+  assert.deepEqual((await rows()).map((row) => row.kind).toSorted(), ["cio", "contact"]);
+  assert.equal(job().lookup, undefined);
+  assert.equal(await deliverRefusal(db, job()), "blocked");
+  assert.deepEqual(writes, []);
+  assert.deepEqual(await snapshots(), []);
+});
+
+void test("a signed-in page stop after a lift needs review even after a manual mark", async (t) => {
+  const person = profile();
+  const { writes } = provider(t, [person]);
+  await pool.execute(
+    "INSERT INTO egghead_ErasureSuppression (hmac,source,liftedAt) VALUES (?,'fixture',NOW(3))",
+    [await suppressionHmac(email, block)],
+  );
+  await unsubscribe(db, contact, "member");
+  const saved = await rows();
+  assert.deepEqual(saved.map((r) => r.kind).toSorted(), ["contact", "user"]);
+  const log = t.mock.method(console, "error", () => {});
+  await mapInOrder(saved, async (row) => {
+    const reason = row.kind === "user" ? "identity" : "blocked";
+    const run = await runDeliveryJob({ refusalId: row.id }, async () => {});
+    assert.equal(run.result, reason);
+  });
+  assert.deepEqual(
+    log.mock.calls.map((call) => call.arguments),
+    saved.map((row) => [
+      "marketing_delivery count=1 alert=marketing-delivery-" +
+        (row.kind === "user" ? "identity" : "blocked") +
+        " row=" +
+        row.id,
+    ]),
+  );
+  assert.equal(person.unsubscribed, false);
+  person.unsubscribed = true;
+  const day = 86400000;
+  const retry = await recoveryPage(db, Date.now() + 6 * day, true);
+  assert.deepEqual(retry.ids.toSorted(), saved.map((row) => row.id).toSorted());
+  await mapInOrder(saved, async (row) => {
+    assert.equal(
+      await deliverRefusal(db, { refusalId: row.id }),
+      row.kind === "user" ? "identity" : "blocked",
+    );
+  });
+  assert.deepEqual((await recoveryPage(db, Date.now() + 8 * day, true)).ids, []);
+  assert.deepEqual(writes, []);
+});
+
+void test("a contact alone still checks for a deleted address at delivery", async (t) => {
+  const { reads, writes } = provider(t);
+  await pool.execute(
+    "INSERT INTO egghead_ErasureSuppression (hmac,source,liftedAt) VALUES (?,'fixture',NOW())",
+    [await suppressionHmac(email, block)],
+  );
+  assert.equal(await sendReport({ customer_id: contact }), "saved");
   const [row] = await rows();
   assert.ok(row);
   assert.deepEqual(jobs, [{ name: "egghead/marketing.deliver", data: { refusalId: row.id } }]);
@@ -677,7 +748,10 @@ void test("a deletion block prevents any mark or link, even with an exact page c
   const { writes } = provider(t);
   const work = await visit();
   const hash = await suppressionHmac(email, block);
-  await pool.execute("INSERT INTO egghead_ErasureSuppression VALUES (?,NOW())", [hash]);
+  await pool.execute(
+    "INSERT INTO egghead_ErasureSuppression (hmac,source,liftedAt) VALUES (?,'fixture',NOW())",
+    [hash],
+  );
   assert.equal(await deliverRefusal(db, work), "blocked");
   assert.deepEqual(writes, []);
   assert.deepEqual(await snapshots(), []);
@@ -956,9 +1030,10 @@ void test("the writer sees a deletion block added while it waits for the refusal
     ]);
     const saving = deliverRefusal(drizzle(writer), work);
     await waitForLock(holder, writer);
-    await holder.execute("INSERT INTO egghead_ErasureSuppression VALUES (?,NULL)", [
-      await suppressionHmac(email, block),
-    ]);
+    await holder.execute(
+      "INSERT INTO egghead_ErasureSuppression (hmac,source) VALUES (?,'fixture')",
+      [await suppressionHmac(email, block)],
+    );
     await holder.commit();
     assert.equal(await saving, "blocked");
     assert.deepEqual(writes, []);
