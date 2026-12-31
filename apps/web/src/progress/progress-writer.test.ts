@@ -99,8 +99,18 @@ describe("the login", () => {
     ]);
   });
 
+  it.each([
+    ["the progress login in the marketing list's", login("progress")],
+    ["a name that can't be decoded in the marketing list's", login("abc%zz")],
+    ["no address in the marketing list's", "typo"],
+  ])("isn't stopped by %s", async (_what, url) => {
+    const { completeResourceForUser } = await load({ MARKETING_LIST_DATABASE_URL: url });
+    await expect(completeResourceForUser(save)).rejects.toThrow("no database in this test");
+    expect(driver.asked.map(({ user }) => user)).toEqual(["progress"]);
+  });
+
   it("isn't stopped by a typo in another login", async () => {
-    const { completeResourceForUser } = await load({ MARKETING_LIST_DATABASE_URL: "typo" });
+    const { completeResourceForUser } = await load({ GRANT_WRITER_DATABASE_URL: login("abc%zz") });
     await expect(completeResourceForUser(save)).rejects.toThrow("no database in this test");
   });
 
@@ -118,7 +128,6 @@ describe("the login", () => {
     ["the sign-in login", { PROGRESS_WRITER_DATABASE_URL: login("auth") }],
     ["the membership login", { SUBSCRIPTION_WRITER_DATABASE_URL: login("progress") }],
     ["the grant login", { GRANT_WRITER_DATABASE_URL: login("progress") }],
-    ["the marketing list login", { MARKETING_LIST_DATABASE_URL: login("progress") }],
     ["the grant map login", { GRANT_MAP_PROVISION_DATABASE_URL: login("progress") }],
     ["the grant smoke login", { GRANT_PS_SMOKE_DATABASE_URL: login("progress") }],
     ["the renewal login", { RENEWAL_DATABASE_URL: login("progress") }],
