@@ -888,7 +888,57 @@ The receipt records the original Rails evidence SHA and pins the erasure-authori
 
 **`RAILS_EVIDENCE_OUTDATED`** means that the Rails read came from an older exporter, which didn't ask yet whether the login is at the address, or for each plan's Stripe id and the date it was paid until. A dry run and an apply both refuse it before anybody is read. Take the Rails read again with the exporter from the commit you run. Only recording the suppression key still takes an older file, as proof of the key.
 
-**Choices saved before somebody's marketing mail was stopped** (`egghead_MarketingSavedChoice`) go with the person. They hold only a mail profile's number, so the refusal they were saved for and that profile say whose they are. `MARKETING_SAVED_CHOICE_UNPROVEN` holds the person if those two may be different people's: see [the list's own notes](../../apps/web/src/marketing/README.md#before-completing-erasure). A refusal from a mail link, by somebody who wasn't signed in, names only a contact. Neither it nor its choices can be found from the person until that contact or profile is linked to them. So look the person up at Customer.io, and link what you find there, before the dry run and before their profile is deleted.
+**Choices saved before somebody's marketing mail was stopped** (`egghead_MarketingSavedChoice`) go with the person. They hold only a mail profile's number, so the refusal they were saved for and that profile say whose they are. `MARKETING_SAVED_CHOICE_UNPROVEN` holds the person if those two may be different people's: see [the list's own notes](../../apps/web/src/marketing/README.md#before-completing-erasure). Some refusals don't name the person at all, so [link both of their mail numbers first](#link-both-mail-numbers-before-the-dry-run).
+
+### Link both mail numbers before the dry run
+
+A person has two numbers at Customer.io: the **contact number** (`co_…`, Customer.io's `id`) and the **profile number** (`cio_id`). The list of who gets no marketing mail (`egghead_MarketingOptOut`) can hold either one without saying whose it is. That happens when:
+
+- somebody unsubscribed from a link in a mail without being signed in, or
+- a member came back after an earlier deletion and unsubscribed at Customer.io. Their address stays out of the list, so only the two numbers are saved.
+
+| Linked to the person | What the pass does                                                                                                                                                              |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Neither number       | **It can delete the person, end with exit 0 and leave those rows behind.** Nothing in the receipt says so                                                                       |
+| Only one             | If both numbers stand in the same unsubscribe, it holds the person with `MARKETING_PROFILE_OWNERSHIP_UNPROVEN`. **Otherwise it leaves the other number's row behind, as above** |
+| Both                 | It deletes the rows with the person                                                                                                                                             |
+
+Do this for **every** person before the dry run, while their account here and their profile at Customer.io still exist. No profile at Customer.io is a good answer, but still do steps 1 and 3 with the contact number.
+
+1. **Contact number:** `legacyContactId` on their `egghead_User` row.
+2. **Profile number:** look them up with Customer.io's App API, with `GET` requests only. Keep the key and the address out of the command line and the logs.
+   - By contact number: `GET /v1/customers/<contact number>/attributes`. The profile number is `customer.identifiers.cio_id`.
+   - By address: `GET /v1/customers?email=<address>`, once as they typed it and once in lower case. Each result has a `cio_id`. Do this even if the contact number found somebody, because a person can have more than one profile.
+   - From a profile number back to its contact number: `GET /v1/customers/<profile number>/attributes?id_type=cio_id`. The contact number is `customer.identifiers.id`.
+
+   Check that every profile you find is theirs: its address and its history have to fit the account. Somebody else can have had the address before.
+
+3. **What the list has.** Contact numbers are stored in lower case.
+
+   ```sql
+   SELECT id, eventKey, kind, identifier, refusedAt, endedAt FROM egghead_MarketingOptOut
+    WHERE (kind = 'contact' AND identifier IN (<contact numbers>))
+       OR (kind = 'cio' AND identifier IN (<profile numbers>));
+   SELECT cioId, refusalId FROM egghead_MarketingSavedChoice WHERE cioId IN (<profile numbers>);
+   ```
+
+   Rows of one unsubscribe usually share an `eventKey`. If Customer.io has no profile any more, a contact's row can still lead to the profile number that way, and the other way round:
+
+   ```sql
+   SELECT kind, identifier FROM egghead_MarketingOptOut
+    WHERE eventKey IN (<eventKey of the rows above>) AND kind IN ('contact', 'cio');
+   ```
+
+4. **No row for either number:** nothing to link. **A row for one of them:** link both, each with its own command. See [the list's own notes](../../apps/web/src/marketing/README.md#before-completing-erasure). First without `--apply`:
+
+   ```sh
+   pnpm --silent marketing:link --user "$member" --contact "$contact" --refused-at "$utc"
+   pnpm --silent marketing:link --user "$member" --profile "$profile" --refused-at "$utc"
+   ```
+
+   `--refused-at` is the `refusedAt` of that number's row, or of the other number's row if it has none. `LINK_CONFLICT`: the number is already linked to somebody else, so stop and page Piston. **A wrong link can't be taken back.** A link also counts as an unsubscribe: if the person isn't deleted after all, they get no marketing mail.
+
+5. **Keep both numbers** in a private file until after the apply. The account is gone then, so nobody can look them up here any more. At least 15 minutes after the apply, run the first two queries again. Right: no rows. The later scan doesn't do this for you, because it searches for the account and the address, not for these numbers. If there is a row, change nothing and page Piston: it can also be an unsubscribe from after the deletion. Delete the file once the queries come back empty.
 
 ## Retained unprefixed writer tables
 
