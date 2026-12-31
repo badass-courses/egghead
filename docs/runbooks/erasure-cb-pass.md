@@ -171,8 +171,7 @@ The commitment has the exact times, and the id of each earlier charge with the a
 2. None of their payments has an open dispute. Look each one up by its charge id: the pass finds a dispute by customer or address, so it can miss one on a payment as a guest.
 3. None of them has an invoice item that isn't on an invoice yet. A Rails job can put one on an invoice and charge it, and the pass doesn't read them.
 4. Nobody with a CourseBuilder-native request has a pending charge from after that request. The pass doesn't hold them for one.
-
-5. For everybody with `clearedDespiteEarlierPayment` and `newerRailsAccounts` above 0: the newer account in Rails still has no sign-in and nothing of its own. If somebody has used it since the evidence was taken, they came back. With a kept file there is nothing to look at any more: its evidence is from after Rails stopped writing.
+5. For everybody with `clearedDespiteEarlierPayment` and `newerRailsAccounts` above 0: the newer account in Rails still has the mark `unverified_email`, no sign-in, no access token or grant, and nothing else of its own. The sign-in count alone doesn't show it: it can stay 0 when somebody comes in through the new front end. If somebody has used it since the evidence was taken, they came back. With a kept file there is nothing to look at any more: its evidence is from after Rails stopped writing.
 
 If one of these isn't so, that person isn't part of the apply. Do the dry run again without them ([pinned subject set](#optional-pinned-subject-set)).
 
@@ -224,7 +223,7 @@ The deleted person can go only when:
 - no sign-in at all: the count is 0, and no sign-in or confirmation has a time
 - the mark `unverified_email`, which the request sets and only the link takes away
 - nothing has changed since the account was made: `updated_at` is at most five seconds after `created_at`. They are never quite equal, because Rails writes the row again when it makes the contact and the mark
-- no plan, purchase, gift, payment or team, also none that ended
+- no plan, purchase, gift or payment, also none that ended, and no team. A seat that somebody was taken off leaves no trace
 - no lesson view, progress, session or token
 
 Its contact and its role `user` come with every account, so they don't count. If one of these can't be read, or the evidence is from an older exporter, the account counts as used. The rule takes away only that payment, by [the same six conditions](#paid-before-the-deletion) as for everybody else.
