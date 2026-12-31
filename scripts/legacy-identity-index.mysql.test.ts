@@ -23,6 +23,7 @@ import {
   legacyIdentityIndexWriter,
   legacyIdentityRunId,
   parseRailsUserId,
+  type LegacyIdentityRow,
   type SqlQueryClient,
 } from "../apps/web/src/signup/legacy-identity-index";
 import {
@@ -31,6 +32,7 @@ import {
   parseLegacyIdentityExport,
   planLegacyIdentityLoad,
   planMarkerRotation,
+  previewLegacyIdentityLoad,
 } from "../apps/web/src/signup/legacy-identity-load";
 import {
   LEGACY_INDEX_MAX_AGE_MS,
@@ -976,7 +978,7 @@ async function raceBatchAgainstCompletion(
     });
     assert.ok(newer.seq > olderRun.seq);
     // A row only the older run knows about.
-    const oldOnly = {
+    const oldOnly: LegacyIdentityRow = {
       emailHmac: tag === "8" ? "c".repeat(64) : "d".repeat(64),
       railsUserId: parseRailsUserId(tag === "8" ? 9101 : 9102),
       hasLiveRailsSubscription: true,
@@ -984,6 +986,7 @@ async function raceBatchAgainstCompletion(
       suppressionKeyFingerprint: SUPPRESSION_FINGERPRINT,
       suppressionHmac: tag === "8" ? "e".repeat(64) : "f".repeat(64),
       railsIdMarker: tag === "8" ? "1".repeat(64) : "2".repeat(64),
+      startedDeletion: "no",
     };
     let completion: Promise<void> | undefined;
     let completionSettled = false;
@@ -1097,6 +1100,156 @@ void test("erasure fence: a refresh never writes an address with an unlifted tom
     assert.deepEqual(await routeFor(PEOPLE.suppressed), { kind: "rails", reason: "suppressed" });
   } finally {
     await db.query("DELETE FROM egghead_ErasureSuppression WHERE hmac = ?", [late]);
+  }
+});
+
+const blockedAt = (name: string) => `blocked.${name}@example.test`;
+void test("blocked addresses: a living account there comes in, and every doubt keeps it out", async () => {
+  const key = await legacyIdentityKey(keys);
+  const DAY_AGO = "UTC_TIMESTAMP(3) - INTERVAL 1 DAY";
+  const YEAR_AGO = "UTC_TIMESTAMP(3) - INTERVAL 1 YEAR";
+  const said = { canContact: true, ownOptOut: false };
+  type Reason = keyof typeof expected | "comeIn";
+  const expected = {
+    notStated: 3,
+    contactOff: 1,
+    ownOptOut: 1,
+    otherBlock: 3,
+    blockedSince: 2,
+    deletionMark: 1,
+  };
+  // Every address is blocked: source, since when, deleted again when, and what the export says.
+  const people: readonly [string, Reason, string, string, string, object, number?][] = [
+    ["mailkick", "comeIn", "rails_mailkick", DAY_AGO, "NULL", said],
+    ["confirmed", "comeIn", "confirmed_erasure", YEAR_AGO, DAY_AGO, said],
+    ["two", "comeIn", "rails_mailkick", DAY_AGO, "NULL", said, 2],
+    ["says-nothing", "notStated", "rails_mailkick", YEAR_AGO, "NULL", {}],
+    ["no-opt-out", "notStated", "rails_mailkick", YEAR_AGO, "NULL", { canContact: true }],
+    ["no-contact", "notStated", "rails_mailkick", YEAR_AGO, "NULL", { ownOptOut: false }],
+    // A deletion on the old site begins with the opt-out, turns contact off, and only then
+    // takes the address. However old the block is, this can be one that stopped halfway.
+    [
+      "began",
+      "ownOptOut",
+      "rails_mailkick",
+      YEAR_AGO,
+      "NULL",
+      { canContact: true, ownOptOut: true },
+    ],
+    [
+      "halfway",
+      "contactOff",
+      "rails_mailkick",
+      YEAR_AGO,
+      "NULL",
+      { canContact: false, ownOptOut: true },
+    ],
+    ["never", "otherBlock", "support_do_not_contact", YEAR_AGO, "NULL", said],
+    ["asked-here", "otherBlock", "cb_native_request", YEAR_AGO, "NULL", said],
+    ["new-source", "otherBlock", "something_new", YEAR_AGO, "NULL", said],
+    ["just-now", "blockedSince", "rails_mailkick", "UTC_TIMESTAMP(3)", "NULL", said],
+    ["again", "blockedSince", "rails_mailkick", YEAR_AGO, "UTC_TIMESTAMP(3)", said],
+    ["marked", "deletionMark", "rails_mailkick", YEAR_AGO, "NULL", said],
+  ];
+  const lines = people.flatMap(([name, , , , , fields, accounts = 1], index) =>
+    Array.from({ length: accounts }, (_, account) => ({
+      railsUserId: 9400 + index * 10 + account,
+      email: blockedAt(name),
+      hasLiveRailsSubscription: false,
+      ...fields,
+    })),
+  );
+  const marked = lines.find((line) => line.email === blockedAt("marked"))?.railsUserId;
+  const text = exportLines() + lines.map((line) => JSON.stringify(line)).join("\n") + "\n";
+  const loaded = await planLegacyIdentityLoad(
+    parseLegacyIdentityExport(text),
+    key,
+    SUPPRESSION_KEY,
+  );
+  const hmacs = await Promise.all(
+    people.map(([name]) => suppressionHmac(blockedAt(name), SUPPRESSION_KEY)),
+  );
+  await mapInOrder(people, async ([name, , source, since, again]) =>
+    db.query(
+      `INSERT INTO egghead_ErasureSuppression (hmac, source, createdAt, reErasedAt) VALUES (?, ?, ${since}, ${again})`,
+      [await suppressionHmac(blockedAt(name), SUPPRESSION_KEY), source],
+    ),
+  );
+  await db.query(
+    "INSERT INTO egghead_LegacyIdentityErasure (railsIdHmac, keyFingerprint) VALUES (?, ?)",
+    [await legacyRailsIdMarker(String(marked), key), KEY_FINGERPRINT],
+  );
+  try {
+    const blocked = { comeIn: 4, ...expected };
+    const stored = [await indexRows(), await runs()];
+    const captured = Date.now();
+    assert.deepEqual(await previewLegacyIdentityLoad(db, loaded, captured), {
+      blocked,
+      sharedAddresses: 1,
+    });
+    // The same through the operator's dry run, which writes nothing.
+    const path = join(dir, "blocked.jsonl");
+    writeFileSync(path, text, { mode: 0o600 });
+    const manifest = join(dir, "blocked.manifest.json");
+    const textSha = exportFileSha256(readFileSync(path));
+    writeFileSync(manifest, manifestFor(textSha), { mode: 0o600 });
+    const pinned = [
+      "--manifest",
+      manifest,
+      "--expect-manifest-sha256",
+      exportFileSha256(readFileSync(manifest)),
+    ];
+    const dry = runLoader(["--file", path, ...pinned, "--confirm-target", target], loaderEnv);
+    logs.push(dry.stdout, dry.stderr);
+    assert.equal(dry.status, 0, dry.stderr);
+    assert.deepEqual(JSON.parse(dry.stdout), {
+      mode: "dry-run",
+      sha256: textSha,
+      ...loaded.counts,
+      blocked,
+      sharedAddresses: 1,
+      writes: 0,
+    });
+    // Without the capture time nobody can say which blocks are older than the export.
+    const unpinned = runLoader(["--file", path, "--confirm-target", target], loaderEnv);
+    logs.push(unpinned.stdout, unpinned.stderr);
+    assert.notEqual(unpinned.status, 0);
+    assert.match(unpinned.stderr, /manifest_unpinned/);
+    assert.deepEqual([await indexRows(), await runs()], stored);
+
+    // The load does what its dry run said, also when one address's rows are in two batches.
+    await sleep(1100);
+    const result = await applyLegacyIdentityLoad(legacyIdentityIndexWriter(db), loaded, {
+      inputSha256: textSha,
+      startedAt: Date.now(),
+      exportCapturedAt: captured,
+      batchSize: 3,
+    });
+    assert.deepEqual(result.blocked, blocked);
+    assert.equal(result.erasedWithheld, 11);
+    assert.equal(result.stamped, loaded.rows.length - 11);
+    const run = result.runId;
+    const written = new Set(
+      (await indexRows()).filter((row) => row.sourceRunId === run).map((row) => row.emailHmac),
+    );
+    assert.deepEqual(
+      await mapInOrder(people, async ([name, why]) => [
+        name,
+        written.has(await legacyIdentityHmac(blockedAt(name), key)) ? "comeIn" : why,
+      ]),
+      people.map(([name, why]) => [name, why]),
+    );
+    // Being in the index opens nothing by itself.
+    assert.deepEqual(
+      await mapInOrder(people, ([name]) => routeFor(blockedAt(name))),
+      people.map(() => ({ kind: "rails", reason: "suppressed" })),
+    );
+  } finally {
+    await db.query("DELETE FROM egghead_ErasureSuppression WHERE hmac IN (?)", [hmacs]);
+    await db.query("DELETE FROM egghead_LegacyIdentityErasure");
+    await db.query(
+      "DELETE FROM egghead_LegacyIdentityIndex WHERE railsUserId BETWEEN 9400 AND 9599",
+    );
   }
 });
 

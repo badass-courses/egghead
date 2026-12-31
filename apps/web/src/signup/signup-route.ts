@@ -280,6 +280,24 @@ export async function resolveMembershipIdentity(
   return only === undefined ? { kind: "cb_new" } : { kind: "cb_link", railsUserId: only };
 }
 
+/** The route an address would have if it weren't blocked. Only for somebody who can lift
+ * the block with the link we email them, never as a permission by itself. */
+export function routeBehindBlock(
+  input: { readonly emailNormalized: string; readonly now: number },
+  readers: SignupRouteReaders,
+): Promise<SignupRoute> {
+  return resolveMembershipIdentity(input, { ...readers, isSuppressed: async () => false });
+}
+
+/** Every old account the index lists at this address, or null when it can't say. */
+export async function oldAccountsAt(
+  input: { readonly emailNormalized: string; readonly now: number },
+  readers: SignupRouteReaders,
+): Promise<ReadonlySet<string> | null> {
+  const index = await readIndex(readers, input.emailNormalized, input.now);
+  return index.kind === "hits" ? new Set(index.hits.map((hit) => hit.railsUserId)) : null;
+}
+
 /** For the starts that answer by email: an old plan that couldn't be read is a route
  * of its own, so the person hears that they can try again later. */
 export async function routeOrOldPlanUnread(route: () => Promise<SignupRoute>) {

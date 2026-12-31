@@ -12,12 +12,17 @@ import {
 } from "./legacy-identity-hmac";
 import {
   LegacyIdentityStoreFailed,
+  NO_BLOCKED_ROWS,
+  addBlockedCounts,
   isLegacyIdentityStoreCode,
   legacyIdentityIndexWriter,
   legacyIdentityRunId,
   parseRailsUserId,
+  previewBlockedRows,
   type LegacyIdentityRow,
   type LegacyIdentityStoreCode,
+  type SqlQueryClient,
+  type StartedDeletion,
 } from "./legacy-identity-index";
 
 /** Refusal reasons are fixed codes. None may carry input text, digests or ids. */
@@ -32,7 +37,21 @@ const exportLine = z.strictObject({
   railsUserId: z.union([z.number().int().positive(), z.string().regex(/^[1-9][0-9]*$/)]),
   email: z.string().nullable(),
   hasLiveRailsSubscription: z.boolean(),
+  // Both only matter at a blocked address (startedDeletion). Without them such a row stays out.
+  /** `users.can_contact`. A deletion on the old site turns it off before it replaces the
+   * address, so somebody whose deletion stopped halfway has it off. */
+  canContact: z.boolean().optional(),
+  /** The account has an active mail opt-out of its own. A deletion there starts with one. */
+  ownOptOut: z.boolean().optional(),
 });
+
+/** Whether somebody may have started to delete this account on the old site, and not
+ * finished: it then still has its own address. */
+function startedDeletion(record: LegacyIdentityExportRecord): StartedDeletion {
+  if (record.canContact === undefined || record.ownOptOut === undefined) return "notStated";
+  if (!record.canContact) return "contactOff";
+  return record.ownOptOut ? "ownOptOut" : "no";
+}
 
 export type LegacyIdentityExportRecord = z.infer<typeof exportLine>;
 
@@ -116,6 +135,7 @@ export async function planLegacyIdentityLoad(
           railsUserId,
           railsIdMarker: await legacyRailsIdMarker(railsUserId, key),
           hasLiveRailsSubscription: record.hasLiveRailsSubscription,
+          startedDeletion: startedDeletion(record),
           keyFingerprint,
           suppressionKeyFingerprint: suppressionFingerprint,
           suppressionHmac: await suppressionHmac(
@@ -133,7 +153,11 @@ export async function planLegacyIdentityLoad(
     }
     const pair = `${row.emailHmac}:${row.railsUserId}`;
     const existing = byPair.get(pair);
-    byPair.set(pair, existing?.hasLiveRailsSubscription ? existing : row);
+    const kept = existing?.hasLiveRailsSubscription ? existing : row;
+    // One line that says so is enough.
+    const started =
+      row.startedDeletion === "no" ? (existing?.startedDeletion ?? "no") : row.startedDeletion;
+    byPair.set(pair, { ...kept, startedDeletion: started });
   }
   const rows = [...byPair.values()].toSorted((a, b) => {
     if (a.emailHmac !== b.emailHmac) return a.emailHmac < b.emailHmac ? -1 : 1;
@@ -280,6 +304,29 @@ async function writerStep<T>(work: () => Promise<T>): Promise<T> {
   }
 }
 
+/** What a load of this plan would do at blocked addresses, in numbers only. It reads and
+ * writes nothing. `sharedAddresses` are those where more than one account would come in. */
+export async function previewLegacyIdentityLoad(
+  client: SqlQueryClient,
+  plan: LegacyIdentityLoadPlan,
+  exportCapturedAt: number,
+) {
+  const batches = await mapInOrder(chunks(plan.rows, HASH_CHUNK), (batch) =>
+    writerStep(() => previewBlockedRows(client, batch, exportCapturedAt)),
+  );
+  const accounts = new Map<string, number>();
+  for (const hmac of batches.flatMap((batch) => batch.comeIn))
+    accounts.set(hmac, (accounts.get(hmac) ?? 0) + 1);
+  const blocked = batches.reduce(
+    (sum, batch) => addBlockedCounts(sum, batch.counts),
+    NO_BLOCKED_ROWS,
+  );
+  return {
+    blocked,
+    sharedAddresses: [...accounts.values()].filter((count) => count > 1).length,
+  };
+}
+
 export async function applyLegacyIdentityLoad(
   writer: ReturnType<typeof legacyIdentityIndexWriter>,
   plan: LegacyIdentityLoadPlan,
@@ -310,8 +357,12 @@ export async function applyLegacyIdentityLoad(
     writerStep(() => writer.upsert(batch, started)),
   );
   const batches = counts.length;
-  // Rows withheld because their address carries an unlifted erasure tombstone.
+  // Rows withheld for a deletion mark or an unlifted erasure tombstone, and why.
   const erasedWithheld = counts.reduce((sum, batch) => sum + batch.erased, 0);
+  const blocked = counts.reduce(
+    (sum, batch) => addBlockedCounts(sum, batch.blocked),
+    NO_BLOCKED_ROWS,
+  );
   const written = counts.reduce((sum, batch) => sum + batch.written, 0);
   if (written + erasedWithheld !== plan.rows.length)
     throw new LegacyIdentityLoadRefused("readback_mismatch");
@@ -319,5 +370,5 @@ export async function applyLegacyIdentityLoad(
   if (stamped !== written) throw new LegacyIdentityLoadRefused("readback_mismatch");
   // The injected clock runs inside the guard too.
   await writerStep(() => writer.completeRun(started, plan.keyFingerprint, (run.now ?? Date.now)()));
-  return { runId, seq: started.seq, batches, upserted: written, erasedWithheld, stamped };
+  return { runId, seq: started.seq, batches, upserted: written, erasedWithheld, blocked, stamped };
 }

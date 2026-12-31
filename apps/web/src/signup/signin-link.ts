@@ -25,6 +25,12 @@ export function signInLinksAvailable() {
 export const oldAccountsBack = () =>
   process.env["EGGHEAD_OLD_ACCOUNTS_BACK"] === "1" && signInLinksAvailable();
 
+/** Exactly "1" also lets somebody back in whose address is blocked because an earlier
+ * account of theirs was deleted, once they prove that they read its mail (old-account.ts).
+ * Switch it on only after a load of the old accounts that lists them. */
+export const blockedPeopleBack = () =>
+  process.env["EGGHEAD_BLOCKED_PEOPLE_BACK"] === "1" && oldAccountsBack();
+
 /** A sign-in link is good for one click within this window. */
 export const SIGNIN_LINK_TTL_MS = 24 * 60 * 60 * 1000;
 

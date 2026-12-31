@@ -18,7 +18,12 @@ import type { SqlQueryClient } from "./legacy-identity-index";
 import { issueSignupCheckoutLink } from "./native-signup-intent-store";
 import type { SignupStartPlanDeps } from "./native-signup-start";
 import { runtimeSignInOrigin } from "./signin-origin";
-import { existingUserId, issueSignInLink, signInLinksAvailable } from "./signin-link";
+import {
+  blockedPeopleBack,
+  existingUserId,
+  issueSignInLink,
+  signInLinksAvailable,
+} from "./signin-link";
 import { isNativeSignupEnabled, mysqlSignupRouteReaders, resolveSignupRoute } from "./signup-route";
 
 /** The signed-out start can run. Its deferred pipeline stores every token
@@ -193,6 +198,13 @@ export function runtimeSignupStartDeps(
     giveBackEmail: async () => limit?.giveBack(),
     liftHold: async (emailNormalized) => counted().liftHold(emailNormalized),
     issueCheckoutLink: (input) => issueSignupCheckoutLink(getMembershipDatabase(), input),
+    blockedReturn: blockedPeopleBack()
+      ? async (emailNormalized, next, now) => {
+          const { blockedBuyerReturn } = await import("./old-account");
+          const own = { client: auth(), limit: counted() };
+          return blockedBuyerReturn(emailNormalized, next, now, own);
+        }
+      : null,
     existingUserId: (emailNormalized) => existingUserId(auth(), emailNormalized),
     issueSignInLink: (input) => issueSignInLink(auth(), input),
     signInOrigin: runtimeSignInOrigin,

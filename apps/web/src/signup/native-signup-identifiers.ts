@@ -16,7 +16,8 @@ export const NATIVE_SIGNUP_INTENT_TABLE = "egghead_NativeSignupIntent";
  *   a SHA-256 made from one press of "Send the link": one while the request is at
  *   work, one once its email has gone.
  * - an old free account (signup/old-account.ts): `old-account-link` isn't a limit but
- *   the emailed link itself, with the SHA-256 of what the link carries as its token.
+ *   the emailed link itself, with the SHA-256 of what the link carries as its token. The
+ *   link that lifts a block has the same names.
  *   `old-account-send` counts those emails for one address, and `old-account-site` all
  *   of them, "sent-1" to "sent-60", under one fixed HMAC that is no address's.
  */
@@ -64,6 +65,9 @@ const SEND_WINDOW_IDENTIFIER = new RegExp(`^(?:${SEND_WINDOW_PURPOSES.join("|")}
 export function isSendWindowIdentifier(value: unknown): value is string {
   return typeof value === "string" && SEND_WINDOW_IDENTIFIER.test(value);
 }
+
+export const isOldAccountLinkIdentifier = (value: unknown) =>
+  typeof value === "string" && /^old-account-link:[0-9a-f]{64}$/.test(value);
 
 /** Anyone can start one by typing an address, so it is never that person's activity. */
 export function isSendWindowRow(row: Readonly<Record<string, unknown>>): boolean {

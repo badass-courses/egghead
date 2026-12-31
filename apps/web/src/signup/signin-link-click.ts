@@ -60,7 +60,8 @@ async function openOldAccountLink(value: unknown, now: Date) {
  * working while new signups are paused.
  *
  * A link that brings an old free account back has the same page and button. Its account is
- * made first, and only then is the link used up (old-account.ts).
+ * made first, and only then is the link used up (old-account.ts). So has the one that lifts
+ * the block on an address.
  */
 export async function handleSignInLinkPost(
   request: NextRequest,

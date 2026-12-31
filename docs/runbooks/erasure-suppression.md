@@ -39,6 +39,36 @@ Only Auth.js's completed email sign-in callback, after verifying and consuming t
 
 Every other email keeps the generic check. Use `sendAccountEmail` for nothing else.
 
+### Somebody whose address is still blocked
+
+Somebody can have had an account deleted and have another one with the same address, or want one. The block is on the address, so it keeps them out too. **`EGGHEAD_BLOCKED_PEOPLE_BACK=1` on egghead.io lets whoever reads the address's mail lift it.** It also needs `EGGHEAD_OLD_ACCOUNTS_BACK=1`. Any other value is off: a request then reads and sends what it did before, and a link already sent does nothing.
+
+**Only the emailed button lifts, never the request.** The email is the ordinary sign-in email, and it goes in three cases:
+
+| They ask                   | and have                                                | The button                                             |
+| -------------------------- | ------------------------------------------------------- | ------------------------------------------------------ |
+| on our sign-in form        | an account here that the old site lists at this address | lifts the block and signs them in                      |
+| on our sign-in form        | no account here, and one free one on the old site       | also makes their account here, with its old number     |
+| on the pricing page's form | either of those, or no account anywhere                 | does the same, and goes on to the plan they had chosen |
+
+Everybody else at a blocked address hears nothing, as before:
+
+- **Somebody who asked never to be contacted** (`support_do_not_contact`). They get no email, and no link lifts that row.
+- **An account here that the old site doesn't list at this address.** That is what is left of the deleted one until the deletion pass takes it.
+- **Several old accounts and none here, or a plan that still runs on the old site.** On the sign-in form nothing goes. The pricing page's form sends its usual short note, which names Support.
+- **Whoever paid and waits for Support.**
+
+What holds it together:
+
+- **The page tells nobody.** Everything about a block is read after the response, so the page, its status and its timing are the same for every address. The public Auth.js route offers nothing.
+- **The link names the block it is for**, by the block's `createdAt` and `reErasedAt`. A later deletion changes those, so every link from before it is dead. The pass also deletes the link's row.
+- **One transaction** locks the account, holds the link's row, and lifts the block (`liftedSource = 'self sign-in'`). If any of it fails, nothing has changed. A deletion that runs at the same time comes either before all of it or after.
+- **`railsReturnedUserId` and `railsReturnedAt`** are set only when exactly one old account is at the address and it is theirs. Only then does the lift count for imports.
+- **It is no yes to marketing email.** A no from before moves to a new account, as at any sign-up.
+- **Three emails a day** for one address, counted with those of [an old free account](../../apps/web/LOGIN-ONLY-CANARY.md#old-free-accounts). The log has `{"event":"auth.blocked_address","outcome":"…"}` with the same outcomes and nothing about the person.
+
+**Before switching it on:** load the list of old accounts with `canContact` and `ownOptOut` in the export ([how](./erasure-cb-pass.md#accounts-at-a-blocked-address)). Without that load, everybody with only an old account still looks like a stranger. **To take it back,** take the setting out and deploy. Accounts and lifts that were made stay.
+
 State model: `suppressed → allowance → link_pending → lifted`. Allowance expiry returns to suppression but does not reset the daily quota. Token-insert failure rolls back its claim; delivery failure does not authorize another email that day. The builder currently exposes Egghead OAuth rather than its own email-entry form and gets no allowance path; its generic mail lookup retains all tombstones, while its separately named account-access predicate may honour a lift.
 
 Production wiring proof: `pnpm auth:wiring:contract` calls the real form function, NextAuth, `getCourseBuilderAdapter`, the app's `courseBuilderConfig` plus published `@coursebuilder/email/send-server-email`, and `importProgressBatch` without an injected suppression predicate. Only external request context and HTTP/database transport boundaries are replaced locally. The access CI job runs the same harness on a newly created disposable MySQL database, including the actual `inviteTeamMember` action with real auth/session/team/ownership/store code and an ordinary-send positive control. No app module or suppression guard is mocked. The test setup refuses existing/shared databases and never contacts live mail or Stripe services.
@@ -49,7 +79,7 @@ The requested-link sender is private to the Auth.js provider closure. It takes o
 
 ## Audited paths
 
-- Web Postmark: `apps/web/src/coursebuilder/email-delivery.ts`, including team invitations in `app/team/actions.ts`. `sendAccountEmail` in the same file is for the pricing page's form (`signup/native-signup-defer.ts`), the sign-in link or the short note someone gets when they ask for a link on a team invitation (`subscriptions/team-invite-signin.ts`) and the invitation itself (`app/team/actions.ts`).
+- Web Postmark: `apps/web/src/coursebuilder/email-delivery.ts`, including team invitations in `app/team/actions.ts`. `sendAccountEmail` in the same file is for the pricing page's form (`signup/native-signup-defer.ts`), the sign-in link or the short note someone gets when they ask for a link on a team invitation (`subscriptions/team-invite-signin.ts`) and the invitation itself (`app/team/actions.ts`). `sendReturnEmail` is only for the link that lifts a block and the pricing page's note instead of it (`signup/old-account.ts`, `signup/native-signup-defer.ts`). It refuses nobody but `support_do_not_contact`, so its caller has to have found a block that its owner may lift.
 - Web Auth.js: `apps/web/src/coursebuilder/email-provider.ts`, checked before user lookup and rendering.
 - Builder staff sign-in checks the recipient in `apps/builder-egghead/src/server/staff-sign-in.ts` and again in `coursebuilder/send-email.ts` before delivery.
 - The unregistered Builder signup handler sends mail through `user-created.ts` and `coursebuilder/send-email.ts`. The check runs inside the send step on every attempt.

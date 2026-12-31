@@ -69,6 +69,7 @@ Include the deployed email-action `Next-Action` identifier on any alternate path
 - **Limits.** Three emails in 24 hours for an address, counted without its `+tag`, and 60 for the site (`old-account-send`, `old-account-site`). If they can't be read or saved, nothing is sent. The work has one place and one database connection of its own, and starts only while no member's link is being sent, so no member ever waits for it. An address that Postmark holds gets no email and no lift, because anybody can type one: those people go through Support. An address that differs from an account's only in capitals or accents gets none either.
 - **The log** has one line for a request or press: `{"event":"auth.old_account","outcome":"…"}` with `sent`, `limit`, `site_limit`, `busy`, `failed` or `came_back`. It never has an address, a hash or an id. No line means there was no old account to give back. A press that failed has the sign-in link's own line, `alert=signin-link-failed`.
 - **Erasure and the daily sweep** know all three prefixes from `SEND_WINDOW_PURPOSES`.
+- **A blocked address** gets nothing here. With `EGGHEAD_BLOCKED_PEOPLE_BACK=1` as well, the same kind of link also lets its owner lift the block: [who and how](../../docs/runbooks/erasure-suppression.md#somebody-whose-address-is-still-blocked). For somebody with an account here it doesn't count for the site's 60, and that work waits in line with the members' links.
 
 ## GitHub sign-in
 

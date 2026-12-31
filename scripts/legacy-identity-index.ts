@@ -1,5 +1,8 @@
 // Legacy identity index loader. Dry-run by default: hashes the export in
 // process and prints counts only, without opening a database.
+// A dry run with --manifest, --expect-manifest-sha256 and --confirm-target also reads the
+// block list and the deletion marks, in a read-only transaction, and prints what the load
+// would do with rows of blocked addresses (`blocked`, `sharedAddresses`).
 // --apply needs EGGHEAD_LEGACY_IDENTITY_LOAD_APPROVED=true, --expect-sha256
 // matching the pinned export file, and --confirm-target user@host:port/database
 // matching both DATABASE_URL and the connected schema. It records a run marker,
@@ -46,6 +49,7 @@ import {
   planMarkerRotation,
   parseLegacyIdentityExport,
   planLegacyIdentityLoad,
+  previewLegacyIdentityLoad,
 } from "../apps/web/src/signup/legacy-identity-load";
 
 type ConnectionOptions = ReturnType<typeof mysqlConnectionOptionsFromUrl>;
@@ -326,6 +330,20 @@ function manifestCapture(values: CliArguments, exportSha256: string): number {
   return parseExportManifest(manifestBytes, exportSha256);
 }
 
+async function previewBlocked(
+  values: CliArguments,
+  plan: Awaited<ReturnType<typeof planLegacyIdentityLoad>>,
+  exportCapturedAt: number,
+) {
+  const db = await openConfirmedTarget(values, "read");
+  try {
+    await db.query("START TRANSACTION READ ONLY");
+    return await previewLegacyIdentityLoad(db, plan, exportCapturedAt);
+  } finally {
+    await db.end();
+  }
+}
+
 async function main() {
   const values = cliArguments();
   const abandonRunId = values["abandon-run"];
@@ -366,7 +384,15 @@ async function main() {
   );
   // Apply always has a capture time here: manifestCapture refused otherwise.
   if (!values.apply || exportCapturedAt === undefined) {
-    console.info(JSON.stringify({ mode: "dry-run", sha256, ...plan.counts, writes: 0 }));
+    if (values["confirm-target"] !== undefined && exportCapturedAt === undefined)
+      throw new LegacyIdentityLoadRefused("manifest_unpinned");
+    const preview =
+      values["confirm-target"] === undefined || exportCapturedAt === undefined
+        ? {}
+        : await previewBlocked(values, plan, exportCapturedAt);
+    console.info(
+      JSON.stringify({ mode: "dry-run", sha256, ...plan.counts, ...preview, writes: 0 }),
+    );
     return;
   }
   const db = await openConfirmedTarget(values);

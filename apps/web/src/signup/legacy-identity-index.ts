@@ -84,6 +84,7 @@ export const LEGACY_IDENTITY_STORE_CODES = [
   "index_suppression_key_mismatch",
   /** The export was captured before the last recorded erasure (plus skew). */
   "index_export_predates_erasure",
+  "index_preview_failed",
   "index_deleted_rows_failed",
   /** Not exactly the rows the check counted: nothing was deleted. */
   "index_deleted_rows_changed",
@@ -153,10 +154,17 @@ export type LegacyIdentityRow = LegacyIdentityHit & {
    * a batch withholds the row when the erasure pass has recorded this marker.
    */
   readonly railsIdMarker: string;
+  /** Never stored: whether the export rules out a deletion that has begun on the old site. */
+  readonly startedDeletion: StartedDeletion;
 };
+export type StartedDeletion = "no" | "notStated" | "contactOff" | "ownOptOut";
 
 /** One batch's outcome: rows written, and rows withheld because their address is erased. */
-export type LegacyIdentityUpsertCounts = { readonly written: number; readonly erased: number };
+export type LegacyIdentityUpsertCounts = {
+  readonly written: number;
+  readonly erased: number;
+  readonly blocked: BlockedRowCounts;
+};
 
 /** The newest fully loaded run, newest by its database sequence. Rows count
  * only if that run (or a later one) wrote them: `sourceRunSeq >= seq`.
@@ -192,7 +200,9 @@ const runStateRows = z.array(
   }),
 );
 const countRows = z.array(z.object({ n: z.union([z.number(), z.string()]) }));
-const tombstoneRows = z.array(z.object({ hmac: z.string() }));
+const tombstoneRows = z.array(
+  z.object({ hmac: z.string(), source: z.string(), blockedAt: z.coerce.number() }),
+);
 const markerRows = z.array(z.object({ railsIdHmac: z.string() }));
 const affected = z.object({ affectedRows: z.number() });
 const lockRows = z.array(z.object({ id: z.literal(1) })).length(1);
@@ -309,6 +319,136 @@ const erasureProofRows = z.array(
 
 /** Clock bound between the export's source clock and the database's. */
 export const EXPORT_CAPTURE_SKEW_MS = 5 * 60 * 1000;
+
+/** Blocks that record a deletion the old site had finished. A request made here may still
+ * wait there, and a wish never to be contacted says nothing about an account. */
+const DELETED_THERE: ReadonlySet<string> = new Set(["rails_mailkick", "confirmed_erasure"]);
+
+/** Why a row of a blocked address stays out of the index. */
+export type BlockedRowReason =
+  /** The export doesn't say whether somebody has started to delete the account there. */
+  | "notStated"
+  /** It could have been started: the account gets no mail from us any more. */
+  | "contactOff"
+  | "ownOptOut"
+  /** The block doesn't come from a finished deletion on the old site. */
+  | "otherBlock"
+  /** Blocked too shortly before the export, or after it. */
+  | "blockedSince";
+
+type Tombstone = z.infer<typeof tombstoneRows>[number];
+
+/**
+ * Whether a blocked address's account is another, living one: somebody had an account
+ * deleted and has one again. Its row then belongs in the index, or nobody could tell that
+ * the account is there when its owner comes back. The row opens nothing by itself: every
+ * reader asks the block list first.
+ */
+function whyBlockedRowStaysOut(
+  row: Pick<LegacyIdentityRow, "startedDeletion">,
+  block: Tombstone,
+  exportCapturedAt: number | null,
+): BlockedRowReason | null {
+  if (!DELETED_THERE.has(block.source)) return "otherBlock";
+  if (exportCapturedAt === null || block.blockedAt + EXPORT_CAPTURE_SKEW_MS >= exportCapturedAt)
+    return "blockedSince";
+  return row.startedDeletion === "no" ? null : row.startedDeletion;
+}
+
+/** What a load does with rows of blocked addresses, in numbers only. */
+export type BlockedRowCounts = Readonly<Record<BlockedRowReason | "deletionMark", number>> & {
+  /** Rows that come in although their address is blocked. */
+  readonly comeIn: number;
+};
+
+/** Rows of a batch, sorted into those that are written and why each other one isn't. */
+async function sortRows(
+  client: SqlQueryClient,
+  rows: readonly LegacyIdentityRow[],
+  exportCapturedAt: number | null,
+  lock: "" | " FOR SHARE",
+) {
+  const [tombstones] = await client.query(
+    `SELECT hmac, source, ROUND(UNIX_TIMESTAMP(GREATEST(createdAt, COALESCE(reErasedAt, createdAt))) * 1000) AS blockedAt FROM egghead_ErasureSuppression WHERE liftedAt IS NULL AND hmac IN (?)${lock}`,
+    [[...new Set(rows.map((row) => row.suppressionHmac))]],
+  );
+  const blocks = new Map(tombstoneRows.parse(tombstones).map((block) => [block.hmac, block]));
+  // Erased Rails ids: markers the erasure pass recorded under this key.
+  const [marked] = await client.query(
+    `SELECT railsIdHmac FROM egghead_LegacyIdentityErasure WHERE railsIdHmac IN (?)${lock}`,
+    [[...new Set(rows.map((row) => row.railsIdMarker))]],
+  );
+  const erasedIds = new Set(markerRows.parse(marked).map((row) => row.railsIdHmac));
+  return rows.map((row) => {
+    const block = blocks.get(row.suppressionHmac);
+    const why = erasedIds.has(row.railsIdMarker)
+      ? "deletionMark"
+      : block
+        ? whyBlockedRowStaysOut(row, block, exportCapturedAt)
+        : null;
+    return { row, blocked: block !== undefined, why };
+  });
+}
+
+export const NO_BLOCKED_ROWS: BlockedRowCounts = {
+  comeIn: 0,
+  notStated: 0,
+  contactOff: 0,
+  ownOptOut: 0,
+  otherBlock: 0,
+  blockedSince: 0,
+  deletionMark: 0,
+};
+
+export function addBlockedCounts(a: BlockedRowCounts, b: BlockedRowCounts): BlockedRowCounts {
+  return {
+    comeIn: a.comeIn + b.comeIn,
+    notStated: a.notStated + b.notStated,
+    contactOff: a.contactOff + b.contactOff,
+    ownOptOut: a.ownOptOut + b.ownOptOut,
+    otherBlock: a.otherBlock + b.otherBlock,
+    blockedSince: a.blockedSince + b.blockedSince,
+    deletionMark: a.deletionMark + b.deletionMark,
+  };
+}
+
+function countBlocked(sorted: Awaited<ReturnType<typeof sortRows>>): BlockedRowCounts {
+  const of = (reason: BlockedRowReason | "deletionMark") =>
+    sorted.filter(({ why }) => why === reason).length;
+  return {
+    comeIn: sorted.filter(({ blocked, why }) => blocked && why === null).length,
+    notStated: of("notStated"),
+    contactOff: of("contactOff"),
+    ownOptOut: of("ownOptOut"),
+    otherBlock: of("otherBlock"),
+    blockedSince: of("blockedSince"),
+    deletionMark: of("deletionMark"),
+  };
+}
+
+/** For a load's dry run: what it would do with these rows' blocks and marks. Reads only,
+ * without a lock, and repeats the proofs that the load itself needs. */
+export function previewBlockedRows(
+  client: SqlQueryClient,
+  rows: readonly LegacyIdentityRow[],
+  exportCapturedAt: number,
+) {
+  return sanitized("index_preview_failed", async () => {
+    await assertErasureProofs(
+      client,
+      new Set(rows.map((row) => row.suppressionKeyFingerprint)),
+      exportCapturedAt,
+    );
+    const sorted = await sortRows(client, rows, exportCapturedAt, "");
+    return {
+      counts: countBlocked(sorted),
+      /** The blocked addresses, a hash each, whose rows come in: once per account. */
+      comeIn: sorted.flatMap(({ row, blocked, why }) =>
+        blocked && why === null ? [row.suppressionHmac] : [],
+      ),
+    };
+  });
+}
 
 /**
  * Under the lock, at run start and on every batch: the suppression key that
@@ -439,7 +579,8 @@ export function legacyIdentityIndexWriter(client: SqlQueryClient) {
      * against the stored value. No clock decides anything here.
      * VALUES() rather than a row alias: Vitess parses the older form.
      * ERASURE FENCE: still under the lock, rows whose suppression digest has an
-     * unlifted tombstone are withheld (counted, never written). The CB erasure
+     * unlifted tombstone are withheld (counted, never written), unless the export
+     * shows another, living account there (whyBlockedRowStaysOut). The CB erasure
      * pass takes this same lock row before it reads index rows, so a batch either
      * commits before that read (and its rows are erased with the subject) or
      * runs after the tombstone exists (and withholds them).
@@ -472,24 +613,14 @@ export function legacyIdentityIndexWriter(client: SqlQueryClient) {
           if ([...rowFingerprints].some((key) => key !== state.keyFingerprint))
             throw new StoreRefusal("index_key_mismatch");
           if (await superseded(client, run.seq)) throw new StoreRefusal("index_run_superseded");
-          if (!rows.length) return { written: 0, erased: 0 };
+          if (!rows.length) return { written: 0, erased: 0, blocked: NO_BLOCKED_ROWS };
           // The run's own stored capture time: a batch cannot claim a fresher one.
           await assertErasureProofs(client, suppressionFingerprints, state.exportCapturedAt);
-          const [tombstones] = await client.query(
-            "SELECT hmac FROM egghead_ErasureSuppression WHERE liftedAt IS NULL AND hmac IN (?) FOR SHARE",
-            [[...new Set(rows.map((row) => row.suppressionHmac))]],
-          );
-          const erased = new Set(tombstoneRows.parse(tombstones).map((row) => row.hmac));
-          // Erased Rails ids: markers the erasure pass recorded under this key.
           await assertMarkerKey(client, state.keyFingerprint);
-          const [marked] = await client.query(
-            "SELECT railsIdHmac FROM egghead_LegacyIdentityErasure WHERE railsIdHmac IN (?) FOR SHARE",
-            [[...new Set(rows.map((row) => row.railsIdMarker))]],
-          );
-          const erasedIds = new Set(markerRows.parse(marked).map((row) => row.railsIdHmac));
-          const values = rows
-            .filter((row) => !erased.has(row.suppressionHmac) && !erasedIds.has(row.railsIdMarker))
-            .map((row) => [
+          const sorted = await sortRows(client, rows, state.exportCapturedAt, " FOR SHARE");
+          const values = sorted
+            .filter(({ why }) => why === null)
+            .map(({ row }) => [
               row.emailHmac,
               parseRailsUserId(row.railsUserId),
               row.hasLiveRailsSubscription ? 1 : 0,
@@ -497,7 +628,11 @@ export function legacyIdentityIndexWriter(client: SqlQueryClient) {
               run.runId,
               run.seq,
             ]);
-          const counts = { written: values.length, erased: rows.length - values.length };
+          const counts = {
+            written: values.length,
+            erased: rows.length - values.length,
+            blocked: countBlocked(sorted),
+          };
           if (!values.length) return counts;
           const newer = "VALUES(sourceRunSeq) >= sourceRunSeq";
           await client.query(

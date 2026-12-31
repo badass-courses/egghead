@@ -14,10 +14,11 @@ import {
 
 export const LOGIN_ONLY_TOKEN_FAILURE = "[auth] Login-only token persistence failed";
 
+export type NotSent = { readonly reason: SignInEmailNotSent; readonly email: string };
 type DeferredWork = {
   enteredAt: number;
   phase: "active" | "acknowledged" | "cancelled";
-  notSent?: { readonly reason: SignInEmailNotSent; readonly email: string };
+  notSent?: NotSent;
   persist?: (storage: DeferredLoginOnlyStorage) => Promise<boolean>;
   send?: (storage: DeferredLoginOnlyStorage) => void | PromiseLike<void>;
 };
@@ -103,12 +104,12 @@ export function cancelLoginOnlyRequest() {
  * persistence failure -> fixed signal, no mail. Admission finishes before this
  * scope acknowledges and Next starts the task after the response closes.
  *
- * `noAccount` gets the address when the request found no account for it, and the latest
- * time its work may start. It runs in that task too, so the response stays the same.
+ * `refused` hears of a request that emails nobody, with its reason and address, and the
+ * latest time its work may start. It runs in that task too, so the response stays the same.
  */
 export function withLoginOnlyDeferredWork<T>(
   operation: () => Promise<T>,
-  noAccount?: (email: string, latestStartAt: number) => Promise<void>,
+  refused?: (notSent: NotSent, latestStartAt: number) => Promise<void>,
 ) {
   const state: DeferredWork = { phase: "active", enteredAt: performance.now() };
   return requests.run(state, async () => {
@@ -125,8 +126,7 @@ export function withLoginOnlyDeferredWork<T>(
             LOGIN_ONLY_LIFETIME_MARGIN_MS;
           const { notSent } = state;
           if (notSent) reportSignInEmailNotSent(notSent.reason);
-          if (notSent?.reason === "no_account" && noAccount)
-            await requests.run(state, () => noAccount(notSent.email, latestStartAt));
+          if (notSent && refused) await requests.run(state, () => refused(notSent, latestStartAt));
           if (!state.persist || !state.send) return;
           await runBoundedLoginOnlyDeferredWork(
             () =>

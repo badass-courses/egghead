@@ -5,6 +5,7 @@ import { readdir, readFile } from "node:fs/promises";
 import { sendSignupStartNow } from "../apps/web/src/signup/native-signup-defer";
 import { test, type TestContext } from "node:test";
 import {
+  type BlockedReturn,
   nativeSignupOffered,
   planSignupStartEmail,
   type SignupStartPlan,
@@ -70,6 +71,7 @@ function fakeDeps(route: SignupRoute, overrides: Partial<SignupStartPlanDeps> = 
       calls.push(`route:${email === EMAIL}`);
       return route;
     },
+    blockedReturn: null,
     intentStoreReady: async () => {
       calls.push("ready");
       return true;
@@ -424,6 +426,55 @@ const urlOf = (result: SignupStartPlan | null) =>
 
 const heldAfterSwitch = (reason: RailsRouteReason, overrides: Partial<SignupStartPlanDeps> = {}) =>
   plan({ kind: "rails", reason }, { classicSells: () => false, ...overrides });
+
+void test("a blocked address: only a link of its own, never an ordinary one or a checkout", async (t) => {
+  t.mock.method(console, "warn", () => {});
+  const asked: unknown[] = [];
+  const answering = (answer: BlockedReturn | null): Partial<SignupStartPlanDeps> => ({
+    ...NO_ACCOUNT,
+    blockedReturn: async (...input) => {
+      asked.push(input.slice(0, 2));
+      return answer;
+    },
+  });
+  const url = `${ORIGIN}/signin/link?next=%2F#a=sealed`;
+  const link = answering({ kind: "link", url });
+  const read = ["route:true", "hmac", "held:true"];
+
+  const sent = await heldAfterSwitch("suppressed", link);
+  assert.deepEqual(sent.result, { kind: "sign_in", url, blocked: true });
+  assert.deepEqual(sent.calls, read);
+  assert.deepEqual(asked.splice(0), [[EMAIL, "/pricing?checkout=individual&plan=annual&resume=1"]]);
+  assert.deepEqual((await heldAfterSwitch("suppressed", answering(null))).result, null);
+  // Whoever we couldn't sell to without the block hears it as anybody else does.
+  const cases: readonly [RailsRouteReason, string, string][] = [
+    ["live_rails_subscription", "checkout_help", "/login"],
+    ["ambiguous_index", "checkout_help", "/login"],
+    ["former_address", "checkout_help", "/login"],
+    ["index_unavailable", "checkout_unavailable", "/pricing"],
+  ];
+  await mapInOrder(cases, async ([reason, kind, path]) => {
+    const { result, calls } = await heldAfterSwitch(
+      "suppressed",
+      answering({ kind: "held", reason }),
+    );
+    assert.deepEqual(result, { kind, url: ORIGIN + path, blocked: true }, reason);
+    assert.equal(calls.at(-1), "reserve:true");
+  });
+  asked.length = 0;
+  // Support has their payment. And while the classic site sells, nobody is brought back.
+  const paid = await heldAfterSwitch("suppressed", { ...link, hasHeldPayment: async () => true });
+  const before = await plan({ kind: "rails", reason: "suppressed" }, link);
+  assert.deepEqual([paid.result, before.result, before.calls], [null, null, ["route:true"]]);
+  // Nobody else is asked about a block.
+  await mapInOrder(REASONS, async (reason) => {
+    if (reason === "suppressed") return;
+    const { result } = await heldAfterSwitch(reason, link);
+    assert.ok(result && !("blocked" in result), reason);
+  });
+  await plan({ kind: "cb_new" }, link);
+  assert.deepEqual(asked, []);
+});
 
 const heldLine = (reason: string, team = "no") =>
   `[egghead-subscriptions] warning=signup-held {"reason":"${reason}","team":"${team}"}`;
