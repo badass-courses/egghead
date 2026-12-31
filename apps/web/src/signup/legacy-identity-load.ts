@@ -345,7 +345,9 @@ export async function previewLegacyIdentityLoad(
   return {
     blocked,
     sharedAddresses: [...accounts.values()].filter((count) => count > 1).length,
-    comeInWithPlan: comeIn.filter((row) => row.hasLiveRailsSubscription).length,
+    comeInWithPlan: new Set(
+      comeIn.filter((row) => row.hasLiveRailsSubscription).map((row) => row.railsUserId),
+    ).size,
   };
 }
 

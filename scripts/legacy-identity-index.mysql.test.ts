@@ -1121,6 +1121,9 @@ void test("blocked addresses: a living account there comes in, and every doubt k
   // Every address is blocked: source, since when, deleted again when, and what the export says.
   const people: readonly [string, Reason, string, string, string, object | object[], number?][] = [
     ["mailkick", "comeIn", "rails_mailkick", DAY_AGO, "NULL", said],
+    // One account with a running plan, at two addresses.
+    ["plan-from", "comeIn", "rails_mailkick", DAY_AGO, "NULL", said],
+    ["plan-to", "comeIn", "rails_mailkick", DAY_AGO, "NULL", said],
     ["confirmed", "comeIn", "confirmed_erasure", YEAR_AGO, DAY_AGO, said],
     ["two", "comeIn", "rails_mailkick", DAY_AGO, "NULL", said, 2],
     ["says-nothing", "notStated", "rails_mailkick", YEAR_AGO, "NULL", {}],
@@ -1173,10 +1176,15 @@ void test("blocked addresses: a living account there comes in, and every doubt k
   ];
   const lines = people.flatMap(([name, , , , , fields, accounts = 1], index) =>
     Array.from({ length: accounts }, (_, account) => ({
-      railsUserId: name.startsWith("moved-") ? 9599 : 9400 + index * 10 + account,
+      railsUserId: name.startsWith("moved-")
+        ? 9599
+        : name.startsWith("plan-")
+          ? 9598
+          : 9400 + index * 10 + account,
       email: blockedAt(name),
       // One of those who come in, and one who doesn't.
-      hasLiveRailsSubscription: name === "confirmed" || name === "began",
+      hasLiveRailsSubscription:
+        name === "confirmed" || name === "began" || name.startsWith("plan-"),
       ...(Array.isArray(fields) ? fields[account] : fields),
     })),
   );
@@ -1201,13 +1209,14 @@ void test("blocked addresses: a living account there comes in, and every doubt k
     [await legacyRailsIdMarker(String(marked), key), KEY_FINGERPRINT],
   );
   try {
-    const blocked = { comeIn: 4, ...expected };
+    const blocked = { comeIn: 6, ...expected };
     const stored = [await indexRows(), await runs()];
     const captured = Date.now();
     assert.deepEqual(await previewLegacyIdentityLoad(db, loaded, captured), {
       blocked,
       sharedAddresses: 1,
-      comeInWithPlan: 1,
+      // Accounts, not rows.
+      comeInWithPlan: 2,
     });
     // The same through the operator's dry run, which writes nothing.
     const path = join(dir, "blocked.jsonl");
@@ -1230,7 +1239,7 @@ void test("blocked addresses: a living account there comes in, and every doubt k
       ...loaded.counts,
       blocked,
       sharedAddresses: 1,
-      comeInWithPlan: 1,
+      comeInWithPlan: 2,
       writes: 0,
     });
     // Without the capture time nobody can say which blocks are older than the export.
