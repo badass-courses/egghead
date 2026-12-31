@@ -458,6 +458,90 @@ void test("an old member who pays, or came back after asking, holds", () =>
     );
   }));
 
+void test("somebody back with a first account and a plan is never deleted for the old account's sake", () =>
+  inWorld(async (w) => {
+    // Their old account is still on the old site, where its deletion never finished.
+    await w.blockedByRails(HERE);
+    await w.db.query("UPDATE egghead_ErasureSuppression SET liftedAt = '2026-06-10'");
+    await w.listed(HERE, "101");
+    await w.person("new", HERE);
+    await w.db.query("UPDATE egghead_User SET createdAt = '2026-06-10'");
+    await sequence(
+      [
+        "INSERT INTO egghead_Organization (id,name,personalOrganizationUserId,createdAt) VALUES ('org','Personal','new','2026-06-10')",
+        "INSERT INTO egghead_OrganizationMembership (id,organizationId,userId,invitedById,role,createdAt) VALUES ('seat','org','new','new','owner','2026-06-10')",
+        "INSERT INTO egghead_MerchantCustomer (id,userId,merchantAccountId,identifier,createdAt) VALUES ('customer','new','merchant','cus_new','2026-06-10')",
+        "INSERT INTO egghead_MerchantSubscription (id,organizationId,merchantAccountId,identifier,merchantCustomerId,merchantProductId,createdAt) VALUES ('merchant-plan','org','merchant','sub_new','customer','product','2026-06-10')",
+        "INSERT INTO egghead_Subscription (id,organizationId,productId,merchantSubscriptionId,status,fields,createdAt) VALUES ('plan','org','product','merchant-plan','active','{}','2026-06-10')",
+      ],
+      async (sql) => {
+        await w.db.query(sql);
+      },
+    );
+    const requests = [await w.request(HERE, { oldMember: true })];
+
+    // Lifted: the pass finds nobody at the address, and a request for it stops the whole run.
+    await w.given({ requests: [] }, []);
+    const quiet = await w.dry();
+    assert.deepEqual([quiet.expectedDeleteCount, quiet.targets], [0, []]);
+    await w.given({ requests }, []);
+    await assert.rejects(w.dry(), { code: "NATIVE_REQUEST_SUBJECT_NOT_DISCOVERED" });
+    await assert.rejects(w.block(requests), { code: "NATIVE_REQUEST_ALREADY_SUPPRESSED" });
+
+    // Blocked again: nothing takes the account here for the old one.
+    await w.db.query("UPDATE egghead_ErasureSuppression SET liftedAt = NULL");
+    const groups = async (asked: typeof requests, facts: Facts, status: string) => {
+      await w.given({ requests: asked }, [[HERE, facts]]);
+      const { expectedDeleteCount, targets } = await w.dry({
+        http: (raw, init) =>
+          new URL(raw instanceof Request ? raw.url : raw).pathname === "/v1/subscriptions/sub_new"
+            ? Promise.resolve(
+                Response.json({
+                  id: "sub_new",
+                  status,
+                  created: Date.parse("2026-06-10") / 1000,
+                  customer: "cus_new",
+                }),
+              )
+            : emptyHttp(raw, init),
+      });
+      assert.equal(expectedDeleteCount, 0);
+      return targets.map(({ group, blockers }) => [group].concat(blockers.toSorted()));
+    };
+    // It isn't the account that a request for the old one is about. The old site's block
+    // isn't one that a request here can use either.
+    const old = railsAccount("101");
+    const paid = [["paid", "NATIVE_REQUEST_INELIGIBLE"]];
+    assert.deepEqual(await groups(requests, old, "active"), paid);
+    assert.deepEqual(await groups(requests, old, "canceled"), paid);
+    // Nobody asked here, and the old account is still there.
+    const stillThere = [["erasure-time-unknown"]];
+    assert.deepEqual(await groups([], old, "active"), stillThere);
+    assert.deepEqual(await groups([], old, "canceled"), stillThere);
+    // The old site finished its deletion after all. Nothing says that this one came from it.
+    const gone = railsAccount("101", deletedInRails);
+    const unclear = [["held: unresolved coverage", "binding_unclear"]];
+    assert.deepEqual(await groups([], gone, "active"), unclear);
+    assert.deepEqual(await groups([], gone, "canceled"), unclear);
+    // Nobody is on the old site any more, and the request is for this very account. Our own
+    // row holds it, also when Stripe calls the plan over.
+    await w.db.query("DELETE FROM egghead_LegacyIdentityIndex WHERE railsUserId = 101");
+    const own = [await w.request(HERE)];
+    assert.deepEqual(await groups(own, nobody, "active"), paid);
+    assert.deepEqual(await groups(own, nobody, "canceled"), paid);
+
+    // They pressed the button and never bought. Nor is that one the old one.
+    await sequence(["Subscription", "MerchantSubscription", "MerchantCustomer"], async (table) => {
+      await w.db.query(`DELETE FROM egghead_${table}`);
+    });
+    assert.deepEqual(await groups([], old, "none"), stillThere);
+    assert.deepEqual(await groups([], gone, "none"), unclear);
+    assert.deepEqual(await groups(requests, old, "none"), [
+      ["returned", "NATIVE_REQUEST_INELIGIBLE"],
+    ]);
+    assert.equal((await queryRows(w.db, "SELECT id FROM egghead_User")).length, 1);
+  }));
+
 void test("the index has Rails' account at another request's address: that settles nothing here", () =>
   inWorld(async (w) => {
     const second = "second@example.invalid";

@@ -101,13 +101,29 @@ export function isLegacyIdentityStoreCode(value: unknown): value is LegacyIdenti
  */
 export const OPEN_RUN_BOUND_MS = 6 * 60 * 60 * 1000;
 
+/** Only what can be a number of the database's: from 1000 on, and two bytes. */
+export const asErrorNumber = (value: unknown): number | null =>
+  typeof value === "number" && Number.isInteger(value) && value >= 1000 && value <= 65_535
+    ? value
+    : null;
+/** The database's number for an error, or null. The only thing about a driver error
+ * that can't quote what it was given. 1105 is PlanetScale's own, for anything that MySQL has
+ * no number for: a transaction that it ended after 20 seconds, for example. */
+export const databaseErrorNumber = (error: unknown) =>
+  error instanceof Error && "errno" in error ? asErrorNumber(error.errno) : null;
+export const withErrorNumber = (code: string, number: number | null) =>
+  number === null ? code : `${code} (database error ${number})`;
+
 /** Any failure inside a store method, as a fixed code: no message text, no
  * cause. Driver errors quote SQL parameters (digests, ids, addresses); they are
- * dropped here and never attached, logged or returned.
+ * dropped here and never attached, logged or returned, except for their number.
  */
 export class LegacyIdentityStoreFailed extends Error {
-  constructor(readonly code: LegacyIdentityStoreCode) {
-    super(`legacy_identity_store_failed: ${code}`);
+  constructor(
+    readonly code: LegacyIdentityStoreCode,
+    readonly databaseError: number | null = null,
+  ) {
+    super(`legacy_identity_store_failed: ${withErrorNumber(code, databaseError)}`);
     this.name = "LegacyIdentityStoreFailed";
   }
 }
@@ -122,13 +138,15 @@ class StoreRefusal {
 /** Always a new, fixed error: nothing thrown inside (by a driver, an injected
  * client, or even a LegacyIdentityStoreFailed carrying extra properties) is
  * passed through, attached as a cause, or read beyond this module's own
- * refusal code.
+ * refusal code and the database's number for it.
  */
 async function sanitized<T>(code: LegacyIdentityStoreCode, work: () => Promise<T>): Promise<T> {
   try {
     return await work();
   } catch (error) {
-    throw new LegacyIdentityStoreFailed(error instanceof StoreRefusal ? error.code : code);
+    throw error instanceof StoreRefusal
+      ? new LegacyIdentityStoreFailed(error.code)
+      : new LegacyIdentityStoreFailed(code, databaseErrorNumber(error));
   }
 }
 
@@ -442,7 +460,9 @@ function countBlocked(sorted: Awaited<ReturnType<typeof sortRows>>): BlockedRowC
 }
 
 /** For a load's dry run: what it would do with these rows' blocks and marks. Reads only,
- * without a lock, and repeats the proofs that the load itself needs. */
+ * without a lock, and repeats the proofs that the load itself needs. It opens no
+ * transaction, and its caller mustn't either: a whole load takes minutes, and PlanetScale
+ * ends a transaction after 20 seconds. */
 export function previewBlockedRows(
   client: SqlQueryClient,
   rows: readonly LegacyIdentityRow[],
@@ -460,8 +480,9 @@ export function previewBlockedRows(
     const sorted = await sortRows(client, rows, exportCapturedAt, "");
     return {
       counts: countBlocked(sorted),
-      /** The rows of blocked addresses that come in. */
+      /** The rows of blocked addresses that come in, and the ones that don't. */
       comeIn: sorted.flatMap(({ row, blocked, why }) => (blocked && why === null ? [row] : [])),
+      stayOut: sorted.flatMap(({ row, blocked, why }) => (blocked && why !== null ? [row] : [])),
     };
   });
 }

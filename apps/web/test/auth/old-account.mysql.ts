@@ -20,7 +20,14 @@ import {
   legacyIdentityHmac,
   legacyIdentityKey,
   legacyIdentityKeyFingerprint,
+  suppressionKeyFingerprint,
 } from "../../src/signup/legacy-identity-hmac";
+import { legacyIdentityIndexWriter } from "../../src/signup/legacy-identity-index";
+import {
+  applyLegacyIdentityLoad,
+  parseLegacyIdentityExport,
+  planLegacyIdentityLoad,
+} from "../../src/signup/legacy-identity-load";
 import { sealedAddressIn } from "../../src/signup/sealed-address";
 import { identityTokenIdentifiers } from "../../src/signup/native-signup-identifiers";
 import { markerRow } from "../../src/marketing/marker";
@@ -224,7 +231,10 @@ async function press(link = links.at(-1)) {
       method: "POST",
       headers: { origin: BASE, "content-type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({
-        a: sealedAddressIn(hash) ?? "",
+        // An ordinary sign-in link has a token, and one of ours the sealed address.
+        ...(searchParams.has("t")
+          ? { t: searchParams.get("t") ?? "" }
+          : { a: sealedAddressIn(hash) ?? "" }),
         next: searchParams.get("next") ?? "",
       }),
     }),
@@ -825,6 +835,14 @@ describe.each(DOORS)("somebody with a blocked address, $name", (door) => {
   });
 });
 
+/** One that somebody began to delete on the old site, and never finished. */
+const halfway = (railsUserId: number, hasLiveRailsSubscription = false) => ({
+  railsUserId,
+  hasLiveRailsSubscription,
+  canContact: false,
+  ownOptOut: true,
+});
+
 describe("whose account a blocked address leads to", () => {
   const nothingSent = async (work: () => Promise<void>) => {
     const before = await state();
@@ -991,6 +1009,84 @@ describe("whose account a blocked address leads to", () => {
     await startBuying();
     expect(await press()).toBe(BASE + PLAN);
     expect(await blockRow()).toMatchObject({ railsReturnedUserId: null });
+  });
+
+  /** The daily load of the old site's list, with these accounts at the address. */
+  async function dailyLoad(accounts: readonly object[], startedAt: number) {
+    await admin.query(
+      "UPDATE egghead_LegacyIdentityIndexLock SET suppressionKeyFingerprint = ?, lastErasureAppliedAt = 1, lastErasureRunSha256 = ? WHERE id = 1",
+      [await suppressionKeyFingerprint(KEY), "0".repeat(64)],
+    );
+    const text = accounts.map((account) => JSON.stringify({ email: OLD, ...account })).join("\n");
+    const plan = await planLegacyIdentityLoad(
+      parseLegacyIdentityExport(text),
+      await legacyIdentityKey(process.env),
+      KEY,
+    );
+    const { upserted, erasedWithheld } = await applyLegacyIdentityLoad(
+      legacyIdentityIndexWriter(admin),
+      plan,
+      {
+        inputSha256: createHash("sha256").update(text).digest("hex"),
+        startedAt,
+        batchSize: 100,
+        exportCapturedAt: startedAt,
+      },
+    );
+    return { upserted, erasedWithheld };
+  }
+  it.each([
+    ["an old account", [halfway(RAILS_ID)], { kind: "existing_cb_account" }],
+    [
+      "an old account with a running plan",
+      [halfway(RAILS_ID, true)],
+      { kind: "rails", reason: "live_rails_subscription" },
+    ],
+    [
+      "two old accounts",
+      [halfway(RAILS_ID), halfway(5151)],
+      { kind: "rails", reason: "ambiguous_index" },
+    ],
+  ])("a first account stays on its own when a later load lists %s there", async (_, old, route) => {
+    const { resolveSignupRoute, mysqlSignupRouteReaders } =
+      await import("../../src/signup/signup-route");
+    const { getMembershipSqlClient } = await import("../../src/subscriptions/database");
+    await block(null, "rails_mailkick");
+    await nobodyOnTheOldSite();
+    // The load keeps such a row out while the address is blocked, so the button can't see it.
+    expect(await dailyLoad(old, Date.now() - 5000)).toEqual({
+      upserted: 0,
+      erasedWithheld: old.length,
+    });
+    await startBuying();
+    expect(await press()).toBe(BASE + PLAN);
+    const [first, ...others] = await users();
+    expect(others).toEqual([]);
+    expect(first).toMatchObject({ email: OLD, old: null });
+    const before = await state();
+    const mailed = links.length;
+
+    expect(await dailyLoad(old, Date.now())).toEqual({ upserted: old.length, erasedWithheld: 0 });
+    // Nobody is mailed, the address isn't blocked again, and the account is as it was.
+    expect(links).toHaveLength(mailed);
+    expect(await state()).toEqual(before);
+    const readers = mysqlSignupRouteReaders(getMembershipSqlClient());
+    expect(await resolveSignupRoute({ emailNormalized: OLD, now: Date.now() }, readers)).toEqual(
+      route,
+    );
+    // Whichever way they come in afterwards, it stays an account without an old number.
+    await ask();
+    await askBlocked();
+    expect(links).toHaveLength(mailed);
+    await startBuying();
+    expect(subjects.slice(mailed)).toEqual([BUYING]);
+    await admin.query("DELETE FROM egghead_Session");
+    expect(await press()).toBe(BASE + PLAN);
+    expect(await state()).toEqual({
+      ...before,
+      users: [expect.objectContaining({ id: first?.["id"], legacyRailsUserId: null })],
+      sessions: [{ userId: first?.["id"] }],
+    });
   });
 
   it("with the list closed for good, whoever is deleted after that stays out", async () => {

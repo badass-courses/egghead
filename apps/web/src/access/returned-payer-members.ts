@@ -3,12 +3,17 @@ import { assertBridgeFresh, sequenceBridge } from "./access-bridge-model";
 import { LiftInputError, type LiftSnapshot } from "./returned-payer-lift";
 import type { ReturnedProof } from "./returned-payer-proof";
 
-/** Who one lifted row belongs to. It has ids only, never an address or a hash. */
+/** Who one lifted row belongs to. It has ids and a date, never an address or a hash. */
 export type LiftMembers = {
   /** The row's place in the proof file, from 1. The table's only id is the hash.
    * It means nothing with any other proof file. */
   row: number;
-  /** The account the lift names. A lift from a sign-in names none. */
+  /** Whether a deletion began before or after this decides what the comparison finds. */
+  liftedAt: string | null;
+  /** The person lifted it themselves. The source's own words can name somebody. */
+  fromSignIn: boolean;
+  /** The account the lift names. One from a sign-in names it only if it was the only old
+   * account at the address, and its owner pressed our button. */
   liftRailsUserId: string | null;
   /** Everyone here who has the address now, with the Rails id on their row. */
   members: { id: string; railsUserId: string | null }[];
@@ -71,6 +76,8 @@ export async function findLiftMembers(input: {
         );
       return {
         row: subject.row,
+        liftedAt: row.liftedAt,
+        fromSignIn: row.liftedSource === "self sign-in",
         liftRailsUserId: row.railsReturnedUserId,
         members: members.get(row.hmac) ?? [],
         railsUserIds: subject.railsUserIds,

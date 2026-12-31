@@ -22,7 +22,7 @@ A lift gives an address its access back. If that person is deleted later, the li
 
 1. Run the [lift check](#before-any-new-erasure-read-only-lift-check) on exactly those people's hashes, at most 30 minutes before the deletion.
 2. Keep its result with the deletion's dry run. If it is missing, failed or shows an active lift, nobody approves the deletion and nobody runs it. In Rails, start from the operator's erase template: it refuses to run without that result.
-3. **If a lift is active, stop.** Run [`erasure:rearm`](#explicit-approved-re-arm) with the approval it needs, check again, then delete.
+3. **If a lift is active, stop.** Run [`erasure:rearm`](#explicit-approved-re-arm) with the approval it needs, check again, then delete. **Not if the person has [a first account here](#a-first-account-here):** a re-arm would lock them out of it. Delete nothing, and ask whoever owns the lifts.
 
 **Deletions people do themselves don't go through that check.** The daily top-up doesn't notice them either: it only adds missing hashes, and this one is already on the list.
 
@@ -30,7 +30,7 @@ So **compare every lifted row with Rails: once right after every apply, before a
 
 For each row, look up these Rails accounts:
 
-- the account the lift names (`railsReturnedUserId`). A lift from a sign-in names none.
+- the account the lift names (`railsReturnedUserId`). A lift from a sign-in names one only if it was the only old account at the address and its owner pressed the button in our email.
 - the account of the member here who has the address now (`legacyRailsUserId`). It can be the same one.
 
 The row holds only a keyed hash. This read-only command finds the accounts behind every lifted row. First export the candidates and collect a new Rails proof, as in [steps 1 and 2 below](#reader-snapshot-proof-and-frozen-lift-plan). Then:
@@ -43,6 +43,8 @@ pnpm returned:lift --command members --proof "$PRIVATE/proof.json" \
 It needs the reader login and the erasure key, and a proof at most five minutes old (`--max-age-seconds` allows more). The terminal shows only counts. The private file has one entry per lifted row. Rows that are still blocked aren't listed.
 
 - `row`: the row's place among the proof's `subjects`, counted from 1. **It is only good with that exact proof file.** In a newer one, the same number can be somebody else.
+- `liftedAt`: when the block was lifted. The exceptions below need it.
+- `fromSignIn`: `true` for a lift from a sign-in, also when it names an account.
 - `liftRailsUserId`: the account the lift names, or `null`.
 - `members`: everyone here who has the address now, each with the Rails id on their row.
 - `railsUserIds`: every live Rails account that has the address now.
@@ -73,9 +75,12 @@ For a lift from a sign-in, also find the Rails account that has the address now,
 - Rails has replaced its address with `user_<its own id>_…`, or
 - there is a `user.deletion_started` for its id. It counts whether or not a `user.deletion_completed` follows: a deletion that got stuck has only the start. It doesn't count if `user.deletion_refused` follows.
 
-One exception, only for a lift from a sign-in: a deletion that finished before `liftedAt` is the one the person came back from. It isn't a match.
+Two exceptions, both only for a lift from a sign-in:
 
-**A lift from a sign-in can be unresolved, which isn't clean.** That is so whenever there is no match and no Rails account has the address now. It includes a row with no member here, and a member whose Rails account now has a different address. Report it the same day to whoever owns the lifts. They find out whether a newer Rails account existed. Don't re-arm on this alone.
+- **A deletion that finished before `liftedAt`** is the one the person came back from. It isn't a match.
+- **A deletion that started before `liftedAt` and hadn't finished by then,** when the lift names no account, comes from the time before they came back. That is so whether it finished later or is still stuck. Report it the same day, and don't re-arm. Somebody asks the person whether they still want it. A [first account here](#a-first-account-here) stays open either way.
+
+**A lift from a sign-in can be unresolved, which isn't clean.** That is so whenever there is no match and no Rails account has the address now. It includes a row with no member here, and a member whose Rails account now has a different address. Report it the same day to whoever owns the lifts. They find out whether a newer Rails account existed. Don't re-arm on this alone. [A first account here](#a-first-account-here) isn't unresolved: usually its owner has no old account any more, and that is why they have a first one.
 
 - **If one did,** keep its id and check it like the others. Record the answer with the date. Report the row again only if something changes.
 - **If none did,** record that with the date and who decided. Keep comparing the row every day, and report it again only if something changes.
@@ -85,7 +90,26 @@ Search by account id, with no start date. Rails no longer writes the address on 
 
 A new opt-out alone isn't a match: an ordinary unsubscribe writes one too. A deletion may not write one at all, because the earlier one is still active. The comparison can list a new one for somebody to look at. Leave out only the one the deleted account itself wrote (`user_type = 'User'` and its own id).
 
-Report a match the same day to whoever handles support and to whoever owns the lifts. Then re-arm the address with a [custodian's receipt](#explicit-approved-re-arm).
+Report a match the same day to whoever handles support and to whoever owns the lifts. Then re-arm the address with a [custodian's receipt](#explicit-approved-re-arm), unless it is [a first account here](#a-first-account-here).
+
+### A first account here
+
+Somebody whose address is blocked can also come back with a first account here. The button says nothing about an old account, and they may be paying on the new one. It is one when all of these are so:
+
+- `fromSignIn` is `true`,
+- `liftRailsUserId` is `null`, and
+- a member here has the address, and none of them has a Rails id.
+
+**Never re-arm such a row on a match alone.** That would lock them out of what they pay for, and the button doesn't let an account without a Rails id back in.
+
+| The old account's deletion                       | What to do                                                                                                                                                                                     |
+| ------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| finished before `liftedAt`                       | Nothing. It isn't a match                                                                                                                                                                      |
+| started before `liftedAt`, and still stuck       | Report it once, to Support too, because the person asked for it and never got it. Say that there is a newer account here. Nobody finishes it by hand before the person has said what they want |
+| started before `liftedAt`, and finished after it | Report it once, and say the same. It did what the person asked for, so nobody has to ask them                                                                                                  |
+| started after `liftedAt`, finished or not        | Report it the same day like a match, and say the same. Somebody asks the person which account they meant                                                                                       |
+
+Re-arm only when they mean the account here too. If somebody links the old account to the new one later, the row no longer looks like this. So keep a note of these rows with the comparison, and go on treating them this way.
 
 ## Two kinds of lift
 
