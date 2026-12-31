@@ -80,7 +80,7 @@ Two exceptions, both only for a lift from a sign-in:
 - **A deletion that finished before `liftedAt`** is the one the person came back from. It isn't a match.
 - **A deletion that started before `liftedAt` and hadn't finished by then,** when the lift names no account, comes from the time before they came back. That is so whether it finished later or is still stuck. Report it the same day, and don't re-arm. Somebody asks the person whether they still want it. A [first account here](#a-first-account-here) stays open either way.
 
-**A lift from a sign-in can be unresolved, which isn't clean.** That is so whenever there is no match and no Rails account has the address now. It includes a row with no member here, and a member whose Rails account now has a different address. Report it the same day to whoever owns the lifts. They find out whether a newer Rails account existed. Don't re-arm on this alone.
+**A lift from a sign-in can be unresolved, which isn't clean.** That is so whenever there is no match and no Rails account has the address now. It includes a row with no member here, and a member whose Rails account now has a different address. Report it the same day to whoever owns the lifts. They find out whether a newer Rails account existed. Don't re-arm on this alone. [A first account here](#a-first-account-here) isn't unresolved: usually its owner has no old account any more, and that is why they have a first one.
 
 - **If one did,** keep its id and check it like the others. Record the answer with the date. Report the row again only if something changes.
 - **If none did,** record that with the date and who decided. Keep comparing the row every day, and report it again only if something changes.
