@@ -622,6 +622,38 @@ await test("invites to a paused or suspended team say paused, and to an ended on
   assert.equal(await inviteState(), "closed");
 });
 
+await test("a legacy team over capacity can confirm the roster before its first lifecycle write", async () => {
+  const owner = "review-owner-" + RUN;
+  const keep = "review-keep-" + RUN;
+  const leave = "review-leave-" + RUN;
+  const assigned = [owner, keep, leave];
+  await pool.query("INSERT INTO egghead_User (id,email) VALUES ?", [
+    assigned.map((id) => [id, id + "@example.test"]),
+  ]);
+  const seeded = await seed({ seats: 3, assigned });
+  await reconcileAs(billing(seeded, { seats: 3, event: { id: "legacy-seed", createdAt: 100 } }));
+  await pool.query(
+    "UPDATE egghead_Subscription SET fields=JSON_OBJECT('ownerId', ?, 'seats', 2) WHERE id=?",
+    [owner, seeded.subscriptionId],
+  );
+  const team = await getOwnedTeamSubscription(owner);
+  assert.ok(team?.capacityReviewRequired && team.capacityAccessKept && team.version);
+  assert.equal(team.signedTestTeam, false);
+  assert.equal(team.availableSeats, 0);
+  assert.deepEqual(team.members.map((m) => m.userId).toSorted(), assigned.toSorted());
+  const selection = {
+    subscriptionId: team.id,
+    ownerId: owner,
+    seats: 2,
+    retainedUserIds: [owner, keep],
+    version: team.version,
+  };
+  assert.equal((await store.prepareReduction(selection)).status, "prepared");
+  assert.deepEqual(await activeGrantUsers(seeded), [owner, keep].toSorted());
+  assert.equal((await getOwnedTeamSubscription(owner))?.capacityReviewRequired, false);
+  assert.equal((await store.prepareReduction(selection)).status, "invalid-selection");
+});
+
 await test("a legacy row's owner page reads every grant, so it agrees with the seat writer", async () => {
   const owner = `legacy-owner-${RUN}`;
   await pool.query(`INSERT INTO egghead_User (id, email) VALUES (?, ?)`, [

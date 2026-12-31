@@ -111,7 +111,7 @@ export function adoptLegacySubscriptionState(input: {
 }
 
 /** Lifecycle state for any row: stored state when present, otherwise legacy adoption. */
-function rowState(input: {
+export function rowState(input: {
   fields: unknown;
   rowStatus: string;
   rowCreatedAt: Date;

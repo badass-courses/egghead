@@ -22,12 +22,13 @@ import { isTeamSubscription, teamSubscriptionFieldsSchema } from "./team-contrac
 import {
   LEGACY_GRANT_READ_LIMIT,
   rowAvailableSeats,
-  rowGrantsAccess,
+  rowState,
   rowInviteState,
 } from "./legacy-adoption";
 import {
   subscriptionAvailableSeats,
-  subscriptionStateSchema,
+  subscriptionGrantsAccess,
+  subscriptionNeedsCapacityReview,
   type InviteSeatState,
 } from "./lifecycle";
 import { overCapacityFlags } from "./over-capacity-copy";
@@ -309,16 +310,27 @@ export async function getOwnedTeamSubscription(
     limit: LEGACY_GRANT_READ_LIMIT,
   });
   const seatEntitlements = allSeatEntitlements.filter((entitlement) => !entitlement.deletedAt);
-  const state = subscriptionStateSchema.safeParse(ownedSubscription.fields?.["membershipState"]);
-  const assignedUsers = state.success
-    ? state.data.assignments.length
+  const row = {
+    fields: ownedSubscription.fields,
+    rowStatus: ownedSubscription.status,
+    rowCreatedAt: ownedSubscription.createdAt,
+    grants: allSeatEntitlements,
+    now: Date.now(),
+  };
+  const state = rowState(row);
+  const stored = ownedSubscription.fields?.["membershipState"] !== undefined;
+  // Keep ordinary legacy lists limited to live grants. Confirmation must show
+  // every assignment the locked writer will consider, including suspended ones.
+  const roster = state && (stored || subscriptionNeedsCapacityReview(state)) ? state : null;
+  const assignedUsers = roster
+    ? roster.assignments.length
       ? await db
           .select({ id: users.id, name: users.name, email: users.email })
           .from(users)
           .where(
             inArray(
               users.id,
-              state.data.assignments.map((assignment) => assignment.userId),
+              roster.assignments.map((assignment) => assignment.userId),
             ),
           )
       : []
@@ -326,8 +338,8 @@ export async function getOwnedTeamSubscription(
   const usersById = new Map(assignedUsers.map((user) => [user.id, user]));
   const joined = await joinDates(
     ownedSubscription.organizationId,
-    state.success
-      ? state.data.assignments.map(({ userId: id, assignedAt }) => ({
+    roster
+      ? roster.assignments.map(({ userId: id, assignedAt }) => ({
           userId: id,
           seatedAt: assignedAt,
         }))
@@ -337,8 +349,8 @@ export async function getOwnedTeamSubscription(
             : [],
         ),
   );
-  const members = state.success
-    ? state.data.assignments.flatMap<TeamSubscriptionMember>((assignment) => {
+  const members = roster
+    ? roster.assignments.flatMap<TeamSubscriptionMember>((assignment) => {
         const user = usersById.get(assignment.userId);
         return user
           ? [
@@ -367,28 +379,19 @@ export async function getOwnedTeamSubscription(
             ]
           : [],
       );
-  const usedSeats = state.success ? state.data.assignments.length : members.length;
+  const usedSeats = roster ? roster.assignments.length : members.length;
 
-  const row = {
-    fields: ownedSubscription.fields,
-    rowStatus: ownedSubscription.status,
-    rowCreatedAt: ownedSubscription.createdAt,
-    grants: allSeatEntitlements,
-    now: Date.now(),
-  };
   return {
-    learningEnabled: rowGrantsAccess(row),
-    availableSeats: state.success
-      ? subscriptionAvailableSeats(state.data, row.now)
-      : rowAvailableSeats(row),
-    ...(state.success
-      ? overCapacityFlags(state.data, Date.now())
+    learningEnabled: state !== null && subscriptionGrantsAccess(state, row.now),
+    availableSeats: state ? subscriptionAvailableSeats(state, row.now) : 0,
+    ...(state
+      ? overCapacityFlags(state, row.now)
       : { capacityReviewRequired: false, capacityAccessKept: false }),
-    ...(state.success ? { version: rosterVersion(state.data) } : {}),
+    ...(roster ? { version: rosterVersion(roster) } : {}),
     signedTestTeam:
-      state.success &&
-      state.data.kind === "team" &&
-      state.data.ownerId === userId &&
+      stored &&
+      state?.kind === "team" &&
+      state.ownerId === userId &&
       ownedSubscription.fields?.["teamActivated"] === true &&
       signedTestReceipt.safeParse(ownedSubscription.fields["teamCheckout"]).success,
     id: ownedSubscription.id,
@@ -397,7 +400,7 @@ export async function getOwnedTeamSubscription(
     ownerId: parsedFields.ownerId,
     productName: storedProduct?.name ?? "egghead team membership",
     stripeSubscriptionId: storedMerchantSubscription.identifier,
-    totalSeats: state.success ? state.data.seats : parsedFields.seats,
+    totalSeats: state?.seats ?? parsedFields.seats,
     usedSeats,
   };
 }
