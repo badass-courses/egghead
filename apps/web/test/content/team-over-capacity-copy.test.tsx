@@ -172,7 +172,8 @@ it.each(
   },
 );
 
-const learningPage = () => html(<TeamPage searchParams={Promise.resolve({ view: "learning" })} />);
+const learningPage = (view = "learning", member?: string) =>
+  html(<TeamPage searchParams={Promise.resolve(member ? { view, member } : { view })} />);
 
 it("keeps capacity review visible and loads learning only on its owner view", async () => {
   const owned = team(state("active", FUTURE));
@@ -189,7 +190,7 @@ it("keeps capacity review visible and loads learning only on its owner view", as
   mocks.execute.mockResolvedValue([
     [{ userId: "a", completedMs: Date.now() - 86400000, topic: "TypeScript" }],
   ]);
-  const body = await learningPage();
+  const body = await learningPage("insights");
   expect(body).toContain("Review seats");
   expect(body).toContain("TypeScript");
   expect(body).not.toContain("a@example.test");
@@ -207,7 +208,59 @@ it("distinguishes a failed read from no activity", async () => {
   mocks.team.mockResolvedValue({ ...team(state("active", FUTURE)), learningEnabled: true });
   mocks.execute.mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce([[]]);
   expect(await learningPage()).toContain("Learning activity is unavailable");
-  expect(await learningPage()).toContain("No completed lessons yet");
+  expect(await learningPage()).toContain("No course progress recorded yet");
+});
+
+it("opens a seated learner from the roster, scopes the profile and rejects unknown members", async () => {
+  const owned = team(state("active", FUTURE));
+  mocks.team.mockResolvedValue({ ...owned, learningEnabled: true });
+  expect(await pages.team()).toContain("view=learning&amp;member=a");
+  const events = [
+    { userId: "a", courseId: "c", title: "Typed APIs", lessonId: null, ms: NOW + 1000 },
+    { userId: "b", courseId: "d", title: "Other course", lessonId: null, ms: NOW + 1000 },
+  ];
+  mocks.execute
+    .mockResolvedValueOnce([events])
+    .mockResolvedValueOnce([[]])
+    .mockResolvedValueOnce([[]]);
+  const profile = await learningPage("learning", "a");
+  expect(profile).toContain("Learning profile");
+  expect(profile).toContain("Proof for a@example.test, Typed APIs");
+  expect(profile).not.toContain("Other course");
+  mocks.execute.mockResolvedValueOnce([[]]);
+  expect(await learningPage("learning", "missing")).toContain("record is unavailable");
+});
+
+it("pages standalone lesson completions for the selected seat and preserves the activity filter", async () => {
+  mocks.team.mockResolvedValue({ ...team(state("active", FUTURE)), learningEnabled: true });
+  const events = Array.from({ length: 13 }, (_, i) => ({
+    userId: "a",
+    resourceId: String(i),
+    kind: "lesson",
+    title: "Standalone lesson " + i,
+    ms: NOW + 2000 - i,
+  }));
+  mocks.execute.mockResolvedValueOnce([[]]).mockResolvedValueOnce([events]);
+  const body = await html(
+    <TeamPage
+      searchParams={Promise.resolve({ view: "learning", member: "a", activity: "lessons" })}
+    />,
+  );
+  expect(body).toContain("Standalone lesson 11");
+  expect(body).not.toContain("Standalone lesson 12");
+  expect(body).toContain("member=a&amp;activity=lessons&amp;logPage=2#activity-log");
+  expect(mocks.execute).toHaveBeenLastCalledWith(
+    expect.stringContaining("ORDER BY p.completedAt DESC"),
+    ["a", NOW / 1000],
+  );
+});
+
+it("keeps course records visible when the activity log fails", async () => {
+  mocks.team.mockResolvedValue({ ...team(state("active", FUTURE)), learningEnabled: true });
+  mocks.execute.mockResolvedValueOnce([[]]).mockRejectedValueOnce(new Error("offline"));
+  const body = await learningPage();
+  expect(body).toContain("Course records");
+  expect(body).toContain("Activity is unavailable");
 });
 
 it("shows invitations without an advance selection for six assigned and eight paid", async () => {

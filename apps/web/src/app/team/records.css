@@ -1,0 +1,197 @@
+@media print {
+  /* Remove the roster from pagination so the modal prints exactly once. */
+  body:has(.team-proof[open]) {
+    & :has(.team-proof[open]) {
+      display: contents;
+    }
+    & :not(:has(.team-proof[open]), .team-proof[open], .team-proof[open] *) {
+      display: none;
+    }
+    & .team-proof[open] {
+      position: static;
+      width: 100%;
+      height: auto;
+      max-height: none;
+      box-shadow: none;
+      color: black;
+      background: white;
+    }
+    & .team-proof::backdrop {
+      background: white;
+    }
+  }
+}
+
+.record-filters {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 10rem 10rem;
+  gap: 0.75rem;
+  padding: 1rem 1.5rem;
+  border-bottom: 1px solid var(--color-border);
+  & label,
+  & select {
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 0.625rem;
+    height: 2.875rem;
+    padding-inline: 0.875rem;
+    background: var(--color-well);
+    border-radius: 0.75rem;
+    box-shadow: var(--shadow-well);
+    font-weight: 700;
+  }
+  & svg {
+    color: var(--color-muted-foreground);
+    flex: none;
+  }
+  & input {
+    min-width: 0;
+    width: 100%;
+    height: 100%;
+  }
+  & input::placeholder {
+    color: var(--color-muted-foreground);
+  }
+  & label:focus-within {
+    outline: 2px solid currentColor;
+    outline-offset: 2px;
+  }
+  & input:focus {
+    outline: none;
+  }
+}
+.team-records {
+  width: 100%;
+  table-layout: fixed;
+  text-align: left;
+  font-size: 0.875rem;
+  font-weight: 700;
+  & tr {
+    border-bottom: 1px solid var(--color-border);
+  }
+  & tbody tr:last-child {
+    border: 0;
+  }
+  & tbody tr:is(:hover, :focus-within) {
+    background: var(--color-well);
+  }
+  & th {
+    padding: 0.75rem;
+    font-size: 0.8125rem;
+    font-weight: 850;
+    color: var(--color-muted-foreground);
+    background: var(--color-well);
+  }
+  & td {
+    height: 4.5rem;
+    padding: 0.875rem 0.75rem;
+    vertical-align: middle;
+  }
+  & :is(th, td):first-child {
+    padding-left: 1.5rem;
+  }
+  & :is(th, td):last-child {
+    padding-right: 1.5rem;
+  }
+  & a {
+    font-size: 1rem;
+    line-height: 1.35;
+    text-decoration: none;
+  }
+  & a:hover,
+  & a:focus-visible {
+    text-decoration: underline;
+  }
+  & .record-course a {
+    font-weight: 800;
+  }
+  & .record-action > button {
+    gap: 0.375rem;
+    padding-inline: 0.625rem;
+  }
+}
+@media (max-width: 56rem) {
+  .team-records {
+    display: block;
+    & thead {
+      position: absolute;
+      clip-path: inset(50%);
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+    }
+    & tbody {
+      display: block;
+    }
+    & tbody tr {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      align-items: center;
+      gap: 0.25rem 0.75rem;
+      padding: 1rem 1.5rem;
+    }
+    & tr td:nth-child(n) {
+      height: auto;
+      padding: 0;
+    }
+    & .record-name,
+    & .record-course {
+      grid-column: 1;
+      grid-row: 1;
+    }
+    & .record-name + .record-course {
+      grid-row: 2;
+    }
+    & .record-action:empty {
+      display: none;
+    }
+    & .record-name:has(+ .record-course) a {
+      font-size: 0.875rem;
+      color: var(--color-muted-foreground);
+    }
+    & .record-progress {
+      grid-column: 1;
+      grid-row: 2;
+      margin-top: 0.375rem;
+    }
+    & .record-date {
+      grid-column: 2;
+      grid-row: 2;
+      justify-self: end;
+      margin-top: 0.375rem;
+      font-size: 0.8125rem;
+    }
+    & tr:has(.record-name + .record-course) :is(.record-date, .record-progress) {
+      grid-row: 3;
+    }
+    & .record-action {
+      grid-column: 2;
+      grid-row: 1;
+      align-self: start;
+    }
+    & tr:has(.record-name + .record-course) .record-action {
+      grid-row: 1/3;
+    }
+    & tr:has(.record-action:empty) :is(.record-name, .record-course) {
+      grid-column: 1/-1;
+    }
+  }
+}
+@media (max-width: 44rem) {
+  .record-filters {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    padding: 1rem;
+    gap: 0.625rem;
+  }
+  .record-filters label {
+    grid-column: 1/-1;
+  }
+  .record-filters select {
+    padding-inline: 0.5rem;
+    font-size: 0.875rem;
+  }
+  .team-records tbody tr {
+    padding: 1rem;
+  }
+}
