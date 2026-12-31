@@ -32,6 +32,7 @@ import {
   type CompletedRun,
   type LegacyIdentityHit,
   type SqlQueryClient,
+  NO_BLOCKED_ROWS,
 } from "../apps/web/src/signup/legacy-identity-index";
 import {
   LegacyIdentityLoadFailed,
@@ -1202,6 +1203,7 @@ async function storeCases(client: SqlQueryClient) {
             suppressionKeyFingerprint: KEY_FINGERPRINT,
             suppressionHmac: LEAK_HMAC,
             railsIdMarker: LEAK_HMAC,
+            startedDeletion: "no",
           },
         ],
         started,
@@ -1221,6 +1223,39 @@ async function storeCases(client: SqlQueryClient) {
   );
 }
 
+const twiceLine = (fields: object) =>
+  JSON.stringify({
+    railsUserId: 1,
+    email: "twice@example.test",
+    hasLiveRailsSubscription: false,
+    ...fields,
+  });
+
+void test("an account named twice stays out when either line says a deletion may have begun", async () => {
+  const said = { canContact: true, ownOptOut: false };
+  const started = async (...lines: object[]) => {
+    const planned = await planLegacyIdentityLoad(
+      parseLegacyIdentityExport(lines.map((fields) => twiceLine(fields) + "\n").join("")),
+      await legacyIdentityKey(env),
+      SUPPRESSION_KEY,
+    );
+    return planned.rows.map((row) => row.startedDeletion);
+  };
+  const paying = { ...said, hasLiveRailsSubscription: true };
+  const off = { canContact: false, ownOptOut: false };
+  assert.deepEqual(
+    await Promise.all([
+      started(said, said),
+      started(said, {}),
+      started({}, said),
+      started(off, paying),
+      started(paying, off),
+      started({ canContact: true, ownOptOut: true }, paying),
+    ]),
+    [["no"], ["notStated"], ["notStated"], ["contactOff"], ["contactOff"], ["ownOptOut"]],
+  );
+});
+
 void test("apply: whatever the writer throws, a new fixed value-free error comes out", async () => {
   const key = await legacyIdentityKey(env);
   const plan = await planLegacyIdentityLoad(
@@ -1237,7 +1272,7 @@ void test("apply: whatever the writer throws, a new fixed value-free error comes
   const healthy: typeof real = {
     ...real,
     startRun: async () => started,
-    upsert: async (rows) => ({ written: rows.length, erased: 0 }),
+    upsert: async (rows) => ({ written: rows.length, erased: 0, blocked: NO_BLOCKED_ROWS }),
     countRun: async () => plan.rows.length,
     completeRun: async () => undefined,
   };

@@ -16,7 +16,7 @@ import { isBetaAuthEnabled, requireBetaAuthSuppressionKey } from "../coursebuild
 import { admitLoginOnlyRequest } from "../coursebuilder/login-only-response-floor";
 import { withLoginOnlyDeferredWork } from "../coursebuilder/login-only-deferred-work";
 import { isMembershipApex } from "../membership-host";
-import { oldAccountsBack } from "../signup/signin-link";
+import { blockedPeopleBack, oldAccountsBack } from "../signup/signin-link";
 import { redirect } from "next/navigation";
 import { z } from "zod";
 import { parseBetaAuthEmail } from "../coursebuilder/beta-auth-email-identity";
@@ -41,9 +41,11 @@ async function withOwnFormAdmission<T>(returnPath: () => unknown, operation: () 
   // Only this form on egghead.io offers an old account, never the public Auth.js route. Off,
   // there is nothing to run, so the request does what it always did.
   if (!oldAccountsBack() || !isMembershipApex()) return withLoginOnlyDeferredWork(run);
-  return withLoginOnlyDeferredWork(run, async (email, latestStartAt) => {
-    const { sendOldAccountLink } = await import("../signup/old-account");
-    await sendOldAccountLink({ email, next: returnPath(), latestStartAt });
+  return withLoginOnlyDeferredWork(run, async ({ reason, email }, latestStartAt) => {
+    if (reason !== "no_account" && !(reason === "blocked" && blockedPeopleBack())) return;
+    const { sendBlockedAddressLink, sendOldAccountLink } = await import("../signup/old-account");
+    const send = reason === "blocked" ? sendBlockedAddressLink : sendOldAccountLink;
+    await send({ email, next: returnPath(), latestStartAt });
   });
 }
 

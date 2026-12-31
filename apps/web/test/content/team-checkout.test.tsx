@@ -779,6 +779,7 @@ it("uses a neutral guest start, reviewed email link and locked guest inbox", asy
   };
   const deps = {
     route: f.route,
+    blockedReturn: async () => null,
     intentStoreReady: async () => true,
     identityHmac: async () => "synthetic",
     hasHeldPayment: async () => false,

@@ -7,7 +7,7 @@ import {
   deferLoginOnlyToken,
   withLoginOnlyDeferredWork,
 } from "../coursebuilder/login-only-deferred-work";
-import { sendAccountEmail, sendEmail } from "../coursebuilder/email-delivery";
+import { sendAccountEmail, sendEmail, sendReturnEmail } from "../coursebuilder/email-delivery";
 import { EmailUnansweredError, logEmailFailureCause } from "../coursebuilder/email-failure";
 import type { HoldLift } from "../coursebuilder/send-window";
 import { getEnv } from "../env";
@@ -69,6 +69,10 @@ const ACCOUNT_MAIL: ReadonlySet<SignupStartPlan["kind"]> = new Set(["sign_in", "
 /** Postmark through the shared delivery path, which re-checks suppression. */
 export const deliverSignupStartEmail = (plan: SignupStartPlan, to: string, liftHold: HoldLift) => {
   const from = getEnv("POSTMARK_FROM_EMAIL") ?? "egghead <no-reply@egghead.local>";
+  if ("blocked" in plan)
+    return sendReturnEmail(signupEmail({ ...plan, to, from }), {
+      apiKey: getEnv("POSTMARK_API_KEY"),
+    });
   const send = ACCOUNT_MAIL.has(plan.kind) ? sendAccountEmail : sendEmail;
   return send(signupEmail({ ...plan, to, from }), {
     apiKey: getEnv("POSTMARK_API_KEY"),

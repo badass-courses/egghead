@@ -3,6 +3,7 @@ import type { SuppressionCheck } from "@egghead/core/erasure-suppression";
 import { z } from "zod";
 import {
   accountMailSuppressionCheck,
+  returnMailSuppressionCheck,
   runtimeSuppressionCheck,
 } from "../access/erasure-suppression";
 import { getEnv } from "../env";
@@ -108,6 +109,17 @@ export async function sendAccountEmail(
 ) {
   if (isReadOnlyBeta()) return { status: "disabled" } as const;
   return deliverEmail(email, { ...options, isSuppressed: accountMailSuppressionCheck() });
+}
+
+/** The one email that somebody with a blocked address just asked for, to get back in
+ * (signup/old-account.ts), or the note instead of it. Never use it for anything else. It
+ * leaves Postmark's hold alone. */
+export async function sendReturnEmail(
+  email: OutboundEmail,
+  options: Omit<SendEmailOptions, "isSuppressed" | "liftHold">,
+) {
+  if (isReadOnlyBeta()) return { status: "disabled" } as const;
+  return deliverEmail(email, { ...options, isSuppressed: returnMailSuppressionCheck() });
 }
 
 /** Shared fixture-only refusal; no storage access and never provider HTTP. */

@@ -1,7 +1,7 @@
-import { and, eq, gt, isNull, lte, or } from "drizzle-orm";
+import { and, eq, gt, isNull, lte, ne, or } from "drizzle-orm";
 import type { SelfServiceStore } from "../coursebuilder/erasure-self-service";
 import { getEggheadDatabase } from "./adapter";
-import { erasureSuppression } from "./erasure-suppression";
+import { DO_NOT_CONTACT_SOURCE, erasureSuppression } from "./erasure-suppression";
 import { verificationTokens } from "./schema";
 
 /** The capability nonce never enters a URL, client response or log. Its claim
@@ -63,7 +63,13 @@ export function createMysqlSelfServiceStore(
       const [result] = await db
         .update(erasureSuppression)
         .set({ liftedAt: at, liftedSource: "self sign-in" })
-        .where(and(eq(erasureSuppression.hmac, hmac), isNull(erasureSuppression.liftedAt)));
+        .where(
+          and(
+            eq(erasureSuppression.hmac, hmac),
+            isNull(erasureSuppression.liftedAt),
+            ne(erasureSuppression.source, DO_NOT_CONTACT_SOURCE),
+          ),
+        );
       return result.affectedRows === 1;
     },
   };

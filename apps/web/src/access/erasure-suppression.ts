@@ -81,6 +81,34 @@ export function accountMailSuppressionCheck(): SuppressionCheck {
   };
 }
 
+/** For the one email that lets somebody back in whose address is blocked
+ * (signup/old-account.ts), and for the note they get instead. It refuses only somebody who
+ * asked never to be contacted. The caller has found a block that its owner may lift. */
+export function returnMailSuppressionCheck(): SuppressionCheck {
+  const check = createSuppressionCheck({
+    purpose: "send",
+    key: () => process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"],
+    contains: async (hmac) => {
+      const { getEggheadDatabase } = await import("../db/adapter");
+      const rows = await getEggheadDatabase()
+        .select({ hmac: erasureSuppression.hmac })
+        .from(erasureSuppression)
+        .where(
+          and(
+            eq(erasureSuppression.hmac, hmac),
+            eq(erasureSuppression.source, DO_NOT_CONTACT_SOURCE),
+          ),
+        )
+        .limit(1);
+      return rows.length > 0;
+    },
+  });
+  return async (email) => {
+    requireBetaAuthSuppressionKey();
+    return check(email);
+  };
+}
+
 const importKey = () => process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"];
 /** Milliseconds, not dates: the feed import's connection sets no time zone. */
 const liftTime = z.coerce

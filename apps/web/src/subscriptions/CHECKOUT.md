@@ -683,7 +683,7 @@ subscription for it.
 **Once this site is egghead.io, nobody is sent to the existing site.** A held
 address gets a sign-in link if it has an account here. Otherwise it gets that
 same email. If the cause is ours (a stale index, the flag off, an old plan we
-couldn't read), the email says to try again later. An erased address gets nothing. If its suppression was lifted, it
+couldn't read), the email says to try again later. An erased address gets nothing, unless its owner [may lift that](../../../../docs/runbooks/erasure-suppression.md#somebody-whose-address-is-still-blocked). If its suppression was lifted, it
 gets the sign-in link when it has an account here, and nothing when it doesn't.
 
 Each address gets at most one of these emails every 5 minutes. The log line is
@@ -1664,6 +1664,9 @@ A team checkout asks sign-up routing about every buyer's address, signed out too
 If routing refuses, its own reason is the `cause`: `suppressed` or one of the routing
 rows below. There, ignore "The account has no Rails id": the address is checked
 whether or not there is an account or a Rails id.
+
+An account whose address was on the erasure list once is asked about by address as well,
+with a Rails id or without: the import left it out, so it knows nothing of its old plan.
 
 Not logged here: a team buyer sent to sign in because their address has an account,
 one sent back because their individual checkout is still pending

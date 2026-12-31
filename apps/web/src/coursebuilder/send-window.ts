@@ -293,12 +293,14 @@ export function emailLimit(client: Pick<AuthSqlPool, "execute" | "within">) {
     /** One link that brings an old account back. Throws like `reserve`, so nothing is sent
      * when the markers can't be read or saved: nobody was told that an email comes. Its
      * marker is under the address without a `+tag`, so erasing only the tagged one leaves
-     * it to expire within the day. */
-    oldAccount: async (email: string, now: Date): Promise<OldAccountSend> => {
+     * it to expire within the day. Without `everyone` it doesn't count for the site: that is
+     * for an address whose member would get their sign-in link anyway. */
+    oldAccount: async (email: string, now: Date, everyone = true): Promise<OldAccountSend> => {
       const window = { slots: LINK_TOKENS, ms: OLD_ACCOUNT_WINDOW_MS };
       const own = await takeSlot(client, "old-account-send", withoutTag(email), now, window);
       if (!own) return "limit";
       taken = [...taken, own];
+      if (!everyone) return "reserved";
       const site = await takeSlot(client, "old-account-site", EVERYONE, now, {
         slots: OLD_ACCOUNT_SITE_SLOTS,
         ms: OLD_ACCOUNT_WINDOW_MS,
