@@ -775,11 +775,11 @@ async function outage(): Promise<never> {
   throw new Error("synthetic outage");
 }
 const one = (row: Row) => ({ has_more: false, data: [row] });
-function commerceStore() {
+function commerceStore(railsUserId: number | null = 1) {
   const organization = { id: organizationId, name: "egghead-personal:" + buyer.id, fields: {} };
   const subscriptions: Row[] = [];
   const rows = new Map<unknown, Row[]>([
-    [tables.users, [{ ...buyer, verified: true, railsUserId: 1 }]],
+    [tables.users, [{ ...buyer, verified: true, railsUserId }]],
     [tables.organization, [organization]],
     [
       tables.organizationMemberships,
@@ -1214,8 +1214,8 @@ describe("Apex checkout with synthetic Builder and Stripe responses", () => {
     metadata: {},
     items: { data: [{ price: { product: price.product, id: "price_rails" } }], has_more: false },
   };
-  function lapsedReturner(plans: Row[] = [endedRailsPlan]) {
-    const store = commerceStore();
+  function lapsedReturner(plans: Row[] = [endedRailsPlan], railsUserId: number | null = 1) {
+    const store = commerceStore(railsUserId);
     store.customers.mockResolvedValue({ data: [{ id: railsCustomer }], has_more: false });
     store.history.mockImplementation(async (query) => ({
       data: query?.customer === railsCustomer ? plans : [],
@@ -1278,6 +1278,46 @@ describe("Apex checkout with synthetic Builder and Stripe responses", () => {
     expect(store.writes.create).not.toHaveBeenCalled();
     expect(store.writes.update).not.toHaveBeenCalled();
     expect(store.writes.del).not.toHaveBeenCalled();
+  });
+  // The list of old accounts leaves out one whose deletion on the old site stopped halfway.
+  // Its owner can come back with a first account here, and only Stripe knows of the plan.
+  it.each(["active", "trialing", "past_due", "unpaid", "paused", "incomplete"])(
+    "an old plan that nothing here knows of (%s) refuses the sale before Stripe is asked to charge",
+    async (status) => {
+      const store = lapsedReturner([{ ...endedRailsPlan, status, ended_at: null }], null);
+      railsAliveAgain("lifted");
+      const orders = simulateBuilder();
+      await refusedForBilling();
+      expect(orders.size).toBe(0);
+      expect(ports.individual).not.toHaveBeenCalled();
+      expect(store.writes.create).not.toHaveBeenCalled();
+      expect(store.writes.update).not.toHaveBeenCalled();
+    },
+  );
+  it("the same plan, seen only once they had paid: fulfilment holds it with no grant", async () => {
+    const store = commerceStore(null);
+    railsAliveAgain("lifted");
+    const orders = simulateBuilder();
+    await expect(startSubscriptionCheckout(checkoutForm(await pricing()))).rejects.toThrow(
+      "redirect " + session.url,
+    );
+    const [hosted] = orders.values();
+    if (!hosted) throw new Error("Checkout did not reach Builder");
+    const { signed, expanded, snapshot } = paidOrder(hosted, 1, 15000, 15000);
+    store.customers.mockResolvedValue({ data: [{ id: railsCustomer }], has_more: false });
+    store.history.mockImplementation(async (query) => ({
+      data:
+        query?.customer === railsCustomer
+          ? [{ ...endedRailsPlan, status: "active", ended_at: null }]
+          : [expanded.subscription],
+      has_more: false,
+    }));
+    await expectHeld(
+      () => fulfillMembershipCheckout(signed, snapshot, expanded),
+      signed.id,
+      "stripe-history",
+    );
+    expect(store.subscriptions).toHaveLength(0);
   });
   it.each(["live", "suppressed"] as const)(
     "routing turns Rails (%s) between the start and payment: fulfilment refuses with no grant",

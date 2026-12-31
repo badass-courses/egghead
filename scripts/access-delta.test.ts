@@ -7259,6 +7259,44 @@ void describe(
       assert.notDeepEqual(await rowsOf("171"), untouched);
     });
 
+    void test("blocked people: an old account isn't given to somebody who came back with a first one", async () => {
+      await teamInDatabase(["170"]);
+      // An account at 171's address that never had an old number.
+      const first = ids.user("171");
+      await query("INSERT INTO egghead_User (id, email, fields) VALUES (?, ?, JSON_OBJECT())", [
+        first,
+        "u171@example.test",
+      ]);
+      const paying = teamOf(["170", "171"], "2027-03-01T00:00:00.000Z");
+      const opsFor171 = async () => {
+        const { ops } = await planFor(paying);
+        return ops.filter((op) => reaches(op, "171"));
+      };
+      // Without a block the import finds it by its address, and gives it the seat.
+      const unblocked = await opsFor171();
+      assert.ok(unblocked.length > 0);
+      // The button lifted the block for them, and named no old account.
+      await block("u171@example.test", { to: "171" });
+      await query(
+        "UPDATE egghead_ErasureSuppression SET railsReturnedAt = NULL, railsReturnedUserId = NULL WHERE hmac = ?",
+        [await suppressionHmac("u171@example.test", blockKey)],
+      );
+      const untouched = await rowsOf("171");
+      const { blocked } = await store.readCbSnapshot(db, paying, SMALL);
+      assert.deepEqual([blocked.railsUserIds, blocked.liftedRailsUserIds], [["171"], []]);
+      assert.deepEqual(await opsFor171(), []);
+      // Nor does a plan from before the block write a thing.
+      await assert.rejects(
+        store.applyDeltaOps(db, unblocked, cursorFor(unblocked), {
+          batchSize: 1,
+          now,
+          saveCursor: async () => {},
+        }),
+        /matched; access batch rolled back/,
+      );
+      assert.deepEqual(await rowsOf("171"), untouched);
+    });
+
     void test("blocked people: the dry run already refuses what an apply would", async () => {
       const renewed = await teamInDatabase(["170", "171"]);
       const { ops } = await planFor(renewed);
