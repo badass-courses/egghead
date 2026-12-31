@@ -23,6 +23,7 @@ import {
 import {
   EXPORT_CAPTURE_SKEW_MS,
   legacyIdentityIndexWriter,
+  NO_BLOCKED_ROWS,
   legacyIdentityRunId,
 } from "../apps/web/src/signup/legacy-identity-index";
 import {
@@ -61,6 +62,12 @@ async function addLegacyIndex(f: IndexFixture) {
     await f.db.query(statement);
   });
   await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
+}
+/** The same for a test that runs the real loader. It reads a column which the live block
+ * list has and this fixture's doesn't. */
+async function addLoaderTables(f: IndexFixture) {
+  await f.db.query("ALTER TABLE egghead_ErasureSuppression ADD reErasedAt timestamp(3) NULL");
+  await addLegacyIndex(f);
 }
 /** One loader run and its rows, written as the loader would leave them. */
 async function loadIndexRun(
@@ -365,7 +372,7 @@ void test("a lost index table deletes nobody: any one table that is left says th
 
 void test("legacy index markers: an erasure before any load needs the key, records the Rails id, and a stale export is then withheld", async () =>
   fixture(async (f) => {
-    await addLegacyIndex(f);
+    await addLoaderTables(f);
     await bindRailsId(f, "777");
     // Tables present, no rows: still no key, no erasure (it must write a marker).
     await assert.rejects(dryWith(f, f.env), /^ErasureError: LEGACY_INDEX_KEY_MISSING$/);
@@ -808,7 +815,7 @@ void test("legacy index B1: another old account at the address holds the person,
 
 void test("legacy index B3: an old address the erasure found only by Rails id never comes back from a stale export", async () =>
   fixture(async (f) => {
-    await addLegacyIndex(f);
+    await addLoaderTables(f);
     await bindRailsId(f, "777");
     // CB never knew this address: only the Rails id selects its row.
     const oldAddress = "old-address@example.invalid";
@@ -1061,7 +1068,7 @@ void test("legacy index B5/B3: decided absent, the DDL landing mid-pass refuses 
 
 void test("legacy index: a real loader batch waits on the apply's lock, then withholds the erased subject by tombstone and marker", async () =>
   fixture(async (f) => {
-    await addLegacyIndex(f);
+    await addLoaderTables(f);
     await bindRailsId(f, "777");
     await loadIndexRun(f, {
       runId: "run-a",
@@ -1496,7 +1503,7 @@ void test("legacy index B4: a rotation completed after the continuation's custod
 void test("legacy index: an already-open loader run's next batch waits on the apply, then rechecks tombstones, markers and the capture floor", async () => {
   await sequence(["withheld", "stale"] as const, (variant) =>
     fixture(async (f) => {
-      await addLegacyIndex(f);
+      await addLoaderTables(f);
       await bindRailsId(f, "777");
       // As an earlier key record left it: key proven, a stamp in the distant past.
       await f.db.execute(
@@ -1581,8 +1588,8 @@ void test("legacy index: an already-open loader run's next batch waits on the ap
           // After the commit, each batch rechecked its own reason: the address
           // tombstone withholds 888's row, the marker withholds 777's.
           assert.deepEqual(await batch, [
-            { erased: 1, written: 0 },
-            { erased: 1, written: 0 },
+            { erased: 1, written: 0, blocked: { ...NO_BLOCKED_ROWS, otherBlock: 1 } },
+            { erased: 1, written: 0, blocked: { ...NO_BLOCKED_ROWS, deletionMark: 1 } },
           ]);
           assert.deepEqual(
             (await indexRows(f)).map((row) => row.split(":")[0]),

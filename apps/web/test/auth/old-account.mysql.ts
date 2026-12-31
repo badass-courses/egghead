@@ -872,6 +872,16 @@ describe("whose account a blocked address leads to", () => {
     expect(await state()).toEqual(before);
   });
 
+  it("so does one with no number that is there when a buyer without any presses", async () => {
+    await block(null, "rails_mailkick");
+    await nobodyOnTheOldSite();
+    await startBuying();
+    await member("left", OLD);
+    const before = await state();
+    expect(await press()).toBe(REFUSED);
+    expect(await state()).toEqual(before);
+  });
+
   it("somebody with no account at all hears nothing when signing in, like any stranger", async () => {
     await block(null, "rails_mailkick");
     await nobodyOnTheOldSite();
