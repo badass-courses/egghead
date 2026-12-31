@@ -1278,6 +1278,76 @@ for (const failure of ["503", "pagination", "429", "429 once"] as const)
     assert.equal(guestLedgerDiagnostics(ledger).unattributedPaidGuestCharges, null);
   });
 
+void test("a number of stretches that would leave some charges unread is refused", async () => {
+  const target = await deletedLately();
+  await sequence([0, -1, 2.5, Number.NaN], async (guestWindows) => {
+    const ledger = createGuestLedger();
+    await assert.rejects(
+      readStripe({
+        key: "synthetic",
+        hmacKey: key,
+        identities: [target],
+        asOf: Date.now(),
+        guestLedger: ledger,
+        guestWindows,
+        onFault: () => {},
+        http: chargesApi([]).http,
+      }),
+      /INVALID_GUEST_WINDOWS/,
+    );
+    assert.equal(ledger.state.kind, "initial");
+  });
+});
+
+/** The last stretch fails at once with a 400. The first one's answer comes a little later. */
+async function twoFailures(second: () => Response) {
+  const now = Date.now();
+  const target = await deletedLately();
+  const ledger = createGuestLedger();
+  const evidence = await readStripe({
+    key: "synthetic",
+    hmacKey: key,
+    identities: [target],
+    asOf: now,
+    guestLedger: ledger,
+    guestWindows: 3,
+    onFault: () => {},
+    wait: async () => {},
+    http: async (raw) => {
+      const url = new URL(raw instanceof Request ? raw.url : raw);
+      if (url.pathname !== "/v1/charges" || url.searchParams.has("customer"))
+        return Response.json({ data: [], has_more: false });
+      if (!url.searchParams.has("created[lt]")) return new Response("", { status: 400 });
+      if (Number(url.searchParams.get("created[gte]")) > now / 1000 - YEAR + 5)
+        return Response.json({ data: [], has_more: false });
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      return second();
+    },
+  });
+  return { ledger, gaps: evidence.get(target.id)?.coverageGaps };
+}
+void test("a failure that has to stop the run isn't hidden by a milder one before it", async () => {
+  await assert.rejects(
+    twoFailures(() => new Response("", { status: 429 })),
+    /STRIPE_RATE_LIMIT_RETRIES_EXHAUSTED/,
+  );
+  await assert.rejects(
+    twoFailures(() => new Response("", { status: 401 })),
+    /STRIPE_READ_FAILED_HTTP_401/,
+  );
+  await assert.rejects(
+    twoFailures(() => Response.json({ data: "none", has_more: false })),
+    /STRIPE_GUEST_SHAPE_INVALID/,
+  );
+  const { ledger, gaps } = await twoFailures(() => Response.json({ data: [], has_more: false }));
+  assert.deepEqual(gaps, ["GUEST_CHARGES_UNCHECKED"]);
+  const { guestFailure } = guestLedgerDiagnostics(ledger);
+  assert.equal(guestFailure?.code === "http" && guestFailure.status, 400);
+  // Its own time, not the wait for the others.
+  assert.ok((guestFailure?.failingPageMs ?? 0) < 300, String(guestFailure?.failingPageMs));
+  assert.ok((guestFailure?.elapsedMs ?? 0) >= 300);
+});
+
 void test("the other stretches stop once one has failed", async () => {
   const now = Date.now();
   const target = await deletedLately();

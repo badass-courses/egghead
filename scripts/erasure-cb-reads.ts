@@ -237,6 +237,11 @@ const mappedEmail = (table: string, column: string) =>
   (table === "egghead_User" && column === "email") ||
   (table === NATIVE_SIGNUP_INTENT_TABLE && column === "email") ||
   (table === "egghead_Account" && ["email", "providerAccountId", "fields"].includes(column));
+/** A row of these two can hold a whole lesson's text, so their pages never grow. */
+const scanPages = (table: string) => {
+  if (table === "egghead_ContentResource") return { pageSize: 25 };
+  return { grow: table !== "egghead_ContentResourceVersion" };
+};
 export async function discover(
   db: Db,
   columns: Column[],
@@ -339,8 +344,7 @@ export async function discover(
       columns,
       select: dated.has(table) ? [...select, "createdAt"] : select,
       decodeBinary: true,
-      // Each of these can hold a whole lesson's text.
-      ...(table === "egghead_ContentResource" ? { pageSize: 25 } : { grow: true }),
+      ...scanPages(table),
       page: async (rows) => {
         result.scannedRows += rows.length;
         cost.rows += rows.length;

@@ -5,10 +5,12 @@ import type { Cell } from "./erasure-cb-model";
 
 export const READ_PAGE_SIZE = 250;
 /** Only for the unlocked scan of whole tables. Most of its time is the way to the database. */
-export const SCAN_PAGE_SIZE = 4000;
+export const SCAN_PAGE_SIZE = 1000;
 /**
  * The size of the scan's next page. It grows while pages come back fast and small, and
- * shrinks well before one gets near the read timeout, which would hold everybody.
+ * shrinks well before one gets near the read timeout, which would hold everybody. It only
+ * knows the page before, so the largest size also has to be safe for rows that are
+ * suddenly much longer.
  */
 export function nextScanPageSize(page: { size: number; ms: number; characters: number }) {
   if (page.ms > 1500 || page.characters > 4_000_000)

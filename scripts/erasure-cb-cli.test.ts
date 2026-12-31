@@ -284,10 +284,10 @@ void test("page SQL accepts only bounded integer sizes and preserves its default
       () => pageSql({ ...input, pageSize }),
       (error: unknown) => error instanceof ErasureError && error.code === "INVALID_READ_PAGE_SIZE",
     );
-  for (const pageSize of [1, 250, 4000])
+  for (const pageSize of [1, 250, 1000])
     assert.match(pageSql({ ...input, pageSize, scan: true }), new RegExp(`LIMIT ${pageSize}$`));
   for (const larger of [
-    { pageSize: 4001, scan: true },
+    { pageSize: 1001, scan: true },
     { pageSize: 251, scan: true, lock: true },
     { pageSize: 0, scan: true },
   ])
@@ -300,8 +300,8 @@ const pageAfter = (size: number, ms: number, characters: number) =>
   nextScanPageSize({ size, ms, characters });
 void test("the scan's pages grow while they are fast and small, and shrink before one is slow", () => {
   assert.equal(pageAfter(250, 100, 50_000), 500);
-  assert.equal(pageAfter(4000, 100, 50_000), 4000);
-  assert.equal(pageAfter(3000, 100, 50_000), 4000);
+  assert.equal(pageAfter(1000, 100, 50_000), 1000);
+  assert.equal(pageAfter(750, 100, 50_000), 1000);
   assert.equal(pageAfter(1000, 700, 50_000), 1000);
   assert.equal(pageAfter(1000, 100, 1_500_000), 1000);
   assert.equal(pageAfter(1000, 1600, 50_000), 500);
@@ -311,9 +311,9 @@ void test("the scan's pages grow while they are fast and small, and shrink befor
 const chargeName = (n: number) => String(n).padStart(6, "0");
 void test("the scan reads every row once, whatever its pages' size, and says what each table cost", async () =>
   fixture(async (f) => {
-    // Rows 250, 750, 1750, 3750 and 7750 are the last of a page, if each one grows.
+    // Rows 250, 750, 1750, 2750 and so on are the last of a page, if the first two grow.
     const total = 9000;
-    const planted = new Set([1, 249, 250, 251, 750, 751, 1750, 1751, 3750, 3751, 7750, 7751, 9000]);
+    const planted = new Set([1, 249, 250, 251, 750, 751, 1750, 1751, 2750, 2751, 8750, 8751, 9000]);
     await sequence(
       Array.from({ length: total / 500 }, (_, batch) => batch),
       async (batch) => {
@@ -328,9 +328,14 @@ void test("the scan reads every row once, whatever its pages' size, and says wha
         );
       },
     );
+    // Short ones, so only their table keeps the pages small.
+    await f.db.query(
+      "INSERT INTO egghead_ContentResourceVersion(id,resourceId,versionNumber,createdById,fields) SELECT CONCAT('version_',id),id,1,'unrelated','{}' FROM egghead_MerchantCharge LIMIT 1200",
+    );
     const reader = await connect(f.raw);
     try {
       const sizes: number[] = [];
+      const versionSizes: number[] = [];
       const plain = reader.query.bind(reader);
       Object.assign(reader, {
         query: (options: mysql.QueryOptions, values?: mysql.QueryValues) => {
@@ -339,6 +344,11 @@ void test("the scan reads every row once, whatever its pages' size, and says wha
               options.sql,
             )?.[1];
           if (size && options.sql.includes("`identifier`")) sizes.push(Number(size));
+          const versions =
+            /^SELECT .*`fields`.* FROM `egghead_ContentResourceVersion` .*LIMIT (\d+)$/.exec(
+              options.sql,
+            )?.[1];
+          if (versions) versionSizes.push(Number(versions));
           return plain(options, values);
         },
       });
@@ -356,11 +366,66 @@ void test("the scan reads every row once, whatever its pages' size, and says wha
       assert.equal(cost[0]?.pages, sizes.length);
       assert.ok(sizes.length < 20, `${sizes.length} pages`);
       assert.equal(sizes[0], 250);
-      assert.ok(Math.max(...sizes) > 1000);
+      assert.ok(Math.max(...sizes) > 250);
+      assert.ok(versionSizes.length >= 5);
+      assert.deepEqual([...new Set(versionSizes)], [250]);
       assert.equal(
         found.scans.reduce((n, { rows }) => n + rows, 0),
         found.scannedRows,
       );
+    } finally {
+      await reader.end();
+    }
+  }));
+
+void test("only the plain scan's pages grow, not those with long rows or a filter", async () =>
+  fixture(async (f) => {
+    await f.db.query(
+      "CREATE TABLE egghead_PageProbe(z varchar(16) NOT NULL,a varchar(16) NOT NULL,owner varchar(16) NOT NULL,body mediumtext NOT NULL,PRIMARY KEY(a,z),KEY owner_only(owner))",
+    );
+    // The first two pages end with the last row, and four rows share each first key.
+    const numbers = Array.from({ length: 750 }, (_, n) => String(n).padStart(6, "0"));
+    await f.db.query(
+      "INSERT INTO egghead_PageProbe(z,a,owner,body) VALUES " +
+        numbers.map(() => "(?,?,'target','short')").join(","),
+      numbers.flatMap((name, n) => [name, "part_" + String(Math.floor(n / 4)).padStart(4, "0")]),
+    );
+    const reader = await connect(f.raw);
+    try {
+      const columns = await inventory(reader);
+      const limits: number[] = [];
+      const plain = reader.query.bind(reader);
+      Object.assign(reader, {
+        query: (options: mysql.QueryOptions, values?: mysql.QueryValues) => {
+          const limit = /FROM `egghead_PageProbe` .*LIMIT (\d+)$/.exec(options.sql)?.[1];
+          if (limit) limits.push(Number(limit));
+          return plain(options, values);
+        },
+      });
+      const read = async (filter?: { filter: string; values: string[] }) => {
+        limits.length = 0;
+        const found: string[] = [];
+        await walk({
+          db: reader,
+          columns,
+          table: "egghead_PageProbe",
+          select: ["z", "body"],
+          grow: true,
+          ...filter,
+          page: async (rows) => {
+            found.push(...rows.map((row) => z.string().parse(row["z"])));
+          },
+        });
+        assert.deepEqual(found, numbers);
+        return [...limits];
+      };
+      assert.deepEqual(await read(), [250, 500, 1000]);
+      assert.deepEqual(
+        await read({ filter: "`owner` IN (?)", values: ["target"] }),
+        [250, 250, 250, 250],
+      );
+      await f.db.query("UPDATE egghead_PageProbe SET body=REPEAT('x',5000)");
+      assert.deepEqual(await read(), [250, 250, 250, 250]);
     } finally {
       await reader.end();
     }
