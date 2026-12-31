@@ -1447,6 +1447,42 @@ void test("their refusals of marketing mail go with them, unless one is somebody
     assert.deepEqual(later.parse(await apply()), { ...finished, refusalsLeft: 1 });
   }));
 
+void test("old mail shortcuts are removed for an old-site-only person without a refusal", () =>
+  inWorld(async (w, f) => {
+    const listKey = "synthetic-marketing-key";
+    const list = { EGGHEAD_MARKETING_OPT_OUT: "true", EGGHEAD_MARKETING_HMAC_KEY: listKey };
+    await w.listed(OLD_ONLY, "101");
+    await w.db.query(await migration("marketing/migrations/0001-marketing-opt-out"));
+    await w.db.query(await migration("old-mail/migrations/0001-old-mail"));
+    await w.db.query("INSERT INTO egghead_MarketingOptOut SET ?", [markerRow(listKey)]);
+    const file = await keep(w, f, [person("101", OLD_ONLY)]);
+    const block = await hash(OLD_ONLY);
+    await w.db.execute(
+      "INSERT INTO egghead_MarketingDeliveryLink VALUES (REPEAT('a',64),?,REPEAT('a',64),REPEAT('1',64),REPEAT('x',59),1), (REPEAT('b',64),REPEAT('d',64),REPEAT('b',64),REPEAT('1',64),REPEAT('y',59),1), (REPEAT('c',64),REPEAT('d',64),REPEAT('c',64),NULL,NULL,1)",
+      [block],
+    );
+    const { argv, env } = await oldSite(w, f, file);
+    const run = (more: string[]) =>
+      runOldSiteOnly(
+        [...argv, ...more],
+        { ...env, ...list },
+        { connect: fixtureConnect, http: emptyHttp },
+      );
+    const ready = z
+      .object({ deliveryLinks: z.number(), planSha256: z.string() })
+      .parse(await run([]));
+    assert.equal(ready.deliveryLinks, 2);
+    const result = await run(["--apply", "--expect-plan", ready.planSha256]);
+    assert.deepEqual(z.object({ state: z.string(), deliveryLinksLeft: z.number() }).parse(result), {
+      state: "deleted",
+      deliveryLinksLeft: 0,
+    });
+    assert.deepEqual(
+      await queryRows(w.db, "SELECT deliveryHash FROM egghead_MarketingDeliveryLink"),
+      [{ deliveryHash: "c".repeat(64) }],
+    );
+  }));
+
 void test("the choices saved before their mail was stopped go with the refusals, unless they may be somebody else's", () =>
   inWorld(async (w, f) => {
     const listKey = "synthetic-marketing-key";

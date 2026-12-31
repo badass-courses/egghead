@@ -1,3 +1,5 @@
+import { deliveryRow } from "../apps/web/src/old-mail/lookup";
+import { oldMailStops } from "../apps/web/src/old-mail/stops";
 import { markerRow } from "../apps/web/src/marketing/marker";
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, randomUUID } from "node:crypto";
@@ -7955,6 +7957,155 @@ const plannedChoices = async (file: string) =>
     .object({ tables: z.record(z.string(), z.object({ delete: z.number() })) })
     .parse(JSON.parse(await readFile(file, "utf8"))).tables["egghead_MarketingSavedChoice"]
     ?.delete ?? 0;
+
+void test("old mail discovery checks every sealed row in SQL and scans any new column normally", async () =>
+  fixture(async (f) => {
+    await f.db.query(await readFile("apps/web/src/old-mail/migrations/0001-old-mail.sql", "utf8"));
+    const scan = async () => discover(f.db, await inventory(f.db), key);
+    const hash = "a".repeat(64);
+    await f.db.execute("INSERT INTO egghead_MarketingDeliveryLink VALUES(?,?,?,?,?,1)", [
+      hash,
+      hash,
+      hash,
+      hash,
+      "erase@example.invalid",
+    ]);
+    await assert.rejects(scan(), { code: "DELIVERY_LINK_FORMAT_INVALID" });
+    await f.db.execute("UPDATE egghead_MarketingDeliveryLink SET sealedContact=?", [
+      "a".repeat(59),
+    ]);
+    assert.equal((await scan()).deliveryLinksCheckedInSql, 1);
+    await f.db.query("ALTER TABLE egghead_MarketingDeliveryLink ADD COLUMN extra VARCHAR(255)");
+    await f.db.query("UPDATE egghead_MarketingDeliveryLink SET extra='erase@example.invalid'");
+    const found = await scan();
+    assert.equal(found.deliveryLinksCheckedInSql, undefined);
+    assert.ok(
+      found.hits.some(
+        (r) =>
+          r.table === "egghead_MarketingDeliveryLink" && r.column === "extra" && r.hmac === f.hmac,
+      ),
+    );
+  }));
+
+void test("old mail shortcuts go by address and proven contact, without claiming another person's refusal", async () =>
+  fixture(async (f) => {
+    await marketingTarget(f);
+    await f.db.query(await readFile("apps/web/src/old-mail/migrations/0001-old-mail.sql", "utf8"));
+    await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
+    const previous = process.env;
+    try {
+      process.env = { ...f.env, EGGHEAD_RUNTIME: "local" };
+      const hash = await suppressionHmac("erase@example.invalid", "synthetic-marketing");
+      const former = await suppressionHmac("former@example.invalid", key);
+      const other = await suppressionHmac("former@example.invalid", "synthetic-marketing");
+      const one = "co_123456789abcd",
+        two = "co_abcdefghijklm",
+        three = "co_mnopqrstuvwxy";
+      const record = async (n: number, contact: string | null, old = false) => {
+        const row = deliveryRow(
+          Buffer.alloc(24, n).toString("base64url"),
+          contact,
+          old ? former : f.hmac,
+          old ? other : hash,
+          true,
+        );
+        await f.db.query("INSERT INTO egghead_MarketingDeliveryLink SET ?", [row]);
+        return row.deliveryHash;
+      };
+      await record(1, null);
+      const unreadable = await record(2, one);
+      await f.db.execute(
+        "UPDATE egghead_MarketingDeliveryLink SET sealedContact=REPEAT('x',59) WHERE deliveryHash=?",
+        [unreadable],
+      );
+      await record(3, one, true);
+      await record(4, two, true);
+      const keep = await record(5, three);
+      await seedRefusals(f, [
+        ["unclaimed", "a", "contact", one, "old-mail-contact"],
+        ["mine", "b", "user", "target", "operator-link"],
+        ["second", "b", "contact", two, "operator-link"],
+        ["other", "c", "user", "another", "operator-link"],
+        ["third", "c", "contact", three, "operator-link"],
+      ]);
+      await f.dry();
+      const { argv } = await f.applyArgs();
+      assert.equal(await runCli(argv, f.env, { http: emptyHttp, emit: f.emit }), 0);
+      assert.deepEqual(
+        await queryRows(f.db, "SELECT deliveryHash FROM egghead_MarketingDeliveryLink"),
+        [{ deliveryHash: keep }],
+      );
+      assert.deepEqual(
+        await queryRows(
+          f.db,
+          "SELECT id FROM egghead_MarketingOptOut WHERE kind<>'key' ORDER BY id",
+        ),
+        [{ id: "other" }, { id: "third" }, { id: "unclaimed" }],
+      );
+    } finally {
+      process.env = previous;
+    }
+  }));
+
+void test("an old mail stop waiting for deletion cannot restore the removed contact", async () =>
+  fixture(async (f) => {
+    await marketingTarget(f);
+    await f.db.query(await readFile("apps/web/src/old-mail/migrations/0001-old-mail.sql", "utf8"));
+    await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
+    const previous = process.env;
+    const receiver = await connect(f.raw);
+    let pending: Promise<boolean | null> | undefined;
+    try {
+      process.env = { ...f.env, EGGHEAD_RUNTIME: "local" };
+      // A different address, with ownership proved by the operator. The
+      // current mailbox block alone cannot stop this request.
+      const id = Buffer.alloc(24, 4).toString("base64url"),
+        contact = "co_123456789abcd";
+      const row = deliveryRow(id, contact, "a".repeat(64), "b".repeat(64), false);
+      await f.db.query("INSERT INTO egghead_MarketingDeliveryLink SET ?", [row]);
+      await seedRefusals(f, [
+        ["mine", "a", "user", "target", "operator-link"],
+        ["contact", "a", "contact", contact, "operator-link"],
+      ]);
+      await f.dry();
+      const { argv } = await f.applyArgs();
+      const code = await runCli(argv, f.env, {
+        http: emptyHttp,
+        emit: f.emit,
+        beforeMutations: async () => {
+          pending = oldMailStops(() => drizzle(receiver)).delivery(id, true);
+          const deadline = Date.now() + 5000;
+          async function waiting(): Promise<void> {
+            const [trx] = await queryRows(
+              f.db,
+              "SELECT trx_state FROM information_schema.innodb_trx WHERE trx_mysql_thread_id=?",
+              [receiver.threadId],
+            );
+            if (trx?.["trx_state"] === "LOCK WAIT") return;
+            if (Date.now() >= deadline) assert.fail("Expected the delivery to wait for deletion");
+            await new Promise((resolve) => setTimeout(resolve, 100));
+            return waiting();
+          }
+          await Promise.race([waiting(), pending.then(() => assert.fail("Shortcut did not wait"))]);
+        },
+      });
+      assert.equal(code, 0);
+      assert.equal(await pending, false);
+      assert.deepEqual(await queryRows(f.db, "SELECT id FROM egghead_User WHERE id='target'"), []);
+      assert.deepEqual(
+        await queryRows(f.db, "SELECT deliveryHash FROM egghead_MarketingDeliveryLink"),
+        [],
+      );
+      assert.deepEqual(
+        await queryRows(f.db, "SELECT id FROM egghead_MarketingOptOut WHERE kind<>'key'"),
+        [],
+      );
+    } finally {
+      await pending?.catch(() => undefined);
+      process.env = previous;
+      await receiver.end();
+    }
+  }));
 
 void test("a marketing report waiting for erasure leaves the person and profile erased", async () =>
   fixture(async (f) => {

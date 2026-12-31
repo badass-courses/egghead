@@ -1,3 +1,4 @@
+import { linkTable } from "../apps/web/src/old-mail/identity";
 // Refusals of marketing mail (egghead_MarketingOptOut) for somebody who only ever had an
 // account on the old site, and the choices saved before we stopped their mail
 // (egghead_MarketingSavedChoice). They have no member id here, so only their address leads
@@ -169,10 +170,44 @@ export async function readRefusals(
   };
 }
 
+// Only the person's own login and unshared contact addresses reach here.
+// A contact found here can have earlier deliveries to an older address.
+// It proves nothing about ownership of any refusal.
+export async function readDeliveryLinks(
+  db: Db,
+  columns: readonly Column[],
+  hashes: string[],
+  lock: "" | " FOR UPDATE",
+) {
+  if (!columns.some((c) => c.table === linkTable)) return [];
+  const read = async (column: string, values: string[]) =>
+    z
+      .array(z.object({ deliveryHash: z.string(), contactHash: z.string().nullable() }))
+      .parse(
+        await queryRows(
+          db,
+          `SELECT deliveryHash,contactHash FROM ${linkTable} WHERE ${among(column, values)}${lock}`,
+          values,
+        ),
+      );
+  const rows = await read("blockHash", hashes);
+  const contacts = [...new Set(rows.flatMap((r) => r.contactHash ?? []))];
+  const others = contacts.length ? await read("contactHash", contacts) : [];
+  return [...new Set([...rows, ...others].map((r) => r.deliveryHash))].toSorted();
+}
+
 /** Deletes exactly these. The block list has the address from then on. */
 export async function deleteRefusals(
   db: Db,
-  { ids, choices }: { readonly ids: readonly string[]; readonly choices: readonly string[] },
+  {
+    ids,
+    choices,
+    links,
+  }: {
+    readonly links: readonly string[];
+    readonly ids: readonly string[];
+    readonly choices: readonly string[];
+  },
 ) {
   const exactly = async (table: string, column: string, values: readonly string[]) => {
     if (!values.length) return;
@@ -183,6 +218,7 @@ export async function deleteRefusals(
     if (z.object({ affectedRows: z.number() }).parse(result).affectedRows !== values.length)
       refuse("OLD_SITE_ROWS_CHANGED");
   };
+  await exactly(linkTable, "deliveryHash", links);
   await exactly(CHOICES, "cioId", choices);
   await exactly(TABLE, "id", ids);
 }

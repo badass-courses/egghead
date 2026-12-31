@@ -1064,6 +1064,7 @@ export async function runCli(
           schema,
           payloadScanMs: scannedMs,
           scannedRows: discovery.scannedRows,
+          deliveryLinksCheckedInSql: discovery.deliveryLinksCheckedInSql,
         }) + "\n",
         { mode: 0o600, flag: "wx" },
       );
@@ -1465,6 +1466,7 @@ export async function runCli(
       planningMs: monotonicNow() - planningStart,
       payloadScanMs: scannedMs,
       scannedRows: discovery.scannedRows,
+      deliveryLinksCheckedInSql: discovery.deliveryLinksCheckedInSql,
       attestationRemainingMs: Math.max(
         0,
         Math.min(Date.parse(sourceProof.expiresAt), Date.parse(sourceProof.verifiedAt) + 3600000) -

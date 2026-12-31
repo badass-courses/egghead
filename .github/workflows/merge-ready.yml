@@ -71,6 +71,9 @@ jobs:
               "scripts/sql/rails-progress-export*" \
               "apps/web/src/access/**" \
               "apps/web/src/marketing/**" \
+              "apps/web/src/old-mail/**" \
+              "apps/web/src/app/api/old-mail/**" \
+              "apps/web/src/app/unsubscribe/**" \
               "scripts/marketing-*" \
               "apps/web/src/signup/**" \
               "scripts/legacy-identity-index*" \

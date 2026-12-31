@@ -1,3 +1,6 @@
+import { checkDeliveryLinks } from "./erasure-cb-delivery-links";
+import { contactHash, linkTable } from "../apps/web/src/old-mail/identity";
+import { mappingContact } from "../apps/web/src/old-mail/lookup";
 import { markerSql, markerMatches } from "../apps/web/src/marketing/marker";
 import { isImportedOrganization, organizationLinks } from "./erasure-cb-organization";
 import { suppressionHmac, normalizeSuppressionEmail } from "@egghead/core/erasure-suppression";
@@ -72,6 +75,7 @@ export type Discovery = {
   blockers: string[];
   userBlockers: Map<string, string[]>;
   scannedRows: number;
+  deliveryLinksCheckedInSql?: number;
 };
 const binaryType = (c: Column) => /blob|binary/.test(c.dataType);
 const textType = (c: Column) => /char|text|json|enum/.test(c.dataType) || binaryType(c);
@@ -299,6 +303,13 @@ export async function discover(
     }
   };
   const scan = async (table: string, census: boolean) => {
+    if (table === linkTable) {
+      const count = await checkDeliveryLinks(db);
+      if (count !== null) {
+        result.deliveryLinksCheckedInSql = count;
+        return;
+      }
+    }
     const select = columns.filter((c) => c.table === table && textType(c)).map((c) => c.column);
     if (!select.length) return;
     if (!primary(columns, table).length) {
@@ -591,7 +602,42 @@ export async function targeted(input: {
     const hashes = await Promise.all(
       addresses.map((address) => suppressionHmac(address, marketingKey)),
     );
-    await read(marketing, "identifier", [id, ...hashes]);
+    const linksPresent = columns.some((c) => c.table === linkTable);
+    const contacts: string[] = [];
+    if (linksPresent) {
+      // Lock shortcuts before refusals. A shared address can lead to an
+      // operator link for another member. Only the operator link proves it.
+      await read("egghead_MemberEmailChange", "userId", [id]);
+      const former = (data["egghead_MemberEmailChange"] ?? []).map((r) => r["oldHmac"] ?? null);
+      await read(linkTable, "blockHash", [match.hmac, ...former]);
+      const legacy = data["egghead_User"]?.[0]?.["legacyContactId"];
+      if (typeof legacy === "string" && legacy) contacts.push(legacy.toLowerCase());
+      const byAddress = data[linkTable] ?? [];
+      const shortcut = z.object({
+        deliveryHash: z.string(),
+        blockHash: z.string(),
+        addressHash: z.string(),
+        contactHash: z.string().nullable(),
+        sealedContact: z.string().nullable(),
+        sameAddress: z.number(),
+      });
+      for (const row of byAddress) {
+        const link = shortcut.parse(row);
+        // Opening a seal can protect another proven owner's shortcut. The
+        // two hash indexes must suffice even if a seal no longer opens.
+        try {
+          const contact = mappingContact(link);
+          if (contact) contacts.push(contact);
+        } catch {
+          continue;
+        }
+      }
+      await read(linkTable, "contactHash", [
+        ...byAddress.map((r) => r["contactHash"] ?? null),
+        ...contacts.map((c) => contactHash(marketingKey, c)),
+      ]);
+    }
+    await read(marketing, "identifier", [id, ...hashes, ...contacts]);
     const found = data[marketing] ?? [];
     const savedChoices = "egghead_MarketingSavedChoice";
     // Expand just the newly discovered rows. Every read uses the same
@@ -648,6 +694,16 @@ export async function targeted(input: {
       return expand(end, round + 1);
     };
     await expand(0, 0);
+    if (linksPresent)
+      await read(
+        linkTable,
+        "contactHash",
+        found.flatMap((row) =>
+          row["kind"] === "contact" && typeof row["identifier"] === "string"
+            ? [contactHash(marketingKey, row["identifier"])]
+            : [],
+        ),
+      );
   }
   // Direct user-owned customer rows precede grants. Financial edge expansion follows later;
   // this is not global mapping-first ordering. A writer taking the same rows in another

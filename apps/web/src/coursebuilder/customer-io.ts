@@ -1,3 +1,6 @@
+import { request } from "node:https";
+import type { OneClick } from "../old-mail/forms";
+import { deliveryId } from "../old-mail/links";
 import { normalizeSuppressionEmail } from "@egghead/core/erasure-suppression";
 import { z } from "zod";
 import { deliveryEnabled } from "../marketing/delivery-request";
@@ -283,4 +286,30 @@ export async function markStopped(person: DeliveryProfile) {
     },
   );
   if (response.status !== 200) throw new Error("Update unavailable");
+}
+
+// Temporary, until the account closes. Only a complete, validated ID can
+// reach the former origin. Do not forward viewer headers or follow redirects.
+export function forwardMiss(segment: string, input: OneClick) {
+  if (process.env["EGGHEAD_OLD_MAIL_FORWARD_MISSES"] !== "true" || !deliveryId(segment))
+    throw new Error("Invalid delivery");
+  return new Promise<boolean>((resolve) => {
+    const req = request(
+      {
+        hostname: "track.customer.io",
+        path: "/unsubscribe/" + segment,
+        method: "POST",
+        signal: AbortSignal.timeout(3000),
+        headers: { "content-type": input.type, "content-length": input.body.byteLength },
+      },
+      (response) => {
+        const status = response.statusCode ?? 0;
+        response.on("error", () => resolve(false));
+        response.on("end", () => resolve(response.complete && status >= 200 && status < 300));
+        response.resume();
+      },
+    );
+    req.on("error", () => resolve(false));
+    req.end(input.body);
+  });
 }

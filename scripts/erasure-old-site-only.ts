@@ -56,6 +56,7 @@ import { readStripe } from "./erasure-cb-stripe";
 import {
   assertRefusalKey,
   deleteRefusals,
+  readDeliveryLinks,
   readRefusals,
   refusalKey,
 } from "./erasure-old-site-only-refusals";
@@ -140,6 +141,7 @@ const planSchema = z.strictObject({
   /** Sign-ups at the address that have run out unpaid, and their links and markers. */
   spentSignups: z.number().int().nonnegative(),
   spentLinks: z.number().int().nonnegative(),
+  deliveryLinks: z.number().int().nonnegative(),
   refusals: z.number().int().nonnegative(),
   /** Profiles whose choices were saved before their mail was stopped. */
   savedChoices: z.number().int().nonnegative(),
@@ -268,6 +270,12 @@ async function readHere(
         [listedAt, railsUserId ?? "0"],
       ),
     );
+  const deliveryLinks = await readDeliveryLinks(
+    db,
+    columns,
+    [hmac, ...contacts],
+    lock && " FOR UPDATE",
+  );
   const refusals = await readRefusals(db, columns, refusalsKey, email, lock && " FOR UPDATE");
   const own = listed.filter((row) => row.id === railsUserId);
   const atAddress = own.filter((row) => row.emailHmac === listedAt).length;
@@ -289,6 +297,7 @@ async function readHere(
     indexRows: own.length,
     indexRowsElsewhere: own.length - atAddress,
     feedTokens: tokens.length,
+    deliveryLinks,
     refusals: refusals.ids,
     savedChoices: refusals.choices,
     refusalShared: refusals.shared,
@@ -527,6 +536,7 @@ async function deletePerson(input: {
       now.otherAddressHere ||
       !now.listedAtAddress ||
       now.refusalShared ||
+      now.deliveryLinks.length !== plan.deliveryLinks ||
       now.refusals.length !== plan.refusals ||
       now.savedChoices.length !== plan.savedChoices ||
       now.indexRows !== plan.indexRows ||
@@ -552,7 +562,11 @@ async function deletePerson(input: {
         plan.spentLinks,
         identifiers,
       );
-    await deleteRefusals(db, { ids: now.refusals, choices: now.savedChoices });
+    await deleteRefusals(db, {
+      ids: now.refusals,
+      choices: now.savedChoices,
+      links: now.deliveryLinks,
+    });
     await recordLegacyIndexErasure(
       db,
       access,
@@ -668,6 +682,7 @@ export async function runOldSiteOnly(
         ? {
             newAccountHere: here.otherAccountHere,
             accountBoundToDeleted: here.accountBound,
+            deliveryLinksLeft: here.deliveryLinks.length,
             refusalsLeft: here.refusals.length,
             savedChoicesLeft: here.savedChoices.length,
           }
@@ -711,6 +726,7 @@ export async function runOldSiteOnly(
       feedTokens: here.feedTokens,
       spentSignups: here.spentSignups,
       spentLinks: here.spentLinks,
+      deliveryLinks: here.deliveryLinks.length,
       refusals: here.refusals.length,
       savedChoices: here.savedChoices.length,
     } as const satisfies OldSitePlan;
@@ -720,6 +736,7 @@ export async function runOldSiteOnly(
       indexRows,
       indexRowsElsewhere: here.indexRowsElsewhere,
       feedTokens,
+      deliveryLinks: drafted.deliveryLinks,
       spentSignups,
       spentLinks,
       refusals,

@@ -1,3 +1,4 @@
+import { contactHash, linkTable } from "../apps/web/src/old-mail/identity";
 import { createHash, createHmac } from "node:crypto";
 import { normalizeSuppressionEmail, suppressionHmac } from "@egghead/core/erasure-suppression";
 import { z } from "zod";
@@ -200,6 +201,7 @@ export const deleteTables = [
   "MemberEmailChange",
   "MarketingOptOut",
   "MarketingSavedChoice",
+  "MarketingDeliveryLink",
 ] as const;
 export const moneyTables = [
   "Purchase",
@@ -359,7 +361,10 @@ function strings(value: Cell | undefined): string[] {
  */
 export const marketingListFits = (columns: readonly Column[], hasKey: boolean) => {
   const has = (name: string) => columns.some((column) => column.table === `egghead_${name}`);
-  return has("MarketingOptOut") === hasKey && (hasKey || !has("MarketingSavedChoice"));
+  return (
+    has("MarketingOptOut") === hasKey &&
+    (hasKey || (!has("MarketingSavedChoice") && !has("MarketingDeliveryLink")))
+  );
 };
 /** A refusal that somebody got by signing up at its address. It proves no ownership. */
 const copied = (row: Row) => row["kind"] === "user" && row["originalId"] !== null;
@@ -812,6 +817,41 @@ export async function buildPlan(input: {
           .map((r) => r["eventKey"]),
       );
       const owners = marketingProfileOwners(stops);
+      // A shortcut can be discarded on weaker evidence than a refusal. Never
+      // turn its contact or address into proof for a stop or a saved choice.
+      const shortcuts = snapshot[linkTable] ?? [];
+      if (shortcuts.length) {
+        const addresses = new Set([
+          hmac,
+          ...rows(snapshot, "MemberEmailChange")
+            .filter((r) => r["userId"] === id)
+            .map((r) => r["oldHmac"]),
+        ]);
+        const mine = new Set<string>();
+        const theirs = new Set<string>();
+        const legacy = user["legacyContactId"];
+        if (typeof legacy === "string" && legacy) mine.add(contactHash(marketingKey, legacy));
+        for (const row of stops) {
+          if (row["kind"] !== "contact" || typeof row["identifier"] !== "string") continue;
+          const who = owners.of(row);
+          const hash = contactHash(marketingKey, row["identifier"]);
+          if (who?.has(id)) mine.add(hash);
+          else if (who?.size === 1) theirs.add(hash);
+        }
+        for (const row of shortcuts) {
+          const hash = row["contactHash"];
+          if (typeof hash === "string" && addresses.has(row["blockHash"])) mine.add(hash);
+        }
+        selected.set(
+          linkTable,
+          shortcuts.filter((row) => {
+            const hash = row["contactHash"];
+            return typeof hash === "string"
+              ? mine.has(hash) && !theirs.has(hash)
+              : addresses.has(row["blockHash"]);
+          }),
+        );
+      }
       // Follow every occurrence of a profile tied to this person. A copy
       // made at signup alone says nothing about who owns a profile.
       for (const row of stops) if (owners.of(row)?.has(id)) events.add(row["eventKey"]);
