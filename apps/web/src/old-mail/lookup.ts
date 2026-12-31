@@ -1,5 +1,5 @@
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
-import { eq, inArray, and, isNull, or, sql } from "drizzle-orm";
+import { eq, gt, inArray, and, isNull, or, sql } from "drizzle-orm";
 import type { MySql2Database } from "drizzle-orm/mysql2";
 import { alias } from "drizzle-orm/mysql-core";
 import { openAgain } from "../access/erasure-suppression";
@@ -11,7 +11,7 @@ import { users } from "../db/schema";
 import { openLookup, sealLookup } from "../marketing/job-lookup";
 import { blockKey, eventDigest, marketingKey } from "../marketing/opt-out";
 import { contactHash, contactId, expiresAt } from "./identity";
-import { deliveryId } from "./links";
+import { deliveryId, deliveryTime } from "./links";
 
 type Reader = Pick<MySql2Database, "select">;
 type Row = typeof deliveryLinks.$inferSelect;
@@ -92,7 +92,7 @@ async function contactOwner(tx: Reader, contact: string) {
   return { id: owner.id, direct, hash: await suppressionHmac(owner.email, blockKey()) };
 }
 
-async function moved(tx: Reader, row: Row) {
+async function moved(tx: Reader, row: Row, id: string) {
   const [move] = await tx
     .select({ id: memberEmailChanges.id })
     .from(memberEmailChanges)
@@ -107,6 +107,7 @@ async function moved(tx: Reader, row: Row) {
   if (move) return true;
   // Only operators record moves. Avoid locking a scan of the unindexed
   // destination column while checking whether somebody moved here.
+  const sentAt = deliveryTime(id);
   const [arrival] = await tx
     .select({ id: memberEmailChanges.id })
     .from(memberEmailChanges)
@@ -114,6 +115,7 @@ async function moved(tx: Reader, row: Row) {
       and(
         eq(memberEmailChanges.newHmac, row.blockHash),
         inArray(memberEmailChanges.state, [...MOVED_OFF_STATES, "moved_back"]),
+        sentAt ? gt(memberEmailChanges.createdAt, sentAt) : undefined,
       ),
     )
     .limit(1);
@@ -153,7 +155,7 @@ export async function lookupDelivery(tx: Reader, id: string) {
   if (blocked && (!owner || blocks.some((b) => b.hash === owner.hash && b.lifted !== 1)))
     return "blocked" as const;
   const unclaimed = claim === "unclaimed" && row.sameAddress === 1;
-  const hasMoved = (!contact || unclaimed) && (await moved(tx, row));
+  const hasMoved = (!contact || unclaimed) && (await moved(tx, row, id));
   const [current] = await find().for("share");
   if (!current || Date.now() >= expiresAt) return null;
   if (purpose(current) !== purpose(row) || current.sealedContact !== row.sealedContact)

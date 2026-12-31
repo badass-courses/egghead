@@ -91,10 +91,15 @@ export function deliveryId(segment: string) {
   return canonical === id ? id : null;
 }
 
-export function deliveryMonth(id: string | null) {
-  if (!id) return "unknown";
+export function deliveryTime(id: string | null) {
+  if (!id) return null;
   const bytes = Buffer.from(id, "base64url");
+  if (bytes.length < 16) return null;
   const time = bytes.readUIntBE(bytes.length - 16, 6);
-  if (time < Date.UTC(2021, 0) || time > Date.now() + 86400000) return "unknown";
-  return new Date(time).toISOString().slice(0, 7);
+  if (time < Date.UTC(2021, 0) || time > Date.now() + 86400000) return null;
+  return new Date(time);
+}
+
+export function deliveryMonth(id: string | null) {
+  return deliveryTime(id)?.toISOString().slice(0, 7) ?? "unknown";
 }

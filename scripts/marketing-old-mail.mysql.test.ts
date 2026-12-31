@@ -2,6 +2,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { z } from "zod";
 import { suppressionTable, liftColumns } from "./marketing-lift-fixture";
 import { suppressionKeyFingerprint } from "../apps/web/src/signup/legacy-identity-hmac";
+import { EXPORT_CAPTURE_SKEW_MS } from "../apps/web/src/signup/legacy-identity-index";
 import { GET as addressFormPage } from "../apps/web/src/app/unsubscribe/route";
 import { sequence } from "./erasure-cb-sequence";
 import assert from "node:assert/strict";
@@ -85,10 +86,10 @@ await pool.query(
   readFileSync("apps/web/src/signup/migrations/0004-member-email-change.sql", "utf8"),
 );
 const capturedAt = new Date(Date.now() - 60_000);
-const providerCheckedAt = new Date(capturedAt.getTime() - 600_000);
+const providerCheckStartedAt = new Date(capturedAt.getTime() - 600_000);
 const exportTimes = {
   capturedAt: capturedAt.getTime(),
-  providerCheckedAt: providerCheckedAt.getTime(),
+  providerCheckStartedAt: providerCheckStartedAt.getTime(),
 };
 await pool.query(
   "CREATE TABLE egghead_LegacyIdentityIndexLock(id INT PRIMARY KEY,suppressionKeyFingerprint CHAR(64),lastErasureAppliedAt BIGINT)",
@@ -410,7 +411,7 @@ void test("whole unknown one-click requests preserve the wire body. Failures ret
   assert.equal((await rows()).length, 2);
 });
 
-void test("the CLI requires provider confirmation and binds its time to the load plan", async () => {
+void test("the CLI binds the provider check start and rejects a deletion during the check or within the clock margin", async () => {
   process.env["MARKETING_WRITER_DATABASE_URL"] = new URL("/marketing_old_mail_test", url).href;
 
   const dir = await mkdtemp("/dev/shm/old-mail-");
@@ -430,38 +431,47 @@ void test("the CLI requires provider confirmation and binds its time to the load
       .object({
         plan: z.string().optional(),
         written: z.number().optional(),
-        providerCheckedAt: z.string().optional(),
+        providerCheckStartedAt: z.string().optional(),
       })
       .parse(JSON.parse(output));
     return { exit, ...result };
   };
   const checked = (time: Date, ...args: string[]) =>
-    invoke("--provider-checked-at", time.toISOString(), ...args);
-  const run = (...args: string[]) => checked(providerCheckedAt, ...args);
+    invoke("--provider-check-started-at", time.toISOString(), ...args);
+  const run = (...args: string[]) => checked(providerCheckStartedAt, ...args);
   try {
     await writeFile(file, input, { mode: 0o600 });
     assert.equal((await invoke()).exit, 2);
+    assert.equal(
+      (await invoke("--provider-checked-at", providerCheckStartedAt.toISOString())).exit,
+      2,
+    );
     assert.equal((await checked(new Date(capturedAt.getTime() + 1))).exit, 2);
     assert.equal((await checked(capturedAt)).exit, 0);
     const plan = await run();
     assert.equal(plan.exit, 0);
-    assert.equal(plan.providerCheckedAt, providerCheckedAt.toISOString());
+    assert.equal(plan.providerCheckStartedAt, providerCheckStartedAt.toISOString());
     assert.equal((await maps()).length, 0);
     assert.ok(plan.plan);
     const apply = ["--apply", "--plan", plan.plan];
     assert.equal((await invoke(...apply)).exit, 2);
     assert.equal((await checked(capturedAt, ...apply)).exit, 2);
-    await pool.execute("UPDATE egghead_LegacyIdentityIndexLock SET lastErasureAppliedAt=?", [
-      providerCheckedAt.getTime(),
-    ]);
-    assert.equal((await run()).exit, 2);
-    assert.equal((await run(...apply)).exit, 2);
+    const lastDeletion = (offset: number) =>
+      pool.execute("UPDATE egghead_LegacyIdentityIndexLock SET lastErasureAppliedAt=?", [
+        providerCheckStartedAt.getTime() + offset,
+      ]);
+    // The export starts ten minutes later, even if this check missed a deletion.
+    await sequence([1, 0, -1, -EXPORT_CAPTURE_SKEW_MS], async (offset) => {
+      await lastDeletion(offset);
+      assert.equal((await run()).exit, 2, String(offset));
+      assert.equal((await run(...apply)).exit, 2, String(offset));
+    });
     await writeFile(file, input.replace(/1\n$/, "0\n"));
     assert.equal((await run()).exit, 2);
     await writeFile(file, input);
-    assert.equal((await checked(new Date(providerCheckedAt.getTime() + 1))).exit, 0);
+    await lastDeletion(-EXPORT_CAPTURE_SKEW_MS - 1);
+    assert.equal((await run()).exit, 0);
     assert.equal((await maps()).length, 0);
-    await pool.query("UPDATE egghead_LegacyIdentityIndexLock SET lastErasureAppliedAt=1");
     assert.equal((await run(...apply, "--since", "2025-01-01")).exit, 2);
     await writeFile(file, input.replace(contact, ""));
     assert.equal((await run(...apply)).exit, 2);
@@ -689,13 +699,37 @@ void test("a moved address without a contact needs provider acceptance for one-c
   assert.equal(calls, 1);
   assert.equal((await rows()).length, 0);
 });
-void test("an old link keeps the contact stop when a different member moved into the address", async () => {
+const arrival = (user: string, when: string, state = "done") =>
+  pool.execute(
+    "INSERT INTO egghead_MemberEmailChange (id,userId,oldHmac,newHmac,state,createdAt) VALUES ('arrival',?,REPEAT('e',64),?,?,?)",
+    [user, block, state, when],
+  );
+for (const when of ["2026-01-31 23:59:59.999", "2026-02-01 00:00:00.000"])
+  void test(`a reader who moved in by delivery keeps the address stop (arrival ${when})`, async () => {
+    await insert();
+    await pool.execute("INSERT INTO egghead_User VALUES('reader',?,NULL)", [email]);
+    await arrival("reader", when);
+    assert.equal((await visit(path, one)).status, 200);
+    assert.deepEqual(
+      (await rows()).map((r) => r.identifier),
+      [address, contact],
+    );
+  });
+void test("an unreadable delivery time keeps any recorded arrival in scope", async () => {
+  const undated = Buffer.alloc(24).toString("base64url");
+  assert.equal(deliveryMonth(undated), "unknown");
+  await db.insert(deliveryLinks).values(deliveryRow(undated, contact, block, address, true));
+  await arrival("other", "2025-01-01 00:00:00", "moved_back");
+  assert.equal((await visit("/unsubscribe/" + undated, one)).status, 200);
+  assert.deepEqual(
+    (await rows()).map((r) => r.identifier),
+    [contact],
+  );
+});
+void test("an old link keeps only the contact stop when another member arrived after the mail", async () => {
   await insert();
   await pool.execute("INSERT INTO egghead_User VALUES('other',?,NULL)", [email]);
-  await pool.execute(
-    "INSERT INTO egghead_MemberEmailChange (id,userId,oldHmac,newHmac,state) VALUES ('arrival','other',REPEAT('e',64),?,'done')",
-    [block],
-  );
+  await arrival("other", "2026-02-01 00:00:00.001");
   await sequence(["done", "stripe_pending", "released", "moved_back"], async (state) => {
     await pool.execute("UPDATE egghead_MemberEmailChange SET state=?", [state]);
     assert.equal((await visit(path, one)).status, 200);

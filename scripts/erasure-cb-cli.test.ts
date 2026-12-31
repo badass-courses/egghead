@@ -8261,7 +8261,7 @@ void test("old mail imports and typed stops wait for deletion on the same index 
       const load = () =>
         loadDeliveries(drizzle(loader), file, "2026-01-01", true, {
           capturedAt: exportTime,
-          providerCheckedAt: exportTime - 1000,
+          providerCheckStartedAt: exportTime - 1000,
         });
       let done: Promise<unknown> | undefined;
       const code = await runCli(argv, f.env, {

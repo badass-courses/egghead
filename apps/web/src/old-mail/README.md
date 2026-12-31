@@ -18,11 +18,15 @@ receiver and comparisons working.
    UTC day, `newsletterN` or `campaignN`, recipient suppression HMAC, recipient
    marketing HMAC, same address today (`1`, `0`, `-`), sent or delivered
    (`1` or `0`). Use the site's normalization and keys. Omit both hashes
-   together if no usable address exists. Before the first read, confirm by
-   contact and address that the provider has removed everyone already deleted
-   here. Record when that check finished (`CHECKED_UTC`) and when the export
-   started (`START_UTC`), both in UTC. Keep this confirmation with each file's
+   together if no usable address exists.
+
+   Record the provider check start (`PROVIDER_CHECK_START_UTC`) before
+   reading the list of deleted people. Confirm by contact and address that
+   the provider has removed everyone on that list. Finish the check before
+   starting the export. Record the export start (`START_UTC`) before its
+   first read. Keep both UTC times and the confirmation with each file's
    checksum. Reconcile counts against the source for every mail.
+
 3. Use the marketing operator environment and `MARKETING_WRITER_DATABASE_URL`.
    Take a fresh export after the last send. Dry-run each nonempty file.
    Check its SHA-256 and counts against the export before approving its plan.
@@ -30,17 +34,17 @@ receiver and comparisons working.
 
    ```sh
    pnpm marketing:old-mail --file "$FILE" --captured-at "$START_UTC" \
-     --provider-checked-at "$CHECKED_UTC"
+     --provider-check-started-at "$PROVIDER_CHECK_START_UTC"
    pnpm marketing:old-mail --file "$FILE" --captured-at "$START_UTC" \
-     --provider-checked-at "$CHECKED_UTC" --apply --plan "$PLAN"
+     --provider-check-started-at "$PROVIDER_CHECK_START_UTC" --apply --plan "$PLAN"
    ```
 
-   The plan binds the database, cutoff, both times and file contents. The
-   provider check must follow the last deletion and finish by the export
-   start. A new deletion requires a new check and a fresh export. Both runs
-   check the key markers. The export must start over five minutes after the last
-   recorded erasure. Each batch of up to 250 takes a shared lock on that
-   stamp during apply and checks the block list, including lifted blocks.
+   The plan binds the database, cutoff, both start times and file contents.
+   Start the provider check more than five minutes after the last recorded
+   deletion. A new deletion requires a new check and a fresh export. Both runs
+   check the key markers. During apply, each batch of up to 250 takes a
+   shared lock on the deletion timestamp and checks the block list, including
+   lifted blocks.
    An interrupted run may have committed batches. Rerun the dry run. Stop
    on stale input or a changed mapping. Only an explicit change from
    matching to different addresses (`1` to `0`) can update a stored link.
@@ -86,16 +90,18 @@ there is an account. Support verifies ownership independently before reviewing
 the source and time of a mistaken typed stop. End only that verified stop
 and its proven copies. Preserve other refusals and erasure blocks.
 
-Known one-click POSTs commit locally before returning an empty 200. A
+For a local one-click stop, commit before returning an empty 200. A
 matching current owner can stop both contact and address. For a contact
 with no member or direct link, keep the address too when the export agrees
-and there is no recorded move or block. That lets a later signup inherit
+and no move or block rules it out. That lets a later signup inherit
 the stop. If a different person signs up at a reused address without a
 recorded move, we cannot distinguish them from the original reader. They
 inherit the stop too.
 
-A recorded move to or from the address of an unclaimed contact keeps the
-stop on the contact alone. The same applies to conflicting links or a link
+A recorded move away from the address of an unclaimed contact keeps the
+stop on the contact alone. A move into the address counts only if it came
+after the mail. If the delivery time is unreadable, count any arrival.
+The same contact-only rule applies to conflicting links or a link
 to a missing member. Count these with `old_mail_contact_only`. For a moved
 address without a contact, show the address form in a browser. A mail app
 gets 200 only when the provider accepts the request. Otherwise it gets 503.
@@ -111,8 +117,11 @@ Unexpected formats stop the pass. A changed layout gets the full text scan.
 Time a read-only batch on PlanetScale after loading, before the first deletion
 relies on it. Verify the scan and per-person locks fit their time budgets.
 
-Enable `EGGHEAD_OLD_MAIL_FORWARD=true` separately after checking the provider
-response with a test delivery. Mail app requests keep their one-click body.
+Enable `EGGHEAD_OLD_MAIL_FORWARD=true` only while
+`EGGHEAD_MARKETING_CIO_REPORTS=true` and after checking the provider response
+with a test delivery. For a moved address without a contact, the provider
+can accept the stop without a local save. Its report brings that stop
+back to the site. Mail app requests keep their one-click body.
 The button uses a standard one-click POST. Forward after the local commit,
 including repeats. Valid unmatched mail app requests can also go directly
 to the provider. Never forward typed addresses, blocked matches, credentials

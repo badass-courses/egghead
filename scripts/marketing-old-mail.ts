@@ -94,13 +94,13 @@ export async function loadDeliveries(
   input: string,
   since: string,
   apply: boolean,
-  { capturedAt, providerCheckedAt }: { capturedAt: number; providerCheckedAt: number },
+  { capturedAt, providerCheckStartedAt }: { capturedAt: number; providerCheckStartedAt: number },
 ) {
   if (
     !Number.isSafeInteger(capturedAt) ||
     capturedAt > Date.now() ||
-    !Number.isSafeInteger(providerCheckedAt) ||
-    providerCheckedAt > capturedAt
+    !Number.isSafeInteger(providerCheckStartedAt) ||
+    providerCheckStartedAt > capturedAt
   )
     throw new Error();
   const fingerprint = await suppressionKeyFingerprint(blockKey());
@@ -115,7 +115,8 @@ export async function loadDeliveries(
     ),
     async (batch) => {
       await db.transaction(async (tx) => {
-        // Every erasure must precede the provider check and the export.
+        // The provider check starts before reading the deletion list.
+        // The export follows it, so the same clock margin covers both.
         const [proof] = await tx.execute(sql`SELECT suppressionKeyFingerprint AS fingerprint,
           CAST(lastErasureAppliedAt AS CHAR) AS stamp FROM egghead_LegacyIdentityIndexLock
           WHERE id=1 ${apply ? sql`FOR SHARE` : sql``}`);
@@ -124,8 +125,7 @@ export async function loadDeliveries(
           .parse(proof);
         if (
           stamp.fingerprint !== fingerprint ||
-          providerCheckedAt <= Number(stamp.stamp) ||
-          capturedAt <= Number(stamp.stamp) + EXPORT_CAPTURE_SKEW_MS
+          providerCheckStartedAt <= Number(stamp.stamp) + EXPORT_CAPTURE_SKEW_MS
         )
           throw new Error();
         if (!batch.length) return;
@@ -199,7 +199,7 @@ export async function runOldMail(args: string[], emit: (line: string) => void = 
       options: {
         file: { type: "string" },
         "captured-at": { type: "string" },
-        "provider-checked-at": { type: "string" },
+        "provider-check-started-at": { type: "string" },
         since: { type: "string", default: "2026-01-01" },
         apply: { type: "boolean", default: false },
         plan: { type: "string" },
@@ -213,7 +213,7 @@ export async function runOldMail(args: string[], emit: (line: string) => void = 
       assertCommerceWritesAllowed(url);
     } else assertDatabaseUrlForRuntime(url);
     const capturedAt = z.iso.datetime().parse(values["captured-at"]);
-    const providerCheckedAt = z.iso.datetime().parse(values["provider-checked-at"]);
+    const providerCheckStartedAt = z.iso.datetime().parse(values["provider-check-started-at"]);
     const path = z.string().parse(values.file);
     // The export contains raw delivery IDs. Require a private file on Linux tmpfs.
     if ((await statfs(path)).type !== 0x01021994) throw new Error();
@@ -222,14 +222,14 @@ export async function runOldMail(args: string[], emit: (line: string) => void = 
     const target = new URL(url);
     const plan = createHash("sha256")
       .update(
-        JSON.stringify([
-          target.host,
-          target.pathname,
-          values.since,
+        JSON.stringify({
+          host: target.host,
+          database: target.pathname,
+          since: values.since,
           capturedAt,
-          providerCheckedAt,
+          providerCheckStartedAt,
           sha256,
-        ]),
+        }),
       )
       .digest("hex");
     if (values.apply ? values.plan !== plan : values.plan !== undefined) throw new Error();
@@ -237,14 +237,14 @@ export async function runOldMail(args: string[], emit: (line: string) => void = 
     try {
       const counts = await loadDeliveries(drizzle(db), input, values.since, values.apply, {
         capturedAt: Date.parse(capturedAt),
-        providerCheckedAt: Date.parse(providerCheckedAt),
+        providerCheckStartedAt: Date.parse(providerCheckStartedAt),
       });
       emit(
         JSON.stringify({
           sha256,
           plan,
           capturedAt,
-          providerCheckedAt,
+          providerCheckStartedAt,
           since: values.since,
           ...counts,
         }),
