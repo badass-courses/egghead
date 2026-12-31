@@ -1,6 +1,6 @@
 import { watchSessionRead } from "../coursebuilder/session-read";
 import { after } from "next/server";
-import { getEggheadDatabase } from "../db/adapter";
+import { getMarketingListDatabase } from "./list-database";
 import { getEggheadRuntime } from "../runtime";
 import { EGGHEAD_ORIGIN } from "../routing/rails-host";
 import { confirm, offerConfirmation, unsubscribe } from "./page-choices";
@@ -50,7 +50,7 @@ export async function confirmationPage(request: Request) {
   try {
     const userId = await member();
     return mailPage(
-      userId ? await offerConfirmation(getEggheadDatabase(), userId) : { view: "support" },
+      userId ? await offerConfirmation(getMarketingListDatabase(), userId) : { view: "support" },
     );
   } catch {
     console.error("marketing_confirmation_unavailable count=1");
@@ -96,7 +96,7 @@ export async function mailPost(request: Request, operation: "confirm" | "unsubsc
     return mailPage({ view: "support" });
   try {
     const userId = await member();
-    const db = getEggheadDatabase();
+    const db = getMarketingListDatabase();
     if (contact) {
       const saved = await unsubscribe(db, contact, userId, after);
       if (!mailRestartEnabled()) delete saved.proof;

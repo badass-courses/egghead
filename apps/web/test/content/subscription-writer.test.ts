@@ -1164,6 +1164,14 @@ describe("Apex checkout activation", () => {
     },
   );
   it.each([
+    ["a login of its own", `mysql://list:synthetic@${host}`, true],
+    ["the membership login", `mysql://buyer:other@${host}`, false],
+    ["a typo, which is nobody's login", "synthetic-password", true],
+  ])("sells with %s for the marketing list: %s", (_what, url, open) => {
+    const sales = { ...active, MARKETING_LIST_DATABASE_URL: url };
+    expect(subscriptionCheckoutReady(sales)).toBe(open);
+  });
+  it.each([
     { VERCEL_ENV: "preview" },
     { VERCEL_PROJECT_NAME: "beta-egghead" },
     { VERCEL_PROJECT_PRODUCTION_URL: "beta.egghead.io" },

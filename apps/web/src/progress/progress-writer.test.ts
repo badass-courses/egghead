@@ -99,6 +99,11 @@ describe("the login", () => {
     ]);
   });
 
+  it("isn't stopped by a typo in another login", async () => {
+    const { completeResourceForUser } = await load({ MARKETING_LIST_DATABASE_URL: "typo" });
+    await expect(completeResourceForUser(save)).rejects.toThrow("no database in this test");
+  });
+
   it.each([
     ["no login", { PROGRESS_WRITER_DATABASE_URL: undefined }],
     ["not a URL", { PROGRESS_WRITER_DATABASE_URL: "synthetic-password" }],
@@ -113,6 +118,7 @@ describe("the login", () => {
     ["the sign-in login", { PROGRESS_WRITER_DATABASE_URL: login("auth") }],
     ["the membership login", { SUBSCRIPTION_WRITER_DATABASE_URL: login("progress") }],
     ["the grant login", { GRANT_WRITER_DATABASE_URL: login("progress") }],
+    ["the marketing list login", { MARKETING_LIST_DATABASE_URL: login("progress") }],
     ["the grant map login", { GRANT_MAP_PROVISION_DATABASE_URL: login("progress") }],
     ["the grant smoke login", { GRANT_PS_SMOKE_DATABASE_URL: login("progress") }],
     ["the renewal login", { RENEWAL_DATABASE_URL: login("progress") }],

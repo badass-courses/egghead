@@ -82,10 +82,13 @@ export function subscriptionWriterOptions(env: Environment = process.env) {
       "DATABASE_URL",
       "AUTH_DATABASE_URL",
       "GRANT_WRITER_DATABASE_URL",
+      "MARKETING_LIST_DATABASE_URL",
       "RENEWAL_DATABASE_URL",
     ]) {
       const other = env[name];
-      if (other && decodeURIComponent(new URL(other).username) === user) unavailable();
+      // One that can't be read is nobody's login. A typo in it must not stop sales.
+      if (URL.canParse(other ?? "") && decodeURIComponent(new URL(other ?? "").username) === user)
+        unavailable();
     }
     return {
       host: writer.hostname,

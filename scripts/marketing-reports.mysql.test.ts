@@ -5,16 +5,20 @@ import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { drizzle } from "drizzle-orm/mysql2";
 import { ne } from "drizzle-orm";
 import mysql, { type PoolConnection, type RowDataPacket } from "mysql2/promise";
-import { closeEggheadDatabase } from "../apps/web/src/db/adapter";
 import { assertLocalDockerDatabaseUrl } from "../apps/web/src/db/local-docker";
 import { marketingOptOut as stops } from "../apps/web/src/db/marketing-opt-out";
 import { readPreference } from "../apps/web/src/coursebuilder/customer-io";
+import {
+  closeMarketingListDatabase,
+  getMarketingListDatabase,
+} from "../apps/web/src/marketing/list-database";
 import { markerRow } from "../apps/web/src/marketing/marker";
 import { parseReport } from "../apps/web/src/marketing/report";
 import { saveReport } from "../apps/web/src/marketing/report-save";
 import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
 import { runPreferenceJob } from "../apps/web/test/content/marketing-preference-job";
 import { liftColumns, suppressionTable } from "./marketing-lift-fixture";
+import { useSiteLogins } from "./marketing-logins";
 
 process.env["EGGHEAD_RUNTIME"] = "local";
 const url = process.env["MARKETING_MYSQL_URL"];
@@ -23,10 +27,11 @@ assert.equal(assertLocalDockerDatabaseUrl(url).database, "marketing_test");
 const setup = await mysql.createConnection(url);
 await setup.query("CREATE DATABASE marketing_reports_test");
 await setup.end();
-process.env["DATABASE_URL"] = new URL("/marketing_reports_test", url).href;
-const pool = mysql.createPool(process.env["DATABASE_URL"]);
-after(closeEggheadDatabase);
-const db = drizzle(pool);
+const testUrl = new URL("/marketing_reports_test", url).href;
+const pool = mysql.createPool(testUrl);
+await useSiteLogins(pool, testUrl);
+const db = getMarketingListDatabase();
+after(closeMarketingListDatabase);
 after(() => pool.end());
 const key = "synthetic-marketing";
 const block = "synthetic-block";
