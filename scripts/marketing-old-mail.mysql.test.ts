@@ -14,6 +14,7 @@ import mysql from "mysql2/promise";
 import { assertLocalDockerDatabaseUrl } from "../apps/web/src/db/local-docker";
 import { marketingOptOut as stops } from "../apps/web/src/db/marketing-opt-out";
 import { deliveryLinks } from "../apps/web/src/db/old-mail";
+import { copyAtSignup } from "../apps/web/src/marketing/copy";
 import { markerRow } from "../apps/web/src/marketing/marker";
 import { unsubscribePage } from "../apps/web/src/marketing/page-routes";
 import { oldMail, addressPage } from "../apps/web/src/old-mail/handler";
@@ -81,7 +82,7 @@ await pool.query(
 await pool.query(suppressionTable);
 await pool.query(liftColumns);
 await pool.query(
-  "CREATE TABLE egghead_MemberEmailChange (id CHAR(36),oldHmac CHAR(64),state VARCHAR(32))",
+  readFileSync("apps/web/src/signup/migrations/0004-member-email-change.sql", "utf8"),
 );
 const capturedAt = new Date(Date.now() - 60_000);
 await pool.query(
@@ -468,15 +469,40 @@ void test("a missing limit index never loses a stop or changes the receipt", asy
   }
 });
 
-void test("a change recorded before the click cannot stop the new address holder, even without a member", async () => {
-  await insert();
-  await pool.execute("INSERT INTO egghead_MemberEmailChange VALUES('move',?,'released')", [block]);
-  await visit(path, one);
-  assert.deepEqual(
-    (await rows()).map((r) => r.identifier),
-    [contact],
+const release = () =>
+  pool.execute(
+    "INSERT INTO egghead_MemberEmailChange (id,userId,oldHmac,newHmac,state) VALUES ('move','prior',?,REPEAT('d',64),'released')",
+    [block],
   );
-});
+
+for (const moved of [false, true])
+  void test(
+    moved
+      ? "a new signup at a released address does not inherit the old contact's stop"
+      : "an unsubscribe before signup follows the address onto the new account",
+    async () => {
+      await insert();
+      if (moved) await release();
+      assert.equal((await visit(path, one)).status, 200);
+      await db.transaction(async (tx) => {
+        await tx.execute(sql`INSERT INTO egghead_User VALUES ('signup',${email},NULL)`);
+        await copyAtSignup(tx, "signup", email);
+      });
+      const saved = await rows();
+      assert.deepEqual(
+        saved.map((r) => r.identifier),
+        moved ? [contact] : [address, contact, "signup"],
+      );
+      if (!moved) {
+        const original = saved.find((r) => r.kind === "address");
+        const copy = saved.find((r) => r.kind === "user");
+        assert.ok(original && copy);
+        assert.equal(copy.originalId, original.id);
+        assert.equal(copy.eventKey, original.eventKey);
+        assert.equal(copy.endedAt, null);
+      }
+    },
+  );
 
 void test("all complete sizes can stop, and concurrent submissions leave one open stop per identifier", async () => {
   await member();
@@ -608,7 +634,7 @@ void test("only mail buttons and their retry can follow a redirect to the addres
 });
 void test("a moved address without a contact uses the form or one-click fallback", async () => {
   await insert(null);
-  await pool.execute("INSERT INTO egghead_MemberEmailChange VALUES('move',?,'released')", [block]);
+  await release();
   assert.equal((await visit(path)).headers.get("location"), direct);
   assert.equal((await visit(path, "stop=1", origin)).headers.get("location"), direct);
   process.env["EGGHEAD_OLD_MAIL_FORWARD"] = "true";
@@ -628,14 +654,26 @@ void test("a moved address without a contact uses the form or one-click fallback
   assert.equal(calls, 1);
   assert.equal((await rows()).length, 0);
 });
-void test("a contact without a member never stops today's address holder", async () => {
+void test("a direct link to a missing member or conflicting links stop only the contact", async () => {
   await insert();
   await pool.execute("INSERT INTO egghead_User VALUES('other',?,NULL)", [email]);
-  await visit(path, one);
-  assert.deepEqual(
-    (await rows()).map((r) => r.identifier),
+  await pool.execute(
+    "INSERT INTO egghead_MarketingOptOut (id,eventKey,kind,identifier,source,refusedAt) VALUES ('link','event','contact',?,'operator-link',NOW()),('owner','event','user','gone','operator-link',NOW())",
     [contact],
   );
+  const stop = async () => {
+    assert.equal((await visit(path, one)).status, 200);
+    assert.deepEqual(
+      (await rows()).filter((r) => r.source.startsWith("old-mail")).map((r) => r.identifier),
+      [contact],
+    );
+  };
+  await stop();
+  await pool.query("DELETE FROM egghead_MarketingOptOut WHERE source='old-mail-contact'");
+  await pool.query(
+    "INSERT INTO egghead_MarketingOptOut (id,eventKey,kind,identifier,source,refusedAt) VALUES ('other','event','user','other','operator-link',NOW())",
+  );
+  await stop();
 });
 void test("a lifted member and a member at a new address stop only the contact, including by direct link", async () => {
   await insert();

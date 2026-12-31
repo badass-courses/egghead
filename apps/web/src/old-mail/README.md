@@ -80,10 +80,12 @@ the source and time of a mistaken typed stop. End only that verified stop
 and its proven copies. Preserve other refusals and erasure blocks.
 
 Known one-click POSTs commit locally before returning an empty 200. A
-matching current owner can stop both contact and address. If ownership is
-uncertain or has changed, keep only the contact and count
-`old_mail_contact_only`. Without a contact, an address that has moved goes
-through the fallback. Preserve erasure blocks in all cases.
+matching current owner can stop both contact and address. For a contact
+with no member or direct link, keep the address too when the export agrees
+and there is no recorded move or block. That lets a later signup inherit
+the stop. Conflicting links or a link to a missing member keep only the
+contact and count `old_mail_contact_only`. Without a contact, an address
+that has moved goes through the fallback. Preserve erasure blocks in all cases.
 
 Follow the erasure runbook to prove **both** marketing identifiers before
 deleting an account. A delivery link never proves ownership of refusals or

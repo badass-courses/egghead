@@ -8039,7 +8039,13 @@ void test("old mail shortcuts go by address and proven contact, without claiming
       ]);
       await f.dry();
       const { argv } = await f.applyArgs();
+      await f.db.execute("UPDATE egghead_User SET name='Changed' WHERE id='bystander'");
+      const bystander = () => queryRows(f.db, "SELECT * FROM egghead_User WHERE id='bystander'");
+      const before = await bystander();
+      assert.equal(before[0]?.["name"], "Changed");
       assert.equal(await runCli(argv, f.env, { http: emptyHttp, emit: f.emit }), 0);
+      assert.deepEqual(await queryRows(f.db, "SELECT id FROM egghead_User WHERE id='target'"), []);
+      assert.deepEqual(await bystander(), before);
       assert.deepEqual(
         await queryRows(
           f.db,

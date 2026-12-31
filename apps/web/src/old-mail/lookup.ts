@@ -68,7 +68,7 @@ async function directOwners(tx: Reader, contact: string, lock: boolean) {
   return new Set((await (lock ? query.for("share") : query)).map((row) => row.id));
 }
 
-async function livingOwner(tx: Reader, contact: string) {
+async function contactOwner(tx: Reader, contact: string) {
   const links = await directOwners(tx, contact, false);
   if (links.size > 1) return undefined;
   const found = await tx
@@ -82,6 +82,9 @@ async function livingOwner(tx: Reader, contact: string) {
     )
     .limit(2)
     .for("share");
+  // A newsletter reader can unsubscribe before creating an account.
+  // A direct claim on a missing member is still a claim.
+  if (!found.length && !links.size) return "unclaimed" as const;
   const owner = found[0];
   if (found.length !== 1 || !owner?.email || (links.size && !links.has(owner.id))) return undefined;
   const direct = owner.legacy?.toLowerCase() === contact;
@@ -124,8 +127,9 @@ export async function lookupDelivery(tx: Reader, id: string) {
         .from(erasureSuppression)
         .where(eq(erasureSuppression.hmac, row.blockHash))
     )[0];
-  const owner =
-    contact && (row.sameAddress || wasBlocked) ? await livingOwner(tx, contact) : undefined;
+  const claim =
+    contact && (row.sameAddress || wasBlocked) ? await contactOwner(tx, contact) : undefined;
+  const owner = claim === "unclaimed" ? undefined : claim;
   const blocks = await tx
     .select({ hash: erasureSuppression.hmac, lifted: sql`${openAgain}`.mapWith(Number) })
     .from(erasureSuppression)
@@ -135,12 +139,15 @@ export async function lookupDelivery(tx: Reader, id: string) {
   const blocked = blocks.some((b) => b.hash === row.blockHash);
   if (blocked && (!owner || blocks.some((b) => b.hash === owner.hash && b.lifted !== 1)))
     return "blocked" as const;
-  const left = !contact && (await moved(tx, row));
+  const unclaimed = claim === "unclaimed" && row.sameAddress === 1;
+  const left = (!contact || unclaimed) && (await moved(tx, row));
   const [current] = await find().for("share");
   if (!current || Date.now() >= expiresAt) return null;
   if (purpose(current) !== purpose(row) || current.sealedContact !== row.sealedContact)
     throw new Error("Mapping changed");
   if (!contact) return left ? null : { contact: null, address: row.addressHash };
+  if (unclaimed && !left && !(await directOwners(tx, contact, true)).size)
+    return { contact, address: row.addressHash };
   if (owner) {
     const links = await directOwners(tx, contact, true);
     if (
