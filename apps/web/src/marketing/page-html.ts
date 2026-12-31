@@ -11,6 +11,7 @@ export type Page =
 const support = '<a href="mailto:support@egghead.io">support@egghead.io</a>';
 const topicHeading = "<h1>Do you want to stop our newsletters, announcements and offers?</h1>";
 const receipts = "You’ll still get receipts, renewal notices and <span>sign-in</span> links.";
+const inTransit = "An email that’s already on its way may still arrive.";
 const questions = `<p>Questions? Email ${support}.</p>`;
 const missing = `<h1>We couldn’t unsubscribe you here.</h1>
   <p>Please email ${support} from the address that gets our emails, and we’ll take it off the list.</p>`;
@@ -47,7 +48,12 @@ function content(page: Page): string {
     case "saved":
       return `<h1>You’ve been unsubscribed from egghead’s newsletters, announcements and offers.</h1>
         <p>${receipts}</p>
-        <p>An email that’s already on its way may still arrive. ${page.signedIn ? `This covers the account you’re signed in with and the address your email came to. If another address still gets our emails, please email ${support} and we’ll take it off the list.` : `If they keep coming, email ${support} from the address that gets them, and we’ll stop them.`}</p>
+        ${
+          page.signedIn
+            ? `<p>${inTransit}</p>
+               <p>We’ve unsubscribed the account you’re signed in with and the address your email came to. If another address still gets our emails, please email ${support} and we’ll take it off the list.</p>`
+            : `<p>${inTransit} If they keep coming, email ${support} from the address that gets them, and we’ll stop them.</p>`
+        }
         <div class="after">If this was a mistake, ${page.proof ? `you can ${form({ proof: page.proof }, "get our emails again", true)}.` : `please email ${support}.`}</div>`;
     case "topic":
       return `${topicHeading}

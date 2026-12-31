@@ -280,10 +280,10 @@ it("a signed-in visitor sees both recipients and can only undo with the proof fr
   api.unsubscribe.mockResolvedValue({ view: "saved", signedIn: true, proof });
   const first = await (await stop(send("cio_id", contact))).text();
   expect(api.unsubscribe).toHaveBeenCalledWith({}, contact, "member", expect.any(Function));
+  expect(first).toContain("<p>An email that’s already on its way may still arrive.</p>");
   expect(first).toContain(
-    "An email that’s already on its way may still arrive. This covers the account you’re signed in with and the address your email came to.",
+    `<p>We’ve unsubscribed the account you’re signed in with and the address your email came to. If another address still gets our emails, please email ${support} and we’ll take it off the list.</p>`,
   );
-  expect(first).toContain("If another address still gets our emails");
   expect(first).not.toContain("If they keep coming");
   expect(first).toContain('name="proof" value="' + proof + '"');
   expect(first).not.toContain(contact);
