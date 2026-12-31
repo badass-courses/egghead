@@ -1520,6 +1520,7 @@ function racingStart(
         await between();
         return route;
       },
+      blockedReturn: async () => null,
       intentStoreReady: async () => true,
       identityHmac: signupIdentityHmac,
       hasHeldPayment: (identityHmac) =>

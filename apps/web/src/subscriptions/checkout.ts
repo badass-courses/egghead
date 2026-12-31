@@ -353,8 +353,9 @@ export async function membershipBuyerRefusal(user: { id: string; email: string }
     return refuseBuyer("missing-email", "missing-email");
   if (await runtimeSuppressionCheck("access")(user.email))
     return refuseBuyer("contact-support", "suppressed");
-  // Set when the import never linked this account, so it knows nothing about it.
-  let unlinked = false;
+  // Set when the import can't have brought this account's old plan: it never linked the
+  // account, or left it alone because its address was blocked at the time.
+  let notImported = false;
   if (productionWriterRequested()) {
     // Login-only links establish control of the inbox. Only the verified
     // account behind that session may pay, under the address it has now.
@@ -369,7 +370,7 @@ export async function membershipBuyerRefusal(user: { id: string; email: string }
       .limit(1);
     if (!account?.verified) return refuseBuyer("contact-support", "unverified");
     if (account.email !== user.email) return refuseBuyer("contact-support", "address-changed");
-    unlinked = !account.railsUserId;
+    notImported = !account.railsUserId || (await runtimeSuppressionCheck("send")(user.email));
   }
   // They've paid already, and access is still on its way. Support finishes it.
   // Read before access: a delivery gives access and closes the order in one
@@ -385,8 +386,8 @@ export async function membershipBuyerRefusal(user: { id: string; email: string }
     const oldPlan = await importedPlan(user.id);
     if (oldPlan === "running") return refuseBuyer("billing-elsewhere", "old-site-plan");
     if (oldPlan === "missing") return refuseBuyer("contact-support", "old-plan-missing");
-    // That goes by what the import linked. Without a link, ask by address.
-    if (unlinked) {
+    // That goes by what the import linked. Where it can't know, ask by address.
+    if (notImported) {
       const refused = await unlinkedBuyerRefusal(
         user.email,
         mysqlSignupRouteReaders(getMembershipSqlClient()),

@@ -42,6 +42,12 @@ export type SignupStartPlanDeps = {
     readonly emailNormalized: string;
     readonly now: Date;
   }) => Promise<IssueCheckoutLink>;
+  /** For a blocked address: the link that lets its owner back in and then leads to `next`,
+   * or why they can't be taken, or null when nothing is to be sent. No function at all
+   * while nobody may lift a block, and then nothing is read for one. */
+  readonly blockedReturn:
+    | ((emailNormalized: string, next: string, now: Date) => Promise<BlockedReturn | null>)
+    | null;
   readonly existingUserId: (emailNormalized: string) => Promise<string | null>;
   readonly issueSignInLink: (input: {
     readonly userId: string;
@@ -52,8 +58,13 @@ export type SignupStartPlanDeps = {
   readonly now: () => Date;
 };
 
+export type BlockedReturn =
+  | { readonly kind: "link"; readonly url: string }
+  | { readonly kind: "held"; readonly reason: RailsRouteReason };
+
 export type SignupStartPlan =
-  | { readonly kind: SignupLinkEmailKind; readonly url: string }
+  /** `blocked`: to an address that is blocked, which no other email here may reach. */
+  | { readonly kind: SignupLinkEmailKind; readonly url: string; readonly blocked?: true }
   /** No link and no token: Support owns a parked paid intent (Sol r2 a3). */
   | { readonly kind: "payment_received" };
 
@@ -90,6 +101,17 @@ export function signupCheckoutUrl(
   return team ? url.href : url.href + discountQuery(selection) + returnQuery(returnTo);
 }
 
+/** Back to the plan they chose, once they are signed in. */
+const signInNext = (
+  plan: ProInterval | null,
+  team?: TeamSelection,
+  selection?: string,
+  returnTo?: string | null,
+) =>
+  team
+    ? teamPricing(team) + "&resume=1"
+    : individualPricing(plan, "resume", returnTo) + discountQuery(selection);
+
 /** Where a sign-in click lands; after sign-in it returns to the pricing page. */
 export function signInLinkUrl(
   origin: string,
@@ -101,12 +123,7 @@ export function signInLinkUrl(
 ) {
   const url = new URL("/signin/link", origin);
   url.searchParams.set("t", secret);
-  url.searchParams.set(
-    "next",
-    team
-      ? teamPricing(team) + "&resume=1"
-      : individualPricing(plan, "resume", returnTo) + discountQuery(selection),
-  );
+  url.searchParams.set("next", signInNext(plan, team, selection, returnTo));
   return url.href;
 }
 
@@ -123,6 +140,9 @@ export function signInLinkUrl(
  * here. Once this site is egghead.io, a held address with an account gets a
  * sign-in link, and any other gets a short note with Support's address. The note
  * never says which other address an account might use.
+ *
+ * A blocked address gets nothing, unless its owner may lift the block: then the sign-in
+ * link that does it, whatever else is true of the address, and it leads back to the plan.
  *
  * The links made here and the payment note have a limit for their address, checked
  * before a link is made. Past it nothing is sent, and the last link emailed still
@@ -237,7 +257,17 @@ export async function planSignupStartEmail(
     if (account === "paid") return received();
     return account.userId ? signInWithin(account.userId) : held("account_moved");
   };
-  if (route.kind === "rails") return held(route.reason);
+  const blocked = async (): Promise<SignupStartPlan | null> => {
+    // Whoever paid and was blocked since is Support's.
+    if (!deps.blockedReturn || deps.classicSells() || (await hasPaid())) return null;
+    const next = signInNext(input.plan, input.team, input.quote?.selection, input.returnTo);
+    const back = await deps.blockedReturn(input.emailNormalized, next, now);
+    if (!back) return null;
+    if (back.kind === "link") return { kind: "sign_in", url: back.url, blocked: true };
+    const note = await held(back.reason);
+    return note && "url" in note ? { ...note, blocked: true } : null;
+  };
+  if (route.kind === "rails") return route.reason === "suppressed" ? blocked() : held(route.reason);
   if (route.kind === "existing_cb_account") return signIn();
   if (!(await deps.intentStoreReady())) return held("intent_store_missing");
   if (await hasPaid()) return received();

@@ -1,5 +1,6 @@
 import { markerSql } from "../marketing/marker";
 import {
+  isOldAccountLinkIdentifier,
   isSendWindowIdentifier,
   SEND_WINDOW_PURPOSES,
   SIGNUP_CHECKOUT_TOKEN_NAMESPACE,
@@ -8,6 +9,8 @@ import {
 // Exact parameterized SQL emitted by the membership Drizzle adapter, reviewed
 // against a disposable MySQL rehearsal. Only identical VALUES rows and IN
 // placeholder counts may vary. Do not learn new statements in production.
+const OLD_ACCOUNT_LINK_HELD =
+  "select `expires` from `egghead_VerificationToken` where (`egghead_VerificationToken`.`identifier` = ? and `egghead_VerificationToken`.`token` = ? and `egghead_VerificationToken`.`expires` > ?) limit ? for share";
 const membershipStatements = new Set([
   // Paid team orders lock the offer and both provider mappings.
   "select `egghead_MerchantProduct`.`id`, `egghead_MerchantProduct`.`identifier`, `egghead_MerchantPrice`.`identifier`, `egghead_MerchantPrice`.`priceId`, `egghead_MerchantPrice`.`status` from `egghead_MerchantProduct` inner join `egghead_MerchantAccount` on `egghead_MerchantAccount`.`id` = `egghead_MerchantProduct`.`merchantAccountId` inner join `egghead_MerchantPrice` on `egghead_MerchantPrice`.`merchantProductId` = `egghead_MerchantProduct`.`id` where (`egghead_MerchantAccount`.`id` = ? and `egghead_MerchantAccount`.`status` = ? and `egghead_MerchantProduct`.`status` = ? and `egghead_MerchantProduct`.`productId` = ? and `egghead_MerchantProduct`.`identifier` = ? and `egghead_MerchantPrice`.`merchantAccountId` = ? and `egghead_MerchantPrice`.`priceId` = ? and `egghead_MerchantPrice`.`identifier` = ?) limit ? for update",
@@ -169,12 +172,20 @@ const membershipStatements = new Set([
   // Slice 1's start-time route reads (signup-route.ts, legacy-identity-index.ts),
   // hand-written and read-only, sent on this primary pool by native signup.
   "SELECT 1 AS present FROM egghead_ErasureSuppression WHERE hmac = ? LIMIT 1",
+  // The owner of a blocked address lifts the block with their emailed link
+  // (signup/blocked-address.ts). The link's row is held until that commits.
+  "select `source`, `createdAt`, `liftedAt`, `reErasedAt` from `egghead_ErasureSuppression` where `egghead_ErasureSuppression`.`hmac` = ? limit ?",
+  "select `source`, `createdAt`, `liftedAt`, `reErasedAt` from `egghead_ErasureSuppression` where `egghead_ErasureSuppression`.`hmac` = ? limit ? for update",
+  "update `egghead_ErasureSuppression` set `liftedAt` = ?, `liftedSource` = ?, `railsReturnedAt` = ?, `railsReturnedUserId` = ? where (`egghead_ErasureSuppression`.`hmac` = ? and `egghead_ErasureSuppression`.`liftedAt` is null)",
+  OLD_ACCOUNT_LINK_HELD,
   "SELECT 1 AS present FROM egghead_ErasureSuppression WHERE hmac = ? AND source <> ? AND liftedAt IS NOT NULL AND (reErasedAt IS NULL OR reErasedAt < liftedAt) LIMIT 1",
   // PR 172 H3: the address comes back so the caller compares it exactly.
   "SELECT email FROM egghead_User WHERE email = ? LIMIT 1",
   "SELECT email FROM egghead_User WHERE legacyRailsUserId = ? LIMIT 1",
   "SELECT CAST(railsUserId AS CHAR) AS railsUserId, hasLiveRailsSubscription FROM egghead_LegacyIdentityIndex AS li WHERE li.emailHmac = ? AND li.sourceRunSeq >= ? ORDER BY li.railsUserId LIMIT 16",
   "SELECT CAST(seq AS CHAR) AS seq, CAST(completedAt AS CHAR) AS completedAt, keyFingerprint FROM egghead_LegacyIdentityIndexRun AS run WHERE run.completedAt IS NOT NULL ORDER BY run.seq DESC LIMIT 1",
+  // When that load's export was taken: at a blocked address it must be after the block.
+  "SELECT CAST(exportCapturedAt AS CHAR) AS exportCapturedAt FROM egghead_LegacyIdentityIndexRun WHERE seq = ? AND completedAt IS NOT NULL LIMIT 1",
   // An address an operator moved a member off never starts a second account.
   "SELECT 1 AS present FROM egghead_MemberEmailChange WHERE oldHmac = ? AND state IN ('stripe_pending', 'done') LIMIT 1",
   // With the index sealed: who left an address that was opened to somebody else since.
@@ -283,6 +294,7 @@ export function allowedMembershipBinds(sql: string, values: readonly unknown[]) 
     );
   }
   const template = statementTemplate(sql);
+  if (template === OLD_ACCOUNT_LINK_HELD) return isOldAccountLinkIdentifier(values[0]);
   const marker = markerIdentifierBinds.get(template);
   if (marker) {
     const named = values.slice(0, marker.count(values.length));

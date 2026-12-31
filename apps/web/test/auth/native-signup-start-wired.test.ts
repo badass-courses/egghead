@@ -6,7 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { displayDiscount } from "../../src/subscriptions/discount-pricing";
 import { EmailUnansweredError } from "../../src/coursebuilder/email-failure";
 import { SendWindowError } from "../../src/coursebuilder/send-window";
-import type { SignupStartPlanDeps } from "../../src/signup/native-signup-start";
+import type { BlockedReturn, SignupStartPlanDeps } from "../../src/signup/native-signup-start";
 import type { RailsRouteReason, SignupRoute } from "../../src/signup/signup-route";
 import { mapInOrder } from "../../src/subscriptions/grants/in-order";
 import { invalidReturns } from "../content/invalid-returns";
@@ -28,6 +28,8 @@ const fixture = vi.hoisted(() => ({
   refused: false,
   /** The real sender, with a block list that has this address, or can't be read. */
   list: null as "blocked" | "unreadable" | null,
+  /** What a blocked address gets, once those people can come back. */
+  blocked: null as ((next: string) => BlockedReturn | null) | null,
   linkFails: false,
   underLimit: true,
   presses: new Set<string>(),
@@ -85,7 +87,7 @@ vi.mock("../../src/coursebuilder/email-delivery", async (importOriginal) => {
     fixture.sent.push(email);
     return { status: "sent" };
   };
-  return { ...actual, sendEmail: send, sendAccountEmail: send };
+  return { ...actual, sendEmail: send, sendAccountEmail: send, sendReturnEmail: send };
 });
 vi.mock("../../src/db/adapter", async (importOriginal) => ({
   ...(await importOriginal<object>()),
@@ -102,6 +104,12 @@ vi.mock("../../src/signup/native-signup-runtime", async (importOriginal) => {
       fixture.events.push("route");
       return fixture.route;
     },
+    blockedReturn: fixture.blocked
+      ? async (_email, next) => {
+          fixture.events.push("blocked");
+          return fixture.blocked?.(next) ?? null;
+        }
+      : null,
     intentStoreReady: async () => true,
     identityHmac: async () => {
       fixture.events.push("hmac");
@@ -448,6 +456,7 @@ beforeEach(() => {
   fixture.sent.length = 0;
   fixture.ready = true;
   fixture.list = null;
+  fixture.blocked = null;
   fixture.held = false;
   fixture.classicSells = true;
   fixture.account = true;
@@ -500,6 +509,52 @@ it("every route gets the same response, closed before any identity work or deliv
     return response;
   });
   expect([...new Set(responses)]).toEqual(["redirect:/pricing/check-email"]);
+});
+
+/** The link that lifts a block. */
+const returnLink = (next: string) => {
+  const url = new URL("https://egghead.example/signin/link#a=sealed");
+  url.searchParams.set("next", next);
+  return { kind: "link", url: url.href } as const;
+};
+
+it("the page tells nobody whether an address is blocked, and its owner alone hears more", async () => {
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+  fixture.classicSells = false;
+  fixture.account = false;
+  const suppressed: SignupRoute = { kind: "rails", reason: "suppressed" };
+  const cases: readonly [SignupRoute, typeof fixture.blocked, string | null][] = [
+    [{ kind: "cb_new" }, returnLink, "Continue to your egghead membership"],
+    [suppressed, null, null],
+    [suppressed, () => null, null],
+    [suppressed, returnLink, "Sign in to egghead"],
+    [
+      suppressed,
+      () => ({ kind: "held", reason: "live_rails_subscription" }),
+      "We couldn't open your egghead checkout",
+    ],
+  ];
+  const seen = await mapInOrder(cases, async ([route, blocked, subject]) => {
+    fixture.route = route;
+    fixture.blocked = blocked;
+    fixture.events.length = 0;
+    fixture.sent.length = 0;
+    // The whole answer is this one redirect, and nothing was looked up before it.
+    const response = await submit();
+    const until = [...fixture.events];
+    await drainAfter();
+    expect(fixture.sent.map((email) => email.subject)).toEqual(subject ? [subject] : []);
+    fixture.sent.forEach(noClassicLink);
+    if (blocked === returnLink && route === suppressed)
+      expect(fixture.sent.flatMap(linksIn).some((one) => one.includes("plan=annual"))).toBe(true);
+    return { response, until };
+  });
+  expect(seen).toEqual(
+    cases.map(() => ({
+      response: "redirect:/pricing/check-email",
+      until: ["after-scheduled", "response"],
+    })),
+  );
 });
 
 it("past the limit the response is the same, and no link is made or sent", async () => {

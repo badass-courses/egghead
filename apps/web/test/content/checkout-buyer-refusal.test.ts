@@ -6,6 +6,8 @@ import type { SignupRouteReaders } from "../../src/signup/signup-route";
 const f = vi.hoisted(() => ({
   account: vi.fn<() => Promise<unknown[]>>(),
   suppressed: vi.fn<() => Promise<boolean>>(),
+  /** On the block list, lifted or not. */
+  listed: vi.fn<() => Promise<boolean>>(),
   held: vi.fn<() => Promise<boolean>>(),
   current: vi.fn<() => Promise<unknown>>(),
   access: vi.fn<() => Promise<boolean>>(),
@@ -23,7 +25,7 @@ vi.mock("../../src/subscriptions/database", () => ({
   getMembershipSqlClient: vi.fn(),
 }));
 vi.mock("../../src/access/erasure-suppression", () => ({
-  runtimeSuppressionCheck: () => f.suppressed,
+  runtimeSuppressionCheck: (purpose: string) => (purpose === "send" ? f.listed : f.suppressed),
 }));
 vi.mock("../../src/signup/native-signup-runtime", () => ({ buyerHasHeldPayment: f.held }));
 vi.mock("../../src/subscriptions/status", () => ({
@@ -100,6 +102,7 @@ beforeEach(() => {
   vi.spyOn(console, "error").mockImplementation(errors);
   f.account.mockResolvedValue([native]);
   f.suppressed.mockResolvedValue(false);
+  f.listed.mockResolvedValue(false);
   f.held.mockResolvedValue(false);
   f.current.mockResolvedValue(null);
   f.access.mockResolvedValue(false);
@@ -144,6 +147,16 @@ it("sells to an imported account as before, without asking by address", async ()
   f.readers.mockReturnValue(readers({ failing: true }));
   expect(await membershipBuyerRefusal(user)).toBeNull();
   expect(f.readers).not.toHaveBeenCalled();
+});
+
+it("asks by address too when the account's address was blocked, because the import left it out", async () => {
+  f.account.mockResolvedValue([imported]);
+  f.listed.mockResolvedValue(true);
+  const lifted = { suppressed: true, lifted: true, ids: ["105"] };
+  f.readers.mockReturnValue(readers(lifted));
+  expect(await membershipBuyerRefusal(user)).toBeNull();
+  f.readers.mockReturnValue(readers({ ...lifted, live: true }));
+  await expectRefused("billing-elsewhere", "live_rails_subscription");
 });
 
 it.each<[string, Known, string]>([

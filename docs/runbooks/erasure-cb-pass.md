@@ -955,6 +955,8 @@ These exact names are owned and scanned even without `egghead_`. They have **ret
 
 `RETAINED_WRITER_PERSONAL_DATA` is a per-user blocker; safe Stripe subscription/source references are not deletion targets or personal-ID hits. Keyed refs are retained, not reverse-engineered. Final rediscovery carries the original deleted users' IDs as well as HMACs so a newly inserted raw user-ID copy cannot hide after the User row disappears. Writer personal-data hits prevent clean certification. Any differently named unprefixed table remains ignored and listed; no wildcard grant/renewal rule exists.
 
+**A table change leaves a copy of the whole table behind for about a day.** PlanetScale swaps the changed table in and keeps the old one as `_vt_…`, with everybody who was in it at the time. The pass ignores it, and its receipt only names it. So before a deletion, look whether there is one of a table with data about people. If there is, the person would still be in that copy: wait until PlanetScale has removed it, or ask them how to. Never delete it by hand.
+
 ## Row policies and finance
 
 The fixed policy list lives in `erasure-cb-model.ts`. Target-owned authentication, profile/preferences, grants, device/feed/personal tokens, progress, roles, comments and survey rows are removed. Membership roles follow only the target's own membership keys. Any purchase or related membership in a non-personal organization blocks for human review, including team/bulk purchases. The only exception is a membership in an organization from our Rails import that the person can leave. Shared personal organizations, seller/authorship contributions, unknown columns/payloads and overlapping target rows also block.
@@ -999,7 +1001,46 @@ The same transaction records an **erased-Rails-id marker** for each of the subje
 - **Suppression key proof.** The lock row holds the fingerprint of the pass's suppression key (`egghead_LegacyIdentityIndexLock.suppressionKeyFingerprint`). The pass's key is proven the moment it opens Rails evidence sealed under it. Each apply transaction records the fingerprint the first time, under the loader lock. To record it without an erasure, run the pass with `--record-index-suppression-key` plus the dry-run arguments, a read-write source proof, fresh pinned Rails evidence (at most 15 minutes old) and `EGGHEAD_ERASURE_OPERATOR=Lockjaw`. It deletes nothing, writes only that lock row, and prints `{"event":"index_suppression_key_recorded","recorded":true|false}`. The same key again records nothing. Custody, the fence and the record command refuse `LEGACY_INDEX_SUPPRESSION_KEY_MISMATCH` if a different one is recorded; changing it is a rotation. The loader refuses `index_suppression_key_unproven` until one is recorded and `index_suppression_key_mismatch` if its own key differs, so a wrong but non-empty key can never silently miss every tombstone.
 - **Erasure stamp and stale exports.** Every apply transaction (and the first key record) stamps `lastErasureAppliedAt`, by the database clock, and `lastErasureRunSha256` (the apply's pinned receipt SHA, or the Rails evidence SHA for the record command) on the lock row. A loader run refuses `index_export_predates_erasure` unless its export was captured more than `EXPORT_CAPTURE_SKEW_MS` (5 minutes) after the stamp. It checks this at run start and again on every batch, under the lock, against the capture time stored on the run. So a stale export can never restore anyone erased before it was captured, including people erased before the index DDL, and with or without a marker or tombstone. The record command sets this capture floor too: its first record stamps `lastErasureAppliedAt`, so the first load's export must be captured more than 5 minutes after the key record. **Before the DDL:** no CB erasure apply or readback-only continuation pending or running when the index DDL is applied; finish or settle them first. **Order after the DDL:** run `--record-index-suppression-key` (or any erasure apply), then capture the export for the first load.
 - **Export manifest (Lockjaw produces it).** The loader's `--apply` needs `--manifest <path> --expect-manifest-sha256 <sha256 of its bytes>`, or it refuses `manifest_unpinned` / `manifest_sha_mismatch`. The manifest is strict JSON with exactly `{"version":1,"exportSha256":"<sha256 of the export file>","capturedAt":"<YYYY-MM-DDTHH:MM:SS.mmmZ>","capturedBy":"Lockjaw"}`. `capturedAt` is the Rails database clock when the export's read **began**: the earliest moment the export can reflect, so an erasure at or after it may be missing from the export. Another export's SHA refuses `manifest_export_mismatch`; any other shape, extra field or non-canonical timestamp refuses `manifest_invalid`. Today's exports carry no trustworthy capture stamp, so this field is new and Lockjaw must write it at capture.
-- **No resurrection.** The loader needs `EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY` (proven as above). It refuses any export captured before the last recorded erasure, and under its lock withholds every row whose address has an unlifted tombstone or whose Rails id has a marker (`erasedWithheld` in its summary). Markers exist only for erasures made after the index DDL. A Rails user erased before it is covered by the capture-time rule, because every export the loader accepts was captured after the first stamp.
+- **No resurrection.** The loader needs `EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY` (proven as above). It refuses any export captured before the last recorded erasure, and under its lock withholds every row whose Rails id has a marker, or whose address has an unlifted tombstone (`erasedWithheld` in its summary). The one exception is [another, living account at a blocked address](#accounts-at-a-blocked-address). Markers exist only for erasures made after the index DDL. A Rails user erased before it is covered by the capture-time rule, because every export the loader accepts was captured after the first stamp.
+
+#### Accounts at a blocked address
+
+Somebody can have had an account deleted on Rails and have another one with the same address. The load takes that one in, so that [its owner can come back](./erasure-suppression.md#somebody-whose-address-is-still-blocked). **The row opens nothing by itself:** the address stays blocked, and everything that reads the index asks the block list first.
+
+**Somebody whose deletion on Rails has begun and isn't finished must never come in.** Rails first adds an opt-out, then turns contact off, and only at the end replaces the address. So each line of the export needs two more fields:
+
+- `canContact`: `users.can_contact`, and an empty value counts as `false`.
+- `ownOptOut`: whether the account has an active row of its own in `mailkick_opt_outs` (`user_type = 'User'`).
+
+The load counts why a row at a blocked address stays out, in `blocked`:
+
+| Count          | Why                                                                                                             |
+| -------------- | --------------------------------------------------------------------------------------------------------------- |
+| `comeIn`       | It doesn't: the block is from a finished deletion, and nothing says that another one has begun                  |
+| `notStated`    | The export lacks one of the two fields                                                                          |
+| `contactOff`   | `canContact` is `false`, on this line or a linked one (below)                                                   |
+| `ownOptOut`    | `ownOptOut` is `true`, the same way                                                                             |
+| `otherBlock`   | The block isn't from the old site's list or a confirmed deletion: a request made here, or a wish for no contact |
+| `blockedSince` | Blocked, or deleted again, less than five minutes before the export was taken or after it                       |
+| `deletionMark` | The account has a deletion mark, blocked or not                                                                 |
+
+**One doubt keeps every account at the address out.** Otherwise the index would show a single, clean account there. If a file has the same account on two lines, a doubt on one counts for both. The reason is then the same for all of them.
+
+**Look at these numbers before the load.** The dry run prints them, with two more:
+
+- `sharedAddresses`: the blocked addresses where more than one account would come in.
+- `comeInWithPlan`: accounts that would come in marked as still paying on the old site (`hasLiveRailsSubscription`). They get no link at sign-in and can't buy, so check every one. **The export needs the same check of that mark against Stripe as every daily load.** Without it, people whose plan is long over stay locked out.
+
+The dry run also refuses where the load would, such as at a deletion mark under another key. It needs the load's own manifest arguments and a target, reads in a read-only transaction and writes nothing:
+
+```sh
+node --import tsx scripts/legacy-identity-index.ts --file <export> \
+  --manifest <manifest> --expect-manifest-sha256 <sha256> --confirm-target <target>
+```
+
+**Every load after that needs the two fields as well.** Only rows from the newest finished load count. One without the fields leaves these people out again, and then they are strangers to the site.
+
+**A block opens for an old account only once a load was taken after it,** by more than five minutes. Until then the index can still list the account that is being deleted, so its owner gets no link. The next daily load settles it. With the index sealed no load counts any more, so an old account at an address that is blocked after that stays shut.
 
 ### Sealing the index
 

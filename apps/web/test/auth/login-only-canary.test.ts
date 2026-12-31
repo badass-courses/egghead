@@ -3972,6 +3972,62 @@ describe("an old free account that comes back", () => {
     expect([sent, old.reads, marks()]).toEqual([[], [], []]);
   });
 
+  it("nobody who types a blocked address can tell, and only its owner hears more, by email", async () => {
+    oldAccounts();
+    vi.stubEnv("EGGHEAD_BLOCKED_PEOPLE_BACK", "1");
+    const asked: unknown[] = [];
+    const recorder = (name: string) => async (input: { email: string; next: unknown }) =>
+      void asked.push([name, input.email, input.next]);
+    vi.doMock("../../src/signup/old-account", () => ({
+      sendBlockedAddressLink: recorder("blocked"),
+      sendOldAccountLink: recorder("old"),
+    }));
+    onTestFinished(() => vi.doUnmock("../../src/signup/old-account"));
+    /** All that somebody at the form sees, and every read that it waits for. */
+    const typed = async (email: string) => {
+      fixture.cookies.clear();
+      fixture.responseHeaders.delete("set-cookie");
+      fixture.sql.length = 0;
+      logs.length = 0;
+      const answer = await ownForm(email, false, "/lessons/intro?a=1");
+      const seen = {
+        answer,
+        cookies: outwardCookies(fixture.responseHeaders.getSetCookie()),
+        headers: [...fixture.responseHeaders].filter(([name]) => name !== "set-cookie"),
+        reads: fixture.sql.map((one) => [one.sql, one.reader, one.deferredPool]),
+        logs: [...logs],
+      };
+      expect(asked).toEqual([]);
+      await flushAfter();
+      return seen;
+    };
+    const member = await typed(MEMBER);
+    expect(asked).toEqual([]);
+    const stranger = await typed(UNKNOWN);
+    expect(asked.splice(0)).toEqual([["old", UNKNOWN, "/lessons/intro?a=1"]]);
+    const block = await suppressionHmac(MEMBER, KEY);
+    fixture.suppressed.add(block);
+    const blocked = await typed(MEMBER);
+    expect(asked.splice(0)).toEqual([["blocked", MEMBER, "/lessons/intro?a=1"]]);
+    vi.stubEnv("EGGHEAD_BLOCKED_PEOPLE_BACK", undefined);
+    const off = await typed(MEMBER);
+    expect(asked).toEqual([]);
+    const { reads, ...outward } = blocked;
+    for (const other of [member, stranger, off]) {
+      const { reads: _, ...same } = other;
+      expect(outward).toEqual(same);
+    }
+    // What the setting adds waits until the answer is out.
+    expect(reads).toEqual(off.reads);
+    // Neither the public route nor another deployment offers it.
+    vi.stubEnv("EGGHEAD_BLOCKED_PEOPLE_BACK", "1");
+    await signIn(MEMBER);
+    await flushAfter();
+    vi.stubEnv("NEXT_PUBLIC_APP_URL", BASE);
+    await typed(MEMBER);
+    expect(asked).toEqual([]);
+  });
+
   it.each<[string, SignupRoute]>([
     ["never had an account", { kind: "cb_new" }],
     ["has one here by now", { kind: "existing_cb_account" }],
