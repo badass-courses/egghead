@@ -20,7 +20,8 @@ import { mintLoginOnlyTokenForOldAccount, oldAccountLinkWorks } from "../server/
 import { accountAtAddress, runtimeAccountDeps } from "../subscriptions/account-at-address";
 import { getMembershipDatabase, getMembershipSqlClient } from "../subscriptions/database";
 import type { Transaction } from "../subscriptions/store";
-import { holdLink, liftableBlock, liftBlock } from "./blocked-address";
+import { holdLink, liftableBlock, liftBlock, type OldAccount } from "./blocked-address";
+import { exportIsAfterBlock, legacyIdentityIndexReader } from "./legacy-identity-index";
 import { sendWindowIdentifier } from "./native-signup-identifiers";
 import { retryIdentityWrite } from "./native-signup-intent-store";
 import { hasHeldPayment, signupIdentityHmac } from "./native-signup-runtime";
@@ -197,9 +198,21 @@ const oldNumber = z.object({
 const oldNumberOf = (fields: unknown) =>
   oldNumber.safeParse(fields).data?.legacyRailsUserId ?? null;
 
+type Listed = { readonly ids: ReadonlySet<string>; readonly capturedAt: number | null };
+/** The old accounts that the old site's last list has at an address, and when that list was
+ * taken. Null when there is no list to go by. */
+async function listedAt(
+  ...[at, readers]: Parameters<typeof oldAccountsAt>
+): Promise<Listed | null> {
+  const found = await oldAccountsAt(at, readers);
+  if (!found) return null;
+  const index = legacyIdentityIndexReader(getMembershipSqlClient());
+  return { ids: found.ids, capturedAt: await index.capturedAt(found.runSeq) };
+}
+
 type BehindBlock =
   /** Nothing here for whoever asks: not blocked, never to be contacted, or the account at
-   * the address is what is left of the deleted one, until the deletion pass takes it. */
+   * the address, here or on the old site, can be what is left of the deleted one. */
   | null
   | {
       readonly block: string;
@@ -216,7 +229,7 @@ async function behindBlock(
   email: string,
 ): Promise<BehindBlock> {
   const block = await liftableBlock(getMembershipDatabase(), await signupIdentityHmac(email));
-  if (block === null) return null;
+  if (!block) return null;
   const readers = mysqlSignupRouteReaders(getMembershipSqlClient());
   const at = { emailNormalized: email, now: Date.now() };
   // The column folds capitals and accents, and only an account with exactly this address
@@ -225,12 +238,15 @@ async function behindBlock(
   const [user, ...others] = z
     .array(z.object({ email: z.string(), fields: z.unknown() }))
     .parse(found);
-  if (user) {
-    const old = oldNumberOf(user.fields);
-    if (others.length || user.email !== email || old === null) return null;
-    if (!(await oldAccountsAt(at, readers))?.has(old)) return null;
+  const route = await routeBehindBlock(at, readers);
+  const old = user ? oldNumberOf(user.fields) : null;
+  if (user && (others.length || user.email !== email || old === null)) return null;
+  if (user || route.kind === "cb_link") {
+    const listed = await listedAt(at, readers);
+    if (!listed || !exportIsAfterBlock(listed.capturedAt, block.at)) return null;
+    if (old !== null && !listed.ids.has(old)) return null;
   }
-  return { block, member: user !== undefined, route: await routeBehindBlock(at, readers) };
+  return { block: block.mark, member: user !== undefined, route };
 }
 
 async function sendBlockedLink(email: string, next: unknown): Promise<OldAccountOutcome | null> {
@@ -337,10 +353,10 @@ async function liftFor(
     readonly block: string;
     readonly link: Link;
     readonly newId: string;
-    readonly living: ReadonlySet<string> | null;
+    readonly listed: Listed | null;
   },
 ) {
-  const { email, block, link, newId, living } = input;
+  const { email, block, link, newId, listed } = input;
   const [user] = await tx
     .select({ id: users.id, email: users.email, role: users.role, fields: users.fields })
     .from(users)
@@ -349,16 +365,16 @@ async function liftFor(
     .for("update");
   if (!user) return null;
   const old = oldNumberOf(user.fields);
-  const known = old !== null && living?.has(old) === true;
+  let account: "first" | OldAccount | null = null;
+  if (old === null) account = user.id === newId ? "first" : null;
+  else if (listed?.ids.has(old))
+    account = { railsUserId: old, capturedAt: listed.capturedAt, only: listed.ids.size === 1 };
   const now = new Date();
   if (!(await holdLink(tx, link, now))) return null;
   return liftBlock(tx, {
     hmac: await signupIdentityHmac(email),
     mark: block,
-    // An account that was here before is theirs only if the old site has it at this address
-    // today. Any other is what is left of the deleted one.
-    theirs: user.id === newId || known,
-    railsUserId: known && living?.size === 1 ? old : null,
+    account,
     now,
   });
 }
@@ -371,7 +387,7 @@ async function bringBackBlocked(
 ) {
   const readers = mysqlSignupRouteReaders(getMembershipSqlClient());
   const at = { emailNormalized: email, now: Date.now() };
-  const living = await oldAccountsAt(at, readers);
+  const listed = await listedAt(at, readers);
   const route = await routeBehindBlock(at, readers);
   const makes = route.kind === "cb_link" || (route.kind === "cb_new" && buying === true);
   if (makes && (await waitsForSupport(email))) return null;
@@ -382,7 +398,7 @@ async function bringBackBlocked(
         ...runtimeAccountDeps,
         newUserId: () => newId,
         isSuppressed: async (tx: Transaction) => {
-          const answer = await liftFor(tx, { email, block, link, newId, living });
+          const answer = await liftFor(tx, { email, block, link, newId, listed });
           lifted = answer === "lifted";
           return answer === null;
         },

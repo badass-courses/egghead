@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { mapInOrder } from "../subscriptions/grants/in-order";
 
 const RAILS_USER_ID = /^[1-9][0-9]{0,19}$/;
 const MAX_BIGINT_UNSIGNED = 18446744073709551615n;
@@ -199,6 +200,7 @@ const runStateRows = z.array(
     exportCapturedAt: whole.nullable(),
   }),
 );
+const captureRows = z.array(z.object({ exportCapturedAt: whole.nullable() }));
 const countRows = z.array(z.object({ n: z.union([z.number(), z.string()]) }));
 const tombstoneRows = z.array(
   z.object({ hmac: z.string(), source: z.string(), blockedAt: z.coerce.number() }),
@@ -252,6 +254,15 @@ export function legacyIdentityIndexReader(client: SqlQueryClient) {
           [assertSourceRunId(runId)],
         );
         return completedRows.parse(rows)[0] ?? null;
+      }),
+    /** When the export behind a completed run was taken, or null when nobody wrote it down. */
+    capturedAt: (seq: number): Promise<number | null> =>
+      sanitized("index_run_read_failed", async () => {
+        const [rows] = await client.query(
+          "SELECT CAST(exportCapturedAt AS CHAR) AS exportCapturedAt FROM egghead_LegacyIdentityIndexRun WHERE seq = ? AND completedAt IS NOT NULL LIMIT 1",
+          [assertSeq(seq)],
+        );
+        return captureRows.parse(rows)[0]?.exportCapturedAt ?? null;
       }),
   };
 }
@@ -320,6 +331,11 @@ const erasureProofRows = z.array(
 /** Clock bound between the export's source clock and the database's. */
 export const EXPORT_CAPTURE_SKEW_MS = 5 * 60 * 1000;
 
+/** Whether an export can say who lives at an address that has been blocked since then. Taken
+ * earlier, or about the same time, it can still list the account that the block is about. */
+export const exportIsAfterBlock = (exportCapturedAt: number | null, blockedAt: number) =>
+  exportCapturedAt !== null && blockedAt + EXPORT_CAPTURE_SKEW_MS < exportCapturedAt;
+
 /** Blocks that record a deletion the old site had finished. A request made here may still
  * wait there, and a wish never to be contacted says nothing about an account. */
 const DELETED_THERE: ReadonlySet<string> = new Set(["rails_mailkick", "confirmed_erasure"]);
@@ -350,8 +366,7 @@ function whyBlockedRowStaysOut(
   exportCapturedAt: number | null,
 ): BlockedRowReason | null {
   if (!DELETED_THERE.has(block.source)) return "otherBlock";
-  if (exportCapturedAt === null || block.blockedAt + EXPORT_CAPTURE_SKEW_MS >= exportCapturedAt)
-    return "blockedSince";
+  if (!exportIsAfterBlock(exportCapturedAt, block.blockedAt)) return "blockedSince";
   return row.startedDeletion === "no" ? null : row.startedDeletion;
 }
 
@@ -439,13 +454,14 @@ export function previewBlockedRows(
       new Set(rows.map((row) => row.suppressionKeyFingerprint)),
       exportCapturedAt,
     );
+    await mapInOrder([...new Set(rows.map((row) => row.keyFingerprint))], (keyFingerprint) =>
+      assertMarkerKey(client, keyFingerprint, ""),
+    );
     const sorted = await sortRows(client, rows, exportCapturedAt, "");
     return {
       counts: countBlocked(sorted),
-      /** The blocked addresses, a hash each, whose rows come in: once per account. */
-      comeIn: sorted.flatMap(({ row, blocked, why }) =>
-        blocked && why === null ? [row.suppressionHmac] : [],
-      ),
+      /** The rows of blocked addresses that come in. */
+      comeIn: sorted.flatMap(({ row, blocked, why }) => (blocked && why === null ? [row] : [])),
     };
   });
 }
@@ -478,9 +494,13 @@ async function assertErasureProofs(
 }
 
 /** Under the lock: a mark of another key can't be compared with any row. */
-async function assertMarkerKey(client: SqlQueryClient, keyFingerprint: string): Promise<void> {
+async function assertMarkerKey(
+  client: SqlQueryClient,
+  keyFingerprint: string,
+  lock: "" | " FOR SHARE" = " FOR SHARE",
+): Promise<void> {
   const [foreign] = await client.query(
-    "SELECT COUNT(*) AS n FROM egghead_LegacyIdentityErasure WHERE keyFingerprint <> ? FOR SHARE",
+    `SELECT COUNT(*) AS n FROM egghead_LegacyIdentityErasure WHERE keyFingerprint <> ?${lock}`,
     [keyFingerprint],
   );
   if (Number(countRows.parse(foreign)[0]?.n ?? 0) > 0)

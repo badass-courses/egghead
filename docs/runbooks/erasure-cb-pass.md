@@ -1018,13 +1018,20 @@ The load counts why a row at a blocked address stays out, in `blocked`:
 | -------------- | --------------------------------------------------------------------------------------------------------------- |
 | `comeIn`       | It doesn't: the block is from a finished deletion, and nothing says that another one has begun                  |
 | `notStated`    | The export lacks one of the two fields                                                                          |
-| `contactOff`   | `canContact` is `false`                                                                                         |
-| `ownOptOut`    | `ownOptOut` is `true`                                                                                           |
+| `contactOff`   | `canContact` is `false`, on this line or a linked one (below)                                                   |
+| `ownOptOut`    | `ownOptOut` is `true`, the same way                                                                             |
 | `otherBlock`   | The block isn't from the old site's list or a confirmed deletion: a request made here, or a wish for no contact |
 | `blockedSince` | Blocked, or deleted again, less than five minutes before the export was taken or after it                       |
 | `deletionMark` | The account has a deletion mark, blocked or not                                                                 |
 
-**Look at these numbers before the load.** The dry run prints them, and `sharedAddresses`, the blocked addresses where more than one account would come in. It needs the load's own manifest arguments and a target, reads in a read-only transaction and writes nothing:
+**One doubt keeps every account at the address out.** Otherwise the index would show a single, clean account there. If a file has the same account on two lines, a doubt on one counts for both. The reason is then the same for all of them.
+
+**Look at these numbers before the load.** The dry run prints them, with two more:
+
+- `sharedAddresses`: the blocked addresses where more than one account would come in.
+- `comeInWithPlan`: accounts that would come in marked as still paying on the old site (`hasLiveRailsSubscription`). They get no link at sign-in and can't buy, so check every one. **The export needs the same check of that mark against Stripe as every daily load.** Without it, people whose plan is long over stay locked out.
+
+The dry run also refuses where the load would, such as at a deletion mark under another key. It needs the load's own manifest arguments and a target, reads in a read-only transaction and writes nothing:
 
 ```sh
 node --import tsx scripts/legacy-identity-index.ts --file <export> \
@@ -1032,6 +1039,8 @@ node --import tsx scripts/legacy-identity-index.ts --file <export> \
 ```
 
 **Every load after that needs the two fields as well.** Only rows from the newest finished load count. One without the fields leaves these people out again, and then they are strangers to the site.
+
+**A block opens for an old account only once a load was taken after it,** by more than five minutes. Until then the index can still list the account that is being deleted, so its owner gets no link. The next daily load settles it. With the index sealed no load counts any more, so an old account at an address that is blocked after that stays shut.
 
 ### Sealing the index
 

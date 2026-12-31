@@ -55,6 +55,7 @@ Everybody else at a blocked address hears nothing, as before:
 
 - **Somebody who asked never to be contacted** (`support_do_not_contact`). They get no email, and no link lifts that row.
 - **An account here that the old site doesn't list at this address.** That is what is left of the deleted one until the deletion pass takes it.
+- **An old account, here or not, when the last list from the old site was taken before the block.** It can be the very one that is being deleted. [The next load](./erasure-cb-pass.md#accounts-at-a-blocked-address) settles it.
 - **Several old accounts and none here, or a plan that still runs on the old site.** On the sign-in form nothing goes. The pricing page's form sends its usual short note, which names Support.
 - **Whoever paid and waits for Support.**
 
@@ -66,6 +67,8 @@ What holds it together:
 - **`railsReturnedUserId` and `railsReturnedAt`** are set only when exactly one old account is at the address and it is theirs. Only then does the lift count for imports.
 - **It is no yes to marketing email.** A no from before moves to a new account, as at any sign-up.
 - **Three emails a day** for one address, counted with those of [an old free account](../../apps/web/LOGIN-ONLY-CANARY.md#old-free-accounts). The log has `{"event":"auth.blocked_address","outcome":"…"}` with the same outcomes and nothing about the person.
+
+**If they ask to be deleted again, end their lift first,** as after any other: [the check, then `erasure:rearm`](./returned-payer-lift.md#once-a-lift-is-active-every-later-deletion). It works the same for a lift from this button. It closes the address again and ends every link. **A [direct request](./erasure-cb-pass.md#reviewed-direct-requests) can't follow it yet:** the address already has a row on the block list, so it refuses with `NATIVE_REQUEST_ALREADY_SUPPRESSED`. As long as Rails deletes people, an old member goes through Rails. Anybody else: page Piston.
 
 **Before switching it on:** load the list of old accounts with `canContact` and `ownOptOut` in the export ([how](./erasure-cb-pass.md#accounts-at-a-blocked-address)). Without that load, everybody with only an old account still looks like a stranger. **To take it back,** take the setting out and deploy. Accounts and lifts that were made stay.
 

@@ -12,6 +12,7 @@ import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import mysql from "mysql2/promise";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
+import { rearmErasureRows } from "../../src/access/returned-payer-mysql";
 import { emailLimit } from "../../src/coursebuilder/send-window";
 import { assertLocalDockerDatabaseUrl } from "../../src/db/local-docker";
 import { mapInOrder } from "../../src/subscriptions/grants/in-order";
@@ -143,12 +144,13 @@ beforeEach(async () => {
   );
   const key = await legacyIdentityKey(process.env);
   await admin.query(
-    "INSERT INTO egghead_LegacyIdentityIndexRun (runId, inputSha256, rowCount, startedAt, startedDbAt, completedAt, keyFingerprint) VALUES ('lii-20261230T110000Z-00000000', ?, 1, ?, UTC_TIMESTAMP(3), ?, ?)",
+    "INSERT INTO egghead_LegacyIdentityIndexRun (runId, inputSha256, rowCount, startedAt, startedDbAt, completedAt, keyFingerprint, exportCapturedAt) VALUES ('lii-20261230T110000Z-00000000', ?, 1, ?, UTC_TIMESTAMP(3), ?, ?, ?)",
     [
       "0".repeat(64),
       Date.now() - 60_000,
       Date.now() - 30_000,
       await legacyIdentityKeyFingerprint(key),
+      Date.now() - 90_000,
     ],
   );
   await oldAccount(OLD, RAILS_ID);
@@ -160,12 +162,12 @@ async function oldAccount(email: string, id: number, plan = 0) {
     [await legacyIdentityHmac(email, await legacyIdentityKey(process.env)), id, plan],
   );
 }
+/** Blocked long before anybody asks, as on the old site's list. */
 const block = async (lifted: Date | null = null, source = "fixture") =>
-  admin.query("INSERT INTO egghead_ErasureSuppression (hmac, source, liftedAt) VALUES (?, ?, ?)", [
-    await suppressionHmac(OLD, KEY),
-    source,
-    lifted,
-  ]);
+  admin.query(
+    "INSERT INTO egghead_ErasureSuppression (hmac, source, liftedAt, createdAt) VALUES (?, ?, ?, '2026-11-02 03:04:05.678')",
+    [await suppressionHmac(OLD, KEY), source, lifted],
+  );
 const member = (id: string, email: string, fields: object = {}, role = "user") =>
   admin.query(
     "INSERT INTO egghead_User (id, email, role, fields, createdAt) VALUES (?, ?, ?, ?, '2026-12-01')",
@@ -604,10 +606,8 @@ const DOORS: readonly Door[] = [
     names: String(RAILS_ID),
   },
 ];
-/** Blocked long before anybody asks, as on the old site's list. */
 async function blockedAt(door: Door, source = "rails_mailkick") {
   await block(null, source);
-  await setBlock("createdAt = '2026-11-02 03:04:05.678'");
   await door.open();
 }
 /** Everything that a click could have changed. */
@@ -626,6 +626,30 @@ async function deletion<T>(work: (own: mysql.Connection) => Promise<T>) {
   try {
     await own.beginTransaction();
     return await work(own);
+  } finally {
+    await own.end();
+  }
+}
+/** As an operator ends a lift, before the person is deleted again (pnpm erasure:rearm). */
+async function endLift() {
+  const own = await mysql.createConnection({
+    uri: z.string().parse(process.env["DATABASE_URL"]),
+    dateStrings: true,
+    timezone: "Z",
+  });
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await own.beginTransaction();
+    const counts = await rearmErasureRows(own, {
+      hmacs: [await suppressionHmac(OLD, KEY)],
+      evidenceSha256: "e".repeat(64),
+      approvalSha256: "a".repeat(64),
+      at: new Date().toISOString(),
+      source: "confirmed_erasure",
+      authority: "custody_erase_receipt",
+    });
+    expect(counts).toEqual({ rearmed: 1, alreadyArmed: 0 });
+    await own.commit();
   } finally {
     await own.end();
   }
@@ -729,12 +753,22 @@ describe.each(DOORS)("somebody with a blocked address, $name", (door) => {
     // Back with a link of its own, and then deleted once more, which ends that lift.
     await door.ask();
     expect(await press(link(2))).toBe(door.lands);
-    await setBlock(
-      "reErasedAt = UTC_TIMESTAMP(3), liftedAt = NULL, liftedSource = NULL, railsReturnedAt = NULL, railsReturnedUserId = NULL",
-    );
+    await endLift();
     const last = await state();
+    expect(last.block).toMatchObject({
+      source: "rails_mailkick",
+      liftedAt: null,
+      liftedSource: null,
+      railsReturnedAt: null,
+      railsReturnedUserId: null,
+    });
+    expect(last.block?.["reErasedAt"]).toBeInstanceOf(Date);
     expect(await press(link(0))).toBe(REFUSED);
     expect(await press(link(1))).toBe(REFUSED);
+    // Nor do they get a new one: the old site's list is from before this deletion.
+    const sent = links.length;
+    await door.ask();
+    expect(links).toHaveLength(sent);
     expect(await state()).toEqual(last);
   });
 
@@ -897,6 +931,78 @@ describe("whose account a blocked address leads to", () => {
       reason: "live_rails_subscription",
     });
     expect(await unlinkedBuyerRefusal(OLD, readers, Date.now())).toBe("live_rails_subscription");
+  });
+
+  const TAKEN = "UPDATE egghead_LegacyIdentityIndexRun SET exportCapturedAt = ?";
+  const since = async (set: string, at: number) => {
+    await setBlock(set, [new Date(at)]);
+    // The load has to be taken more than five minutes after the block.
+    return at + 5 * 60_000;
+  };
+  const BLOCKS: readonly [string, string][] = [
+    ["the first deletion", "createdAt = ?"],
+    ["a later one", "reErasedAt = ?"],
+  ];
+  describe.each([
+    ["an account here", living],
+    ["only an account on the old site", async () => {}],
+  ])("the old site's list can be from before the block, for %s", (_, account) => {
+    it.each(BLOCKS)("%s: then it names the deleted account", async (_name, set) => {
+      await block(null, "rails_mailkick");
+      await account();
+      const enough = await since(set, Date.now() - 20 * 60_000);
+      await admin.query(TAKEN, [enough]);
+      await nothingSent(askBlocked);
+      await nothingSent(() => startBuying());
+      // Nobody wrote down when it was taken.
+      await admin.query(TAKEN, [null]);
+      await nothingSent(askBlocked);
+      await nothingSent(() => startBuying());
+
+      await admin.query(TAKEN, [enough + 1]);
+      await askBlocked();
+      await startBuying();
+      expect(links).toHaveLength(2);
+      // The button asks again, whatever the list was when the email went.
+      await admin.query(TAKEN, [enough]);
+      const before = await state();
+      expect(await press(link(0))).toBe(REFUSED);
+      expect(await press(link(1))).toBe(REFUSED);
+      expect(await state()).toEqual(before);
+      await admin.query(TAKEN, [enough + 1]);
+      expect(await press(link(0))).toBe(IN);
+    });
+  });
+
+  it("a first account needs no list from after the block", async () => {
+    await block(null, "rails_mailkick");
+    await setBlock("createdAt = UTC_TIMESTAMP(3)");
+    await nobodyOnTheOldSite();
+    await startBuying();
+    expect(await press()).toBe(BASE + PLAN);
+    expect(await blockRow()).toMatchObject({ railsReturnedUserId: null });
+  });
+
+  it("with the list closed for good, whoever is deleted after that stays out", async () => {
+    // Imported before: the setting is read with every request.
+    const { LEGACY_INDEX_SEAL_ENV } = await import("../../src/signup/signup-route");
+    vi.stubEnv(LEGACY_INDEX_SEAL_ENV, "lii-20261230T110000Z-00000000");
+    try {
+      await block(null, "rails_mailkick");
+      await living();
+      // A later load doesn't move the day of the one that counts.
+      await admin.query(
+        "INSERT INTO egghead_LegacyIdentityIndexRun (runId, inputSha256, rowCount, startedAt, startedDbAt, completedAt, keyFingerprint, exportCapturedAt) SELECT 'lii-20261230T120000Z-00000000', inputSha256, 1, startedAt, startedDbAt, completedAt, keyFingerprint, exportCapturedAt + 3600000 FROM egghead_LegacyIdentityIndexRun",
+      );
+      await setBlock("reErasedAt = UTC_TIMESTAMP(3)");
+      await nothingSent(askBlocked);
+      await nothingSent(() => startBuying());
+      await setBlock("reErasedAt = NULL");
+      await askBlocked();
+      expect(await press()).toBe(IN);
+    } finally {
+      vi.stubEnv(LEGACY_INDEX_SEAL_ENV, undefined);
+    }
   });
 
   it("without a usable list of old accounts nobody is let in", async () => {

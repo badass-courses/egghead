@@ -107,6 +107,22 @@ function chunks<T>(values: readonly T[], size: number): T[][] {
   );
 }
 
+/** A doubt about one row counts for every row that has the same `by`. */
+function spreadDoubt(
+  rows: readonly LegacyIdentityRow[],
+  by: (row: LegacyIdentityRow) => string,
+): LegacyIdentityRow[] {
+  const doubts = new Map<string, StartedDeletion>();
+  for (const row of rows)
+    if (row.startedDeletion !== "no" && !doubts.has(by(row)))
+      doubts.set(by(row), row.startedDeletion);
+  return rows.map((row) =>
+    row.startedDeletion === "no"
+      ? Object.assign({}, row, { startedDeletion: doubts.get(by(row)) ?? "no" })
+      : row,
+  );
+}
+
 /** Hash in process. Duplicate (email, Rails id) pairs fold into one row whose
  * live flag is true if any input line was live. Distinct Rails ids under one
  * HMAC stay separate rows: ambiguity is kept, never collapsed.
@@ -159,7 +175,10 @@ export async function planLegacyIdentityLoad(
       row.startedDeletion === "no" ? (existing?.startedDeletion ?? "no") : row.startedDeletion;
     byPair.set(pair, { ...kept, startedDeletion: started });
   }
-  const rows = [...byPair.values()].toSorted((a, b) => {
+  // First for the same account, then for the same address. Else the account that stays out
+  // would be hidden: the index would show a single, clean one there.
+  const byAccount = spreadDoubt([...byPair.values()], (row) => row.railsUserId);
+  const rows = spreadDoubt(byAccount, (row) => row.emailHmac).toSorted((a, b) => {
     if (a.emailHmac !== b.emailHmac) return a.emailHmac < b.emailHmac ? -1 : 1;
     const delta = BigInt(a.railsUserId) - BigInt(b.railsUserId);
     return delta === 0n ? 0 : delta < 0n ? -1 : 1;
@@ -305,7 +324,8 @@ async function writerStep<T>(work: () => Promise<T>): Promise<T> {
 }
 
 /** What a load of this plan would do at blocked addresses, in numbers only. It reads and
- * writes nothing. `sharedAddresses` are those where more than one account would come in. */
+ * writes nothing. `sharedAddresses` are those where more than one account would come in, and
+ * `comeInWithPlan` counts the accounts that would come in marked with a running old plan. */
 export async function previewLegacyIdentityLoad(
   client: SqlQueryClient,
   plan: LegacyIdentityLoadPlan,
@@ -314,9 +334,10 @@ export async function previewLegacyIdentityLoad(
   const batches = await mapInOrder(chunks(plan.rows, HASH_CHUNK), (batch) =>
     writerStep(() => previewBlockedRows(client, batch, exportCapturedAt)),
   );
+  const comeIn = batches.flatMap((batch) => batch.comeIn);
   const accounts = new Map<string, number>();
-  for (const hmac of batches.flatMap((batch) => batch.comeIn))
-    accounts.set(hmac, (accounts.get(hmac) ?? 0) + 1);
+  for (const { suppressionHmac: address } of comeIn)
+    accounts.set(address, (accounts.get(address) ?? 0) + 1);
   const blocked = batches.reduce(
     (sum, batch) => addBlockedCounts(sum, batch.counts),
     NO_BLOCKED_ROWS,
@@ -324,6 +345,7 @@ export async function previewLegacyIdentityLoad(
   return {
     blocked,
     sharedAddresses: [...accounts.values()].filter((count) => count > 1).length,
+    comeInWithPlan: comeIn.filter((row) => row.hasLiveRailsSubscription).length,
   };
 }
 

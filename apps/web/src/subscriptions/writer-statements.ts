@@ -184,6 +184,8 @@ const membershipStatements = new Set([
   "SELECT email FROM egghead_User WHERE legacyRailsUserId = ? LIMIT 1",
   "SELECT CAST(railsUserId AS CHAR) AS railsUserId, hasLiveRailsSubscription FROM egghead_LegacyIdentityIndex AS li WHERE li.emailHmac = ? AND li.sourceRunSeq >= ? ORDER BY li.railsUserId LIMIT 16",
   "SELECT CAST(seq AS CHAR) AS seq, CAST(completedAt AS CHAR) AS completedAt, keyFingerprint FROM egghead_LegacyIdentityIndexRun AS run WHERE run.completedAt IS NOT NULL ORDER BY run.seq DESC LIMIT 1",
+  // When that load's export was taken: at a blocked address it must be after the block.
+  "SELECT CAST(exportCapturedAt AS CHAR) AS exportCapturedAt FROM egghead_LegacyIdentityIndexRun WHERE seq = ? AND completedAt IS NOT NULL LIMIT 1",
   // An address an operator moved a member off never starts a second account.
   "SELECT 1 AS present FROM egghead_MemberEmailChange WHERE oldHmac = ? AND state IN ('stripe_pending', 'done') LIMIT 1",
   // With the index sealed: who left an address that was opened to somebody else since.

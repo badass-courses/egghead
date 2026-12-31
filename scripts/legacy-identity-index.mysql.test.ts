@@ -1112,14 +1112,14 @@ void test("blocked addresses: a living account there comes in, and every doubt k
   type Reason = keyof typeof expected | "comeIn";
   const expected = {
     notStated: 3,
-    contactOff: 1,
+    contactOff: 5,
     ownOptOut: 1,
     otherBlock: 3,
     blockedSince: 2,
     deletionMark: 1,
   };
   // Every address is blocked: source, since when, deleted again when, and what the export says.
-  const people: readonly [string, Reason, string, string, string, object, number?][] = [
+  const people: readonly [string, Reason, string, string, string, object | object[], number?][] = [
     ["mailkick", "comeIn", "rails_mailkick", DAY_AGO, "NULL", said],
     ["confirmed", "comeIn", "confirmed_erasure", YEAR_AGO, DAY_AGO, said],
     ["two", "comeIn", "rails_mailkick", DAY_AGO, "NULL", said, 2],
@@ -1144,6 +1144,26 @@ void test("blocked addresses: a living account there comes in, and every doubt k
       "NULL",
       { canContact: false, ownOptOut: true },
     ],
+    // Two accounts at one address: a doubt about the second is one about both.
+    [
+      "one-of-two",
+      "contactOff",
+      "rails_mailkick",
+      YEAR_AGO,
+      "NULL",
+      [said, { canContact: false, ownOptOut: false }],
+      2,
+    ],
+    // One account on two lines: the other address's line has the doubt.
+    ["moved-from", "contactOff", "rails_mailkick", YEAR_AGO, "NULL", said],
+    [
+      "moved-to",
+      "contactOff",
+      "rails_mailkick",
+      YEAR_AGO,
+      "NULL",
+      { canContact: false, ownOptOut: false },
+    ],
     ["never", "otherBlock", "support_do_not_contact", YEAR_AGO, "NULL", said],
     ["asked-here", "otherBlock", "cb_native_request", YEAR_AGO, "NULL", said],
     ["new-source", "otherBlock", "something_new", YEAR_AGO, "NULL", said],
@@ -1153,10 +1173,11 @@ void test("blocked addresses: a living account there comes in, and every doubt k
   ];
   const lines = people.flatMap(([name, , , , , fields, accounts = 1], index) =>
     Array.from({ length: accounts }, (_, account) => ({
-      railsUserId: 9400 + index * 10 + account,
+      railsUserId: name.startsWith("moved-") ? 9599 : 9400 + index * 10 + account,
       email: blockedAt(name),
-      hasLiveRailsSubscription: false,
-      ...fields,
+      // One of those who come in, and one who doesn't.
+      hasLiveRailsSubscription: name === "confirmed" || name === "began",
+      ...(Array.isArray(fields) ? fields[account] : fields),
     })),
   );
   const marked = lines.find((line) => line.email === blockedAt("marked"))?.railsUserId;
@@ -1186,6 +1207,7 @@ void test("blocked addresses: a living account there comes in, and every doubt k
     assert.deepEqual(await previewLegacyIdentityLoad(db, loaded, captured), {
       blocked,
       sharedAddresses: 1,
+      comeInWithPlan: 1,
     });
     // The same through the operator's dry run, which writes nothing.
     const path = join(dir, "blocked.jsonl");
@@ -1208,6 +1230,7 @@ void test("blocked addresses: a living account there comes in, and every doubt k
       ...loaded.counts,
       blocked,
       sharedAddresses: 1,
+      comeInWithPlan: 1,
       writes: 0,
     });
     // Without the capture time nobody can say which blocks are older than the export.
@@ -1216,6 +1239,23 @@ void test("blocked addresses: a living account there comes in, and every doubt k
     assert.notEqual(unpinned.status, 0);
     assert.match(unpinned.stderr, /manifest_unpinned/);
     assert.deepEqual([await indexRows(), await runs()], stored);
+
+    // A mark of another key can't be compared, so the load refuses, and its dry run too.
+    await db.query(
+      "INSERT INTO egghead_LegacyIdentityErasure (railsIdHmac, keyFingerprint) VALUES (?, ?)",
+      ["e".repeat(64), "f".repeat(64)],
+    );
+    await assert.rejects(
+      previewLegacyIdentityLoad(db, loaded, captured),
+      /index_marker_key_mismatch/,
+    );
+    const foreign = runLoader(["--file", path, ...pinned, "--confirm-target", target], loaderEnv);
+    logs.push(foreign.stdout, foreign.stderr);
+    assert.equal(foreign.status, 1);
+    assert.match(foreign.stderr, /index_marker_key_mismatch/);
+    await db.query("DELETE FROM egghead_LegacyIdentityErasure WHERE keyFingerprint = ?", [
+      "f".repeat(64),
+    ]);
 
     // The load does what its dry run said, also when one address's rows are in two batches.
     await sleep(1100);
@@ -1226,8 +1266,8 @@ void test("blocked addresses: a living account there comes in, and every doubt k
       batchSize: 3,
     });
     assert.deepEqual(result.blocked, blocked);
-    assert.equal(result.erasedWithheld, 11);
-    assert.equal(result.stamped, loaded.rows.length - 11);
+    assert.equal(result.erasedWithheld, 15);
+    assert.equal(result.stamped, loaded.rows.length - 15);
     const run = result.runId;
     const written = new Set(
       (await indexRows()).filter((row) => row.sourceRunId === run).map((row) => row.emailHmac),

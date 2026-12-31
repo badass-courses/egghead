@@ -3,6 +3,7 @@ import { DO_NOT_CONTACT_SOURCE, erasureSuppression } from "../db/erasure-suppres
 import { verificationTokens } from "../db/schema";
 import type { getMembershipDatabase } from "../subscriptions/database";
 import type { Transaction } from "../subscriptions/store";
+import { exportIsAfterBlock } from "./legacy-identity-index";
 
 // The block on an address, for the person who reads its mail. Somebody can have had an
 // account deleted and still have, or want, another one with the same address. Who they are
@@ -25,18 +26,31 @@ type Row = {
  * link names the block it was made for and lifts no other. */
 const markOf = (row: Row) => `${row.createdAt.getTime()}.${row.reErasedAt?.getTime() ?? 0}`;
 
-/** The mark of a block that its owner may lift. Null when the address isn't blocked, and for
+/** The latest deletion that the block is from. */
+const blockedAt = (row: Row) => Math.max(row.createdAt.getTime(), row.reErasedAt?.getTime() ?? 0);
+
+/** An account that the old site lists at the address, and when that list was taken. */
+export type OldAccount = {
+  readonly railsUserId: string;
+  readonly capturedAt: number | null;
+  /** No other one is listed there. */
+  readonly only: boolean;
+};
+
+/** The block that an address's owner may lift. Null when the address isn't blocked, and for
  * somebody who asked never to be contacted. */
 export async function liftableBlock(
   db: ReturnType<typeof getMembershipDatabase>,
   hmac: string,
-): Promise<string | null> {
+): Promise<{ readonly mark: string; readonly at: number } | null> {
   const [row] = await db
     .select(columns)
     .from(erasureSuppression)
     .where(eq(erasureSuppression.hmac, hmac))
     .limit(1);
-  return row && row.liftedAt === null && row.source !== DO_NOT_CONTACT_SOURCE ? markOf(row) : null;
+  return row && row.liftedAt === null && row.source !== DO_NOT_CONTACT_SOURCE
+    ? { mark: markOf(row), at: blockedAt(row) }
+    : null;
 }
 
 /**
@@ -45,24 +59,25 @@ export async function liftableBlock(
  * nothing written, when there is no such block any more: deleted again since, never to be
  * contacted, or gone. The caller then rolls back.
  *
- * `theirs`: the account at the address surely belongs to whoever reads its mail. Without
- * that nothing is lifted. An address that is open already asks for no more than the ordinary
- * sign-in email does.
+ * `account`: whose the account at the address is. "first" was made by this very press and has
+ * no old number, so it's theirs. One with an old number is theirs only if the old site still
+ * listed it here after the block. Any other, null, is what is left of the deleted one, and
+ * nothing is lifted for it. An address that is open already asks for no more than the
+ * ordinary sign-in email does.
  *
- * `railsUserId` is the one old account that surely is theirs. Only then does the lift count
- * for the import and for mail about an old plan (access/account-lift.ts).
+ * The lift names the old account when it's the only one here. Only then does it count for the
+ * import and for mail about an old plan (access/account-lift.ts).
  */
 export async function liftBlock(
   tx: Transaction,
   input: {
     readonly hmac: string;
     readonly mark: string;
-    readonly theirs: boolean;
-    readonly railsUserId: string | null;
+    readonly account: "first" | OldAccount | null;
     readonly now: Date;
   },
 ): Promise<"lifted" | "open" | null> {
-  const { hmac, mark, theirs, railsUserId, now } = input;
+  const { hmac, mark, account, now } = input;
   const [row] = await tx
     .select(columns)
     .from(erasureSuppression)
@@ -74,7 +89,9 @@ export async function liftBlock(
   // A lift counts only when it is later than the deletion, everywhere it is read.
   if (row.reErasedAt !== null && row.reErasedAt.getTime() >= since.getTime()) return null;
   if (row.liftedAt !== null) return "open";
-  if (!theirs) return null;
+  if (account === null) return null;
+  if (account !== "first" && !exportIsAfterBlock(account.capturedAt, blockedAt(row))) return null;
+  const railsUserId = account !== "first" && account.only ? account.railsUserId : null;
   const [result] = await tx
     .update(erasureSuppression)
     .set({

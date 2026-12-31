@@ -2,7 +2,7 @@
 // process and prints counts only, without opening a database.
 // A dry run with --manifest, --expect-manifest-sha256 and --confirm-target also reads the
 // block list and the deletion marks, in a read-only transaction, and prints what the load
-// would do with rows of blocked addresses (`blocked`, `sharedAddresses`).
+// would do with rows of blocked addresses (`blocked`, `sharedAddresses`, `comeInWithPlan`).
 // --apply needs EGGHEAD_LEGACY_IDENTITY_LOAD_APPROVED=true, --expect-sha256
 // matching the pinned export file, and --confirm-target user@host:port/database
 // matching both DATABASE_URL and the connected schema. It records a run marker,

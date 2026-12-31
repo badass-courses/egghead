@@ -152,6 +152,8 @@ type IndexResult =
       readonly hits: readonly LegacyIdentityHit[];
       /** The setting names this index's load: a mark is as old as the last load. */
       readonly sealed: boolean;
+      /** The load that counts. Every hit is from it or a later one. */
+      readonly runSeq: number;
     };
 
 /** The setting is there and seals nothing: a typo, a load that never finished, or
@@ -195,11 +197,14 @@ export async function readIndex(
       return { kind: "unavailable", cause: "key_mismatch" };
     failure = "lookup_failed";
     const hits = await readers.legacyIndex.lookup(emailNormalized, run.seq);
-    if (!sealed || !readers.seal || hits.length === 0) return { kind: "hits", hits, sealed };
+    const runSeq = run.seq;
+    if (!sealed || !readers.seal || hits.length === 0)
+      return { kind: "hits", hits, sealed, runSeq };
     // No load comes any more to take a member off the address they left. Once it is
     // somebody else's, their row says nothing about whoever has it now.
     const released = await readers.seal.releasedRailsIds(emailNormalized);
-    return { kind: "hits", hits: hits.filter((hit) => !released.has(hit.railsUserId)), sealed };
+    const theirs = hits.filter((hit) => !released.has(hit.railsUserId));
+    return { kind: "hits", hits: theirs, sealed, runSeq };
   } catch {
     // Only the stage is safe to report. Driver errors can include query values.
     return { kind: "unavailable", cause: failure };
@@ -289,13 +294,16 @@ export function routeBehindBlock(
   return resolveMembershipIdentity(input, { ...readers, isSuppressed: async () => false });
 }
 
-/** Every old account the index lists at this address, or null when it can't say. */
+/** Every old account the index lists at this address and the load that says so, or null when
+ * the index can't be used. */
 export async function oldAccountsAt(
   input: { readonly emailNormalized: string; readonly now: number },
   readers: SignupRouteReaders,
-): Promise<ReadonlySet<string> | null> {
+): Promise<{ readonly ids: ReadonlySet<string>; readonly runSeq: number } | null> {
   const index = await readIndex(readers, input.emailNormalized, input.now);
-  return index.kind === "hits" ? new Set(index.hits.map((hit) => hit.railsUserId)) : null;
+  return index.kind === "hits"
+    ? { ids: new Set(index.hits.map((hit) => hit.railsUserId)), runSeq: index.runSeq }
+    : null;
 }
 
 /** For the starts that answer by email: an old plan that couldn't be read is a route
