@@ -475,16 +475,21 @@ it.each([{ topic_5: false }, { topic_6: "false", topic_5: true }])(
   },
 );
 
-it.each([1, 300])("accepts a direct refusal %i seconds ahead at our own time", async (ahead) => {
+it.each([1, 300])("checks the profile for a direct refusal %i seconds ahead", async (ahead) => {
   vi.spyOn(Date, "now").mockReturnValue(base.timestamp * 1000 + 900);
-  expect((await POST(signed({ ...direct, timestamp: base.timestamp + ahead }))).status).toBe(200);
+  const report = { ...direct, timestamp: base.timestamp + ahead };
+  expect((await POST(signed(report))).status).toBe(200);
+  expect(api.save).not.toHaveBeenCalled();
+  api.fetch.mockResolvedValueOnce(attributes(on)).mockResolvedValueOnce(attributes(off));
+  const sleep = vi.fn();
+  expect(await runJob(sleep)).toBe("saved");
+  expect(sleep).toHaveBeenCalledExactlyOnceWith("Wait for the profile", "10m");
+  expect(api.fetch).toHaveBeenCalledTimes(2);
   expect(api.save).toHaveBeenCalledExactlyOnceWith(
     {},
-    expect.objectContaining({ time: base.timestamp, direct: true }),
-    expect.any(AbortSignal),
-    { afterCommit: api.after },
+    expect.objectContaining({ key: key(report), time: null, kind: "preferences" }),
   );
-  expect(api.send).not.toHaveBeenCalled();
+  expect(api.alarm).not.toHaveBeenCalled();
 });
 
 it.each([null, "bad", base.timestamp + 301])(
@@ -656,6 +661,26 @@ it("alerts on a split decision and keeps checking the pending restart", async ()
   expect(api.alarm).toHaveBeenCalledExactlyOnceWith(
     expect.stringContaining("marketing-report-conflict event=test-notice"),
   );
+});
+
+it("counts a partial topic once when another profile needs a restart check", async () => {
+  const partial = () =>
+    Response.json({
+      customer: {
+        id: contact,
+        identifiers: { cio_id: "other" },
+        attributes: { cio_subscription_preferences: { topics: { topic_5: false } } },
+      },
+    });
+  api.fetch
+    .mockResolvedValueOnce(partial())
+    .mockResolvedValueOnce(attributes(off))
+    .mockResolvedValueOnce(partial())
+    .mockResolvedValueOnce(attributes(off));
+  api.save.mockResolvedValueOnce("conflict-recheck").mockResolvedValueOnce("conflict");
+  await POST(signed(preferences));
+  expect(await runJob(vi.fn())).toBe("conflict");
+  expect(api.info).toHaveBeenCalledExactlyOnceWith("marketing_report count=1 partial_topics");
 });
 
 it("checks the reported profile even when the contact returns a different enabled one", async () => {

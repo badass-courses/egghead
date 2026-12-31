@@ -36,10 +36,10 @@ export function reportAddress(value: unknown) {
 function eventTime(value: unknown) {
   const stamp = text(value);
   const seconds = Number(stamp);
-  const now = Math.floor(Date.now() / 1000);
-  // Allow a small clock difference without dating a refusal in the future.
-  return /^\d+$/.test(stamp) && seconds >= Date.UTC(2015, 0, 1) / 1000 && seconds <= now + 5 * 60
-    ? Math.min(seconds, now)
+  return /^\d+$/.test(stamp) &&
+    seconds >= Date.UTC(2015, 0, 1) / 1000 &&
+    seconds <= Math.floor(Date.now() / 1000)
+    ? seconds
     : null;
 }
 

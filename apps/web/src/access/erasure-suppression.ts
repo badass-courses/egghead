@@ -48,7 +48,7 @@ export function runtimeSuppressionCheck(
 }
 
 /** Lifted, not erased again, and never someone who asked not to be contacted. */
-const openAgain = and(
+export const openAgain = and(
   ne(erasureSuppression.source, DO_NOT_CONTACT_SOURCE),
   isNotNull(erasureSuppression.liftedAt),
   or(

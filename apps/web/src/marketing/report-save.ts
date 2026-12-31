@@ -7,12 +7,15 @@ import {
 import { normalizeSuppressionEmail, suppressionHmac } from "@egghead/core/erasure-suppression";
 import { eq, inArray, sql } from "drizzle-orm";
 import type { MySql2Database } from "drizzle-orm/mysql2";
+import { openAgain } from "../access/erasure-suppression";
 import { reportSources, type ProfileChoice } from "../coursebuilder/customer-io";
+import { erasureSuppression } from "../db/erasure-suppression";
 import { marketingOptOut as stops } from "../db/marketing-opt-out";
 import { users } from "../db/schema";
 import { mapInOrder } from "../subscriptions/grants/in-order";
 import { checkMarker } from "./marker";
 import {
+  blockKey,
   erased,
   eventDigest,
   marketingEnabled,
@@ -144,12 +147,22 @@ async function save(
   });
   // A report can arrive while erasure holds the member lock. Check the
   // whole report before saving any identifier or dispatching a replay.
-  const blocks = await mapInOrder(emails, (email) => erased(tx, email));
-  if (blocks.some(Boolean)) return "blocked";
-  await mapInOrder(emails, async (email) => {
+  const blocks = await mapInOrder(emails, async (email) => {
+    const hash = await suppressionHmac(email, blockKey());
+    const [block] = await tx
+      .select({ lifted: sql`${openAgain}`.mapWith(Number) })
+      .from(erasureSuppression)
+      .where(eq(erasureSuppression.hmac, hash))
+      .for("share");
+    const owners = mailboxes.get(email);
+    // A returning member can refuse by contact or profile. A lift never
+    // puts this address back in the marketing list.
+    if (block) return block.lifted !== 1 || !owners?.length;
     const address: Target = { kind: "address", identifier: await suppressionHmac(email, key) };
-    mailboxes.get(email)?.push(address);
+    owners?.push(address);
+    return false;
   });
+  if (blocks.some(Boolean)) return "blocked";
   const scope = [...ids, ...[...mailboxes.values()].flat()];
   // Account rows only help find clicks. A report cannot establish ownership.
   const targets = scope.filter((target) => target.kind !== "user");

@@ -13,6 +13,7 @@ import { drizzle } from "drizzle-orm/mysql2";
 import { saveMarketingOptOut } from "../apps/web/src/marketing/opt-out";
 import { parseReport } from "../apps/web/src/marketing/report";
 import { saveReport } from "../apps/web/src/marketing/report-save";
+import { liftColumns } from "./marketing-lift-fixture";
 import { copyAddressRefusals, copyAtSignup } from "../apps/web/src/marketing/copy";
 import { releaseMarketing } from "./member-email-change-marketing";
 import { z } from "zod";
@@ -7957,6 +7958,7 @@ const plannedChoices = async (file: string) =>
 
 void test("a marketing report waiting for erasure leaves the person and profile erased", async () =>
   fixture(async (f) => {
+    await f.db.query(liftColumns);
     await savedChoicesTarget(f);
     await seedRefusals(f, [
       ["owner", "stop", "user", "target"],

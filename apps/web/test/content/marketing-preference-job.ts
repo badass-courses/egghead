@@ -14,6 +14,9 @@ export function runPreferenceJob(report: Report, duringWait: () => Promise<void>
         data: { payload: sealPreference(report), reference: report.reference },
       },
     ],
-    steps: [{ id: "Wait for the profile", handler: duringWait }],
+    steps: [
+      { id: "Wait for the profile", handler: duringWait },
+      { id: "Wait for the restart", handler: duringWait },
+    ],
   }).execute();
 }

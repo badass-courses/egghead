@@ -27,18 +27,22 @@ export async function checkPreference(payload: string, after?: "recheck" | "awai
     // Either notice can arrive before the profile changes. Count partial
     // choices on the deciding read so the wait doesn't count them twice.
     if (current.status === "unchanged" && !after) return "awaiting-refusal";
-    if (current.partial) console.info("marketing_report count=1 partial_topics");
+    const result =
+      current.status === "refused"
+        ? await saveReport(getEggheadDatabase(), current.report)
+        : "unchanged";
+    if (result === "conflict-recheck") {
+      reportAlert("conflict", report);
+      return "recheck";
+    }
+    if (current.partial && result !== "recheck")
+      console.info("marketing_report count=1 partial_topics");
     if (current.status === "unchanged") {
       const expected = report.kind === "refusal" && after === "awaiting-refusal";
       const prior = expected ? await recordedReport(getEggheadDatabase(), report.key) : undefined;
       if (current.conflict || prior === "conflict") reportAlert("conflict", report);
       else if (expected && !prior) reportAlert("unsubscribe-unconfirmed", report);
       return prior ?? "unchanged";
-    }
-    const result = await saveReport(getEggheadDatabase(), current.report);
-    if (result === "conflict-recheck") {
-      reportAlert("conflict", report);
-      return "recheck";
     }
     if (result === "conflict" || result === "blocked") reportAlert(result, report);
     return result;
