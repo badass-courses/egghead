@@ -73,7 +73,12 @@ For a lift from a sign-in, also find the Rails account that has the address now,
 - Rails has replaced its address with `user_<its own id>_…`, or
 - there is a `user.deletion_started` for its id. It counts whether or not a `user.deletion_completed` follows: a deletion that got stuck has only the start. It doesn't count if `user.deletion_refused` follows.
 
-One exception, only for a lift from a sign-in: a deletion that finished before `liftedAt` is the one the person came back from. It isn't a match.
+Two exceptions, both only for a lift from a sign-in:
+
+- **A deletion that finished before `liftedAt`** is the one the person came back from. It isn't a match.
+- **The person has a first account here, and it isn't the old one.** That is so when the lift names no Rails account (`railsReturnedUserId` is empty) and the member at the address has no Rails id. They pressed a button that said nothing about an old account, and they may be paying on the new one. **Never re-arm such a row on a match alone.** That would lock them out of what they pay for, and the button doesn't let an account without a Rails id back in.
+  - The deletion started before `liftedAt`, finished or stuck: it isn't a match. Record it with the date.
+  - It started later: report it the same day like a match, and say that there is a newer account here. Somebody asks the person which account they mean. Re-arm only when they mean this one too.
 
 **A lift from a sign-in can be unresolved, which isn't clean.** That is so whenever there is no match and no Rails account has the address now. It includes a row with no member here, and a member whose Rails account now has a different address. Report it the same day to whoever owns the lifts. They find out whether a newer Rails account existed. Don't re-arm on this alone.
 
@@ -85,7 +90,7 @@ Search by account id, with no start date. Rails no longer writes the address on 
 
 A new opt-out alone isn't a match: an ordinary unsubscribe writes one too. A deletion may not write one at all, because the earlier one is still active. The comparison can list a new one for somebody to look at. Leave out only the one the deleted account itself wrote (`user_type = 'User'` and its own id).
 
-Report a match the same day to whoever handles support and to whoever owns the lifts. Then re-arm the address with a [custodian's receipt](#explicit-approved-re-arm).
+Report a match the same day to whoever handles support and to whoever owns the lifts. Then re-arm the address with a [custodian's receipt](#explicit-approved-re-arm), unless it is a first account, as above.
 
 ## Two kinds of lift
 

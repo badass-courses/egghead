@@ -1103,6 +1103,31 @@ void test("erasure fence: a refresh never writes an address with an unlifted tom
   }
 });
 
+/** Everything the server was asked on other connections while `work` ran. */
+async function askedDuring<T>(work: () => T) {
+  const asked = z.array(z.object({ statement: z.string() }));
+  const setting = z.array(z.object({ enabled: z.number(), output: z.string() })).length(1);
+  const [found] = await db.query(
+    "SELECT @@GLOBAL.general_log AS enabled, @@GLOBAL.log_output AS output",
+  );
+  const old = setting.parse(found)[0];
+  await db.query("SET GLOBAL log_output = 'TABLE'");
+  await db.query("SET GLOBAL general_log = 1");
+  const [now] = await db.query("SELECT CAST(NOW(6) AS CHAR) AS statement");
+  let result;
+  try {
+    result = work();
+  } finally {
+    await db.query("SET GLOBAL general_log = ?", [old?.enabled ?? 0]);
+    await db.query("SET GLOBAL log_output = ?", [old?.output ?? "FILE"]);
+  }
+  const [rows] = await db.query(
+    "SELECT CONVERT(argument USING utf8mb4) AS statement FROM mysql.general_log WHERE command_type IN ('Query', 'Execute') AND event_time >= ? AND thread_id <> CONNECTION_ID() ORDER BY event_time",
+    [asked.parse(now)[0]?.statement],
+  );
+  return { result, asked: asked.parse(rows).map(({ statement }) => statement) };
+}
+
 const blockedAt = (name: string) => `blocked.${name}@example.test`;
 void test("blocked addresses: a living account there comes in, and every doubt keeps it out", async () => {
   const key = await legacyIdentityKey(keys);
@@ -1184,7 +1209,7 @@ void test("blocked addresses: a living account there comes in, and every doubt k
       email: blockedAt(name),
       // One of those who come in, and one who doesn't.
       hasLiveRailsSubscription:
-        name === "confirmed" || name === "began" || name.startsWith("plan-"),
+        name === "confirmed" || name === "began" || /^(plan|moved)-/.test(name),
       ...(Array.isArray(fields) ? fields[account] : fields),
     })),
   );
@@ -1217,6 +1242,7 @@ void test("blocked addresses: a living account there comes in, and every doubt k
       sharedAddresses: 1,
       // Accounts, not rows.
       comeInWithPlan: 2,
+      stayOutWithPlan: 2,
     });
     // The same through the operator's dry run, which writes nothing.
     const path = join(dir, "blocked.jsonl");
@@ -1230,8 +1256,19 @@ void test("blocked addresses: a living account there comes in, and every doubt k
       "--expect-manifest-sha256",
       exportFileSha256(readFileSync(manifest)),
     ];
-    const dry = runLoader(["--file", path, ...pinned, "--confirm-target", target], loaderEnv);
-    logs.push(dry.stdout, dry.stderr);
+    const dryRun = () => {
+      const dry = runLoader(["--file", path, ...pinned, "--confirm-target", target], loaderEnv);
+      logs.push(dry.stdout, dry.stderr);
+      return dry;
+    };
+    const { result: dry, asked } = await askedDuring(dryRun);
+    // A whole load takes minutes, and PlanetScale ends a transaction after 20 seconds. So
+    // there is none, and nothing but reads.
+    assert.ok(asked.some((sql) => sql.includes("egghead_ErasureSuppression")));
+    assert.deepEqual(
+      asked.filter((sql) => !/^SELECT /i.test(sql) || / FOR (SHARE|UPDATE)/i.test(sql)),
+      [],
+    );
     assert.equal(dry.status, 0, dry.stderr);
     assert.deepEqual(JSON.parse(dry.stdout), {
       mode: "dry-run",
@@ -1240,6 +1277,7 @@ void test("blocked addresses: a living account there comes in, and every doubt k
       blocked,
       sharedAddresses: 1,
       comeInWithPlan: 2,
+      stayOutWithPlan: 2,
       writes: 0,
     });
     // Without the capture time nobody can say which blocks are older than the export.
@@ -1248,6 +1286,15 @@ void test("blocked addresses: a living account there comes in, and every doubt k
     assert.notEqual(unpinned.status, 0);
     assert.match(unpinned.stderr, /manifest_unpinned/);
     assert.deepEqual([await indexRows(), await runs()], stored);
+
+    // What the database had against it is a number, and nothing else.
+    await db.query("RENAME TABLE egghead_ErasureSuppression TO elsewhere");
+    const lost = dryRun();
+    await db.query("RENAME TABLE elsewhere TO egghead_ErasureSuppression");
+    assert.deepEqual(
+      [lost.status, lost.stdout, lost.stderr.trim()],
+      [1, "", "legacy_identity_load_failed: index_preview_failed (database error 1146)"],
+    );
 
     // A mark of another key can't be compared, so the load refuses, and its dry run too.
     await db.query(
@@ -1258,8 +1305,7 @@ void test("blocked addresses: a living account there comes in, and every doubt k
       previewLegacyIdentityLoad(db, loaded, captured),
       /index_marker_key_mismatch/,
     );
-    const foreign = runLoader(["--file", path, ...pinned, "--confirm-target", target], loaderEnv);
-    logs.push(foreign.stdout, foreign.stderr);
+    const foreign = dryRun();
     assert.equal(foreign.status, 1);
     assert.match(foreign.stderr, /index_marker_key_mismatch/);
     await db.query("DELETE FROM egghead_LegacyIdentityErasure WHERE keyFingerprint = ?", [

@@ -41,6 +41,7 @@ import {
   exportFileSha256,
   parseLegacyIdentityExport,
   planLegacyIdentityLoad,
+  previewLegacyIdentityLoad,
 } from "../apps/web/src/signup/legacy-identity-load";
 import {
   LEGACY_INDEX_MAX_AGE_MS,
@@ -1253,6 +1254,47 @@ void test("an account named twice stays out when either line says a deletion may
       started({ canContact: true, ownOptOut: true }, paying),
     ]),
     [["no"], ["notStated"], ["notStated"], ["contactOff"], ["contactOff"], ["ownOptOut"]],
+  );
+});
+
+void test("of a driver error only its number comes out, and only a real one", async () => {
+  const plan = await planLegacyIdentityLoad(
+    parseLegacyIdentityExport(exportLines()),
+    await legacyIdentityKey(env),
+    SUPPRESSION_KEY,
+  );
+  const failure = async (errno: unknown) => {
+    const client: SqlQueryClient = {
+      query: async () => {
+        throw Object.assign(driverError(), { errno });
+      },
+    };
+    const said = async (work: Promise<unknown>) => {
+      const error = await work.then(
+        () => null,
+        (reason: unknown) => reason,
+      );
+      assert.ok(error instanceof Error);
+      assert.ok(![LEAK, LEAK_HMAC, "ER_SYNTHETIC"].some((text) => error.stack?.includes(text)));
+      return error.message;
+    };
+    return [
+      await said(legacyIdentityIndexReader(client).newestCompletedRun()),
+      await said(previewLegacyIdentityLoad(client, plan, NOW)),
+    ];
+  };
+  const read = "legacy_identity_store_failed: index_run_read_failed";
+  const preview = "legacy_identity_load_failed: index_preview_failed";
+  const number = " (database error 1105)";
+  assert.deepEqual(await failure(1105), [read + number, preview + number]);
+  // Node's own network errors have a negative one.
+  await mapInOrder([undefined, null, LEAK, "1105", 7001, -111, 11.5, 1e9], async (errno) =>
+    assert.deepEqual(
+      await failure(errno),
+      errno === 7001
+        ? [`${read} (database error 7001)`, `${preview} (database error 7001)`]
+        : [read, preview],
+    ),
   );
 });
 

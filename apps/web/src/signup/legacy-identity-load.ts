@@ -14,11 +14,13 @@ import {
   LegacyIdentityStoreFailed,
   NO_BLOCKED_ROWS,
   addBlockedCounts,
+  asErrorNumber,
   isLegacyIdentityStoreCode,
   legacyIdentityIndexWriter,
   legacyIdentityRunId,
   parseRailsUserId,
   previewBlockedRows,
+  withErrorNumber,
   type LegacyIdentityRow,
   type LegacyIdentityStoreCode,
   type SqlQueryClient,
@@ -302,11 +304,14 @@ export async function planMarkerRotation(input: {
 /** A writer failure during apply, as a fixed code. Whatever the writer threw
  * (a driver error, a test double, an error quoting an address) is dropped: no
  * message text, no cause. Only a genuine store failure with a known code keeps
- * that code; anything else is `writer_failed`.
+ * that code and the database's error number; anything else is `writer_failed`.
  */
 export class LegacyIdentityLoadFailed extends Error {
-  constructor(readonly code: LegacyIdentityStoreCode | "writer_failed") {
-    super(`legacy_identity_load_failed: ${code}`);
+  constructor(
+    readonly code: LegacyIdentityStoreCode | "writer_failed",
+    readonly databaseError: number | null = null,
+  ) {
+    super(`legacy_identity_load_failed: ${withErrorNumber(code, databaseError)}`);
     this.name = "LegacyIdentityLoadFailed";
   }
 }
@@ -319,13 +324,23 @@ async function writerStep<T>(work: () => Promise<T>): Promise<T> {
       throw new LegacyIdentityLoadFailed("writer_failed");
     // Read once: the checked value is the value used.
     const code: unknown = error.code;
-    throw new LegacyIdentityLoadFailed(isLegacyIdentityStoreCode(code) ? code : "writer_failed");
+    if (!isLegacyIdentityStoreCode(code)) throw new LegacyIdentityLoadFailed("writer_failed");
+    throw new LegacyIdentityLoadFailed(code, asErrorNumber(error.databaseError));
   }
 }
 
+/** One account can have several rows. */
+const accountsWithPlan = (rows: readonly LegacyIdentityRow[]) =>
+  new Set(rows.filter((row) => row.hasLiveRailsSubscription).map((row) => row.railsUserId)).size;
+
 /** What a load of this plan would do at blocked addresses, in numbers only. It reads and
- * writes nothing. `sharedAddresses` are those where more than one account would come in, and
- * `comeInWithPlan` counts the accounts that would come in marked with a running old plan. */
+ * writes nothing. The numbers aren't from one single moment: the load decides every row
+ * again, under its lock.
+ *
+ * `sharedAddresses` are those where more than one account would come in. `comeInWithPlan`
+ * counts the accounts that would come in marked with a running old plan, and
+ * `stayOutWithPlan` those that wouldn't: then the index can't tell a checkout about the
+ * plan, and only Stripe can, if it has the same address. */
 export async function previewLegacyIdentityLoad(
   client: SqlQueryClient,
   plan: LegacyIdentityLoadPlan,
@@ -345,9 +360,8 @@ export async function previewLegacyIdentityLoad(
   return {
     blocked,
     sharedAddresses: [...accounts.values()].filter((count) => count > 1).length,
-    comeInWithPlan: new Set(
-      comeIn.filter((row) => row.hasLiveRailsSubscription).map((row) => row.railsUserId),
-    ).size,
+    comeInWithPlan: accountsWithPlan(comeIn),
+    stayOutWithPlan: accountsWithPlan(batches.flatMap((batch) => batch.stayOut)),
   };
 }
 

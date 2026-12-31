@@ -514,6 +514,10 @@ void test("somebody back with a first account and a plan is never deleted for th
     const paid = [["paid", "NATIVE_REQUEST_INELIGIBLE"]];
     assert.deepEqual(await groups(requests, old, "active"), paid);
     assert.deepEqual(await groups(requests, old, "canceled"), paid);
+    // Nobody asked here, and the old account is still there.
+    const stillThere = [["erasure-time-unknown"]];
+    assert.deepEqual(await groups([], old, "active"), stillThere);
+    assert.deepEqual(await groups([], old, "canceled"), stillThere);
     // The old site finished its deletion after all. Nothing says that this one came from it.
     const gone = railsAccount("101", deletedInRails);
     const unclear = [["held: unresolved coverage", "binding_unclear"]];
@@ -525,6 +529,16 @@ void test("somebody back with a first account and a plan is never deleted for th
     const own = [await w.request(HERE)];
     assert.deepEqual(await groups(own, nobody, "active"), paid);
     assert.deepEqual(await groups(own, nobody, "canceled"), paid);
+
+    // They pressed the button and never bought. Nor is that one the old one.
+    await sequence(["Subscription", "MerchantSubscription", "MerchantCustomer"], async (table) => {
+      await w.db.query(`DELETE FROM egghead_${table}`);
+    });
+    assert.deepEqual(await groups([], old, "none"), stillThere);
+    assert.deepEqual(await groups([], gone, "none"), unclear);
+    assert.deepEqual(await groups(requests, old, "none"), [
+      ["returned", "NATIVE_REQUEST_INELIGIBLE"],
+    ]);
     assert.equal((await queryRows(w.db, "SELECT id FROM egghead_User")).length, 1);
   }));
 

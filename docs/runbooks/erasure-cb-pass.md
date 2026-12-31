@@ -1026,12 +1026,13 @@ The load counts why a row at a blocked address stays out, in `blocked`:
 
 **One doubt keeps every account at the address out.** Otherwise the index would show a single, clean account there. If a file has the same account on two lines, a doubt on one counts for both. The reason is then the same for all of them.
 
-**Look at these numbers before the load.** The dry run prints them, with two more:
+**Look at these numbers before the load.** The dry run prints them, with three more:
 
 - `sharedAddresses`: the blocked addresses where more than one account would come in.
 - `comeInWithPlan`: accounts that would come in marked as still paying on the old site (`hasLiveRailsSubscription`). They get no link at sign-in and can't buy, so check every one. **The export needs the same check of that mark against Stripe as every daily load.** Without it, people whose plan is long over stay locked out.
+- `stayOutWithPlan`: accounts at blocked addresses that stay out, marked the same way. **Look at every one before `EGGHEAD_BLOCKED_PEOPLE_BACK` goes on, and whenever the number isn't 0 later.** The site doesn't know these accounts. If their owner buys with a first account, only Stripe can say that the old plan still runs, and only if its customer has the same address.
 
-The dry run also refuses where the load would, such as at a deletion mark under another key. It needs the load's own manifest arguments and a target, reads in a read-only transaction and writes nothing:
+The dry run also refuses where the load would, such as at a deletion mark under another key. It needs the load's own manifest arguments and a target, and it only reads. It keeps no transaction open, because it takes minutes and PlanetScale ends one after 20 seconds. So its numbers aren't from one single moment; the load decides every row again under its lock. If the database refuses, the error ends with its number, `(database error 1105)` for a transaction that PlanetScale ended:
 
 ```sh
 node --import tsx scripts/legacy-identity-index.ts --file <export> \

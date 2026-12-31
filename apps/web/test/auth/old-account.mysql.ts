@@ -231,7 +231,10 @@ async function press(link = links.at(-1)) {
       method: "POST",
       headers: { origin: BASE, "content-type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({
-        a: sealedAddressIn(hash) ?? "",
+        // An ordinary sign-in link has a token, and one of ours the sealed address.
+        ...(searchParams.has("t")
+          ? { t: searchParams.get("t") ?? "" }
+          : { a: sealedAddressIn(hash) ?? "" }),
         next: searchParams.get("next") ?? "",
       }),
     }),
@@ -1077,8 +1080,13 @@ describe("whose account a blocked address leads to", () => {
     expect(links).toHaveLength(mailed);
     await startBuying();
     expect(subjects.slice(mailed)).toEqual([BUYING]);
-    await press();
-    expect({ ...(await state()), sessions: [] }).toEqual({ ...before, sessions: [] });
+    await admin.query("DELETE FROM egghead_Session");
+    expect(await press()).toBe(BASE + PLAN);
+    expect(await state()).toEqual({
+      ...before,
+      users: [expect.objectContaining({ id: first?.["id"], legacyRailsUserId: null })],
+      sessions: [{ userId: first?.["id"] }],
+    });
   });
 
   it("with the list closed for good, whoever is deleted after that stays out", async () => {

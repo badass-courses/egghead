@@ -10,6 +10,7 @@ import {
 import {
   LegacyIdentityStoreFailed,
   assertSourceRunId,
+  databaseErrorNumber,
   parseRailsUserId,
   type RailsUserId,
   type SqlQueryClient,
@@ -156,7 +157,7 @@ const totals = z
   .transform(([row]) => row ?? { total: 0, part: 0 });
 
 /** Works in one snapshot that can't write. A driver error can quote what it was given, so
- * none comes out. */
+ * only its number comes out. */
 async function readOnly<T>(db: SqlQueryClient, work: () => Promise<T>): Promise<T> {
   try {
     await db.query("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY");
@@ -165,8 +166,8 @@ async function readOnly<T>(db: SqlQueryClient, work: () => Promise<T>): Promise<
     } finally {
       await db.query("ROLLBACK");
     }
-  } catch {
-    throw new LegacyIdentityStoreFailed("index_run_read_failed");
+  } catch (error) {
+    throw new LegacyIdentityStoreFailed("index_run_read_failed", databaseErrorNumber(error));
   }
 }
 
