@@ -836,7 +836,27 @@ for (const route of ["same", "twice", "unrecorded", "stranger", "other owner", "
   });
 }
 
-void test("a profile linked through a different member's page press stays separate", async (t) => {
+void test("a mail link still stops its exact profile after the earlier member has moved", async (t) => {
+  const { people, writes } = provider(t);
+  await unsubscribe(db, contact, "member");
+  const member = (await rows()).find((r) => r.kind === "user");
+  assert.ok(member && people[0]);
+  assert.equal(await deliverRefusal(db, { refusalId: member.id }), "delivered");
+  await pool.query(
+    "UPDATE egghead_MarketingOptOut SET endedAt=NOW(3),endReason='click' WHERE kind<>'key'",
+  );
+  await pool.execute("UPDATE egghead_User SET email=? WHERE id='member'", [today]);
+  await move("member", email, today);
+  people[0].unsubscribed = false;
+  jobs.length = 0;
+  assert.equal(await deliverRefusal(db, await visit()), "delivered");
+  assert.deepEqual(writes, ["profile-A", "profile-A"]);
+  const open = (await rows()).filter((r) => !r.endedAt);
+  assert.deepEqual(open.map((r) => r.kind).toSorted(), ["cio", "contact"]);
+  assert.equal((await snapshots())[0]?.refusalId, member.id);
+});
+
+void test("a member event cannot take a profile linked through another member's page press", async (t) => {
   const { writes } = provider(t);
   const prior = { eventKey: "earlier-page", refusedAt: new Date(0), endedAt: new Date(1) };
   await db.insert(stops).values([
@@ -850,14 +870,18 @@ void test("a profile linked through a different member's page press stays separa
     },
     { ...prior, id: "link", source: "customerio-link", kind: "cio", identifier: "profile-A" },
   ]);
-  assert.equal(await deliverRefusal(db, await visit()), "identity");
+  await unsubscribe(db, contact, "member");
+  const member = (await rows()).find((r) => r.kind === "user" && !r.endedAt);
+  assert.ok(member);
+  assert.equal(await deliverRefusal(db, { refusalId: member.id }), "identity");
   assert.deepEqual(writes, []);
   assert.deepEqual(await snapshots(), []);
 });
 
 for (const owner of ["member", "different", "unknown"]) {
   void test(
-    "a prior provider link to an old address requires the same locked owner: " + owner,
+    "a report with a prior provider link to an old address requires the same locked owner: " +
+      owner,
     async (t) => {
       const { writes } = provider(t);
       const common = {
@@ -874,10 +898,8 @@ for (const owner of ["member", "different", "unknown"]) {
         await db
           .insert(stops)
           .values({ ...common, id: "account", kind: "user", identifier: owner });
-      assert.equal(
-        await deliverRefusal(db, await visit()),
-        owner === "member" ? "delivered" : "identity",
-      );
+      assert.equal(await sendReport({ recipient: email, customer_id: contact }), "saved");
+      assert.equal(await deliverRefusal(db, job()), owner === "member" ? "delivered" : "identity");
       assert.deepEqual(writes, owner === "member" ? ["profile-A"] : []);
     },
   );
@@ -1095,6 +1117,39 @@ void test("an end between an unconfirmed mark and a retry raises one alert witho
     ],
   );
   assert.deepEqual(writes, ["profile-A"]);
+});
+
+void test("a report naming its own profile still alerts on an end before a retry", async (t) => {
+  const { behavior, writes } = provider(t);
+  await sendReport({ recipient: email, cio_id: "profile-A" });
+  const work = job();
+  const log = t.mock.method(console, "error", () => {});
+  behavior.onWrite = async () => {
+    behavior.onRead = async () => {
+      throw new Error("unavailable");
+    };
+  };
+  const run = await runDeliveryJob(work, async () => {
+    await pool.execute(
+      "UPDATE egghead_MarketingOptOut SET endedAt=NOW(3),endReason='click' WHERE id=?",
+      [work.refusalId],
+    );
+  });
+  assert.deepEqual(
+    (await rows()).filter((r) => r.kind === "cio").map((r) => r.source),
+    ["customerio-webhook"],
+  );
+  assert.equal(run.result, "ended-after-mark");
+  assert.deepEqual(writes, ["profile-A"]);
+  assert.deepEqual(
+    log.mock.calls.map((c) => c.arguments),
+    [
+      [
+        "marketing_delivery count=1 alert=marketing-delivery-ended-after-mark row=" +
+          work.refusalId,
+      ],
+    ],
+  );
 });
 
 void test("an end between two profiles cannot hide the first mark", async (t) => {
