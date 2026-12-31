@@ -1,6 +1,6 @@
 import { getEggheadDatabase } from "../../../db/adapter";
 import targets from "../../../old-mail/targets.json";
-import { forwardMiss } from "../../../coursebuilder/customer-io";
+import { forwardStop } from "../../../coursebuilder/customer-io";
 import { oldMail } from "../../../old-mail/handler";
 import { oldMailStops } from "../../../old-mail/stops";
 
@@ -9,7 +9,7 @@ const service = {
 
   // Only reviewed, exact, public hrefs from the export can go here.
   targets: new Set(targets),
-  forward: forwardMiss,
+  forward: forwardStop,
 };
 
 export function GET(request: Request) {

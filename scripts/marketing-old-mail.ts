@@ -3,7 +3,7 @@ import { statfs } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { inArray, sql } from "drizzle-orm";
+import { eq, inArray, sql } from "drizzle-orm";
 import { drizzle, type MySql2Database } from "drizzle-orm/mysql2";
 import { z } from "zod";
 import { erasureSuppression } from "../apps/web/src/db/erasure-suppression";
@@ -42,6 +42,7 @@ const columns = z.tuple([
 function mailing(input: string, since: string) {
   const seen = new Set<string>();
   const rows: Row[] = [];
+  const changedAddresses = new Set<string>();
   const stats = {
     unsent: 0,
     older: 0,
@@ -81,9 +82,11 @@ function mailing(input: string, since: string) {
     if (!contact) stats.addressOnly++;
     else if (same !== "1") stats.contactOnly++;
     else stats.both++;
-    rows.push(deliveryRow(id, contact, block, address, same === "1"));
+    const row = deliveryRow(id, contact, block, address, same === "1");
+    rows.push(row);
+    if (same === "0") changedAddresses.add(row.deliveryHash);
   }
-  return { rows, stats: { ...stats, input: seen.size } };
+  return { rows, changedAddresses, stats: { ...stats, input: seen.size } };
 }
 
 export async function loadDeliveries(
@@ -96,7 +99,7 @@ export async function loadDeliveries(
   if (!Number.isSafeInteger(capturedAt) || capturedAt > Date.now()) throw new Error();
   const fingerprint = await suppressionKeyFingerprint(blockKey());
   if (!marketingEnabled() || Date.now() >= expiresAt) throw new Error();
-  const { rows, stats } = mailing(input, z.iso.date().parse(since));
+  const { rows, changedAddresses, stats } = mailing(input, z.iso.date().parse(since));
   const counts = { ...stats, blocked: 0, existing: 0, pending: 0, written: 0 };
   await checkMarker(db, marketingKey());
   await sequence(
@@ -142,21 +145,34 @@ export async function loadDeliveries(
           (await (apply ? existing.for("update") : existing)).map((r) => [r.deliveryHash, r]),
         );
         const inserts: Row[] = [];
+        const changes: Row[] = [];
         for (const row of batch) {
           const previous = prior.get(row.deliveryHash);
           if (previous) {
             if (
               previous.blockHash !== row.blockHash ||
               previous.addressHash !== row.addressHash ||
-              previous.sameAddress !== row.sameAddress ||
+              (previous.sameAddress !== row.sameAddress &&
+                !(previous.sameAddress === 1 && changedAddresses.has(row.deliveryHash))) ||
               mappingContact(previous) !== mappingContact(row)
             )
               throw new Error();
-            counts.existing++;
+            if (previous.sameAddress === row.sameAddress) counts.existing++;
+            else if (excluded.has(row.blockHash)) counts.blocked++;
+            else changes.push(row);
           } else if (excluded.has(row.blockHash)) counts.blocked++;
           else inserts.push(row);
         }
         if (Date.now() >= expiresAt) throw new Error();
+        if (apply)
+          await sequence(changes, async (row) => {
+            await tx
+              .update(deliveryLinks)
+              .set({ sameAddress: 0, sealedContact: row.sealedContact })
+              .where(eq(deliveryLinks.deliveryHash, row.deliveryHash));
+            counts.written++;
+          });
+        else counts.pending += changes.length;
         if (apply && inserts.length) {
           await tx.insert(deliveryLinks).values(inserts);
           counts.written += inserts.length;

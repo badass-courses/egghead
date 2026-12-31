@@ -1,4 +1,5 @@
-import { linkTable } from "../apps/web/src/old-mail/identity";
+import { openedContacts } from "./erasure-cb-delivery-links";
+import { contactHash, linkTable } from "../apps/web/src/old-mail/identity";
 // Refusals of marketing mail (egghead_MarketingOptOut) for somebody who only ever had an
 // account on the old site, and the choices saved before we stopped their mail
 // (egghead_MarketingSavedChoice). They have no member id here, so only their address leads
@@ -177,23 +178,45 @@ export async function readDeliveryLinks(
   db: Db,
   columns: readonly Column[],
   hashes: string[],
+  key: string | null,
   lock: "" | " FOR UPDATE",
 ) {
   if (!columns.some((c) => c.table === linkTable)) return [];
-  const read = async (column: string, values: string[]) =>
-    z
-      .array(z.object({ deliveryHash: z.string(), contactHash: z.string().nullable() }))
-      .parse(
-        await queryRows(
-          db,
-          `SELECT deliveryHash,contactHash FROM ${linkTable} WHERE ${among(column, values)}${lock}`,
-          values,
-        ),
-      );
-  const rows = await read("blockHash", hashes);
-  const contacts = [...new Set(rows.flatMap((r) => r.contactHash ?? []))];
-  const others = contacts.length ? await read("contactHash", contacts) : [];
-  return [...new Set([...rows, ...others].map((r) => r.deliveryHash))].toSorted();
+  if (key === null) refuse("MARKETING_LIST_UNAVAILABLE");
+  const read = (column: string, values: string[]) =>
+    queryRows(db, `SELECT * FROM ${linkTable} WHERE ${among(column, values)}${lock}`, values);
+  const matches = await read("blockHash", hashes);
+  const contacts = openedContacts(matches);
+  const protectedHashes = new Set<string>();
+  if (contacts.length) {
+    const linked = await queryRows(
+      db,
+      `SELECT p.identifier AS contact FROM ${TABLE} p
+      JOIN ${TABLE} u ON u.eventKey=p.eventKey AND u.kind='user' AND u.originalId IS NULL
+      JOIN egghead_User m ON m.id=u.identifier
+      WHERE p.kind='contact' AND ${among("p.identifier", contacts)}${lock}`,
+      contacts,
+    );
+    const accounts = await queryRows(
+      db,
+      `SELECT legacyContactId AS contact FROM egghead_User WHERE ${among("legacyContactId", contacts)}${lock}`,
+      contacts,
+    );
+    for (const row of [...accounts, ...linked])
+      protectedHashes.add(contactHash(key, z.string().parse(row["contact"])));
+  }
+  const rows = z
+    .array(z.object({ deliveryHash: z.string(), contactHash: z.string().nullable() }))
+    .parse(matches)
+    .filter((r) => !r.contactHash || !protectedHashes.has(r.contactHash));
+  const own = [...new Set(rows.flatMap((r) => r.contactHash ?? []))];
+  const others = own.length ? await read("contactHash", own) : [];
+  return [
+    ...new Set([
+      ...rows.map((r) => r.deliveryHash),
+      ...others.map((r) => z.string().parse(r["deliveryHash"])),
+    ]),
+  ].toSorted();
 }
 
 /** Deletes exactly these. The block list has the address from then on. */

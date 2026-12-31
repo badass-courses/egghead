@@ -26,6 +26,7 @@ import {
 } from "./erasure-cb-legacy-index";
 import {
   deletedRailsIds,
+  fenceLegacyIndexWriter,
   legacyIndexAccess,
   legacyIndexMarkersPresent,
   legacyIndexRemaining,
@@ -1796,6 +1797,9 @@ export async function runCli(
           const start = monotonicNow();
           await db.beginTransaction();
           state = "open";
+          // Before even the first snapshot read. Wait for any loader or
+          // typed stop and see what it committed, also under repeatable read.
+          await fenceLegacyIndexWriter(db, legacyIndex, start + 10000);
           const match = discovery.matches.get(candidate.id);
           if (!match) refuse("TARGET_MATCH_MISSING");
           // Asked again: a mark or an account can be new since the plan.

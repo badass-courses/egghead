@@ -35,6 +35,8 @@ function content(view: View) {
 }
 
 export function page(view: View, status = 200) {
+  const formTarget =
+    view === "button" || view === "retry-button" ? "'self' https://egghead.io" : "'self'";
   const nonce = randomBytes(16).toString("base64");
   return new Response(
     `<!doctype html><html lang="en"><head><meta charset="utf-8">
@@ -49,7 +51,7 @@ export function page(view: View, status = 200) {
       headers: {
         ...headers,
         "content-type": "text/html; charset=utf-8",
-        "content-security-policy": `default-src 'none'; style-src 'nonce-${nonce}'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`,
+        "content-security-policy": `default-src 'none'; style-src 'nonce-${nonce}'; form-action ${formTarget}; base-uri 'none'; frame-ancestors 'none'`,
       },
     },
   );

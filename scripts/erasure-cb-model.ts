@@ -829,8 +829,11 @@ export async function buildPlan(input: {
         ]);
         const mine = new Set<string>();
         const theirs = new Set<string>();
-        const legacy = user["legacyContactId"];
-        if (typeof legacy === "string" && legacy) mine.add(contactHash(marketingKey, legacy));
+        for (const member of rows(snapshot, "User")) {
+          const legacy = member["legacyContactId"];
+          if (typeof legacy === "string" && legacy)
+            (member["id"] === id ? mine : theirs).add(contactHash(marketingKey, legacy));
+        }
         for (const row of stops) {
           if (row["kind"] !== "contact" || typeof row["identifier"] !== "string") continue;
           const who = owners.of(row);

@@ -1,6 +1,5 @@
-import { checkDeliveryLinks } from "./erasure-cb-delivery-links";
+import { checkDeliveryLinks, openedContacts } from "./erasure-cb-delivery-links";
 import { contactHash, linkTable } from "../apps/web/src/old-mail/identity";
-import { mappingContact } from "../apps/web/src/old-mail/lookup";
 import { markerSql, markerMatches } from "../apps/web/src/marketing/marker";
 import { isImportedOrganization, organizationLinks } from "./erasure-cb-organization";
 import { suppressionHmac, normalizeSuppressionEmail } from "@egghead/core/erasure-suppression";
@@ -47,7 +46,6 @@ import {
   legacyIndexSubject,
   type LegacyIndexAccess,
 } from "./erasure-cb-legacy-index";
-import { fenceLegacyIndexWriter } from "./erasure-cb-legacy-index-db";
 import type { Neighbour } from "./erasure-cb-shared-address";
 import {
   NATIVE_SIGNUP_INTENT_TABLE,
@@ -613,25 +611,9 @@ export async function targeted(input: {
       const legacy = data["egghead_User"]?.[0]?.["legacyContactId"];
       if (typeof legacy === "string" && legacy) contacts.push(legacy.toLowerCase());
       const byAddress = data[linkTable] ?? [];
-      const shortcut = z.object({
-        deliveryHash: z.string(),
-        blockHash: z.string(),
-        addressHash: z.string(),
-        contactHash: z.string().nullable(),
-        sealedContact: z.string().nullable(),
-        sameAddress: z.number(),
-      });
-      for (const row of byAddress) {
-        const link = shortcut.parse(row);
-        // Opening a seal can protect another proven owner's shortcut. The
-        // two hash indexes must suffice even if a seal no longer opens.
-        try {
-          const contact = mappingContact(link);
-          if (contact) contacts.push(contact);
-        } catch {
-          continue;
-        }
-      }
+      contacts.push(...openedContacts(byAddress));
+      // Keep the shortcut of a different member who once shared this address.
+      await read("egghead_User", "legacyContactId", contacts);
       await read(linkTable, "contactHash", [
         ...byAddress.map((r) => r["contactHash"] ?? null),
         ...contacts.map((c) => contactHash(marketingKey, c)),
@@ -715,10 +697,6 @@ export async function targeted(input: {
       await sequence([...userColumns], (column) => read(table, column, [id]));
     },
   );
-  // Locked reads hold the loader's lock first, so no loader batch lands before
-  // commit; with the index decided absent, the fence proves it is still absent.
-  if (input.legacyIndex && lock)
-    await fenceLegacyIndexWriter(db, input.legacyIndex.access, readDeadline);
   if (input.legacyIndex && input.legacyIndex.access.kind !== "absent") {
     const subject = await legacyIndexSubject(input.legacyIndex.access, {
       user: (data["egghead_User"] ?? []).find((row) => row["id"] === id),

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { mappingContact } from "../apps/web/src/old-mail/lookup";
 import { linkTable } from "../apps/web/src/old-mail/identity";
 import { refuse } from "./erasure-cb-evidence";
 import { queryRows, type Db } from "./erasure-cb-store";
@@ -61,4 +62,29 @@ export async function checkDeliveryLinks(db: Db) {
     return page(last, total + n);
   };
   return page(null, 0);
+}
+
+const shortcut = z.object({
+  deliveryHash: z.string(),
+  blockHash: z.string(),
+  addressHash: z.string(),
+  contactHash: z.string().nullable(),
+  sealedContact: z.string().nullable(),
+  sameAddress: z.number(),
+});
+
+// Check for a living owner at a shared address. An unreadable seal never
+// prevents removal by either hash or establishes ownership of a refusal.
+export function openedContacts(rows: readonly unknown[]) {
+  const contacts = new Set<string>();
+  for (const row of rows) {
+    const link = shortcut.parse(row);
+    try {
+      const contact = mappingContact(link);
+      if (contact) contacts.add(contact);
+    } catch {
+      continue;
+    }
+  }
+  return [...contacts];
 }

@@ -1,6 +1,9 @@
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
-import { eq, inArray, and } from "drizzle-orm";
+import { eq, inArray, and, isNull, or, sql } from "drizzle-orm";
 import type { MySql2Database } from "drizzle-orm/mysql2";
+import { alias } from "drizzle-orm/mysql-core";
+import { openAgain } from "../access/erasure-suppression";
+import { marketingOptOut as stops } from "../db/marketing-opt-out";
 import { erasureSuppression } from "../db/erasure-suppression";
 import { memberEmailChanges, MOVED_OFF_STATES } from "../db/member-email-changes";
 import { deliveryLinks } from "../db/old-mail";
@@ -50,19 +53,43 @@ export function mappingContact(row: Row) {
   return contact;
 }
 
-async function agrees(tx: Reader, contact: string, row: Row) {
-  if (!row.sameAddress) return false;
-  const owners = await tx
-    .select({ email: users.email })
+// A signup copy never establishes ownership. Conflicting direct claims
+// cannot establish an exception to a block, even if only one is still here.
+async function directOwners(tx: Reader, contact: string, lock: boolean) {
+  const member = alias(stops, "member");
+  const query = tx
+    .select({ id: member.identifier })
+    .from(stops)
+    .innerJoin(
+      member,
+      and(eq(member.eventKey, stops.eventKey), eq(member.kind, "user"), isNull(member.originalId)),
+    )
+    .where(and(eq(stops.kind, "contact"), eq(stops.identifier, contact)));
+  return new Set((await (lock ? query.for("share") : query)).map((row) => row.id));
+}
+
+async function livingOwner(tx: Reader, contact: string) {
+  const links = await directOwners(tx, contact, false);
+  if (links.size > 1) return undefined;
+  const found = await tx
+    .select({ id: users.id, email: users.email, legacy: users.legacyContactId })
     .from(users)
-    .where(eq(users.legacyContactId, contact))
+    .where(
+      or(
+        eq(users.legacyContactId, contact),
+        links.size ? inArray(users.id, [...links]) : undefined,
+      ),
+    )
     .limit(2)
     .for("share");
-  if (owners.length > 1) return false;
-  if (owners[0])
-    return (
-      !!owners[0].email && (await suppressionHmac(owners[0].email, blockKey())) === row.blockHash
-    );
+  const owner = found[0];
+  if (found.length !== 1 || !owner?.email || (links.size && !links.has(owner.id))) return undefined;
+  const direct = owner.legacy?.toLowerCase() === contact;
+  if (!direct && !links.has(owner.id)) return undefined;
+  return { id: owner.id, direct, hash: await suppressionHmac(owner.email, blockKey()) };
+}
+
+async function moved(tx: Reader, row: Row) {
   const [move] = await tx
     .select({ id: memberEmailChanges.id })
     .from(memberEmailChanges)
@@ -74,7 +101,7 @@ async function agrees(tx: Reader, contact: string, row: Row) {
     )
     .limit(1)
     .for("share");
-  return !move;
+  return !!move;
 }
 
 // A preliminary read finds the locks. A second read after the block check
@@ -86,16 +113,45 @@ export async function lookupDelivery(tx: Reader, id: string) {
   const [row] = await find();
   if (!row) return null;
   const contact = mappingContact(row);
-  const match = !contact || (await agrees(tx, contact, row));
-  const [block] = await tx
-    .select({ hash: erasureSuppression.hmac })
+  // The first block read only locates the locks. For a known mismatch
+  // with no block, there is no account or address to claim.
+  const wasBlocked =
+    contact &&
+    !row.sameAddress &&
+    (
+      await tx
+        .select({ hash: erasureSuppression.hmac })
+        .from(erasureSuppression)
+        .where(eq(erasureSuppression.hmac, row.blockHash))
+    )[0];
+  const owner =
+    contact && (row.sameAddress || wasBlocked) ? await livingOwner(tx, contact) : undefined;
+  const blocks = await tx
+    .select({ hash: erasureSuppression.hmac, lifted: sql`${openAgain}`.mapWith(Number) })
     .from(erasureSuppression)
-    .where(eq(erasureSuppression.hmac, row.blockHash))
+    .where(inArray(erasureSuppression.hmac, owner ? [row.blockHash, owner.hash] : [row.blockHash]))
+    .orderBy(erasureSuppression.hmac)
     .for("share");
-  if (block) return "blocked" as const;
+  const blocked = blocks.some((b) => b.hash === row.blockHash);
+  if (blocked && (!owner || blocks.some((b) => b.hash === owner.hash && b.lifted !== 1)))
+    return "blocked" as const;
+  const left = !contact && (await moved(tx, row));
   const [current] = await find().for("share");
   if (!current || Date.now() >= expiresAt) return null;
   if (purpose(current) !== purpose(row) || current.sealedContact !== row.sealedContact)
     throw new Error("Mapping changed");
-  return { contact, address: match ? row.addressHash : null };
+  if (!contact) return left ? null : { contact: null, address: row.addressHash };
+  if (owner) {
+    const links = await directOwners(tx, contact, true);
+    if (
+      links.size > 1 ||
+      (links.size > 0 && !links.has(owner.id)) ||
+      (!owner.direct && !links.size)
+    )
+      return blocked ? ("blocked" as const) : { contact, address: null };
+  }
+  return {
+    contact,
+    address: !blocked && row.sameAddress && owner?.hash === row.blockHash ? row.addressHash : null,
+  };
 }

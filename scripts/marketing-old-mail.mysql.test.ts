@@ -1,5 +1,6 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { z } from "zod";
+import { suppressionTable, liftColumns } from "./marketing-lift-fixture";
 import { suppressionKeyFingerprint } from "../apps/web/src/signup/legacy-identity-hmac";
 import { GET as addressFormPage } from "../apps/web/src/app/unsubscribe/route";
 import { sequence } from "./erasure-cb-sequence";
@@ -56,6 +57,8 @@ const service = {
   forward: async () => assert.fail("Unexpected forwarding"),
   targets: new Set([...targets, targetKey(outside)]),
 };
+const member = async () =>
+  pool.execute("INSERT INTO egghead_User VALUES ('member',?,?)", [email, contact]);
 const rows = () =>
   db
     .select()
@@ -75,9 +78,8 @@ await pool.query(readFileSync("apps/web/src/old-mail/migrations/0001-old-mail.sq
 await pool.query(
   "CREATE TABLE egghead_User (id VARCHAR(255) PRIMARY KEY, email VARCHAR(255) UNIQUE, legacyContactId VARCHAR(64) UNIQUE)",
 );
-await pool.query(
-  "CREATE TABLE egghead_ErasureSuppression (hmac CHAR(64) PRIMARY KEY, liftedAt DATETIME)",
-);
+await pool.query(suppressionTable);
+await pool.query(liftColumns);
 await pool.query(
   "CREATE TABLE egghead_MemberEmailChange (id CHAR(36),oldHmac CHAR(64),state VARCHAR(32))",
 );
@@ -90,7 +92,8 @@ await pool.execute("INSERT INTO egghead_LegacyIdentityIndexLock VALUES(1,?,1)", 
 ]);
 beforeEach(async () => {
   Object.assign(process.env, {
-    EGGHEAD_OLD_MAIL_FORWARD_MISSES: "false",
+    EGGHEAD_OLD_MAIL_FORWARD: "false",
+    EGGHEAD_OLD_MAIL_PREVIOUS_ORIGIN_KEY: "",
     EGGHEAD_OLD_MAIL_LINKS: "true",
     EGGHEAD_OLD_MAIL_ORIGIN_KEY: originKey,
     EGGHEAD_MARKETING_PAGES: "true",
@@ -199,6 +202,7 @@ void test("wrapped stops always ask. Bare numbers and prefixes cannot stop anyon
   assert.equal((await rows()).length, 0);
 });
 void test("the GET offers a button without a name, scanners cannot submit it, unknown links get a form", async () => {
+  await member();
   await insert();
   const text = await (await visit(path)).text();
   assert.match(text, /name="stop"/);
@@ -212,6 +216,7 @@ void test("the GET offers a button without a name, scanners cannot submit it, un
   assert.equal((await rows()).length, 2);
 });
 void test("both one-click encodings, escaped padding and retries give the same empty receipt as an unmapped ID", async () => {
+  await member();
   await insert();
   const multi = new FormData();
   multi.set("List-Unsubscribe", "One-Click");
@@ -258,8 +263,11 @@ void test("an address without a contact still stops mail. A changed or unknown a
 });
 void test("blocked, lifted and expired shortcuts never save, including from a stale form", async (t) => {
   await insert();
-  await pool.execute("INSERT INTO egghead_ErasureSuppression VALUES (?,NOW())", [block]);
-  process.env["EGGHEAD_OLD_MAIL_FORWARD_MISSES"] = "true";
+  await pool.execute(
+    "INSERT INTO egghead_ErasureSuppression(hmac,source,liftedAt) VALUES (?,'confirmed_erasure',NOW())",
+    [block],
+  );
+  process.env["EGGHEAD_OLD_MAIL_FORWARD"] = "true";
   assert.equal((await visit(path, one)).status, 200);
   assert.equal((await visit(path, "stop=1", origin)).headers.get("location"), direct);
   await pool.query("DELETE FROM egghead_ErasureSuppression");
@@ -269,6 +277,7 @@ void test("blocked, lifted and expired shortcuts never save, including from a st
   assert.equal((await rows()).length, 0);
 });
 void test("a database failure retries and rolls back the earlier contact stop", async () => {
+  await member();
   await insert();
   await pool.query(
     "CREATE TRIGGER fail_stop BEFORE INSERT ON egghead_MarketingOptOut FOR EACH ROW BEGIN IF NEW.kind='address' THEN SIGNAL SQLSTATE '45000'; END IF; END",
@@ -295,7 +304,9 @@ void test("only the limited route handles a single typed address, with no accoun
   assert.equal((await rows()).length, 2);
   assert.ok((await rows()).every((r) => r.kind === "address" && r.source === "old-mail-typed"));
 });
-void test("the shared limit uses the existing time index and leaves one-click available", async () => {
+void test("the shared limit only alerts on the existing time index and leaves one-click available", async (t) => {
+  const log = t.mock.method(console, "error", () => {});
+  await member();
   const [plan] = await db.execute(sql`EXPLAIN ${recentTyped}`);
   assert.match(JSON.stringify(plan), /"key":"MarketingOptOut_refused"/);
   await db.insert(stops).values(
@@ -309,18 +320,22 @@ void test("the shared limit uses the existing time index and leaves one-click av
     })),
   );
   const response = await type("email=" + email);
-  assert.equal(response.status, 429);
-  assert.match(await response.text(), /Please try again/);
+  assert.equal(response.status, 200);
+  assert.match(await response.text(), /been unsubscribed/);
+  assert.equal(log.mock.calls[0]?.arguments[0], "old_mail_failed count=1 alert=old-mail-volume");
   await insert();
   assert.equal((await visit(path, one)).status, 200);
-  assert.equal((await rows()).length, 102);
+  assert.equal((await rows()).length, 103);
 });
 void test("load a whole mailing, skip blocked, unsent and unidentifiable rows, and never rebind a delivery", async () => {
   const line = (n: number, who = contact, h = block, a = address, sent = "1") =>
     [number(n), who, "1234", "2026-02-01", "newsletter1", h, a, "1", sent].join("\t") + "\n";
   const load = (input: string, apply = true) =>
     loadDeliveries(db, input, "2026-01-01", apply, capturedAt.getTime());
-  await pool.execute("INSERT INTO egghead_ErasureSuppression VALUES (?,NULL)", ["1".repeat(64)]);
+  await pool.execute(
+    "INSERT INTO egghead_ErasureSuppression(hmac,source) VALUES (?,'confirmed_erasure')",
+    ["1".repeat(64)],
+  );
   const input =
     line(2) +
     line(3, "123") +
@@ -342,13 +357,14 @@ void test("load a whole mailing, skip blocked, unsent and unidentifiable rows, a
   assert.equal((await maps()).length, 2);
 });
 
-void test("only whole unknown one-click requests can go to the temporary origin. Failures retry", async () => {
+void test("whole unknown one-click requests preserve the wire body. Failures retry", async () => {
+  await member();
   await insert();
   const unknown = number(4).replaceAll("=", "%3D");
   const unmatched = "/unsubscribe/" + unknown;
   assert.equal((await visit(unmatched, one)).status, 200);
-  process.env["EGGHEAD_OLD_MAIL_FORWARD_MISSES"] = "true";
   assert.equal((await visit(path, one)).status, 200);
+  process.env["EGGHEAD_OLD_MAIL_FORWARD"] = "true";
   assert.equal((await visit("/unsubscribe/12345", one)).status, 200);
   assert.equal((await visit(unmatched)).status, 302);
   const multi = new FormData();
@@ -434,13 +450,15 @@ void test("the CLI pins the whole private file and cutoff and only reports count
   }
 });
 
-void test("a missing limit index fails closed without affecting one-click", async () => {
+void test("a missing limit index never loses a stop or changes the receipt", async (t) => {
+  const log = t.mock.method(console, "error", () => {});
   await pool.query("ALTER TABLE egghead_MarketingOptOut DROP INDEX MarketingOptOut_refused");
   try {
     const response = await type("email=" + email);
-    assert.equal(response.status, 503);
-    assert.match(await response.text(), /Please try again/);
-    assert.equal((await rows()).length, 0);
+    assert.equal(response.status, 200);
+    assert.match(await response.text(), /been unsubscribed/);
+    assert.equal((await rows()).length, 1);
+    assert.equal(log.mock.calls[0]?.arguments[0], "old_mail_failed count=1 alert=old-mail-count");
     await insert();
     assert.equal((await visit(path, one)).status, 200);
   } finally {
@@ -461,6 +479,7 @@ void test("a change recorded before the click cannot stop the new address holder
 });
 
 void test("all complete sizes can stop, and concurrent submissions leave one open stop per identifier", async () => {
+  await member();
   await sequence([24, 25, 27, 28, 29], async (size) => {
     const delivery = number(size, size);
     await db.insert(deliveryLinks).values(deliveryRow(delivery, contact, block, address, true));
@@ -473,4 +492,270 @@ void test("all complete sizes can stop, and concurrent submissions leave one ope
     );
   });
   assert.equal((await rows()).length, 2);
+});
+
+void test("a second origin key needs the first, and request headers and errors stay out of logs", async (t) => {
+  const lines: unknown[][] = [];
+  for (const method of ["log", "error", "warn", "info", "debug"] as const)
+    t.mock.method(console, method, (...args: unknown[]) => {
+      lines.push(args);
+    });
+  const second = "alternate".repeat(5);
+  process.env["EGGHEAD_OLD_MAIL_PREVIOUS_ORIGIN_KEY"] = second;
+  const via = (candidate: string) => {
+    const req = request(path, one);
+    req.headers.set("x-egghead-mail-key", candidate);
+    return req;
+  };
+  await sequence([originKey, second], async (candidate) => {
+    assert.equal((await oldMail(via(candidate), service)).status, 200);
+    assert.equal(
+      (
+        await oldMail(via(candidate), {
+          ...service,
+          delivery: async () => {
+            throw new Error(candidate + path);
+          },
+        })
+      ).status,
+      503,
+    );
+  });
+  assert.equal((await oldMail(via("x".repeat(40)), service)).status, 404);
+  process.env["EGGHEAD_OLD_MAIL_ORIGIN_KEY"] = "short";
+  assert.equal((await oldMail(via(second), service)).status, 404);
+  assert.equal(lines.length, 4);
+  for (const line of lines) {
+    assert.equal(line.length, 1);
+    assert.match(
+      String(line[0]),
+      /^old_mail_(unmatched count=1 month=2026-02|failed count=1 alert=old-mail-stop)$/,
+    );
+  }
+});
+void test("known stops forward only after commit. A failed send keeps the receipt and has its own alert", async (t) => {
+  await member();
+  await insert();
+  process.env["EGGHEAD_OLD_MAIL_FORWARD"] = "true";
+  const log = t.mock.method(console, "error", () => {});
+  await sequence([true, false], async (button) => {
+    await pool.query("DELETE FROM egghead_MarketingOptOut WHERE kind<>'key'");
+    let sent = false;
+    const response = await oldMail(
+      request(path, button ? "stop=1" : one, button ? origin : undefined),
+      {
+        ...service,
+        forward: async (segment, input) => {
+          sent =
+            segment === id &&
+            Buffer.from(input.body).toString() === one &&
+            input.type === "application/x-www-form-urlencoded" &&
+            (await rows()).length === 2;
+          if (button) throw new Error("unavailable");
+          return false;
+        },
+      },
+    );
+    assert.equal(sent, true);
+    assert.equal(response.status, 200);
+    if (button) assert.match(await response.text(), /been unsubscribed/);
+    else assert.equal(await response.text(), "");
+  });
+  assert.deepEqual(
+    log.mock.calls.map((c) => c.arguments[0]),
+    Array(2).fill("old_mail_failed count=1 alert=old-mail-saved-forward"),
+  );
+});
+void test("incomplete bodies retry, invalid and oversized forms do not", async (t) => {
+  const log = t.mock.method(console, "error", () => {});
+  const broken = () =>
+    new Request("https://egghead.io/api/old-mail", {
+      method: "POST",
+      headers: request(path, one, "https://egghead.io").headers,
+      body: new ReadableStream({
+        start(c) {
+          c.error(new Error("aborted"));
+        },
+      }),
+      duplex: "half",
+    } as RequestInit);
+  assert.equal((await oldMail(broken(), service)).status, 503);
+  assert.equal((await addressPage(broken(), service)).status, 503);
+  assert.equal((await visit(path, "x".repeat(3000))).status, 400);
+  assert.equal((await visit(path, "stop=0")).status, 400);
+  t.mock.method(AbortSignal, "timeout", () => AbortSignal.abort());
+  assert.equal((await visit(path, one)).status, 503);
+  assert.equal(log.mock.callCount(), 3);
+  assert.equal((await rows()).length, 0);
+});
+void test("only mail buttons and their retry can follow a redirect to the address form", async () => {
+  await insert();
+  const retry = await oldMail(request(path, "stop=1", origin), {
+    ...service,
+    delivery: async () => {
+      throw new Error();
+    },
+  });
+  for (const res of [await visit(path), retry])
+    assert.match(
+      res.headers.get("content-security-policy") ?? "",
+      /form-action 'self' https:\/\/egghead.io;/,
+    );
+  assert.match(
+    addressFormPage().headers.get("content-security-policy") ?? "",
+    /form-action 'self';/,
+  );
+});
+void test("a moved address without a contact uses the form or one-click fallback", async () => {
+  await insert(null);
+  await pool.execute("INSERT INTO egghead_MemberEmailChange VALUES('move',?,'released')", [block]);
+  assert.equal((await visit(path)).headers.get("location"), direct);
+  assert.equal((await visit(path, "stop=1", origin)).headers.get("location"), direct);
+  process.env["EGGHEAD_OLD_MAIL_FORWARD"] = "true";
+  let calls = 0;
+  assert.equal(
+    (
+      await oldMail(request(path, one), {
+        ...service,
+        forward: async () => {
+          calls++;
+          return true;
+        },
+      })
+    ).status,
+    200,
+  );
+  assert.equal(calls, 1);
+  assert.equal((await rows()).length, 0);
+});
+void test("a contact without a member never stops today's address holder", async () => {
+  await insert();
+  await pool.execute("INSERT INTO egghead_User VALUES('other',?,NULL)", [email]);
+  await visit(path, one);
+  assert.deepEqual(
+    (await rows()).map((r) => r.identifier),
+    [contact],
+  );
+});
+void test("a lifted member and a member at a new address stop only the contact, including by direct link", async () => {
+  await insert();
+  await member();
+  await pool.execute(
+    "INSERT INTO egghead_ErasureSuppression(hmac,source,liftedAt) VALUES (?,'confirmed_erasure',NOW(3))",
+    [block],
+  );
+  const stop = async (expected: boolean) => {
+    await pool.query("DELETE FROM egghead_MarketingOptOut WHERE source='old-mail-contact'");
+    assert.equal((await visit(path, one)).status, 200);
+    assert.deepEqual(
+      (await rows()).filter((r) => r.source.startsWith("old-mail")).map((r) => r.identifier),
+      expected ? [contact] : [],
+    );
+  };
+  await stop(true);
+  await pool.query("UPDATE egghead_ErasureSuppression SET reErasedAt=NOW(3)");
+  await stop(false);
+  await pool.query("UPDATE egghead_User SET email='moved@example.invalid'");
+  await stop(true);
+  await pool.query("UPDATE egghead_User SET legacyContactId=NULL");
+  await pool.execute(
+    "INSERT INTO egghead_MarketingOptOut (id,eventKey,kind,identifier,source,refusedAt,originalId) VALUES ('link','event','contact',?,'operator-link',NOW(),NULL),('owner','event','user','member','operator-link',NOW(),'copy')",
+    [contact],
+  );
+  await stop(false);
+  await pool.query("UPDATE egghead_MarketingOptOut SET originalId=NULL");
+  await stop(true);
+  await pool.execute("INSERT INTO egghead_User VALUES('another','another@example.invalid',?)", [
+    contact,
+  ]);
+  await stop(false);
+  await pool.query("DELETE FROM egghead_User WHERE id='another'");
+  await pool.execute(
+    "INSERT INTO egghead_ErasureSuppression(hmac,source) VALUES (?,'confirmed_erasure')",
+    [await suppressionHmac("moved@example.invalid", blockKey)],
+  );
+  await stop(false);
+});
+void test("a refreshed mailing can withdraw address agreement once and reseals the same contact", async () => {
+  const line = (same: string) =>
+    [id, contact, "", "2026-02-01", "newsletter1", block, address, same, "1"].join("\t") + "\n";
+  const load = (same: string, apply = true) =>
+    loadDeliveries(db, line(same), "2026-01-01", apply, capturedAt.getTime());
+  await load("1");
+  await member();
+  const prior = (await maps())[0]?.sealedContact;
+  await assert.rejects(load("-"));
+  assert.equal((await load("0", false)).pending, 1);
+  assert.equal((await maps())[0]?.sealedContact, prior);
+  assert.equal((await load("0")).written, 1);
+  assert.notEqual((await maps())[0]?.sealedContact, prior);
+  assert.equal((await load("0")).pending, 0);
+  await assert.rejects(load("1"));
+  await visit(path, one);
+  assert.deepEqual(
+    (await rows()).map((r) => r.identifier),
+    [contact],
+  );
+});
+void test("a deadlock retries the whole local stop and gives up with 503", async () => {
+  await insert();
+  await member();
+  let attempts = 0;
+  const retry = oldMailStops(() => ({
+    transaction: async (work, config) => {
+      attempts++;
+      if (attempts < 3) throw Object.assign(new Error(), { cause: { errno: 1213 } });
+      return db.transaction(work, config);
+    },
+  }));
+  assert.equal((await oldMail(request(path, one), { ...service, ...retry })).status, 200);
+  assert.equal(attempts, 3);
+  assert.equal((await rows()).length, 2);
+  const stuck = oldMailStops(() => ({
+    transaction: async () => {
+      throw Object.assign(new Error(), { errno: 1213 });
+    },
+  }));
+  assert.equal((await oldMail(request(path, one), { ...service, ...stuck })).status, 503);
+});
+
+void test("lifted addresses stay out of the list, a known member can still forward their stop", async () => {
+  await member();
+  await insert();
+  await pool.execute(
+    "INSERT INTO egghead_ErasureSuppression(hmac,source,liftedAt) VALUES (?,'confirmed_erasure',NOW(3))",
+    [block],
+  );
+  assert.equal((await type("email=" + email)).status, 200);
+  assert.deepEqual(await rows(), []);
+  process.env["EGGHEAD_OLD_MAIL_FORWARD"] = "true";
+  let calls = 0;
+  assert.equal(
+    (
+      await oldMail(request(path, one), {
+        ...service,
+        forward: async () => {
+          calls++;
+          return true;
+        },
+      })
+    ).status,
+    200,
+  );
+  assert.equal(calls, 1);
+  assert.deepEqual(
+    (await rows()).map((r) => r.identifier),
+    [contact],
+  );
+});
+void test("clicks with canonical or escaped padding lead to the same page", async () => {
+  const href = "https://egghead.io/courses";
+  const parts = click(href).split("/");
+  const token = parts[3] ?? "";
+  const padded = token.padEnd(Math.ceil(token.length / 4) * 4, "=");
+  assert.ok(padded.endsWith("="));
+  await sequence([padded, padded.replaceAll("=", "%3D")], async (value) => {
+    parts[3] = value;
+    assert.equal((await visit(parts.join("/"))).headers.get("location"), href);
+  });
 });

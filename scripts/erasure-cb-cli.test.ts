@@ -1,5 +1,7 @@
 import { deliveryRow } from "../apps/web/src/old-mail/lookup";
 import { oldMailStops } from "../apps/web/src/old-mail/stops";
+import { loadDeliveries } from "./marketing-old-mail";
+import { suppressionKeyFingerprint } from "../apps/web/src/signup/legacy-identity-hmac";
 import { markerRow } from "../apps/web/src/marketing/marker";
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, randomUUID } from "node:crypto";
@@ -8021,6 +8023,13 @@ void test("old mail shortcuts go by address and proven contact, without claiming
       await record(3, one, true);
       await record(4, two, true);
       const keep = await record(5, three);
+      const otherMember = "co_zbcdefghijklm";
+      await f.db.execute(
+        "INSERT INTO egghead_User(id,email,fields,createdAt) VALUES('bystander','b@example.invalid',?, '2020-01-01')",
+        [JSON.stringify({ legacyContactId: otherMember })],
+      );
+      const shared = await record(6, otherMember);
+      const unrelated = await record(7, otherMember, true);
       await seedRefusals(f, [
         ["unclaimed", "a", "contact", one, "old-mail-contact"],
         ["mine", "b", "user", "target", "operator-link"],
@@ -8032,8 +8041,11 @@ void test("old mail shortcuts go by address and proven contact, without claiming
       const { argv } = await f.applyArgs();
       assert.equal(await runCli(argv, f.env, { http: emptyHttp, emit: f.emit }), 0);
       assert.deepEqual(
-        await queryRows(f.db, "SELECT deliveryHash FROM egghead_MarketingDeliveryLink"),
-        [{ deliveryHash: keep }],
+        await queryRows(
+          f.db,
+          "SELECT deliveryHash FROM egghead_MarketingDeliveryLink ORDER BY deliveryHash",
+        ),
+        [keep, shared, unrelated].toSorted().map((deliveryHash) => ({ deliveryHash })),
       );
       assert.deepEqual(
         await queryRows(
@@ -8050,6 +8062,7 @@ void test("old mail shortcuts go by address and proven contact, without claiming
 void test("an old mail stop waiting for deletion cannot restore the removed contact", async () =>
   fixture(async (f) => {
     await marketingTarget(f);
+    await f.db.query(liftColumns);
     await f.db.query(await readFile("apps/web/src/old-mail/migrations/0001-old-mail.sql", "utf8"));
     await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
     const previous = process.env;
@@ -8104,6 +8117,168 @@ void test("an old mail stop waiting for deletion cannot restore the removed cont
       await pending?.catch(() => undefined);
       process.env = previous;
       await receiver.end();
+    }
+  }));
+
+async function waitForOldMailLock(db: mysql.Connection, table: string, expected = 1) {
+  const deadline = Date.now() + 5000;
+  async function waiting(): Promise<void> {
+    const [row] = await queryRows(
+      db,
+      "SELECT COUNT(DISTINCT w.REQUESTING_ENGINE_TRANSACTION_ID) AS n FROM performance_schema.data_lock_waits w JOIN performance_schema.data_locks l ON l.ENGINE_LOCK_ID=w.REQUESTING_ENGINE_LOCK_ID WHERE l.OBJECT_SCHEMA=DATABASE() AND l.OBJECT_NAME=?",
+      [table],
+    );
+    if (Number(row?.["n"]) >= expected) return;
+    if (Date.now() >= deadline) assert.fail("Expected a wait on " + table);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    return waiting();
+  }
+  await waiting();
+}
+
+const oldMailNumber = (i: number) => Buffer.alloc(24, i).toString("base64url");
+for (const commit of [false, true])
+  void test(
+    "old mail save holds the shortcut first, then " + (commit ? "commits" : "rolls back"),
+    async () =>
+      fixture(async (f) => {
+        await marketingTarget(f);
+        await f.db.query(liftColumns);
+        await f.db.query(
+          await readFile("apps/web/src/old-mail/migrations/0001-old-mail.sql", "utf8"),
+        );
+        await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
+        const previous = process.env;
+        const receiver = await connect(f.raw);
+        let pending: Promise<void> | undefined;
+        try {
+          process.env = { ...f.env, EGGHEAD_RUNTIME: "local" };
+          const contact = "co_123456789abcd";
+          await seedRefusals(f, [
+            ["mine", "a", "user", "target", "operator-link"],
+            ["second", "a", "contact", contact, "operator-link"],
+          ]);
+          const shortcuts = Array.from({ length: 50 }, (_, i) =>
+            deliveryRow(
+              oldMailNumber(i),
+              contact,
+              i < 25 ? "a".repeat(64) : f.hmac,
+              i < 25 ? "c".repeat(64) : "b".repeat(64),
+              false,
+            ),
+          );
+          await sequence(shortcuts, async (row) => {
+            await f.db.query("INSERT INTO egghead_MarketingDeliveryLink SET ?", [row]);
+          });
+          await f.dry();
+          const { argv } = await f.applyArgs();
+          const code = await runCli(argv, f.env, {
+            http: emptyHttp,
+            emit: f.emit,
+            beforeTransaction: async () => {
+              await receiver.query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
+              await receiver.beginTransaction();
+              const writer = oldMailStops(() => ({
+                transaction: (work) => work(drizzle(receiver)),
+              }));
+              assert.equal(await writer.delivery(oldMailNumber(0), true), true);
+              pending = waitForOldMailLock(f.db, "egghead_MarketingDeliveryLink").then(() =>
+                commit ? receiver.commit() : receiver.rollback(),
+              );
+              // Release the locks even if the assertion fails before the pass returns.
+              void pending.catch(() => receiver.rollback());
+            },
+          });
+          await pending;
+          assert.equal(code, commit ? 2 : 0);
+          if (commit)
+            assert.match(
+              await readFile(path.join(f.dir, "apply.jsonl"), "utf8"),
+              /ROWS_CHANGED_BEFORE_COMMIT/,
+            );
+          assert.equal(
+            (await queryRows(f.db, "SELECT id FROM egghead_User WHERE id='target'")).length,
+            commit ? 1 : 0,
+          );
+          assert.equal(
+            (await queryRows(f.db, "SELECT deliveryHash FROM egghead_MarketingDeliveryLink"))
+              .length,
+            commit ? 50 : 0,
+          );
+          assert.equal(
+            (
+              await queryRows(
+                f.db,
+                "SELECT id FROM egghead_MarketingOptOut WHERE source='old-mail-contact'",
+              )
+            ).length,
+            commit ? 1 : 0,
+          );
+        } finally {
+          process.env = previous;
+          await receiver.end();
+        }
+      }),
+  );
+
+void test("old mail imports and typed stops wait for deletion on the same index lock", async () =>
+  fixture(async (f) => {
+    await savedChoicesTarget(f);
+    await applyMigration(f, "0001-legacy-identity-index.sql");
+    Object.assign(f.env, { EGGHEAD_LEGACY_IDENTITY_HMAC_KEY: "a1".repeat(32) });
+    await f.db.execute(
+      "UPDATE egghead_LegacyIdentityIndexLock SET suppressionKeyFingerprint=?, lastErasureAppliedAt=1 WHERE id=1",
+      [await suppressionKeyFingerprint(key)],
+    );
+    await f.db.query(await readFile("apps/web/src/old-mail/migrations/0001-old-mail.sql", "utf8"));
+    await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
+    const previous = process.env;
+    const receiver = await connect(f.raw);
+    const loader = await connect(f.raw);
+    try {
+      process.env = { ...f.env, EGGHEAD_RUNTIME: "local" };
+      await f.dry();
+      const { argv } = await f.applyArgs();
+      const exportTime = Date.now() - 60000;
+      const file =
+        [
+          Buffer.alloc(24, 1).toString("base64url"),
+          "co_123456789abcd",
+          "",
+          "2026-02-01",
+          "newsletter1",
+          "d".repeat(64),
+          "b".repeat(64),
+          "1",
+          "1",
+        ].join("\t") + "\n";
+      const load = () => loadDeliveries(drizzle(loader), file, "2026-01-01", true, exportTime);
+      let done: Promise<unknown> | undefined;
+      const code = await runCli(argv, f.env, {
+        http: emptyHttp,
+        emit: f.emit,
+        beforeMutations: async () => {
+          const typed = oldMailStops(() => drizzle(receiver)).address("erase@example.invalid");
+          done = Promise.all([assert.rejects(load()), typed]);
+          void done.catch(() => undefined);
+          await waitForOldMailLock(f.db, "egghead_LegacyIdentityIndexLock", 2);
+        },
+      });
+      await done;
+      assert.equal(code, 0);
+      assert.deepEqual(await queryRows(f.db, "SELECT id FROM egghead_User WHERE id='target'"), []);
+      assert.deepEqual(
+        await queryRows(f.db, "SELECT deliveryHash FROM egghead_MarketingDeliveryLink"),
+        [],
+      );
+      assert.deepEqual(
+        await queryRows(f.db, "SELECT id FROM egghead_MarketingOptOut WHERE kind<>'key'"),
+        [],
+      );
+    } finally {
+      process.env = previous;
+      await receiver.end();
+      await loader.end();
     }
   }));
 

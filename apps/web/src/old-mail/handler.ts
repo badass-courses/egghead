@@ -1,9 +1,9 @@
 import { timingSafeEqual } from "node:crypto";
 import { mailPagesEnabled } from "../marketing/page-enabled";
 import { getEggheadRuntime, isReadOnlyBeta } from "../runtime";
-import type { forwardMiss } from "../coursebuilder/customer-io";
+import type { forwardStop } from "../coursebuilder/customer-io";
 import { expiresAt } from "./identity";
-import { submission } from "./forms";
+import { submission, type OneClick } from "./forms";
 import { deliveryId, deliveryMonth, destination } from "./links";
 import { headers, page } from "./pages";
 import type { oldMailStops } from "./stops";
@@ -25,7 +25,7 @@ function browserOrigin() {
 }
 type Services = ReturnType<typeof oldMailStops> & {
   targets: ReadonlySet<string>;
-  forward: typeof forwardMiss;
+  forward: typeof forwardStop;
 };
 
 const enabled = () => process.env["EGGHEAD_OLD_MAIL_LINKS"] === "true" && !isReadOnlyBeta();
@@ -34,29 +34,64 @@ function authorized(request: Request) {
   const expected = process.env["EGGHEAD_OLD_MAIL_ORIGIN_KEY"];
   if (!expected || expected.length < 32) return false;
   const actual = Buffer.from(request.headers.get("x-egghead-mail-key") ?? "");
-  const key = Buffer.from(expected);
-  return actual.length === key.length && timingSafeEqual(actual, key);
+  const matches = (value: string) => {
+    const key = Buffer.from(value);
+    return actual.length === key.length && timingSafeEqual(actual, key);
+  };
+  const previous = process.env["EGGHEAD_OLD_MAIL_PREVIOUS_ORIGIN_KEY"];
+  const current = matches(expected);
+  const rotating = previous && previous.length >= 32 && matches(previous);
+  return current || !!rotating;
+}
+
+const buttonStop: OneClick = {
+  kind: "one-click",
+  type: "application/x-www-form-urlencoded",
+  body: new TextEncoder().encode("List-Unsubscribe=One-Click"),
+};
+
+// Only forward after the transaction commits. A failure after a local
+// save needs reconciliation, while an unsaved request needs another try.
+async function forward(service: Services, segment: string, input: OneClick, saved: boolean) {
+  if (
+    process.env["EGGHEAD_OLD_MAIL_FORWARD"] !== "true" ||
+    Date.now() >= expiresAt ||
+    !deliveryId(segment)
+  )
+    return true;
+  try {
+    if (await service.forward(segment, input)) return true;
+  } catch {
+    // Provider errors can include the URL.
+  }
+  if (saved) console.error("old_mail_failed count=1 alert=old-mail-saved-forward");
+  else console.error("old_mail_failed count=1 alert=old-mail-forward");
+  return saved;
+}
+
+async function readForm(request: Request) {
+  try {
+    return await submission(request);
+  } catch {
+    console.error("old_mail_failed count=1 alert=old-mail-read-body");
+    return undefined;
+  }
 }
 
 async function submit(request: Request, segment: string, service: Services) {
-  const input = await submission(request).catch(() => null);
+  const input = await readForm(request);
+  if (input === undefined)
+    return request.headers.get("origin") === browserOrigin()
+      ? page("retry-button", 503)
+      : empty(503);
   if (!input) return empty(400);
   if (input.kind === "one-click") {
     const id = deliveryId(segment);
     try {
-      if ((await service.delivery(id, true)) === false) {
-        console.info("old_mail_unmatched count=1 month=" + deliveryMonth(id));
-        if (
-          id &&
-          Date.now() < expiresAt &&
-          process.env["EGGHEAD_OLD_MAIL_FORWARD_MISSES"] === "true" &&
-          !(await service.forward(segment, input))
-        ) {
-          console.error("old_mail_failed count=1 alert=old-mail-forward");
-          return empty(503);
-        }
-      }
-      return empty(200);
+      const saved = await service.delivery(id, true);
+      if (saved === null) return empty(200);
+      if (!saved) console.info("old_mail_unmatched count=1 month=" + deliveryMonth(id));
+      return empty((await forward(service, segment, input, saved)) ? 200 : 503);
     } catch {
       console.error("old_mail_failed count=1 alert=old-mail-stop");
       return empty(503);
@@ -66,6 +101,7 @@ async function submit(request: Request, segment: string, service: Services) {
   try {
     if (input.kind !== "button") return empty(400);
     if (!(await service.delivery(deliveryId(segment), true))) return redirect(addressForm, 303);
+    await forward(service, segment, buttonStop, true);
     return page("saved");
   } catch {
     console.error("old_mail_failed count=1 alert=old-mail-stop");
@@ -87,7 +123,7 @@ export async function oldMail(request: Request, service: Services) {
     });
   }
   if (get && path.startsWith("/e/c/")) {
-    const token = /^\/e\/c\/([\w-]+)\/[a-f0-9]{64}$/i.exec(path)?.[1];
+    const token = /^\/e\/c\/([\w-]+(?:(?:=|%3d){1,2})?)\/[a-f0-9]{64}$/i.exec(path)?.[1];
     const location = token ? destination(token, service.targets) : home;
     // Never send a scanner to the retired handler if the site pages are off.
     if (location?.startsWith(home + "unsubscribed?") && !mailPagesEnabled())
@@ -121,10 +157,11 @@ export async function addressPage(request: Request, service: Pick<Services, "add
   if (!enabled()) return empty(404);
   if (request.method !== "POST") return empty(405);
   if (request.headers.get("origin") !== "https://egghead.io") return page("missing", 403);
-  const input = await submission(request).catch(() => null);
+  const input = await readForm(request);
+  if (input === undefined) return page("retry-address", 503);
   if (input?.kind !== "address") return page("missing", 400);
   try {
-    if (!(await service.address(input.email))) return page("retry-address", 429);
+    await service.address(input.email);
     return page("saved");
   } catch {
     console.error("old_mail_failed count=1 alert=old-mail-address");

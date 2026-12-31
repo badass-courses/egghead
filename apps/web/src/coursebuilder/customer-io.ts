@@ -288,10 +288,10 @@ export async function markStopped(person: DeliveryProfile) {
   if (response.status !== 200) throw new Error("Update unavailable");
 }
 
-// Temporary, until the account closes. Only a complete, validated ID can
-// reach the former origin. Do not forward viewer headers or follow redirects.
-export function forwardMiss(segment: string, input: OneClick) {
-  if (process.env["EGGHEAD_OLD_MAIL_FORWARD_MISSES"] !== "true" || !deliveryId(segment))
+// Only a complete delivery ID can reach the provider's unsubscribe route.
+// Do not forward viewer headers or follow redirects.
+export function forwardStop(segment: string, input: OneClick) {
+  if (process.env["EGGHEAD_OLD_MAIL_FORWARD"] !== "true" || !deliveryId(segment))
     throw new Error("Invalid delivery");
   return new Promise<boolean>((resolve) => {
     const req = request(

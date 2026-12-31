@@ -40,10 +40,13 @@ function withoutTracking(href: string) {
 // Null shows the address form. The signature belongs to the retired service.
 // Its presence distinguishes the path shape but establishes no authority.
 export function destination(token: string, allowed: ReadonlySet<string>): string | null {
-  if (!token || token.length > 7500 || !/^[\w-]+$/.test(token)) return home;
+  token = token.replaceAll(/%3d/gi, "=");
+  if (!token || token.length > 7500 || !/^[\w-]+={0,2}$/.test(token)) return home;
   try {
     const bytes = Buffer.from(token, "base64url");
-    if (bytes.toString("base64url") !== token) return home;
+    const unpadded = bytes.toString("base64url");
+    if (unpadded !== token && unpadded.padEnd(Math.ceil(unpadded.length / 4) * 4, "=") !== token)
+      return home;
     const { href } = click.parse(
       JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)),
     );

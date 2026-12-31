@@ -274,6 +274,7 @@ async function readHere(
     db,
     columns,
     [hmac, ...contacts],
+    refusalsKey,
     lock && " FOR UPDATE",
   );
   const refusals = await readRefusals(db, columns, refusalsKey, email, lock && " FOR UPDATE");

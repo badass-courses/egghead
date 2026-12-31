@@ -9,6 +9,7 @@ import { test } from "node:test";
 import { setTimeout } from "node:timers/promises";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { markerRow } from "../apps/web/src/marketing/marker";
+import { deliveryRow } from "../apps/web/src/old-mail/lookup";
 import { z } from "zod";
 import { NATIVE_SIGNUP_INTENT_STATES } from "../apps/web/src/db/native-signup-intents";
 import { legacyIdentityHmac, legacyIdentityKey } from "../apps/web/src/signup/legacy-identity-hmac";
@@ -1449,38 +1450,73 @@ void test("their refusals of marketing mail go with them, unless one is somebody
 
 void test("old mail shortcuts are removed for an old-site-only person without a refusal", () =>
   inWorld(async (w, f) => {
-    const listKey = "synthetic-marketing-key";
-    const list = { EGGHEAD_MARKETING_OPT_OUT: "true", EGGHEAD_MARKETING_HMAC_KEY: listKey };
-    await w.listed(OLD_ONLY, "101");
-    await w.db.query(await migration("marketing/migrations/0001-marketing-opt-out"));
-    await w.db.query(await migration("old-mail/migrations/0001-old-mail"));
-    await w.db.query("INSERT INTO egghead_MarketingOptOut SET ?", [markerRow(listKey)]);
-    const file = await keep(w, f, [person("101", OLD_ONLY)]);
-    const block = await hash(OLD_ONLY);
-    await w.db.execute(
-      "INSERT INTO egghead_MarketingDeliveryLink VALUES (REPEAT('a',64),?,REPEAT('a',64),REPEAT('1',64),REPEAT('x',59),1), (REPEAT('b',64),REPEAT('d',64),REPEAT('b',64),REPEAT('1',64),REPEAT('y',59),1), (REPEAT('c',64),REPEAT('d',64),REPEAT('c',64),NULL,NULL,1)",
-      [block],
-    );
-    const { argv, env } = await oldSite(w, f, file);
-    const run = (more: string[]) =>
-      runOldSiteOnly(
-        [...argv, ...more],
-        { ...env, ...list },
-        { connect: fixtureConnect, http: emptyHttp },
+    const previous = process.env;
+    try {
+      const listKey = "synthetic-marketing-key";
+      const list = { EGGHEAD_MARKETING_OPT_OUT: "true", EGGHEAD_MARKETING_HMAC_KEY: listKey };
+      process.env = { ...w.env, ...list };
+      await w.listed(OLD_ONLY, "101");
+      await w.db.query(await migration("marketing/migrations/0001-marketing-opt-out"));
+      await w.db.query(await migration("old-mail/migrations/0001-old-mail"));
+      await w.db.query("INSERT INTO egghead_MarketingOptOut SET ?", [markerRow(listKey)]);
+      const file = await keep(w, f, [person("101", OLD_ONLY)]);
+      const block = await hash(OLD_ONLY);
+      const contact = "co_123456789abcd";
+      await w.person("other", "current@example.invalid");
+      await w.db.execute("UPDATE egghead_User SET fields=? WHERE id='other'", [
+        JSON.stringify({ legacyContactId: contact }),
+      ]);
+      const shared = deliveryRow(
+        Buffer.alloc(24, 3).toString("base64url"),
+        contact,
+        block,
+        "d".repeat(64),
+        false,
       );
-    const ready = z
-      .object({ deliveryLinks: z.number(), planSha256: z.string() })
-      .parse(await run([]));
-    assert.equal(ready.deliveryLinks, 2);
-    const result = await run(["--apply", "--expect-plan", ready.planSha256]);
-    assert.deepEqual(z.object({ state: z.string(), deliveryLinksLeft: z.number() }).parse(result), {
-      state: "deleted",
-      deliveryLinksLeft: 0,
-    });
-    assert.deepEqual(
-      await queryRows(w.db, "SELECT deliveryHash FROM egghead_MarketingDeliveryLink"),
-      [{ deliveryHash: "c".repeat(64) }],
-    );
+      const earlier = deliveryRow(
+        Buffer.alloc(24, 4).toString("base64url"),
+        contact,
+        "e".repeat(64),
+        "f".repeat(64),
+        true,
+      );
+      await w.db.query("INSERT INTO egghead_MarketingDeliveryLink SET ?", [shared]);
+      await w.db.query("INSERT INTO egghead_MarketingDeliveryLink SET ?", [earlier]);
+      await w.db.execute(
+        "INSERT INTO egghead_MarketingDeliveryLink VALUES (REPEAT('a',64),?,REPEAT('a',64),REPEAT('1',64),REPEAT('x',59),1), (REPEAT('b',64),REPEAT('d',64),REPEAT('b',64),REPEAT('1',64),REPEAT('y',59),1), (REPEAT('c',64),REPEAT('d',64),REPEAT('c',64),NULL,NULL,1)",
+        [block],
+      );
+      const { argv, env } = await oldSite(w, f, file);
+      const run = (more: string[]) =>
+        runOldSiteOnly(
+          [...argv, ...more],
+          { ...env, ...list },
+          { connect: fixtureConnect, http: emptyHttp },
+        );
+      const ready = z
+        .object({ deliveryLinks: z.number(), planSha256: z.string() })
+        .parse(await run([]));
+      assert.equal(ready.deliveryLinks, 2);
+      const result = await run(["--apply", "--expect-plan", ready.planSha256]);
+      assert.deepEqual(
+        z.object({ state: z.string(), deliveryLinksLeft: z.number() }).parse(result),
+        {
+          state: "deleted",
+          deliveryLinksLeft: 0,
+        },
+      );
+      assert.deepEqual(
+        await queryRows(
+          w.db,
+          "SELECT deliveryHash FROM egghead_MarketingDeliveryLink ORDER BY deliveryHash",
+        ),
+        ["c".repeat(64), shared.deliveryHash, earlier.deliveryHash]
+          .toSorted()
+          .map((deliveryHash) => ({ deliveryHash })),
+      );
+    } finally {
+      process.env = previous;
+    }
   }));
 
 void test("the choices saved before their mail was stopped go with the refusals, unless they may be somebody else's", () =>

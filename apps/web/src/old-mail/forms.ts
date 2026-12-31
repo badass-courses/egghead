@@ -15,18 +15,31 @@ export async function submission(request: Request): Promise<Submission | null> {
     return null;
   const bytes = new Uint8Array(2048);
   let size = 0;
-  await request.body.pipeTo(
-    new WritableStream<Uint8Array>({
-      write(chunk) {
-        bytes.set(chunk, size);
-        size += chunk.byteLength;
-      },
-    }),
-    { signal: AbortSignal.timeout(5000) },
-  );
+  let tooLarge = false;
+  try {
+    await request.body.pipeTo(
+      new WritableStream<Uint8Array>({
+        write(chunk) {
+          if (chunk.byteLength > bytes.length - size) {
+            tooLarge = true;
+            throw new RangeError("Oversized form");
+          }
+          bytes.set(chunk, size);
+          size += chunk.byteLength;
+        },
+      }),
+      { signal: AbortSignal.timeout(5000) },
+    );
+  } catch {
+    if (tooLarge) return null;
+    throw new Error("Body unavailable");
+  }
   const fields = await new Response(bytes.slice(0, size), {
     headers: { "content-type": type },
-  }).formData();
+  })
+    .formData()
+    .catch(() => null);
+  if (!fields) return null;
   const entries = [...fields.entries()];
   const entry = entries[0];
   if (entries.length !== 1 || !entry) return null;

@@ -1,9 +1,8 @@
 # Links in mail already sent
 
-All routes are off by default. Do not enable this during a send. A refusal saved
-here takes effect in the local marketing list. It does not enqueue a provider
-job. Any future sender must consult that list. Keep the existing unsubscribe
-pages, receiver and comparisons working while the old account is open.
+All routes are off by default. Pause sending during the change. Every sender
+must check the local marketing list. Keep the existing unsubscribe pages,
+receiver and comparisons working.
 
 ## Before the switch
 
@@ -22,9 +21,9 @@ pages, receiver and comparisons working while the old account is open.
    together if no usable address exists. Record the UTC start of the export,
    before the first read. Reconcile counts against the source for every mail.
 3. Use the marketing operator environment and `MARKETING_WRITER_DATABASE_URL`.
-   The default cutoff is 2026-01-01 UTC. After the last send take a fresh
-   export. Dry-run each nonempty file. Review the SHA-256 against the export
-   and check the counts before approving its plan. Example for one file
+   Take a fresh export after the last send. Dry-run each nonempty file.
+   Check its SHA-256 and counts against the export before approving its plan.
+   For each file run the following commands separately.
 
    ```sh
    pnpm marketing:old-mail --file "$FILE" --captured-at "$START_UTC"
@@ -36,21 +35,27 @@ pages, receiver and comparisons working while the old account is open.
    recorded erasure. Each batch of up to 250 takes a shared lock on that
    stamp during apply and checks the block list, including lifted blocks.
    An interrupted run may have committed batches. Rerun the dry run. Stop
-   on changed mappings or stale input and investigate before retrying.
+   on stale input or a changed mapping. Only an explicit change from
+   matching to different addresses (`1` to `0`) can update a stored link.
+   The loader reseals the original contact in the same transaction.
    Confirm zero pending, reconcile written and existing counts, and dispose
    of the files. Never import a prefix, a bare provider number or an address
    without both hashes. Investigate every `noBlockHash` and `neither` count.
 
-4. On egghead.io protect **POST** `/api/old-mail/address` with the existing
-   firewall at ten per IP per ten minutes. Require an approved 429 retry
-   response with Support. The limit must not cover mail app POSTs. The site
-   also checks the last ten minutes of new `old-mail-typed` originals via
-   `MarketingOptOut_refused`. At 100, show retry and Support. Concurrent
-   requests can cross that threshold together. No IP is stored here.
-5. Preserve the email host and certificate. Forward to the single origin
-   path `/api/old-mail`. Replace viewer-supplied `x-egghead-mail-path` with
+4. Apply the agreed per-IP firewall limit on egghead.io to **POST**
+   `/api/old-mail/address` only. Verify a 429 with retry and Support.
+   Mail app POSTs to `/api/old-mail` must still work. After a typed stop
+   commits, the site checks recent new entries on `MarketingOptOut_refused`.
+   `old-mail-volume` signals high volume and `old-mail-count` a failed read.
+   Neither changes the receipt. The app stores no IP.
+5. Preserve the email host and certificate. Route to `/api/old-mail` with
+   `Host: egghead.io`. Replace viewer-supplied `x-egghead-mail-path` with
    the original path only and `x-egghead-mail-key` with the private origin
    secret matching `EGGHEAD_OLD_MAIL_ORIGIN_KEY` (at least 32 characters).
+   To rotate, deploy the new key and set `EGGHEAD_OLD_MAIL_PREVIOUS_ORIGIN_KEY`
+   to the old key. Wait for the origin to accept both, update the edge,
+   verify propagation, then remove the previous key. Both keys have the same
+   minimum length. The primary key is always required.
    Drop cookies, query, credentials and referrer. Pass Origin, Content-Type,
    method and body. Disable caching, request logging and tracing of URLs,
    headers and payloads along the entire path, including outbound requests.
@@ -74,30 +79,37 @@ there is an account. Support verifies ownership independently before reviewing
 the source and time of a mistaken typed stop. End only that verified stop
 and its proven copies. Preserve other refusals and erasure blocks.
 
-Known one-click POSTs commit locally before returning an empty 200. Store
-separate contact and address refusals when they agree. If they disagree or
-ownership changed, keep the contact and count `old_mail_contact_only`.
-With no usable contact, keep just the address. Follow the erasure runbook
-to prove **both** marketing identifiers independently before deleting an
-account. A delivery link never proves ownership of refusals or saved choices.
+Known one-click POSTs commit locally before returning an empty 200. A
+matching current owner can stop both contact and address. If ownership is
+uncertain or has changed, keep only the contact and count
+`old_mail_contact_only`. Without a contact, an address that has moved goes
+through the fallback. Preserve erasure blocks in all cases.
+
+Follow the erasure runbook to prove **both** marketing identifiers before
+deleting an account. A delivery link never proves ownership of refusals or
+saved choices.
 The erasure receipt records `deliveryLinksCheckedInSql` for the exact
 six-column layout. MySQL checks the shape of every row in bounded batches.
 Unexpected formats stop the pass. A changed layout gets the full text scan.
 Time a read-only batch on PlanetScale after loading, before the first deletion
 relies on it. Verify the scan and per-person locks fit their time budgets.
 
-Only while the provider account is open, enable the separate
-`EGGHEAD_OLD_MAIL_FORWARD_MISSES=true` after confirming its response with a
-test recipient. An unknown full delivery ID goes to the original unsubscribe
-endpoint with the original one-click body. No credentials or redirects.
-A failure or three-second timeout returns 503. Investigate `old_mail_failed`
-and reconcile every exception. Count `old_mail_unmatched` by month only for
-two full weeks. Decide whether to load 2025 with `--since 2025-01-01` before
-closing the account. Disable forwarding at closure. Thereafter an unmapped
-one-click request gets the same 200 but cannot record a stop.
+Enable `EGGHEAD_OLD_MAIL_FORWARD=true` separately after checking the provider
+response with a test delivery. Mail app requests keep their one-click body.
+The button uses a standard one-click POST. Forward after the local commit,
+including repeats. Valid unmatched mail app requests can also go directly
+to the provider. Never forward typed addresses, blocked matches, credentials
+or redirects. No provider job is queued.
 
-The click signature is unavailable. Exact outside destinations come from
-the separately reviewed public export. Rebuild with
+A failed forward after a save keeps the receipt and logs
+`old-mail-saved-forward`. Compare **all** open stops, including older rows
+and repeated clicks, before sending. Check the sources `old-mail-contact`,
+`old-mail-address` and `old-mail-typed`. A failed forward without a local
+save returns 503. Investigate each `old_mail_failed` alert and count
+`old_mail_unmatched` by month only.
+
+Exact outside destinations come from the separately reviewed public export.
+Rebuild with
 `pnpm exec tsx scripts/marketing-old-mail-targets.ts "$PUBLIC_FILE"` and
 compare its output with `targets.json`. The pinned input has 1,354 links
 and 1,351 distinct browser URLs. Only five tracking fields are discarded.
@@ -105,9 +117,10 @@ Unlisted outside targets go home. Links and images hosted on the provider's
 own domains are outside this route.
 
 For rollback restore the former origin first, verify it, then disable these
-switches. Retain and reconcile local stops before any sending resumes. After
-closure roll back to the last working local handler instead. On **2028-07-01
-UTC** the loader and shortcut lookups expire. Stop imports, drain requests,
-purge only `egghead_MarketingDeliveryLink` in approved primary-key batches
-and verify zero rows. Retain the actual refusals, address form and keys
+switches. Retain and reconcile local stops before any sending resumes. If the
+former origin is unavailable, use the last working local handler.
+
+On **2028-07-01 UTC** the loader and shortcut lookups expire. Stop imports,
+drain requests and purge only `egghead_MarketingDeliveryLink` in approved
+primary-key batches. Verify zero rows. Retain the actual refusals, address form and keys
 needed by the other lists. Do not restore expired mappings from backups.
