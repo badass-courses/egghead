@@ -107,8 +107,8 @@ export const asErrorNumber = (value: unknown): number | null =>
     ? value
     : null;
 /** The database's number for an error, or null. The only thing about a driver error
- * that can't quote what it was given. 1105 is PlanetScale's own, such as a transaction
- * that it ended after 20 seconds. */
+ * that can't quote what it was given. 1105 is PlanetScale's own, for anything that MySQL has
+ * no number for: a transaction that it ended after 20 seconds, for example. */
 export const databaseErrorNumber = (error: unknown) =>
   error instanceof Error && "errno" in error ? asErrorNumber(error.errno) : null;
 export const withErrorNumber = (code: string, number: number | null) =>

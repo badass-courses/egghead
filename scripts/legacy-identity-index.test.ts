@@ -1156,6 +1156,7 @@ const keyed = { ...env, EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: SUPPRESSION_KEY };
 /** A store failure carrying an address, as an injected client might throw it. */
 function impostor() {
   return Object.assign(new LegacyIdentityStoreFailed("index_run_open"), {
+    databaseError: LEAK,
     email: LEAK,
     sqlMessage: `value '${LEAK}' digest '${LEAK_HMAC}'`,
     cause: driverError(),
@@ -1258,9 +1259,10 @@ void test("an account named twice stays out when either line says a deletion may
 });
 
 void test("of a driver error only its number comes out, and only a real one", async () => {
+  const key = await legacyIdentityKey(env);
   const plan = await planLegacyIdentityLoad(
     parseLegacyIdentityExport(exportLines()),
-    await legacyIdentityKey(env),
+    key,
     SUPPRESSION_KEY,
   );
   const failure = async (errno: unknown) => {
@@ -1280,20 +1282,21 @@ void test("of a driver error only its number comes out, and only a real one", as
     };
     return [
       await said(legacyIdentityIndexReader(client).newestCompletedRun()),
+      await said(readSealFacts(client, "lii-20261228T120000Z-0123abcd", key)),
       await said(previewLegacyIdentityLoad(client, plan, NOW)),
     ];
   };
   const read = "legacy_identity_store_failed: index_run_read_failed";
   const preview = "legacy_identity_load_failed: index_preview_failed";
   const number = " (database error 1105)";
-  assert.deepEqual(await failure(1105), [read + number, preview + number]);
+  assert.deepEqual(await failure(1105), [read + number, read + number, preview + number]);
   // Node's own network errors have a negative one.
   await mapInOrder([undefined, null, LEAK, "1105", 7001, -111, 11.5, 1e9], async (errno) =>
     assert.deepEqual(
       await failure(errno),
       errno === 7001
-        ? [`${read} (database error 7001)`, `${preview} (database error 7001)`]
-        : [read, preview],
+        ? [read, read, preview].map((text) => `${text} (database error 7001)`)
+        : [read, read, preview],
     ),
   );
 });
