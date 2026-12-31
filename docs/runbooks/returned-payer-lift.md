@@ -78,7 +78,7 @@ For a lift from a sign-in, also find the Rails account that has the address now,
 Two exceptions, both only for a lift from a sign-in:
 
 - **A deletion that finished before `liftedAt`** is the one the person came back from. It isn't a match.
-- **A deletion that started before `liftedAt` and never finished,** when the lift names no account, comes from the time before they came back. Report it the same day, and don't re-arm. Somebody asks the person whether they still want it. A [first account here](#a-first-account-here) stays open either way.
+- **A deletion that started before `liftedAt` and hadn't finished by then,** when the lift names no account, comes from the time before they came back. That is so whether it finished later or is still stuck. Report it the same day, and don't re-arm. Somebody asks the person whether they still want it. A [first account here](#a-first-account-here) stays open either way.
 
 **A lift from a sign-in can be unresolved, which isn't clean.** That is so whenever there is no match and no Rails account has the address now. It includes a row with no member here, and a member whose Rails account now has a different address. Report it the same day to whoever owns the lifts. They find out whether a newer Rails account existed. Don't re-arm on this alone.
 
@@ -102,11 +102,12 @@ Somebody whose address is blocked can also come back with a first account here. 
 
 **Never re-arm such a row on a match alone.** That would lock them out of what they pay for, and the button doesn't let an account without a Rails id back in.
 
-| The old account's deletion                   | What to do                                                                                                                                                                                     |
-| -------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| finished before `liftedAt`                   | Nothing. It isn't a match                                                                                                                                                                      |
-| started before `liftedAt` and never finished | Report it once, to Support too, because the person asked for it and never got it. Say that there is a newer account here. Nobody finishes it by hand before the person has said what they want |
-| started after `liftedAt`, finished or not    | Report it the same day like a match, and say the same. Somebody asks the person which account they meant                                                                                       |
+| The old account's deletion                       | What to do                                                                                                                                                                                     |
+| ------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| finished before `liftedAt`                       | Nothing. It isn't a match                                                                                                                                                                      |
+| started before `liftedAt`, and still stuck       | Report it once, to Support too, because the person asked for it and never got it. Say that there is a newer account here. Nobody finishes it by hand before the person has said what they want |
+| started before `liftedAt`, and finished after it | Report it once, and say the same. It did what the person asked for, so nobody has to ask them                                                                                                  |
+| started after `liftedAt`, finished or not        | Report it the same day like a match, and say the same. Somebody asks the person which account they meant                                                                                       |
 
 Re-arm only when they mean the account here too. If somebody links the old account to the new one later, the row no longer looks like this. So keep a note of these rows with the comparison, and go on treating them this way.
 
