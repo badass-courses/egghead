@@ -57,11 +57,11 @@ It needs the reader login and the erasure key, and a proof at most five minutes 
 - `withoutMemberAtAddress` means that nobody here has the address **now**. The person may have changed it since, so also look for a member with a Rails id from `liftRailsUserId` or `railsUserIds`.
 - A row hashed with an earlier key never matches, although the key check passes. The key must never change ([runtime policy](./erasure-suppression.md#runtime-policy)).
 
-**To re-arm a row, get its hash with this command,** here for row 7. It first checks that the proof is the one the list was made from, and writes the hash to a file without showing it:
+**To re-arm a row, get its hash with this command.** Put the number of the row after `ROW=`. Without one it stops. It first checks that the proof is the one the list was made from, and writes the hash to a file without showing it:
 
 ```sh
 umask 077
-ROW=7
+ROW=
 : > "$PRIVATE/subject-hashes.txt"
 [ "$(sha256sum < "$PRIVATE/proof.json" | cut -d ' ' -f 1)" = "$(jq -r .proofSha256 "$PRIVATE/lift-members.json")" ] &&
   jq -er --argjson row "$ROW" 'select($row > 0) | .subjects[$row - 1].hmac' "$PRIVATE/proof.json" > "$PRIVATE/subject-hashes.txt" ||
@@ -78,7 +78,7 @@ For a lift from a sign-in, also find the Rails account that has the address now,
 Two exceptions, both only for a lift from a sign-in. For [a first account here](#a-first-account-here), its own table decides instead:
 
 - **A deletion that finished before `liftedAt`** is the one the person came back from. It isn't a match.
-- **A deletion that started before `liftedAt` and hadn't finished by then,** when the lift names no account, comes from the time before they came back. That is so whether it finished later or is still stuck. Report it the same day, and don't re-arm. Support asks the person whether they still want it.
+- **A deletion that started before `liftedAt` and hadn't finished by then,** when the lift names no account, comes from the time before they came back. That is so whether it finished later or is still stuck. Report it the same day, once and not every day, and don't re-arm. Support asks the person whether they still want it.
 
 **A lift from a sign-in can be unresolved, which isn't clean.** That is so whenever there is no match and no Rails account has the address now. It includes a row with no member here, and a member whose Rails account now has a different address. Report it the same day to whoever owns the lifts. They find out whether a newer Rails account existed. Don't re-arm on this alone. [A first account here](#a-first-account-here) isn't unresolved: usually its owner has no old account any more, and that is why they have a first one.
 
@@ -92,6 +92,8 @@ A new opt-out alone isn't a match: an ordinary unsubscribe writes one too. A del
 
 Report a match the same day to whoever handles support and to whoever owns the lifts. Then re-arm the address with a [custodian's receipt](#explicit-approved-re-arm), unless it is [a first account here](#a-first-account-here).
 
+**Before you re-arm, look whether the member here has a running plan,** also as a seat in a team or as a gift. If so, don't re-arm yet. Support asks the person first, because a re-arm would lock out somebody who is paying.
+
 ### A first account here
 
 Somebody whose address is blocked can also come back with a first account here. The button says nothing about an old account, and they may be paying on the new one. It is one when all of these are so:
@@ -100,7 +102,7 @@ Somebody whose address is blocked can also come back with a first account here. 
 - `liftRailsUserId` is `null`, and
 - a member here has the address, and at least one of them has no Rails id.
 
-**It can still be one if every member has a Rails id.** Somebody can link the old account to the new one after the lift, and the row doesn't show that. So if a lift from a sign-in names no account, find out whether the member was linked after the lift. If so, or if nobody can tell, treat the row as a first account here.
+**It can still be one if every member has a Rails id.** Somebody can link the old account to the new one after the lift, and the row doesn't show that. So if a lift from a sign-in names no account, find out whether the member was linked after the lift. Ask Support for the date. **Until you know, treat the row as a first account here.** If they were linked after the lift, or nobody can tell, it stays one.
 
 **Never re-arm such a row on a match alone.** That would lock them out of what they pay for, and the button doesn't let an account without a Rails id back in.
 
@@ -129,6 +131,8 @@ Both accounts have the same address, so look before the deletion:
 - **Marketing mail:** the deletion records a no for the address, which then counts for the new account too. Tell the person.
 
 The next comparison finds this deletion, because it started after the lift. Write the approval into the note, so that nobody asks the person again.
+
+**If the old account is already deleted,** there is nothing left to approve, and the lift stays. Write the person's answer into the note, and check that their plan here still runs. Then the case is done.
 
 ## Two kinds of lift
 
@@ -290,9 +294,11 @@ Use the HMACs of the newly confirmed subject, not the full historical ledger:
 pnpm --silent erasure:lift-check --hashes "$PRIVATE/subject-hashes.txt"
 ```
 
-The command opens a read-only connection, reads suppression state only and reports counts. Exit 2 means at least one active lift; it names `pnpm erasure:rearm` as the next command, and what to read before it. Other errors also refuse. Do not erase until the active lift has been explicitly re-armed with this erasure's authority receipt. **Not for [a first account here](#a-first-account-here):** never re-arm it on this result. Delete nothing, and ask whoever owns the lifts. Run it before every deletion by hand, and before the CB pass applies an erasure.
+The command opens a read-only connection, reads suppression state only and reports counts. Exit 2 means at least one active lift; it names `pnpm erasure:rearm` as the next command, and what to read before it. Other errors also refuse. Do not erase until the active lift has been explicitly re-armed with this erasure's authority receipt, or there is a written approval to delete [only the old account](#only-the-old-account). **Not for [a first account here](#a-first-account-here):** never re-arm it on this result. Delete nothing, and ask whoever owns the lifts. Run it before every deletion by hand, and before the CB pass applies an erasure.
 
 ## Explicit approved re-arm
+
+**Never for [a first account here](#a-first-account-here), unless the person means that account too.**
 
 Only two authority adapters are accepted:
 
