@@ -4,6 +4,18 @@ import { refuse } from "./erasure-cb-evidence";
 import type { Cell } from "./erasure-cb-model";
 
 export const READ_PAGE_SIZE = 250;
+/** Only for the unlocked scan of whole tables. Most of its time is the way to the database. */
+export const SCAN_PAGE_SIZE = 4000;
+/**
+ * The size of the scan's next page. It grows while pages come back fast and small, and
+ * shrinks well before one gets near the read timeout, which would hold everybody.
+ */
+export function nextScanPageSize(page: { size: number; ms: number; characters: number }) {
+  if (page.ms > 1500 || page.characters > 4_000_000)
+    return Math.max(READ_PAGE_SIZE, Math.floor(page.size / 2));
+  if (page.ms < 500 && page.characters < 1_000_000) return Math.min(SCAN_PAGE_SIZE, page.size * 2);
+  return page.size;
+}
 const indexRow = z.object({
   t: z.string(),
   name: z.string(),
@@ -118,9 +130,12 @@ export function pageSql(input: {
   where: string;
   lock?: boolean;
   pageSize?: number;
+  /** A page of the unlocked full scan can be larger. */
+  scan?: boolean;
 }) {
   const pageSize = input.pageSize ?? READ_PAGE_SIZE;
-  if (!Number.isInteger(pageSize) || pageSize < 1 || pageSize > READ_PAGE_SIZE)
+  const most = input.scan && !input.lock ? SCAN_PAGE_SIZE : READ_PAGE_SIZE;
+  if (!Number.isInteger(pageSize) || pageSize < 1 || pageSize > most)
     refuse("INVALID_READ_PAGE_SIZE");
   return `SELECT ${input.select.join(",")} FROM ${identifier(input.table)} FORCE INDEX (${identifier(input.index)}) WHERE ${input.where} ORDER BY ${input.order.map(identifier).join(",")} LIMIT ${pageSize}${input.lock ? " FOR UPDATE" : ""}`;
 }
