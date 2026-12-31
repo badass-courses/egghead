@@ -181,6 +181,8 @@ export async function runReturnedPayerLift(argv: string[]) {
         activeLifts,
         missing: hashes.length - rows.length,
         nextCommand: activeLifts ? "pnpm erasure:rearm" : null,
+        // A re-arm would lock them out of what they may be paying for.
+        readFirst: activeLifts ? "docs/runbooks/returned-payer-lift.md#a-first-account-here" : null,
       };
     }
     if (command === "rearm") {
