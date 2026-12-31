@@ -264,6 +264,36 @@ void test("the same delayed unsubscribe saves one refusal, even if mail is on ag
   assert.equal(alarm.mock.callCount(), 0);
 });
 
+for (const metric of ["unsubscribed", "cio_subscription_preferences_changed"]) {
+  void test(
+    "a delayed profile change is saved once for a recipient with no time: " + metric,
+    async (t) => {
+      const event = report({ ...data, recipient: email }, null, "delayed", metric);
+      let stopped = false;
+      const read = t.mock.method(globalThis, "fetch", async () =>
+        Response.json({ customer: customer(contact, "provider", email, stopped) }),
+      );
+      const alarm = t.mock.method(console, "error", () => {});
+      const run = () =>
+        runPreferenceJob(event, async () => {
+          stopped = true;
+        });
+      assert.equal((await run()).result, "saved");
+      assert.equal(read.mock.callCount(), 2);
+      const saved = await rows();
+      assert.deepEqual(
+        saved.map((row) => row.identifier),
+        [hash, "provider", contact],
+      );
+      assert.ok(saved.every((row) => row.eventKey === event.key));
+      stopped = false;
+      assert.equal((await run()).result, "replay");
+      assert.deepEqual(await rows(), saved);
+      assert.equal(alarm.mock.callCount(), 0);
+    },
+  );
+}
+
 void test("a click during the profile wait still has to be confirmed", async (t) => {
   let stopped = false;
   t.mock.method(globalThis, "fetch", async () =>
@@ -484,16 +514,22 @@ void test("a proven conflicting link does not let a covered ID hide the other ad
     (await rows()).some((r) => r.identifier === hash && r.source === "customerio-conflict"),
   );
 });
-void test("a deletion block still stands after a lift and never puts the address back", async () => {
+void test("a block protects every identifier while the account still exists", async () => {
+  await pool.execute("INSERT INTO egghead_ErasureSuppression VALUES (?,NULL)", [
+    await suppressionHmac(email, block),
+  ]);
+  const event = report({ ...data, recipient: email });
+  assert.equal(await saveReport(db, event), "blocked");
+  assert.deepEqual(await rows(), []);
+});
+
+void test("a deletion block still stands after a lift and excludes the whole report", async () => {
   await pool.execute("INSERT INTO egghead_ErasureSuppression VALUES (?,NOW())", [
     await suppressionHmac(email, block),
   ]);
-  await saveReport(db, report());
-  assert.deepEqual(
-    (await rows()).map((r) => r.kind),
-    ["cio", "contact"],
-  );
+  assert.equal(await saveReport(db, report()), "blocked");
   assert.equal(await saveReport(db, report({ recipient: email }, now, "blocked")), "blocked");
+  assert.deepEqual(await rows(), []);
 });
 void test("a disabled list, wrong key or expired request cannot leave a partial choice", async () => {
   const event = report();
@@ -629,11 +665,8 @@ for (const isolation of ["READ COMMITTED", "REPEATABLE READ"]) {
           await suppressionHmac(second, block),
         ]);
         await owner.commit();
-        assert.equal(await delivery, "conflict");
-        assert.deepEqual(
-          (await rows()).map((r) => r.identifier),
-          [hash, "provider", contact],
-        );
+        assert.equal(await delivery, "blocked");
+        assert.deepEqual(await rows(), []);
       } finally {
         await owner.rollback();
         await delivery?.catch(() => undefined);

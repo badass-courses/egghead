@@ -466,24 +466,44 @@ it.each([
 it.each([{ topic_5: false }, { topic_6: "false", topic_5: true }])(
   "counts a single disabled topic without saving (%j)",
   async (topics) => {
-    api.fetch.mockResolvedValueOnce(attributes({ topics }));
+    api.fetch.mockImplementation(async () => attributes({ topics }));
     await POST(signed(preferences));
-    expect(await checkPreference(api.send.mock.calls[0]?.[0].data.payload)).toBe("unchanged");
+    expect(await runJob(vi.fn())).toBe("unchanged");
+    expect(api.fetch).toHaveBeenCalledTimes(2);
     expect(api.info).toHaveBeenCalledExactlyOnceWith("marketing_report count=1 partial_topics");
     expect(api.save).not.toHaveBeenCalled();
   },
 );
 
-it.each([null, "bad", Math.floor(Date.now() / 1000) + 60])(
+it.each([1, 300])("accepts a direct refusal %i seconds ahead at our own time", async (ahead) => {
+  vi.spyOn(Date, "now").mockReturnValue(base.timestamp * 1000 + 900);
+  expect((await POST(signed({ ...direct, timestamp: base.timestamp + ahead }))).status).toBe(200);
+  expect(api.save).toHaveBeenCalledExactlyOnceWith(
+    {},
+    expect.objectContaining({ time: base.timestamp, direct: true }),
+    expect.any(AbortSignal),
+    { afterCommit: api.after },
+  );
+  expect(api.send).not.toHaveBeenCalled();
+});
+
+it.each([null, "bad", base.timestamp + 301])(
   "checks current preferences for a direct report without a reliable time %s",
   async (timestamp) => {
+    vi.spyOn(Date, "now").mockReturnValue(base.timestamp * 1000);
     expect((await POST(signed({ ...direct, timestamp }))).status).toBe(200);
     expect(api.save).not.toHaveBeenCalled();
     expect(api.send).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ name: "egghead/marketing.preferences" }),
     );
-    api.fetch.mockResolvedValue(attributes({}));
-    expect(await runJob(vi.fn())).toBe("unchanged");
+    api.fetch.mockImplementation(async () => attributes({}));
+    const sleep = vi.fn();
+    expect(await runJob(sleep)).toBe("unchanged");
+    expect(sleep).toHaveBeenCalledExactlyOnceWith("Wait for the profile", "10m");
+    expect(api.fetch).toHaveBeenCalledTimes(2);
+    expect(api.alarm).toHaveBeenCalledExactlyOnceWith(
+      "marketing_report count=1 alert=marketing-report-unsubscribe-unconfirmed event=test-notice",
+    );
     expect(api.save).not.toHaveBeenCalled();
   },
 );
@@ -557,7 +577,7 @@ it("a matching nested profile number avoids a second lookup", async () => {
   expect(api.fetch).toHaveBeenCalledOnce();
 });
 it("ignores computed topic defaults", async () => {
-  api.fetch.mockResolvedValueOnce(
+  api.fetch.mockImplementation(async () =>
     Response.json({
       customer: {
         id: contact,
@@ -571,7 +591,7 @@ it("ignores computed topic defaults", async () => {
     }),
   );
   await POST(signed(preferences));
-  expect(await checkPreference(api.send.mock.calls[0]?.[0].data.payload)).toBe("unchanged");
+  expect(await runJob(vi.fn())).toBe("unchanged");
   expect(api.info).not.toHaveBeenCalled();
   expect(api.save).not.toHaveBeenCalled();
 });
@@ -579,11 +599,12 @@ const bothOff = { topic_5: false, topic_6: "false" };
 it.each([{ topic_7: true }, { topic_8: "true" }, { topic_9: true }])(
   "counts a partial choice when another topic is on (%j)",
   async (other) => {
-    api.fetch.mockResolvedValueOnce(
+    api.fetch.mockImplementation(async () =>
       attributes(JSON.stringify({ topics: { ...bothOff, ...other } })),
     );
     await POST(signed(preferences));
-    expect(await checkPreference(api.send.mock.calls[0]?.[0].data.payload)).toBe("unchanged");
+    expect(await runJob(vi.fn())).toBe("unchanged");
+    expect(api.fetch).toHaveBeenCalledTimes(2);
     expect(api.info).toHaveBeenCalledExactlyOnceWith("marketing_report count=1 partial_topics");
     expect(api.save).not.toHaveBeenCalled();
   },
@@ -682,26 +703,43 @@ it("keeps a different contact found through the address alongside the reported I
   );
 });
 
+it.each([preferences, { ...direct, timestamp: null }])(
+  "records a refusal that first appears on the second read (%j)",
+  async (report) => {
+    await POST(signed(report));
+    api.fetch.mockResolvedValueOnce(attributes({})).mockResolvedValueOnce(attributes(off));
+    const sleep = vi.fn();
+    expect(await runJob(sleep)).toBe("saved");
+    expect(sleep).toHaveBeenCalledExactlyOnceWith("Wait for the profile", "10m");
+    expect(api.fetch).toHaveBeenCalledTimes(2);
+    expect(api.save).toHaveBeenCalledExactlyOnceWith(
+      {},
+      expect.objectContaining({ key: key(report) }),
+    );
+    expect(api.alarm).not.toHaveBeenCalled();
+  },
+);
+
 it.each(["", null, {}, { topics: {}, channels: {} }, "{}"])(
   "empty preference choices never change the list (%j)",
   async (setting) => {
-    api.fetch.mockResolvedValueOnce(attributes(setting));
+    api.fetch.mockImplementation(async () => attributes(setting));
     await POST(signed(preferences));
     const sleep = vi.fn();
     expect(await runJob(sleep)).toBe("unchanged");
-    expect(sleep).not.toHaveBeenCalled();
-    expect(api.fetch).toHaveBeenCalledOnce();
+    expect(sleep).toHaveBeenCalledExactlyOnceWith("Wait for the profile", "10m");
+    expect(api.fetch).toHaveBeenCalledTimes(2);
     expect(api.alarm).not.toHaveBeenCalled();
     expect(api.db).not.toHaveBeenCalled();
     expect(api.info).not.toHaveBeenCalled();
   },
 );
 it("a disagreement without a refusal alerts without writing", async () => {
-  api.fetch.mockResolvedValueOnce(
+  api.fetch.mockImplementation(async () =>
     Response.json({ customer: { id: "other", cio_id: profile, attributes: {} } }),
   );
   await POST(signed(preferences));
-  expect(await checkPreference(api.send.mock.calls[0]?.[0].data.payload)).toBe("unchanged");
+  expect(await runJob(vi.fn())).toBe("unchanged");
   expect(api.db).not.toHaveBeenCalled();
   expect(api.alarm).toHaveBeenCalledExactlyOnceWith(
     expect.stringContaining("marketing-report-conflict event=test-notice"),

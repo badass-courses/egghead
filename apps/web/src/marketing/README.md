@@ -289,8 +289,11 @@ with mode 0600. It prints nothing. Check its exit status before using the file.
 pnpm --silent marketing:contact --row "$row" --output "$private_file"
 ```
 
-To pause updates, unset delivery and verify the jobs are disabled. Keep
-the local refusals and reconcile all open choices before resuming.
+Before pausing delivery, stop the reporting webhook, drain preference
+checks and disable the receiver. Let delivery jobs finish first so
+address-only reports keep their lookup. Then unset delivery and verify
+the jobs are disabled. Keep the local refusals and reconcile all open
+choices before resuming.
 
 ## Customer.io reports
 
@@ -321,7 +324,9 @@ drain pending checks and unset the switch. A disabled webhook misses events.
 - A missing or blank metric counts as an unsubscribe. Save a contact ID,
   a profile ID or a keyed address hash even if there is no member.
   A recipient and a reliable time make it a direct unsubscribe, even
-  for an unknown address. A later click to resume mail supersedes a
+  for an unknown address. Use the time of receipt for a timestamp up to
+  five minutes ahead. Treat a larger difference as an unreliable time.
+  A later click to resume mail supersedes a
   consistent report. A later mailbox release supersedes only that address.
   When identities conflict, leave out only those with a later end, save
   the other refusals separately and raise the conflict alert.
@@ -330,11 +335,11 @@ drain pending checks and unset the switch. A disabled webhook misses events.
 - A report without a recipient may repeat our own mark. Queue a fresh
   profile read for every such unsubscribe and every preference change,
   regardless of timestamp. Acknowledge only after the job is accepted.
-- If an unsubscribe without a recipient still shows mail enabled, wait
-  ten minutes and read again. Save a refusal under the original event key.
-  If both reads allow mail and the event has no saved refusal, review
-  `marketing-report-unsubscribe-unconfirmed` by event reference. Leave the
-  local choices alone. An empty topic change needs only one read.
+- If the profile still allows mail, wait ten minutes and read again.
+  Save a refusal under the original event key. If both reads allow mail,
+  a preference change needs no action. For a reported unsubscribe with
+  no saved refusal, review `marketing-report-unsubscribe-unconfirmed`
+  by event reference. Leave the local choices alone.
 - The receiver never assigns an account. When addresses, proven links or
   profile IDs disagree, keep each identity in a separate event. A conflict
   repeats the `marketing-report-conflict` alert on retry. If a restart
@@ -343,8 +348,11 @@ drain pending checks and unset the switch. A disabled webhook misses events.
   Never link those rows automatically or log the report body.
 - A report with no usable identity or an unhandled metric gets 200 and a
   `marketing-report-identity` or `marketing-report-unknown` alert. A missing
-  profile also raises the identity alert. On `marketing-report-blocked`,
-  check the deletion record. Leave the address out of the list.
+  profile also raises the identity alert. A deletion block on any address
+  excludes the whole report, including retries. On `marketing-report-blocked`,
+  check the deletion record and look for a second person on the report.
+  Record that person's verified refusal separately. Keep the erased
+  person's identifiers out of the list.
 - An unsaved refusal gets 500 for retry. With delivery enabled, an
   address-only refusal needs job acceptance before acknowledgement.
   A failed handoff gets 500. A matching replay can resend the encrypted

@@ -11,6 +11,8 @@ import mysql from "mysql2/promise";
 import { sql as marketingSql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/mysql2";
 import { saveMarketingOptOut } from "../apps/web/src/marketing/opt-out";
+import { parseReport } from "../apps/web/src/marketing/report";
+import { saveReport } from "../apps/web/src/marketing/report-save";
 import { copyAddressRefusals, copyAtSignup } from "../apps/web/src/marketing/copy";
 import { releaseMarketing } from "./member-email-change-marketing";
 import { z } from "zod";
@@ -7952,6 +7954,76 @@ const plannedChoices = async (file: string) =>
     .object({ tables: z.record(z.string(), z.object({ delete: z.number() })) })
     .parse(JSON.parse(await readFile(file, "utf8"))).tables["egghead_MarketingSavedChoice"]
     ?.delete ?? 0;
+
+void test("a marketing report waiting for erasure leaves the person and profile erased", async () =>
+  fixture(async (f) => {
+    await savedChoicesTarget(f);
+    await seedRefusals(f, [
+      ["owner", "stop", "user", "target"],
+      ["contact", "stop", "contact", "mail-contact"],
+      ["profile", "stop", "cio", "mail-profile"],
+    ]);
+    await seedChoices(f, [["mail-profile", "owner"]]);
+    await f.dry();
+    const { argv } = await f.applyArgs();
+    const receiver = await connect(f.raw);
+    const previous = process.env;
+    let saving: ReturnType<typeof saveReport> | undefined;
+    try {
+      process.env = {
+        ...f.env,
+        EGGHEAD_RUNTIME: "local",
+        EGGHEAD_MARKETING_CIO_REPORTS: "true",
+        EGGHEAD_MARKETING_DELIVERY: "false",
+      };
+      const report = parseReport(
+        Buffer.from(
+          JSON.stringify({
+            metric: "unsubscribed",
+            timestamp: Math.floor(Date.now() / 1000),
+            data: {
+              recipient: "erase@example.invalid",
+              customer_id: "mail-contact",
+              cio_id: "mail-profile",
+            },
+          }),
+        ),
+      );
+      const code = await runCli(argv, f.env, {
+        http: emptyHttp,
+        emit: f.emit,
+        beforeMutations: async () => {
+          saving = saveReport(drizzle(receiver), report);
+          // Return while the receiver is waiting so erasure can commit.
+          const deadline = Date.now() + 5000;
+          async function waiting(): Promise<void> {
+            const [row] = await queryRows(
+              f.db,
+              "SELECT trx_state FROM information_schema.innodb_trx WHERE trx_mysql_thread_id=?",
+              [receiver.threadId],
+            );
+            if (row?.["trx_state"] === "LOCK WAIT") return;
+            if (Date.now() >= deadline) assert.fail("Expected the receiver to wait for erasure");
+            await new Promise((resolve) => setTimeout(resolve, 100));
+            return waiting();
+          }
+          await Promise.race([waiting(), saving.then(() => assert.fail("Report did not wait"))]);
+        },
+      });
+      assert.equal(code, 0);
+      assert.equal(await saving, "blocked");
+      assert.deepEqual(await queryRows(f.db, "SELECT id FROM egghead_User WHERE id='target'"), []);
+      assert.deepEqual(
+        await queryRows(f.db, "SELECT id FROM egghead_MarketingOptOut WHERE kind<>'key'"),
+        [],
+      );
+      assert.deepEqual(await savedProfiles(f), []);
+    } finally {
+      await saving?.catch(() => undefined);
+      process.env = previous;
+      await receiver.end();
+    }
+  }));
 
 void test("saved marketing choices go with the person, by the refusal or the profile, and nobody else's do", async () =>
   fixture(async (f) => {

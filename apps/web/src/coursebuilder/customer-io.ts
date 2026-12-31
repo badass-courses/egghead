@@ -174,13 +174,13 @@ export async function readPreference(report: Report) {
     contacts.length > 1 ||
     profiles.length > 1 ||
     new Set(addresses.map(normalizeSuppressionEmail)).size > 1;
-  if (checks.some((check) => check.choice === "partial"))
-    console.info("marketing_report count=1 partial_topics");
+  const partial = checks.some((check) => check.choice === "partial");
   if (!checks.some((check) => check.choice === "off")) {
-    return { status: "unchanged", conflict } as const;
+    return { status: "unchanged", conflict, partial } as const;
   }
   return {
     status: "refused",
+    partial,
     report: {
       ...report,
       kind: "preferences",

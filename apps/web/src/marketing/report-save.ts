@@ -142,8 +142,11 @@ async function save(
       owners.push({ kind: "user", identifier: member.id });
     mailboxes.set(email, owners);
   });
+  // A report can arrive while erasure holds the member lock. Check the
+  // whole report before saving any identifier or dispatching a replay.
+  const blocks = await mapInOrder(emails, (email) => erased(tx, email));
+  if (blocks.some(Boolean)) return "blocked";
   await mapInOrder(emails, async (email) => {
-    if (await erased(tx, email)) return;
     const address: Target = { kind: "address", identifier: await suppressionHmac(email, key) };
     mailboxes.get(email)?.push(address);
   });

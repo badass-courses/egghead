@@ -422,7 +422,7 @@ void test("an address replay cannot send a different, blocked or ended address",
     await suppressionHmac(email, block),
   ]);
   assert.equal(await sendReport({ recipient: email }), "blocked");
-  assert.equal(await sendReport({ recipient: email, customer_id: contact }), "replay");
+  assert.equal(await sendReport({ recipient: email, customer_id: contact }), "blocked");
   await pool.query("DELETE FROM egghead_ErasureSuppression");
   await pool.query("UPDATE egghead_MarketingOptOut SET endedAt=NOW() WHERE kind='address'");
   assert.equal(await sendReport({ recipient: email }), "replay");
@@ -559,12 +559,24 @@ void test("conflicting reports never deliver or link", async (t) => {
   assert.deepEqual(reads, []);
 });
 
-void test("a deleted address is never sent with a report's other identifiers", async (t) => {
+void test("a report naming a deleted address saves nothing and sends no job", async (t) => {
   const { reads, writes } = provider(t);
   await pool.execute("INSERT INTO egghead_ErasureSuppression VALUES (?, NOW())", [
     await suppressionHmac(email, block),
   ]);
-  assert.equal(await sendReport({ recipient: email, customer_id: contact }), "saved");
+  assert.equal(await sendReport({ recipient: email, customer_id: contact }), "blocked");
+  assert.deepEqual(await rows(), []);
+  assert.deepEqual(jobs, []);
+  assert.deepEqual(reads, []);
+  assert.deepEqual(writes, []);
+});
+
+void test("a contact alone still checks for a deleted address at delivery", async (t) => {
+  const { reads, writes } = provider(t);
+  await pool.execute("INSERT INTO egghead_ErasureSuppression VALUES (?, NOW())", [
+    await suppressionHmac(email, block),
+  ]);
+  assert.equal(await sendReport({ customer_id: contact }), "saved");
   const [row] = await rows();
   assert.ok(row);
   assert.deepEqual(jobs, [{ name: "egghead/marketing.deliver", data: { refusalId: row.id } }]);
