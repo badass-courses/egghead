@@ -104,7 +104,20 @@ async function moved(tx: Reader, row: Row) {
     )
     .limit(1)
     .for("share");
-  return !!move;
+  if (move) return true;
+  // Only operators record moves. Avoid locking a scan of the unindexed
+  // destination column while checking whether somebody moved here.
+  const [arrival] = await tx
+    .select({ id: memberEmailChanges.id })
+    .from(memberEmailChanges)
+    .where(
+      and(
+        eq(memberEmailChanges.newHmac, row.blockHash),
+        inArray(memberEmailChanges.state, [...MOVED_OFF_STATES, "moved_back"]),
+      ),
+    )
+    .limit(1);
+  return !!arrival;
 }
 
 // A preliminary read finds the locks. A second read after the block check
@@ -140,13 +153,13 @@ export async function lookupDelivery(tx: Reader, id: string) {
   if (blocked && (!owner || blocks.some((b) => b.hash === owner.hash && b.lifted !== 1)))
     return "blocked" as const;
   const unclaimed = claim === "unclaimed" && row.sameAddress === 1;
-  const left = (!contact || unclaimed) && (await moved(tx, row));
+  const hasMoved = (!contact || unclaimed) && (await moved(tx, row));
   const [current] = await find().for("share");
   if (!current || Date.now() >= expiresAt) return null;
   if (purpose(current) !== purpose(row) || current.sealedContact !== row.sealedContact)
     throw new Error("Mapping changed");
-  if (!contact) return left ? null : { contact: null, address: row.addressHash };
-  if (unclaimed && !left && !(await directOwners(tx, contact, true)).size)
+  if (!contact) return hasMoved ? ("moved" as const) : { contact: null, address: row.addressHash };
+  if (unclaimed && !hasMoved && !(await directOwners(tx, contact, true)).size)
     return { contact, address: row.addressHash };
   if (owner) {
     const links = await directOwners(tx, contact, true);

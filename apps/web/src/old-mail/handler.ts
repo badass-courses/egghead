@@ -6,7 +6,7 @@ import { expiresAt } from "./identity";
 import { submission, type OneClick } from "./forms";
 import { deliveryId, deliveryMonth, destination } from "./links";
 import { headers, page } from "./pages";
-import type { oldMailStops } from "./stops";
+import type { DeliveryResult, oldMailStops } from "./stops";
 
 const pixel = Buffer.from("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7", "base64");
 const empty = (status: number) => new Response(null, { status, headers });
@@ -52,21 +52,29 @@ const buttonStop: OneClick = {
 
 // Only forward after the transaction commits. A failure after a local
 // save needs reconciliation, while an unsaved request needs another try.
-async function forward(service: Services, segment: string, input: OneClick, saved: boolean) {
+async function forward(
+  service: Services,
+  segment: string,
+  input: OneClick,
+  result: Exclude<DeliveryResult, "blocked">,
+) {
   if (
     process.env["EGGHEAD_OLD_MAIL_FORWARD"] !== "true" ||
     Date.now() >= expiresAt ||
     !deliveryId(segment)
-  )
-    return true;
+  ) {
+    if (result !== "moved") return true;
+    console.error("old_mail_failed count=1 alert=old-mail-moved");
+    return false;
+  }
   try {
     if (await service.forward(segment, input)) return true;
   } catch {
     // Provider errors can include the URL.
   }
-  if (saved) console.error("old_mail_failed count=1 alert=old-mail-saved-forward");
+  if (result === "matched") console.error("old_mail_failed count=1 alert=old-mail-saved-forward");
   else console.error("old_mail_failed count=1 alert=old-mail-forward");
-  return saved;
+  return result === "matched";
 }
 
 async function readForm(request: Request) {
@@ -88,10 +96,11 @@ async function submit(request: Request, segment: string, service: Services) {
   if (input.kind === "one-click") {
     const id = deliveryId(segment);
     try {
-      const saved = await service.delivery(id, true);
-      if (saved === null) return empty(200);
-      if (!saved) console.info("old_mail_unmatched count=1 month=" + deliveryMonth(id));
-      return empty((await forward(service, segment, input, saved)) ? 200 : 503);
+      const result = await service.delivery(id, true);
+      if (result === "blocked") return empty(200);
+      if (result === "unknown")
+        console.info("old_mail_unmatched count=1 month=" + deliveryMonth(id));
+      return empty((await forward(service, segment, input, result)) ? 200 : 503);
     } catch {
       console.error("old_mail_failed count=1 alert=old-mail-stop");
       return empty(503);
@@ -100,8 +109,9 @@ async function submit(request: Request, segment: string, service: Services) {
   if (request.headers.get("origin") !== browserOrigin()) return page("missing", 403);
   try {
     if (input.kind !== "button") return empty(400);
-    if (!(await service.delivery(deliveryId(segment), true))) return redirect(addressForm, 303);
-    await forward(service, segment, buttonStop, true);
+    const result = await service.delivery(deliveryId(segment), true);
+    if (result !== "matched") return redirect(addressForm, 303);
+    await forward(service, segment, buttonStop, result);
     return page("saved");
   } catch {
     console.error("old_mail_failed count=1 alert=old-mail-stop");
@@ -138,8 +148,8 @@ export async function oldMail(request: Request, service: Services) {
   if (!get) return empty(405);
   if (head) return empty(200);
   try {
-    const known = await service.delivery(deliveryId(segment), false);
-    return known ? page("button") : redirect(addressForm);
+    const result = await service.delivery(deliveryId(segment), false);
+    return result === "matched" ? page("button") : redirect(addressForm);
   } catch {
     console.error("old_mail_failed count=1 alert=old-mail-read");
     // An unavailable shortcut must not prevent a voluntary address stop.

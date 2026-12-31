@@ -56,6 +56,8 @@ async function save(tx: Tx, method: keyof typeof oldMailSources, identifier: str
   });
 }
 
+export type DeliveryResult = "matched" | "unknown" | "blocked" | "moved";
+
 export function oldMailStops(database: () => Database) {
   async function withList<T>(work: (tx: Tx) => Promise<T>) {
     if (!marketingEnabled()) throw new Error("List unavailable");
@@ -77,15 +79,16 @@ export function oldMailStops(database: () => Database) {
     return attempt(3);
   }
   return {
-    async delivery(id: string | null, submit: boolean) {
-      if (!id) return false;
-      return withList(async (tx) => {
+    async delivery(id: string | null, submit: boolean): Promise<DeliveryResult> {
+      if (!id) return "unknown";
+      return withList<DeliveryResult>(async (tx) => {
         const match = await lookupDelivery(tx, id);
-        if (!match) return false;
+        if (!match) return "unknown";
+        if (match === "moved") return "moved";
         // An existing mapping for a blocked person must not be forwarded.
         if (match === "blocked") {
           if (submit) console.info("old_mail_blocked count=1");
-          return null;
+          return "blocked";
         }
         if (submit) {
           // Store independent events. A link never proves account ownership.
@@ -93,7 +96,7 @@ export function oldMailStops(database: () => Database) {
           if (match.address) await save(tx, "address", match.address);
           else console.info("old_mail_contact_only count=1");
         }
-        return true;
+        return "matched";
       });
     },
     async address(email: string) {

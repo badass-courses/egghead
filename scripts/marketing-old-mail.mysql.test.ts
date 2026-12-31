@@ -85,6 +85,11 @@ await pool.query(
   readFileSync("apps/web/src/signup/migrations/0004-member-email-change.sql", "utf8"),
 );
 const capturedAt = new Date(Date.now() - 60_000);
+const providerCheckedAt = new Date(capturedAt.getTime() - 600_000);
+const exportTimes = {
+  capturedAt: capturedAt.getTime(),
+  providerCheckedAt: providerCheckedAt.getTime(),
+};
 await pool.query(
   "CREATE TABLE egghead_LegacyIdentityIndexLock(id INT PRIMARY KEY,suppressionKeyFingerprint CHAR(64),lastErasureAppliedAt BIGINT)",
 );
@@ -332,7 +337,7 @@ void test("load a whole mailing, skip blocked, unsent and unidentifiable rows, a
   const line = (n: number, who = contact, h = block, a = address, sent = "1") =>
     [number(n), who, "1234", "2026-02-01", "newsletter1", h, a, "1", sent].join("\t") + "\n";
   const load = (input: string, apply = true) =>
-    loadDeliveries(db, input, "2026-01-01", apply, capturedAt.getTime());
+    loadDeliveries(db, input, "2026-01-01", apply, exportTimes);
   await pool.execute(
     "INSERT INTO egghead_ErasureSuppression(hmac,source) VALUES (?,'confirmed_erasure')",
     ["1".repeat(64)],
@@ -405,14 +410,14 @@ void test("whole unknown one-click requests preserve the wire body. Failures ret
   assert.equal((await rows()).length, 2);
 });
 
-void test("the CLI pins the whole private file and cutoff and only reports counts", async () => {
+void test("the CLI requires provider confirmation and binds its time to the load plan", async () => {
   process.env["MARKETING_WRITER_DATABASE_URL"] = new URL("/marketing_old_mail_test", url).href;
 
   const dir = await mkdtemp("/dev/shm/old-mail-");
   const file = dir + "/test.tsv";
   const input =
     [id, contact, "123", "2026-02-01", "newsletter2", block, address, "1", "1"].join("\t") + "\n";
-  const run = async (...args: string[]) => {
+  const invoke = async (...args: string[]) => {
     const lines: string[] = [];
     const exit = await runOldMail(
       ["--file", file, "--captured-at", capturedAt.toISOString(), ...args],
@@ -422,17 +427,41 @@ void test("the CLI pins the whole private file and cutoff and only reports count
     for (const privatePart of [id, contact, email, block, address, file])
       assert.ok(!output.includes(privatePart));
     const result = z
-      .object({ plan: z.string().optional(), written: z.number().optional() })
+      .object({
+        plan: z.string().optional(),
+        written: z.number().optional(),
+        providerCheckedAt: z.string().optional(),
+      })
       .parse(JSON.parse(output));
     return { exit, ...result };
   };
+  const checked = (time: Date, ...args: string[]) =>
+    invoke("--provider-checked-at", time.toISOString(), ...args);
+  const run = (...args: string[]) => checked(providerCheckedAt, ...args);
   try {
     await writeFile(file, input, { mode: 0o600 });
+    assert.equal((await invoke()).exit, 2);
+    assert.equal((await checked(new Date(capturedAt.getTime() + 1))).exit, 2);
+    assert.equal((await checked(capturedAt)).exit, 0);
     const plan = await run();
     assert.equal(plan.exit, 0);
+    assert.equal(plan.providerCheckedAt, providerCheckedAt.toISOString());
     assert.equal((await maps()).length, 0);
     assert.ok(plan.plan);
     const apply = ["--apply", "--plan", plan.plan];
+    assert.equal((await invoke(...apply)).exit, 2);
+    assert.equal((await checked(capturedAt, ...apply)).exit, 2);
+    await pool.execute("UPDATE egghead_LegacyIdentityIndexLock SET lastErasureAppliedAt=?", [
+      providerCheckedAt.getTime(),
+    ]);
+    assert.equal((await run()).exit, 2);
+    assert.equal((await run(...apply)).exit, 2);
+    await writeFile(file, input.replace(/1\n$/, "0\n"));
+    assert.equal((await run()).exit, 2);
+    await writeFile(file, input);
+    assert.equal((await checked(new Date(providerCheckedAt.getTime() + 1))).exit, 0);
+    assert.equal((await maps()).length, 0);
+    await pool.query("UPDATE egghead_LegacyIdentityIndexLock SET lastErasureAppliedAt=1");
     assert.equal((await run(...apply, "--since", "2025-01-01")).exit, 2);
     await writeFile(file, input.replace(contact, ""));
     assert.equal((await run(...apply)).exit, 2);
@@ -445,8 +474,8 @@ void test("the CLI pins the whole private file and cutoff and only reports count
     ]);
     assert.equal((await run(...apply)).exit, 2);
     assert.equal((await maps()).length, 0);
-    await pool.query("UPDATE egghead_LegacyIdentityIndexLock SET lastErasureAppliedAt=1");
   } finally {
+    await pool.query("UPDATE egghead_LegacyIdentityIndexLock SET lastErasureAppliedAt=1");
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -632,12 +661,18 @@ void test("only mail buttons and their retry can follow a redirect to the addres
     /form-action 'self';/,
   );
 });
-void test("a moved address without a contact uses the form or one-click fallback", async () => {
+void test("a moved address without a contact needs provider acceptance for one-click", async () => {
   await insert(null);
   await release();
   assert.equal((await visit(path)).headers.get("location"), direct);
   assert.equal((await visit(path, "stop=1", origin)).headers.get("location"), direct);
+  assert.equal((await visit(path, one)).status, 503);
+  assert.equal((await visit("/unsubscribe/" + number(4), one)).status, 200);
   process.env["EGGHEAD_OLD_MAIL_FORWARD"] = "true";
+  assert.equal(
+    (await oldMail(request(path, one), { ...service, forward: async () => false })).status,
+    503,
+  );
   let calls = 0;
   assert.equal(
     (
@@ -652,6 +687,30 @@ void test("a moved address without a contact uses the form or one-click fallback
     200,
   );
   assert.equal(calls, 1);
+  assert.equal((await rows()).length, 0);
+});
+void test("an old link keeps the contact stop when a different member moved into the address", async () => {
+  await insert();
+  await pool.execute("INSERT INTO egghead_User VALUES('other',?,NULL)", [email]);
+  await pool.execute(
+    "INSERT INTO egghead_MemberEmailChange (id,userId,oldHmac,newHmac,state) VALUES ('arrival','other',REPEAT('e',64),?,'done')",
+    [block],
+  );
+  await sequence(["done", "stripe_pending", "released", "moved_back"], async (state) => {
+    await pool.execute("UPDATE egghead_MemberEmailChange SET state=?", [state]);
+    assert.equal((await visit(path, one)).status, 200);
+    await db.transaction((tx) => copyAtSignup(tx, "other", email));
+    assert.deepEqual(
+      (await rows()).map((r) => r.identifier),
+      [contact],
+      state,
+    );
+    await pool.query("DELETE FROM egghead_MarketingOptOut WHERE kind<>'key'");
+  });
+  await pool.query("DELETE FROM egghead_MarketingDeliveryLink");
+  await insert(null);
+  assert.equal((await visit(path)).headers.get("location"), direct);
+  assert.equal((await visit(path, one)).status, 503);
   assert.equal((await rows()).length, 0);
 });
 void test("a direct link to a missing member or conflicting links stop only the contact", async () => {
@@ -718,7 +777,7 @@ void test("a refreshed mailing can withdraw address agreement once and reseals t
   const line = (same: string) =>
     [id, contact, "", "2026-02-01", "newsletter1", block, address, same, "1"].join("\t") + "\n";
   const load = (same: string, apply = true) =>
-    loadDeliveries(db, line(same), "2026-01-01", apply, capturedAt.getTime());
+    loadDeliveries(db, line(same), "2026-01-01", apply, exportTimes);
   await load("1");
   await member();
   const prior = (await maps())[0]?.sealedContact;

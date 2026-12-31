@@ -1,5 +1,5 @@
 import { deliveryRow } from "../apps/web/src/old-mail/lookup";
-import { oldMailStops } from "../apps/web/src/old-mail/stops";
+import { oldMailStops, type DeliveryResult } from "../apps/web/src/old-mail/stops";
 import { loadDeliveries } from "./marketing-old-mail";
 import { suppressionKeyFingerprint } from "../apps/web/src/signup/legacy-identity-hmac";
 import { markerRow } from "../apps/web/src/marketing/marker";
@@ -8073,7 +8073,7 @@ void test("an old mail stop waiting for deletion cannot restore the removed cont
     await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
     const previous = process.env;
     const receiver = await connect(f.raw);
-    let pending: Promise<boolean | null> | undefined;
+    let pending: Promise<DeliveryResult> | undefined;
     try {
       process.env = { ...f.env, EGGHEAD_RUNTIME: "local" };
       // A different address, with ownership proved by the operator. The
@@ -8109,7 +8109,7 @@ void test("an old mail stop waiting for deletion cannot restore the removed cont
         },
       });
       assert.equal(code, 0);
-      assert.equal(await pending, false);
+      assert.equal(await pending, "unknown");
       assert.deepEqual(await queryRows(f.db, "SELECT id FROM egghead_User WHERE id='target'"), []);
       assert.deepEqual(
         await queryRows(f.db, "SELECT deliveryHash FROM egghead_MarketingDeliveryLink"),
@@ -8187,7 +8187,7 @@ for (const commit of [false, true])
               const writer = oldMailStops(() => ({
                 transaction: (work) => work(drizzle(receiver)),
               }));
-              assert.equal(await writer.delivery(oldMailNumber(0), true), true);
+              assert.equal(await writer.delivery(oldMailNumber(0), true), "matched");
               pending = waitForOldMailLock(f.db, "egghead_MarketingDeliveryLink").then(() =>
                 commit ? receiver.commit() : receiver.rollback(),
               );
@@ -8258,7 +8258,11 @@ void test("old mail imports and typed stops wait for deletion on the same index 
           "1",
           "1",
         ].join("\t") + "\n";
-      const load = () => loadDeliveries(drizzle(loader), file, "2026-01-01", true, exportTime);
+      const load = () =>
+        loadDeliveries(drizzle(loader), file, "2026-01-01", true, {
+          capturedAt: exportTime,
+          providerCheckedAt: exportTime - 1000,
+        });
       let done: Promise<unknown> | undefined;
       const code = await runCli(argv, f.env, {
         http: emptyHttp,

@@ -18,20 +18,27 @@ receiver and comparisons working.
    UTC day, `newsletterN` or `campaignN`, recipient suppression HMAC, recipient
    marketing HMAC, same address today (`1`, `0`, `-`), sent or delivered
    (`1` or `0`). Use the site's normalization and keys. Omit both hashes
-   together if no usable address exists. Record the UTC start of the export,
-   before the first read. Reconcile counts against the source for every mail.
+   together if no usable address exists. Before the first read, confirm by
+   contact and address that the provider has removed everyone already deleted
+   here. Record when that check finished (`CHECKED_UTC`) and when the export
+   started (`START_UTC`), both in UTC. Keep this confirmation with each file's
+   checksum. Reconcile counts against the source for every mail.
 3. Use the marketing operator environment and `MARKETING_WRITER_DATABASE_URL`.
    Take a fresh export after the last send. Dry-run each nonempty file.
    Check its SHA-256 and counts against the export before approving its plan.
    For each file run the following commands separately.
 
    ```sh
-   pnpm marketing:old-mail --file "$FILE" --captured-at "$START_UTC"
-   pnpm marketing:old-mail --file "$FILE" --captured-at "$START_UTC" --apply --plan "$PLAN"
+   pnpm marketing:old-mail --file "$FILE" --captured-at "$START_UTC" \
+     --provider-checked-at "$CHECKED_UTC"
+   pnpm marketing:old-mail --file "$FILE" --captured-at "$START_UTC" \
+     --provider-checked-at "$CHECKED_UTC" --apply --plan "$PLAN"
    ```
 
-   The plan binds the database, cutoff, start and bytes. Both runs check the
-   key markers. The capture must start over five minutes after the last
+   The plan binds the database, cutoff, both times and file contents. The
+   provider check must follow the last deletion and finish by the export
+   start. A new deletion requires a new check and a fresh export. Both runs
+   check the key markers. The export must start over five minutes after the last
    recorded erasure. Each batch of up to 250 takes a shared lock on that
    stamp during apply and checks the block list, including lifted blocks.
    An interrupted run may have committed batches. Rerun the dry run. Stop
@@ -83,9 +90,17 @@ Known one-click POSTs commit locally before returning an empty 200. A
 matching current owner can stop both contact and address. For a contact
 with no member or direct link, keep the address too when the export agrees
 and there is no recorded move or block. That lets a later signup inherit
-the stop. Conflicting links or a link to a missing member keep only the
-contact and count `old_mail_contact_only`. Without a contact, an address
-that has moved goes through the fallback. Preserve erasure blocks in all cases.
+the stop. If a different person signs up at a reused address without a
+recorded move, we cannot distinguish them from the original reader. They
+inherit the stop too.
+
+A recorded move to or from the address of an unclaimed contact keeps the
+stop on the contact alone. The same applies to conflicting links or a link
+to a missing member. Count these with `old_mail_contact_only`. For a moved
+address without a contact, show the address form in a browser. A mail app
+gets 200 only when the provider accepts the request. Otherwise it gets 503.
+`old-mail-moved` indicates forwarding was unavailable. Preserve erasure
+blocks in all cases.
 
 Follow the erasure runbook to prove **both** marketing identifiers before
 deleting an account. A delivery link never proves ownership of refusals or

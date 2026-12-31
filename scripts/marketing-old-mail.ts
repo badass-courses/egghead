@@ -94,22 +94,28 @@ export async function loadDeliveries(
   input: string,
   since: string,
   apply: boolean,
-  capturedAt: number,
+  { capturedAt, providerCheckedAt }: { capturedAt: number; providerCheckedAt: number },
 ) {
-  if (!Number.isSafeInteger(capturedAt) || capturedAt > Date.now()) throw new Error();
+  if (
+    !Number.isSafeInteger(capturedAt) ||
+    capturedAt > Date.now() ||
+    !Number.isSafeInteger(providerCheckedAt) ||
+    providerCheckedAt > capturedAt
+  )
+    throw new Error();
   const fingerprint = await suppressionKeyFingerprint(blockKey());
   if (!marketingEnabled() || Date.now() >= expiresAt) throw new Error();
   const { rows, changedAddresses, stats } = mailing(input, z.iso.date().parse(since));
   const counts = { ...stats, blocked: 0, existing: 0, pending: 0, written: 0 };
   await checkMarker(db, marketingKey());
   await sequence(
-    Array.from({ length: Math.ceil(rows.length / 250) }, (_, i) =>
+    // Check the export times even when no delivery needs to be stored.
+    Array.from({ length: Math.max(1, Math.ceil(rows.length / 250)) }, (_, i) =>
       rows.slice(i * 250, i * 250 + 250),
     ),
     async (batch) => {
       await db.transaction(async (tx) => {
-        // A former address alone may have no block. An erasure since the
-        // export started invalidates the rest of it, even on a retry.
+        // Every erasure must precede the provider check and the export.
         const [proof] = await tx.execute(sql`SELECT suppressionKeyFingerprint AS fingerprint,
           CAST(lastErasureAppliedAt AS CHAR) AS stamp FROM egghead_LegacyIdentityIndexLock
           WHERE id=1 ${apply ? sql`FOR SHARE` : sql``}`);
@@ -118,9 +124,11 @@ export async function loadDeliveries(
           .parse(proof);
         if (
           stamp.fingerprint !== fingerprint ||
+          providerCheckedAt <= Number(stamp.stamp) ||
           capturedAt <= Number(stamp.stamp) + EXPORT_CAPTURE_SKEW_MS
         )
           throw new Error();
+        if (!batch.length) return;
         await checkMarker(tx, marketingKey(), apply);
         const blocks = tx
           .select({ hash: erasureSuppression.hmac })
@@ -191,6 +199,7 @@ export async function runOldMail(args: string[], emit: (line: string) => void = 
       options: {
         file: { type: "string" },
         "captured-at": { type: "string" },
+        "provider-checked-at": { type: "string" },
         since: { type: "string", default: "2026-01-01" },
         apply: { type: "boolean", default: false },
         plan: { type: "string" },
@@ -204,6 +213,7 @@ export async function runOldMail(args: string[], emit: (line: string) => void = 
       assertCommerceWritesAllowed(url);
     } else assertDatabaseUrlForRuntime(url);
     const capturedAt = z.iso.datetime().parse(values["captured-at"]);
+    const providerCheckedAt = z.iso.datetime().parse(values["provider-checked-at"]);
     const path = z.string().parse(values.file);
     // The export contains raw delivery IDs. Require a private file on Linux tmpfs.
     if ((await statfs(path)).type !== 0x01021994) throw new Error();
@@ -211,19 +221,34 @@ export async function runOldMail(args: string[], emit: (line: string) => void = 
     const sha256 = createHash("sha256").update(input).digest("hex");
     const target = new URL(url);
     const plan = createHash("sha256")
-      .update(JSON.stringify([target.host, target.pathname, values.since, capturedAt, sha256]))
+      .update(
+        JSON.stringify([
+          target.host,
+          target.pathname,
+          values.since,
+          capturedAt,
+          providerCheckedAt,
+          sha256,
+        ]),
+      )
       .digest("hex");
     if (values.apply ? values.plan !== plan : values.plan !== undefined) throw new Error();
     const db = await connect(url, values.apply ? "read-write" : "read-only");
     try {
-      const counts = await loadDeliveries(
-        drizzle(db),
-        input,
-        values.since,
-        values.apply,
-        Date.parse(capturedAt),
+      const counts = await loadDeliveries(drizzle(db), input, values.since, values.apply, {
+        capturedAt: Date.parse(capturedAt),
+        providerCheckedAt: Date.parse(providerCheckedAt),
+      });
+      emit(
+        JSON.stringify({
+          sha256,
+          plan,
+          capturedAt,
+          providerCheckedAt,
+          since: values.since,
+          ...counts,
+        }),
       );
-      emit(JSON.stringify({ sha256, plan, capturedAt, since: values.since, ...counts }));
       return 0;
     } finally {
       await db.end();
