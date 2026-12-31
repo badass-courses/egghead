@@ -1299,8 +1299,8 @@ void test("a number of stretches that would leave some charges unread is refused
   });
 });
 
-/** The last stretch fails at once with a 400. The first one's answer comes a little later. */
-async function twoFailures(second: () => Response) {
+/** The last stretch fails at once. The first one's answer comes a little later. */
+async function twoFailures(second: () => Response, first = 400) {
   const now = Date.now();
   const target = await deletedLately();
   const ledger = createGuestLedger();
@@ -1317,7 +1317,7 @@ async function twoFailures(second: () => Response) {
       const url = new URL(raw instanceof Request ? raw.url : raw);
       if (url.pathname !== "/v1/charges" || url.searchParams.has("customer"))
         return Response.json({ data: [], has_more: false });
-      if (!url.searchParams.has("created[lt]")) return new Response("", { status: 400 });
+      if (!url.searchParams.has("created[lt]")) return new Response("", { status: first });
       if (Number(url.searchParams.get("created[gte]")) > now / 1000 - YEAR + 5)
         return Response.json({ data: [], has_more: false });
       await new Promise((resolve) => setTimeout(resolve, 400));
@@ -1338,6 +1338,11 @@ void test("a failure that has to stop the run isn't hidden by a milder one befor
   await assert.rejects(
     twoFailures(() => Response.json({ data: "none", has_more: false })),
     /STRIPE_GUEST_SHAPE_INVALID/,
+  );
+  // The same the other way round.
+  await assert.rejects(
+    twoFailures(() => new Response("", { status: 400 }), 401),
+    /STRIPE_READ_FAILED_HTTP_401/,
   );
   const { ledger, gaps } = await twoFailures(() => Response.json({ data: [], has_more: false }));
   assert.deepEqual(gaps, ["GUEST_CHARGES_UNCHECKED"]);
