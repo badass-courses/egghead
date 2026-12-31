@@ -353,7 +353,11 @@ const threeAccounts = (change?: (models: Models) => void): Case => ({
 const at = (time: string) => ({ created_at: time, updated_at: time });
 /** What Rails has of an account that somebody only asked a sign-in link for. */
 const onlyAskedFor = {
-  ...at("2026-04-09T22:55:13.123Z"),
+  // Rails writes it again when it makes the contact and the mark.
+  created_at: "2026-04-09T22:55:13.123Z",
+  updated_at: "2026-04-09T22:55:13.171Z",
+  // The mark: a method on the model, not a column.
+  "unverified_email?": true,
   sign_in_count: 0,
   current_sign_in_at: null,
   last_sign_in_at: null,
@@ -382,6 +386,7 @@ void test("a newer account was never used only if nobody signed in to it and it 
     return evidence.newerRailsAccounts[0]?.neverUsed;
   };
   assert.equal(await neverUsed(), true);
+  assert.equal(await neverUsed(setUser(3, { updated_at: "2026-04-09T22:55:18.123Z" })), true);
   const later = "2026-12-01T00:00:00Z";
   const columns: [string, unknown][] = [
     ["sign_in_count", 1],
@@ -389,7 +394,9 @@ void test("a newer account was never used only if nobody signed in to it and it 
     ["current_sign_in_at", later],
     ["last_sign_in_at", later],
     ["confirmed_at", later],
-    ["updated_at", "2026-04-09T22:55:13.124Z"],
+    ["unverified_email?", false],
+    ["updated_at", "2026-04-09T22:55:18.124Z"],
+    ["updated_at", "2026-04-09T22:55:13.122Z"],
     ["updated_at", null],
     ["managed_subscription_id", 5],
     ["discord_id", "d"],
