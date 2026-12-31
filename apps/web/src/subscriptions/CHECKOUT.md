@@ -1804,7 +1804,7 @@ the other alerts.
 
 ### Paid team delivery and production team writes
 
-Production team mutations, seat assignments/removals, seat-reduction prep,
+Production team mutations, seat assignments/removals, team access confirmation,
 team fulfillment, and payment recovery are gated behind an explicit,
 default-off opt-in: `EGGHEAD_TEAM_WRITES_ENABLED=1` on `egghead-web`
 production. It requires `EGGHEAD_SUBSCRIPTION_WRITER_ENABLED=1` and the full
@@ -1825,7 +1825,7 @@ switch (`EGGHEAD_TEAM_CHECKOUT_ENABLED=1`):
   `EGGHEAD_TEAM_CHECKOUT_ENABLED=0`) on `egghead-web` first, then builder.
   `teamEntryReady()` becomes `false` and new team checkouts are refused. **Keep
   `EGGHEAD_TEAM_WRITES_ENABLED=1` alive** throughout the pause so active teams
-  can still manage seats/reductions, in-flight paid team deliveries finish, and
+  can still manage their rosters, in-flight paid team deliveries finish, and
   audited manual recoveries (`advancePaymentAttempt` writing
   `egghead_PaymentResolution`) remain available. Only unset
   `EGGHEAD_TEAM_WRITES_ENABLED` if an incident specifically requires closing
@@ -2352,3 +2352,85 @@ case codes with the review evidence in `advancePaymentAttempt`.
   writes `refunded_and_cancelled`.
 
 The audit insert, state change and signed-in reservation update commit together.
+
+### Team seat changes on local Docker with Stripe test mode
+
+The action on `/team` is off by default. Use an isolated local database, a
+valid Stripe test key and the local Inngest consumer. Set
+`EGGHEAD_LOCAL_MEMBERSHIP=true` and `EGGHEAD_SUBSCRIPTION_PRODUCT_ID=egghead-pro`.
+Forward Stripe test events to `/api/stripe/subscriptions` on the local web
+origin and set `STRIPE_WEBHOOK_SECRET` to the listener’s signing secret.
+The generic CourseBuilder listener publishes a different event name.
+Keep the checkout and delivery switches independent. This feature
+does not enable team sales. Production, beta and preview cannot open this
+portal. A live rollout would need separate authorization, writer and builder
+review, and a live configuration. No live configuration is provisioned here.
+
+Use an activated, signed-in native team purchase in test mode. Its original
+receipt must match the server stamp and the single licensed Pro volume price,
+including every tier. The owner may be seatless. Guest purchases, adopted
+teams, promoted individual memberships, shared customer histories (even ended
+plans), scheduled changes, manual invoices and Connect subscriptions are
+excluded. Stripe requires payment method updates to be enabled for
+subscription updates. That permission affects the customer, so the deep link
+alone is insufficient isolation. See [Stripe portal limitations](https://docs.stripe.com/customer-management)
+and [deep links](https://docs.stripe.com/customer-management/portal-deep-links).
+
+#### Provision and activate one test price
+
+Use the Stripe CLI authenticated to the same sandbox as web. Set
+`TEAM_PRICE` to the test price pinned in the original team order and
+`NEXT_PUBLIC_APP_URL` to the local web origin. The following creates a
+separate configuration with immediate prorated invoicing and a quantity range
+of 2 through 100. Run once per configuration. Keep Stripe's default and all
+profile, guest and imported configurations unchanged.
+
+```bash
+set -eu
+case "$NEXT_PUBLIC_APP_URL" in
+  http://localhost:*|http://127.0.0.1:*) ;;
+  *) exit 1 ;;
+esac
+back="${NEXT_PUBLIC_APP_URL%/}/team?billing=return"
+product=$(stripe prices retrieve "$TEAM_PRICE" | jq -er '
+  select(.livemode == false and .active and .billing_scheme == "tiered"
+    and .tiers_mode == "volume" and .recurring.usage_type == "licensed")
+  | .product')
+profile=$(stripe post /v1/billing_portal/configurations --stripe-version 2024-06-20 \
+  -d "default_return_url=$back" \
+  -d 'metadata[egghead_portal]=team-quantity-v1' \
+  -d 'business_profile[headline]=Manage team seats' \
+  -d 'features[payment_method_update][enabled]=true' \
+  -d 'features[subscription_update][enabled]=true' \
+  -d 'features[subscription_update][default_allowed_updates][]=quantity' \
+  -d 'features[subscription_update][proration_behavior]=always_invoice' \
+  -d "features[subscription_update][products][0][product]=$product" \
+  -d "features[subscription_update][products][0][prices][]=$TEAM_PRICE" \
+  -d 'features[subscription_update][products][0][adjustable_quantity][enabled]=true' \
+  -d 'features[subscription_update][products][0][adjustable_quantity][minimum]=2' \
+  -d 'features[subscription_update][products][0][adjustable_quantity][maximum]=100' |
+  jq -er 'select(.active and .livemode == false and .is_default == false) | .id')
+export EGGHEAD_TEAM_PORTAL_CONFIGURATION="$profile"
+```
+
+Restart local web with that variable. The server reads back the expanded
+configuration before showing the action and again before opening Stripe. A
+different price, origin, feature, limit or account fails closed. Only the
+configured price is offered. The session targets the owned subscription and
+returns to `/team?billing=return`. The query carries no billing facts.
+
+#### Verify and roll back
+
+With eight assigned, reduce to five. Check that the return reads Stripe,
+pauses invites, preserves paid-through access and requires confirmation.
+Repeat without returning. The subscription update consumer independently
+reads Stripe and saves the same state. Watch `team-over-capacity` and
+`team-over-capacity-cleared`. Confirming rechecks billing and compares the
+roster and capacity under lock. An increase to fit the roster clears review
+automatically. Six assigned with eight paid needs no review. Older advance
+selections have no effect and are discarded on the next applied billing read.
+
+To stop new sessions, unset `EGGHEAD_TEAM_PORTAL_CONFIGURATION`, restart web,
+and deactivate only the dedicated test configuration in the Stripe sandbox.
+Keep webhook delivery, the worker and roster confirmation running for changes
+already made. Do not roll back to code that executes old advance selections.

@@ -9,7 +9,12 @@ import type { SubscriptionState } from "../../src/subscriptions/lifecycle";
 import { overCapacityFlags } from "../../src/subscriptions/over-capacity-copy";
 import type { OwnedTeamSubscription } from "../../src/subscriptions/team";
 
-const mocks = vi.hoisted(() => ({ team: vi.fn(), execute: vi.fn() }));
+const mocks = vi.hoisted(() => ({
+  team: vi.fn(),
+  execute: vi.fn(),
+  refresh: vi.fn(),
+  portal: vi.fn(),
+}));
 vi.mock("../../src/db/local-docker", async (original) => ({
   ...(await original<typeof import("../../src/db/local-docker")>()),
   getEggheadMysqlPool: () => ({ execute: mocks.execute }),
@@ -66,7 +71,12 @@ vi.mock("../../src/subscriptions/catalog", () => ({
   getActiveMembershipProducts: async () => [],
   membershipPrices: () => [],
 }));
+vi.mock("../../src/subscriptions/team-portal", () => ({
+  refreshTeamBilling: mocks.refresh,
+  teamPortal: mocks.portal,
+}));
 vi.mock("../../src/app/team/actions", () => ({
+  manageTeamSubscription: vi.fn(),
   claimTeamSeat: vi.fn(),
   inviteTeamMember: vi.fn(),
   removeTeamMember: vi.fn(),
@@ -97,7 +107,6 @@ function team(input: SubscriptionState): OwnedTeamSubscription {
   return {
     ...overCapacityFlags(input, NOW),
     availableSeats: 0,
-    reductionSeats: null,
     id: "team-subscription",
     members: ["owner", "a", "b"].map((userId) => ({
       email: `${userId}@example.test`,
@@ -199,4 +208,50 @@ it("distinguishes a failed read from no activity", async () => {
   mocks.execute.mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce([[]]);
   expect(await learningPage()).toContain("Learning activity is unavailable");
   expect(await learningPage()).toContain("No completed lessons yet");
+});
+
+it("shows invitations without an advance selection for six assigned and eight paid", async () => {
+  const owned = team(state("active", FUTURE));
+  mocks.team.mockResolvedValue({
+    ...owned,
+    usedSeats: 6,
+    totalSeats: 8,
+    availableSeats: 2,
+    capacityReviewRequired: false,
+    capacityAccessKept: false,
+  });
+  const body = await pages.team();
+  expect(body).toContain("Invite teammates");
+  expect(body).not.toMatch(
+    /New seat count|Confirm team access|before reducing|support@egghead|Manage subscription/,
+  );
+});
+it("shows a fixed paid count and protects the assigned owner", async () => {
+  mocks.team.mockResolvedValue({ ...team(state("active", FUTURE)), version: "current" });
+  const body = await pages.team();
+  expect(body).toContain("Confirm team access");
+  expect(body).toContain("you, required");
+  expect(body.replaceAll("<!-- -->", "")).toContain("1 of 2 seats selected");
+  expect(body).not.toMatch(/name="seats"|New seat count|Save retained/);
+});
+
+it("rereads the verified roster on return and offers a retry when Stripe is unavailable", async () => {
+  const after = { ...team(state("active", FUTURE)), signedTestTeam: true, version: "current" };
+  const before = {
+    ...after,
+    totalSeats: 4,
+    availableSeats: 1,
+    capacityReviewRequired: false,
+    capacityAccessKept: false,
+  };
+  mocks.team.mockResolvedValueOnce(before).mockResolvedValue(after);
+  mocks.refresh.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+  mocks.portal.mockResolvedValue(true);
+  const returned = () => html(<TeamPage searchParams={Promise.resolve({ billing: "return" })} />);
+  const body = await returned();
+  expect(mocks.refresh).toHaveBeenCalledWith(before);
+  expect(body).toContain("Confirm team access");
+  expect(body).toContain("Manage subscription");
+  expect(body).not.toContain("Remove</button>");
+  expect(await returned()).toContain("Try again");
 });

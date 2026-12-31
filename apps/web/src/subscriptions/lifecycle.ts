@@ -68,10 +68,7 @@ export const subscriptionStateSchema = z.object({
     .object({
       seats: subscriptionCheckoutQuantitySchema,
       retainedUserIds: z.array(z.string().min(1).max(191)).max(MAX_TEAM_SEATS),
-      // When the owner saved the plan (ms). Members assigned later are kept.
       savedAt: z.number().int().nonnegative().default(0),
-      // The billing period the plan was saved in. The first observation of a
-      // later period either applies the plan or drops it.
       periodEnd: z.number().int().positive().nullable().default(null),
     })
     .nullable(),
@@ -113,19 +110,6 @@ export function reconcileBilling(
   )
     return { status: "unchanged", state } as const;
 
-  const reduction = state.reduction;
-  const applyReduction =
-    reduction !== null && snapshot.seats === reduction.seats && snapshot.seats <= state.seats;
-  // A plan only waits for the next renewal: once billing reports a later period
-  // without the planned quantity, the plan is dropped instead of firing whenever
-  // the quantity happens to match again.
-  const renewedPastPlan =
-    reduction !== null &&
-    (reduction.periodEnd === null ||
-      (snapshot.currentPeriodEnd !== null && snapshot.currentPeriodEnd > reduction.periodEnd));
-  const assignments = applyReduction
-    ? state.assignments.filter((assignment) => reductionRetains(reduction, assignment))
-    : state.assignments;
   // A one-seat purchase whose paid quantity rises above one becomes a team; the
   // owner keeps their seat. Teams never turn back into individuals.
   const kind = state.kind === "individual" && snapshot.seats > 1 ? "team" : state.kind;
@@ -140,28 +124,12 @@ export function reconcileBilling(
       // A late-delivered event may trigger a fresher Stripe read. Keep that
       // observation, but never move the event-created watermark backwards.
       revision: { ...incoming, createdAt: Math.max(previous?.createdAt ?? 0, incoming.createdAt) },
-      assignments,
-      reduction: applyReduction || renewedPastPlan ? null : reduction,
+      // Old advance selections never authorize removing members.
+      reduction: null,
     },
   } as const;
 }
 
-type Reduction = NonNullable<SubscriptionState["reduction"]>;
-type Assignment = SubscriptionState["assignments"][number];
-
-/** Retained = the owner's saved list plus anyone assigned after it was saved. */
-function reductionRetains(reduction: Reduction, assignment: Assignment) {
-  return (
-    reduction.retainedUserIds.includes(assignment.userId) ||
-    assignment.assignedAt > reduction.savedAt
-  );
-}
-
-/**
- * Seats a new member can take now. The seat writer and the invite pages share
- * this rule. With a plan pending, a new member is retained when it applies, so
- * the retained roster must also fit the planned capacity.
- */
 export function subscriptionAvailableSeats(state: SubscriptionState, now: number) {
   if (
     state.kind !== "team" ||
@@ -170,12 +138,7 @@ export function subscriptionAvailableSeats(state: SubscriptionState, now: number
     state.currentPeriodEnd * 1000 <= now
   )
     return 0;
-  const reduction = state.reduction;
-  const plannedRoom = reduction
-    ? reduction.seats -
-      state.assignments.filter((assignment) => reductionRetains(reduction, assignment)).length
-    : Number.POSITIVE_INFINITY;
-  return Math.max(0, Math.min(state.seats - state.assignments.length, plannedRoom));
+  return Math.max(0, state.seats - state.assignments.length);
 }
 
 export type InviteSeatState = "open" | "full" | "paused" | "closed";
@@ -284,14 +247,14 @@ export function prepareSubscriptionReduction(
   now: number,
 ) {
   const retained = new Set(retainedUserIds);
-  // The owner always keeps a seat: an empty or owner-less selection would remove
-  // everyone, the owner included, once Stripe's quantity matched.
   if (
+    !subscriptionNeedsCapacityReview(state) ||
+    !subscriptionGrantsAccess(state, now) ||
     retained.size === 0 ||
-    !retained.has(actorId) ||
+    (state.assignments.some(({ userId }) => userId === actorId) && !retained.has(actorId)) ||
     state.ownerId !== actorId ||
     state.kind !== "team" ||
-    seats > state.seats ||
+    seats !== state.seats ||
     retained.size !== retainedUserIds.length ||
     retained.size > seats ||
     retainedUserIds.some(
@@ -299,26 +262,12 @@ export function prepareSubscriptionReduction(
     )
   )
     return { status: "invalid-selection", state } as const;
-  // An unplanned external reduction leaves the roster over capacity (access kept,
-  // invites paused) until the owner resolves it; their pick applies at once.
-  const capacityReview = subscriptionNeedsCapacityReview(state) && seats === state.seats;
-  if (capacityReview)
-    return {
-      status: "prepared",
-      state: {
-        ...state,
-        assignments: state.assignments.filter((assignment) => retained.has(assignment.userId)),
-        reduction: null,
-      },
-    } as const;
-  // Outside capacity review a plan must actually reduce capacity; otherwise the
-  // next ordinary renewal at the same quantity would silently drop members.
-  if (seats >= state.seats) return { status: "invalid-selection", state } as const;
   return {
     status: "prepared",
     state: {
       ...state,
-      reduction: { seats, retainedUserIds, savedAt: now, periodEnd: state.currentPeriodEnd },
+      assignments: state.assignments.filter((assignment) => retained.has(assignment.userId)),
+      reduction: null,
     },
   } as const;
 }

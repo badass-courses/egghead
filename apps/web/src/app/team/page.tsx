@@ -20,8 +20,10 @@ import {
   claimTeamSeat,
   inviteTeamMember,
   removeTeamMember,
-  prepareTeamSeatReduction,
+  manageTeamSubscription,
 } from "./actions";
+import { TeamAccess } from "./team-access";
+import { teamPortal, refreshTeamBilling } from "../../subscriptions/team-portal";
 import { TeamLearning } from "./learning";
 import { TeamInviteLink } from "./team-invite-link";
 
@@ -35,6 +37,7 @@ export const metadata: Metadata = {
 };
 
 type TeamSearchParams = {
+  billing?: string | string[];
   error?: string | string[];
   view?: string | string[];
   notice?: string | string[];
@@ -46,7 +49,7 @@ function firstParam(value: string | string[] | undefined) {
 
 function teamErrorMessage(error: string | undefined) {
   if (error === "invalid-selection")
-    return "Keep yourself selected, and choose only assigned members, up to the new seat count.";
+    return "Review the latest roster and paid seats, then confirm your selection again.";
   if (error === "invalid-invite") return "Enter a valid teammate email address.";
   if (error === "invite-email-failed") return "We could not send that invitation. Try again.";
   if (error === "already-assigned") return "That person already has a seat on this team.";
@@ -56,8 +59,7 @@ function teamErrorMessage(error: string | undefined) {
 }
 
 function teamNoticeMessage(notice: string | undefined) {
-  if (notice === "reduction-prepared")
-    return "Your retained members are saved. To change the seat count, email support@egghead.io.";
+  if (notice === "access-confirmed") return "Team access updated.";
   if (notice === "seat-claimed") return "Your seat is active. Welcome to the team.";
   if (notice === "seat-removed") return "The seat is available for someone new.";
   if (notice === "invite-sent") return "Invitation sent. The seat is claimed when they accept.";
@@ -104,9 +106,15 @@ async function TeamContent({ searchParams }: { searchParams: Promise<TeamSearchP
   const [currentUser, resolvedSearchParams] = await Promise.all([getCurrentUser(), searchParams]);
   if (!currentUser?.id) redirect("/login?callbackUrl=%2Fteam");
 
-  const team = await getOwnedTeamSubscription(currentUser.id);
+  let team = await getOwnedTeamSubscription(currentUser.id);
   // The same gate as checkout and the Stripe/Inngest writer.
   const writesAllowed = teamWritesAllowed();
+  const returning = firstParam(resolvedSearchParams.billing) === "return";
+  let failed = false;
+  if (returning && writesAllowed && team?.signedTestTeam) {
+    failed = !(await refreshTeamBilling(team));
+    if (!failed) team = await getOwnedTeamSubscription(currentUser.id);
+  }
   const errorMessage = teamErrorMessage(firstParam(resolvedSearchParams.error));
   const noticeMessage = teamNoticeMessage(firstParam(resolvedSearchParams.notice));
 
@@ -138,6 +146,7 @@ async function TeamContent({ searchParams }: { searchParams: Promise<TeamSearchP
     );
   }
 
+  const manage = writesAllowed && team.signedTestTeam && (await teamPortal(team, false));
   const learning = team.learningEnabled && firstParam(resolvedSearchParams.view) === "learning";
 
   return (
@@ -195,6 +204,14 @@ async function TeamContent({ searchParams }: { searchParams: Promise<TeamSearchP
           </div>
         </header>
 
+        {failed ? (
+          <p role="alert">
+            We couldn’t verify Stripe’s latest seat count.{" "}
+            <Link prefetch={false} className="underline" href="/team?billing=return">
+              Try again
+            </Link>
+          </p>
+        ) : null}
         {errorMessage ? (
           <div
             className="rounded-xl border border-rust bg-rust/10 px-4 py-3 text-sm font-extrabold text-rust"
@@ -217,23 +234,38 @@ async function TeamContent({ searchParams }: { searchParams: Promise<TeamSearchP
 
         {team.capacityReviewRequired ? (
           <p role="alert" className="rounded-xl border border-border-strong p-4">
-            {overCapacityCopy(team.capacityAccessKept).teamBanner}{" "}
-            <Link
-              className="underline"
-              href={learning ? "/team#seat-reduction" : "#seat-reduction"}
-            >
-              Review seats
-            </Link>
+            {team.capacityAccessKept ? (
+              <>
+                {overCapacityCopy(true).teamBanner}{" "}
+                {learning ? (
+                  <Link className="underline" href="/team#seat-reduction">
+                    Review seats
+                  </Link>
+                ) : null}
+              </>
+            ) : (
+              "Your team has more members than paid seats. Choose who keeps a seat once billing is active again."
+            )}
           </p>
         ) : null}
 
+        {!learning && team.capacityReviewRequired && team.capacityAccessKept ? (
+          <TeamAccess
+            key={team.version}
+            id={team.id}
+            version={team.version ?? ""}
+            members={team.members}
+            totalSeats={team.totalSeats}
+            disabled={!writesAllowed || failed || team.members.length !== team.usedSeats}
+          />
+        ) : null}
         {learning ? (
           <Suspense fallback={<output>Loading team activity…</output>}>
             <TeamLearning team={team} />
           </Suspense>
         ) : (
           <>
-            {!team.ownerHasSeat && team.availableSeats > 0 ? (
+            {!failed && !team.ownerHasSeat && team.availableSeats > 0 ? (
               <section className="grid gap-5 rounded-2xl border border-yolk-shadow/40 bg-yolk-grad p-5 text-yolk-foreground shadow-card sm:grid-cols-[1fr_auto] sm:items-center sm:p-6">
                 <div>
                   <h2 className="text-xl font-black">Claim a seat for yourself</h2>
@@ -286,7 +318,7 @@ async function TeamContent({ searchParams }: { searchParams: Promise<TeamSearchP
                             Joined {formatJoinDate(member.joinedAt)}
                           </p>
                         </div>
-                        {!member.isOwner ? (
+                        {!member.isOwner && !team.capacityReviewRequired ? (
                           <form action={removeTeamMember}>
                             <input name="subscriptionId" type="hidden" value={team.id} />
                             <input name="userId" type="hidden" value={member.userId} />
@@ -323,7 +355,7 @@ async function TeamContent({ searchParams }: { searchParams: Promise<TeamSearchP
                     Share this link. Each person signs in and accepts their own seat.
                   </p>
                   <TeamInviteLink
-                    disabled={!writesAllowed || team.availableSeats === 0}
+                    disabled={!writesAllowed || failed || team.availableSeats === 0}
                     url={new URL(
                       `/team/invite/${createTeamInviteToken(team.id)}`,
                       getSiteUrl(),
@@ -341,7 +373,7 @@ async function TeamContent({ searchParams }: { searchParams: Promise<TeamSearchP
                         aria-label="Teammate email address"
                         autoComplete="email"
                         className="h-12 rounded-xl border border-border-strong bg-well px-4 text-sm font-semibold shadow-well focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
-                        disabled={!writesAllowed || team.availableSeats === 0}
+                        disabled={!writesAllowed || failed || team.availableSeats === 0}
                         id="team-email"
                         name="email"
                         placeholder="teammate@company.com"
@@ -351,7 +383,7 @@ async function TeamContent({ searchParams }: { searchParams: Promise<TeamSearchP
                     </label>
                     <Button
                       className="w-full"
-                      disabled={!writesAllowed || team.availableSeats === 0}
+                      disabled={!writesAllowed || failed || team.availableSeats === 0}
                       type="submit"
                       variant="ghost"
                     >
@@ -361,84 +393,22 @@ async function TeamContent({ searchParams }: { searchParams: Promise<TeamSearchP
 
                   {team.availableSeats === 0 ? (
                     <p className="mt-3 text-xs font-bold text-rust">
-                      Your team is full. Remove a teammate before sending another invite.
+                      {team.capacityReviewRequired
+                        ? "Invitations are paused until your roster fits the paid seats."
+                        : "All seats are assigned."}
                     </p>
                   ) : null}
                 </section>
+                {manage ? (
+                  <form action={manageTeamSubscription}>
+                    <input type="hidden" name="subscriptionId" value={team.id} />
+                    <Button variant="ghost" type="submit" className="w-full">
+                      Manage subscription
+                    </Button>
+                  </form>
+                ) : null}
               </aside>
             </div>
-            {team.members.length > 0 ? (
-              <details
-                id="seat-reduction"
-                className="scroll-mt-28 rounded-2xl border border-border-strong bg-surface-grad p-5 sm:p-6"
-                open={
-                  team.capacityReviewRequired ||
-                  firstParam(resolvedSearchParams.error) === "invalid-selection"
-                }
-              >
-                <summary className="cursor-pointer text-xl font-black">
-                  Choose members before reducing seats
-                </summary>
-                <form action={prepareTeamSeatReduction} className="mt-5 grid gap-4">
-                  <input name="subscriptionId" type="hidden" value={team.id} />
-
-                  <p className="text-sm text-muted-foreground">
-                    Select who will keep access, including yourself if needed. This saves your
-                    selection; it does not change your billing.
-                    {team.reductionSeats
-                      ? ` A selection for ${team.reductionSeats} seats is saved.`
-                      : ""}
-                  </p>
-                  <label className="grid gap-2" htmlFor="retained-seat-count">
-                    <span className="text-sm font-extrabold">New seat count</span>
-                    <input
-                      aria-label="New seat count"
-                      id="retained-seat-count"
-                      name="seats"
-                      type="number"
-                      min={1}
-                      max={team.totalSeats}
-                      defaultValue={
-                        team.capacityReviewRequired
-                          ? team.totalSeats
-                          : Math.max(1, team.totalSeats - 1)
-                      }
-                      required
-                      className="h-12 rounded-xl border border-border-strong bg-well px-4"
-                      disabled={!writesAllowed}
-                    />
-                  </label>
-                  <fieldset className="grid gap-2" disabled={!writesAllowed}>
-                    <legend className="mb-2 text-sm font-extrabold">Members to retain</legend>
-                    {team.members.map((member) => (
-                      <label className="flex items-center gap-3" key={member.userId}>
-                        <input
-                          aria-label={`Retain ${member.name || member.email}`}
-                          name="retainedUserIds"
-                          type="checkbox"
-                          value={member.userId}
-                          defaultChecked={member.isOwner}
-                        />
-                        <span>
-                          {member.name || member.email}
-                          {member.isOwner ? " (you)" : ""}
-                        </span>
-                      </label>
-                    ))}
-                  </fieldset>
-                  <Button type="submit" disabled={!writesAllowed} variant="ghost">
-                    Save retained members
-                  </Button>
-                  <p className="text-sm">
-                    To change the number of seats you pay for, email{" "}
-                    <a className="font-bold underline" href="mailto:support@egghead.io">
-                      support@egghead.io
-                    </a>
-                    .
-                  </p>
-                </form>
-              </details>
-            ) : null}
           </>
         )}
       </Container>

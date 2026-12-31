@@ -33,7 +33,8 @@ const stamp = z.strictObject({
 const guest = stamp
   .extend({ signup: z.literal("native"), signup_intent_id: z.uuid() })
   .refine((m) => m.signup_intent_id === m.egghead_checkout_id);
-const actor = z.union([guest, stamp.extend({ userId: id, organizationId: id })]);
+export const signedTeamStamp = stamp.extend({ userId: id, organizationId: id });
+const actor = z.union([guest, signedTeamStamp]);
 
 export function hasTeamMark(metadata: unknown) {
   const tags = z.record(z.string(), z.unknown()).safeParse(metadata);

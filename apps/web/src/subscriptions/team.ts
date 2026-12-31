@@ -1,3 +1,5 @@
+import { z } from "zod";
+import { rosterVersion } from "./roster-version";
 import { and, desc, eq, gt, inArray, isNull, or } from "drizzle-orm";
 
 import { getCourseBuilderAdapter, getEggheadDatabase } from "../db/adapter";
@@ -31,6 +33,12 @@ import {
 import { overCapacityFlags } from "./over-capacity-copy";
 import { getSubscriptionStore } from "./store";
 
+const signedTestReceipt = z.object({
+  version: z.literal(1),
+  origin: z.literal("signed"),
+  quote: z.object({ mode: z.literal("test") }),
+});
+
 export type TeamSubscriptionMember = {
   email: string;
   entitlementId: string;
@@ -46,7 +54,8 @@ export type OwnedTeamSubscription = {
   capacityReviewRequired: boolean;
   /** Over capacity and still granting access (the lifecycle's paid-through rule). */
   capacityAccessKept: boolean;
-  reductionSeats: number | null;
+  version?: string;
+  signedTestTeam?: boolean;
   id: string;
   members: TeamSubscriptionMember[];
   ownerHasSeat: boolean;
@@ -375,14 +384,20 @@ export async function getOwnedTeamSubscription(
     ...(state.success
       ? overCapacityFlags(state.data, Date.now())
       : { capacityReviewRequired: false, capacityAccessKept: false }),
-    reductionSeats: state.success ? (state.data.reduction?.seats ?? null) : null,
+    ...(state.success ? { version: rosterVersion(state.data) } : {}),
+    signedTestTeam:
+      state.success &&
+      state.data.kind === "team" &&
+      state.data.ownerId === userId &&
+      ownedSubscription.fields?.["teamActivated"] === true &&
+      signedTestReceipt.safeParse(ownedSubscription.fields["teamCheckout"]).success,
     id: ownedSubscription.id,
     members,
     ownerHasSeat: members.some((member) => member.isOwner),
     ownerId: parsedFields.ownerId,
     productName: storedProduct?.name ?? "egghead team membership",
     stripeSubscriptionId: storedMerchantSubscription.identifier,
-    totalSeats: parsedFields.seats,
+    totalSeats: state.success ? state.data.seats : parsedFields.seats,
     usedSeats,
   };
 }

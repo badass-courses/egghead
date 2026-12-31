@@ -422,7 +422,67 @@ await test("final cancellation is terminal in MySQL even when a later update arr
   assert.equal(row?.["status"], "canceled");
 });
 
-await test("an owner-planned seat reduction applies on the matching Stripe update and stays applied", async () => {
+await test("a verified Stripe return wins over a delayed observation and a later increase cancels review", async () => {
+  const { rosterVersion } = await import("../apps/web/src/subscriptions/roster-version");
+  const assigned = ["owner", "a", "b", "c", "d", "e", "f", "g"];
+  const seeded = await seed({ seats: 8, assigned });
+  const stripeCustomerId = customerFor(seeded.stripeSubscriptionId);
+  const ownerId = "owner";
+  const target = { id: seeded.subscriptionId, ownerId };
+  const route = { owner: "cb", stripeCustomerId } as const;
+  const cut = billing(seeded, {
+    seats: 5,
+    seatsReported: true,
+    stripeCustomerId,
+    event: { id: "return", createdAt: 0, observedAt: NOW + 10 },
+  });
+  assert.equal((await store.reconcile(cut, route, target)).status, "not-owner");
+  await pool.query(
+    "UPDATE egghead_Subscription SET fields=JSON_SET(fields,'$.teamActivated',CAST('true' AS JSON),'$.teamCheckout',JSON_OBJECT('origin','signed','version',1,'quote',JSON_OBJECT('mode','test'))) WHERE id=?",
+    [seeded.subscriptionId],
+  );
+  assert.equal(
+    (await store.reconcile(cut, route, { ...target, ownerId: "other" })).status,
+    "not-owner",
+  );
+  assert.equal((await store.reconcile(cut, route, target)).status, "applied");
+  assert.equal(
+    (
+      await reconcileAs(
+        billing(seeded, { seats: 8, event: { id: "earlier-read", createdAt: 300 } }),
+      )
+    ).status,
+    "unchanged",
+  );
+  const over = await storedState(seeded);
+  assert.equal(over.seats, 5);
+  assert.equal(lifecycle.subscriptionInviteState(over, NOW), "paused");
+  assert.deepEqual(await activeGrantUsers(seeded), assigned.toSorted());
+  assert.equal(
+    (await store.removeSeat({ ownerId, subscriptionId: seeded.subscriptionId, userId: "a" }))
+      .status,
+    "not-found",
+  );
+  await reconcileAs(
+    billing(seeded, { seats: 9, event: { id: "increase", createdAt: 301, observedAt: NOW + 20 } }),
+  );
+  assert.equal(
+    (
+      await store.prepareReduction({
+        subscriptionId: seeded.subscriptionId,
+        ownerId,
+        seats: 5,
+        version: rosterVersion(over),
+        retainedUserIds: assigned.slice(0, 5),
+      })
+    ).status,
+    "invalid-selection",
+  );
+  assert.deepEqual(await activeGrantUsers(seeded), assigned.toSorted());
+  assert.equal(lifecycle.subscriptionAvailableSeats(await storedState(seeded), NOW), 1);
+});
+
+await test("advance selections are refused and an increase clears review without removals", async () => {
   const seeded = await seed({ seats: 3, assigned: ["owner", "member-a", "member-b"] });
   await reconcileAs(billing(seeded, { seats: 3, event: { id: "evt_seed", createdAt: 100 } }));
   assert.equal(
@@ -434,13 +494,13 @@ await test("an owner-planned seat reduction applies on the matching Stripe updat
         retainedUserIds: ["owner", "member-b"],
       })
     ).status,
-    "prepared",
+    "invalid-selection",
   );
   assert.deepEqual(await activeGrantUsers(seeded), ["member-a", "member-b", "owner"]);
   await reconcileAs(billing(seeded, { seats: 2, event: { id: "evt_reduced", createdAt: 200 } }));
-  assert.deepEqual(await activeGrantUsers(seeded), ["member-b", "owner"]);
+  assert.deepEqual(await activeGrantUsers(seeded), ["member-a", "member-b", "owner"]);
   await reconcileAs(billing(seeded, { seats: 3, event: { id: "evt_regrown", createdAt: 300 } }));
-  assert.deepEqual(await activeGrantUsers(seeded), ["member-b", "owner"]);
+  assert.deepEqual(await activeGrantUsers(seeded), ["member-a", "member-b", "owner"]);
 });
 
 /** The logged lines carrying one alert or receipt code. */
@@ -1053,7 +1113,17 @@ await test("a one-seat team stays a team and a removed member keeps no current s
   assert.deepEqual(await membershipUsers(seeded), [member, owner].toSorted());
   assert.equal((await getCurrentSubscriptionForUser(member))?.id, seeded.subscriptionId);
 
-  // The owner plans one seat for themselves; Stripe confirms one seat.
+  await reconcileAs(billing(seeded, { seats: 1, event: { id: "evt_one", createdAt: 200 } }));
+  assert.deepEqual(await membershipUsers(seeded), [member, owner].toSorted());
+  const stale = await store.prepareReduction({
+    subscriptionId: seeded.subscriptionId,
+    ownerId: owner,
+    seats: 1,
+    version: "stale",
+    retainedUserIds: [owner],
+  });
+  assert.equal(stale.status, "invalid-selection");
+  assert.deepEqual(await membershipUsers(seeded), [member, owner].toSorted());
   assert.equal(
     (
       await store.prepareReduction({
@@ -1065,7 +1135,7 @@ await test("a one-seat team stays a team and a removed member keeps no current s
     ).status,
     "prepared",
   );
-  await reconcileAs(billing(seeded, { seats: 1, event: { id: "evt_one", createdAt: 200 } }));
+
   assert.deepEqual(await membershipUsers(seeded), [owner]);
   assert.equal(await getCurrentSubscriptionForUser(member), null);
 

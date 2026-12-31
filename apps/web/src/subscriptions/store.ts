@@ -1,3 +1,4 @@
+import { rosterVersion } from "./roster-version";
 import { createHash } from "node:crypto";
 import { and, asc, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { z } from "zod";
@@ -33,6 +34,7 @@ import {
   removeSubscriptionSeat,
   subscriptionBeneficiaries,
   subscriptionInviteState,
+  subscriptionNeedsCapacityReview,
   subscriptionSnapshotSchema,
   subscriptionStateSchema,
   type SubscriptionSnapshot,
@@ -60,6 +62,7 @@ const reductionSchema = z.object({
   subscriptionId: idSchema,
   ownerId: idSchema,
   seats: subscriptionCheckoutQuantitySchema,
+  version: z.string().optional(),
   retainedUserIds: z.array(idSchema).max(MAX_TEAM_SEATS),
 });
 
@@ -501,9 +504,14 @@ export function createSubscriptionStore(
      * Apply a Stripe billing observation. `ownership` is the event's routed owner,
      * decided once by the caller: anything but CB is acknowledged before any read.
      */
-    async reconcile(input: SubscriptionSnapshot, ownership: ReconcileOwnership) {
+    async reconcile(
+      input: SubscriptionSnapshot,
+      ownership: ReconcileOwnership,
+      team?: { id: string; ownerId: string },
+    ) {
       assertMembershipWritesAllowed();
       const snapshot = subscriptionSnapshotSchema.parse(input);
+      if (team) assertTeamWritesAllowed();
       if (ownership.owner !== "cb") return { status: "not-owner", subscriptionId: null } as const;
       // Outside the transaction on purpose: a plain read inside it would fix the
       // REPEATABLE READ snapshot before the row lock, so later plain reads would
@@ -559,6 +567,17 @@ export function createSubscriptionStore(
               "unsupported-stripe-shape",
               "A team subscription's Stripe item has no quantity",
             );
+          if (
+            team &&
+            (team.id !== local.id ||
+              locked.merchant?.ownerId !== team.ownerId ||
+              lockedCustomer !== snapshot.stripeCustomerId ||
+              stored.state.ownerId !== team.ownerId ||
+              stored.state.kind !== "team" ||
+              stored.fields["teamActivated"] !== true ||
+              !stored.fields["teamCheckout"])
+          )
+            return { status: "not-owner", subscriptionId: null } as const;
           const nativeTeam = stored.fields["teamCheckout"] !== undefined;
           if (nativeTeam && snapshot.status === "trialing")
             dataError("unsupported-stripe-shape", "A paid team cannot activate on a trial");
@@ -662,6 +681,8 @@ export function createSubscriptionStore(
       assertTeamWritesAllowed();
       const parsed = commandSchema.parse(input);
       return command(parsed.subscriptionId, async (stored, save) => {
+        // A stale individual Remove form cannot bypass the roster confirmation.
+        if (subscriptionNeedsCapacityReview(stored.state)) return { status: "not-found" } as const;
         const result = removeSubscriptionSeat(stored.state, parsed.ownerId, parsed.userId);
         if (result.status === "removed") await save(result.state, clock());
         return { status: result.status };
@@ -672,6 +693,8 @@ export function createSubscriptionStore(
       const parsed = reductionSchema.parse(input);
       return command(parsed.subscriptionId, async (stored, save) => {
         const now = clock();
+        if (parsed.version !== undefined && parsed.version !== rosterVersion(stored.state))
+          return { status: "invalid-selection" } as const;
         const result = prepareSubscriptionReduction(
           stored.state,
           parsed.ownerId,
