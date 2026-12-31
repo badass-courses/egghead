@@ -16,8 +16,11 @@ type Listed = {
   railsUserIds?: string[];
   liftedAt?: string | null;
   liftRailsUserId?: string;
+  liftedSource?: string;
 };
 
+const LIFTED = "2026-12-05T00:00:00.000Z";
+const bySignIn = { liftedAt: LIFTED, fromSignIn: true };
 /** The proof lists the rows in the order given here; the table gives them by hash. */
 async function world(listed: Listed[], users: LiftSnapshot["users"], railsKey = KEY) {
   const entries = await Promise.all(
@@ -53,13 +56,13 @@ async function world(listed: Listed[], users: LiftSnapshot["users"], railsKey = 
     })),
   });
   const rows = entries
-    .map(({ hmac, liftedAt = "2026-12-05T00:00:00.000Z", liftRailsUserId = null }) =>
+    .map(({ hmac, liftedAt = LIFTED, liftRailsUserId = null, liftedSource = "self sign-in" }) =>
       liftRowSchema.parse({
         hmac,
         source: "Sensitive Person source@example.test",
         createdAt: "2026-01-01T00:00:00.000Z",
         liftedAt,
-        liftedSource: liftedAt && "self sign-in",
+        liftedSource: liftedAt && liftedSource,
         railsReturnedAt: null,
         railsReturnedUserId: liftRailsUserId,
         reErasedAt: null,
@@ -74,7 +77,13 @@ async function world(listed: Listed[], users: LiftSnapshot["users"], railsKey = 
     maxAgeMs: 300_000,
   };
 }
-const known = { email: "known@example.test", railsUserIds: ["20"], liftRailsUserId: "20" };
+const known = {
+  email: "known@example.test",
+  railsUserIds: ["20"],
+  liftRailsUserId: "20",
+  liftedAt: "2026-12-06T00:00:00.000Z",
+  liftedSource: "Sensitive Person",
+};
 const knownUser = { id: "cb20", email: "known@example.test", legacyRailsUserId: "20" };
 
 void test("each lifted row leads to its members and Rails accounts, numbered as in the proof", async () => {
@@ -102,20 +111,24 @@ void test("each lifted row leads to its members and Rails accounts, numbered as 
   assert.deepEqual(rows, [
     {
       row: 2,
+      liftedAt: "2026-12-06T00:00:00.000Z",
+      fromSignIn: false,
       liftRailsUserId: "20",
       members: [{ id: "cb20", railsUserId: "20" }],
       railsUserIds: ["20"],
     },
-    { row: 3, liftRailsUserId: null, members: [], railsUserIds: ["30"] },
+    { row: 3, ...bySignIn, liftRailsUserId: null, members: [], railsUserIds: ["30"] },
     {
       row: 4,
+      ...bySignIn,
       liftRailsUserId: null,
       members: [{ id: "cb40", railsUserId: "40" }],
       railsUserIds: [],
     },
-    { row: 5, liftRailsUserId: null, members: [], railsUserIds: [] },
+    { row: 5, ...bySignIn, liftRailsUserId: null, members: [], railsUserIds: [] },
     {
       row: 6,
+      ...bySignIn,
       liftRailsUserId: null,
       members: [
         { id: "cb51", railsUserId: "51" },
@@ -159,7 +172,7 @@ void test("an address that is still blocked can prove the key", async () => {
     [knownUser],
   );
   assert.deepEqual(await findLiftMembers(input), [
-    { row: 2, liftRailsUserId: null, members: [], railsUserIds: [] },
+    { row: 2, ...bySignIn, liftRailsUserId: null, members: [], railsUserIds: [] },
   ]);
 });
 

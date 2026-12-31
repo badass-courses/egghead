@@ -692,6 +692,8 @@ await test("actual operator CLI: reader-only custody, frozen hash, real Ruby fre
         const text = await readFile(membersPath, "utf8");
         const returned = String(sourceCanaries.returnedId);
         const proofSha256 = bridgeHash(await readFile(proofPath, "utf8"));
+        const [stored] = await bridgeRows(db, "SELECT liftedAt FROM egghead_ErasureSuppression");
+        const liftedAt = new Date(`${String(stored?.["liftedAt"])}Z`).toISOString();
         assert.deepEqual(JSON.parse(text), {
           format: "egghead-lift-members/v1",
           proofSha256,
@@ -699,6 +701,8 @@ await test("actual operator CLI: reader-only custody, frozen hash, real Ruby fre
           rows: [
             {
               row: 1,
+              liftedAt,
+              fromSignIn: false,
               liftRailsUserId: returned,
               members: [{ id: sourceCanaries.cbAccount, railsUserId: returned }],
               railsUserIds: [returned],

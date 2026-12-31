@@ -1,8 +1,9 @@
 // Legacy identity index loader. Dry-run by default: hashes the export in
 // process and prints counts only, without opening a database.
 // A dry run with --manifest, --expect-manifest-sha256 and --confirm-target also reads the
-// block list and the deletion marks, in a read-only transaction, and prints what the load
-// would do with rows of blocked addresses (`blocked`, `sharedAddresses`, `comeInWithPlan`).
+// block list and the deletion marks, and prints what the load would do with rows of blocked
+// addresses (`blocked`, `sharedAddresses`, `comeInWithPlan`, `stayOutWithPlan`). It opens no
+// transaction: PlanetScale ends one after 20 seconds.
 // --apply needs EGGHEAD_LEGACY_IDENTITY_LOAD_APPROVED=true, --expect-sha256
 // matching the pinned export file, and --confirm-target user@host:port/database
 // matching both DATABASE_URL and the connected schema. It records a run marker,
@@ -37,6 +38,7 @@ import {
   LegacyIdentityStoreFailed,
   assertSourceRunId,
   legacyIdentityIndexWriter,
+  withErrorNumber,
 } from "../apps/web/src/signup/legacy-identity-index";
 import { LEGACY_INDEX_SEAL_ENV } from "../apps/web/src/signup/signup-route";
 import { deletedPeople, readSealFacts, sealReport, type SealTerms } from "./legacy-identity-seal";
@@ -337,7 +339,6 @@ async function previewBlocked(
 ) {
   const db = await openConfirmedTarget(values, "read");
   try {
-    await db.query("START TRANSACTION READ ONLY");
     return await previewLegacyIdentityLoad(db, plan, exportCapturedAt);
   } finally {
     await db.end();
@@ -420,7 +421,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
           : error instanceof LegacyIdentityLoadFailed
             ? error.message
             : error instanceof LegacyIdentityStoreFailed
-              ? `legacy_identity_load_refused: ${error.code}`
+              ? `legacy_identity_load_refused: ${withErrorNumber(error.code, error.databaseError)}`
               : "legacy_identity_load_failed: details withheld (no credentials or row data logged)";
     console.error(reason);
     process.exitCode = 1;

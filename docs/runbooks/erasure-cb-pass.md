@@ -1027,12 +1027,13 @@ The load counts why a row at a blocked address stays out, in `blocked`:
 
 **One doubt keeps every account at the address out.** Otherwise the index would show a single, clean account there. If a file has the same account on two lines, a doubt on one counts for both. The reason is then the same for all of them.
 
-**Look at these numbers before the load.** The dry run prints them, with two more:
+**Look at these numbers before the load.** The dry run prints them, with three more:
 
 - `sharedAddresses`: the blocked addresses where more than one account would come in.
 - `comeInWithPlan`: accounts that would come in marked as still paying on the old site (`hasLiveRailsSubscription`). They get no link at sign-in and can't buy, so check every one. **The export needs the same check of that mark against Stripe as every daily load.** Without it, people whose plan is long over stay locked out.
+- `stayOutWithPlan`: accounts at blocked addresses that stay out, marked the same way. **Look at every one before `EGGHEAD_BLOCKED_PEOPLE_BACK` goes on, and whenever the number isn't 0 later.** The site doesn't know these accounts. If their owner buys with a first account, only Stripe can say that the old plan still runs, and only if its customer has the same address. The tool prints no ids. Whoever makes the export finds them: the accounts it marks as paying whose address, hashed with the erasure key, is on the list without a `liftedAt`. `--apply` doesn't print this number, so run the dry run with its target before every load.
 
-The dry run also refuses where the load would, such as at a deletion mark under another key. It needs the load's own manifest arguments and a target, reads in a read-only transaction and writes nothing:
+The dry run also refuses where the load would, such as at a deletion mark under another key. It needs the load's own manifest arguments and a target, and it only reads. It keeps no transaction open, because it takes minutes and PlanetScale ends one after 20 seconds. So its numbers aren't from one single moment; the load decides every row again under its lock. If the database refuses, the error ends with its number, such as `(database error 1105)`. That one is PlanetScale's own for anything MySQL has no number for, so it doesn't say what went wrong:
 
 ```sh
 node --import tsx scripts/legacy-identity-index.ts --file <export> \
