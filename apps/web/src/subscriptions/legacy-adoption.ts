@@ -67,11 +67,13 @@ export function adoptLegacySubscriptionState(input: {
     const legacyStatus = subscriptionSnapshotSchema.shape.status.safeParse(metadata.data["status"]);
     const billingSuspended =
       legacyStatus.success && !stripeSubscriptionGrantsAccess(legacyStatus.data);
-    if (grant.userId && (!grant.deletedAt || billingSuspended) && !assignments.has(grant.userId))
-      assignments.set(grant.userId, {
-        userId: grant.userId,
-        assignedAt: grant.createdAt.getTime(),
-      });
+    if (!grant.userId || (grant.deletedAt && !billingSuspended)) continue;
+    // Duplicate eligible grants represent one seat. Keep the original join
+    // date regardless of the order returned by the page and the locked read.
+    const existing = assignments.get(grant.userId);
+    const assignedAt = grant.createdAt.getTime();
+    if (existing) existing.assignedAt = Math.min(existing.assignedAt, assignedAt);
+    else assignments.set(grant.userId, { userId: grant.userId, assignedAt });
   }
   // Kind: an explicit classification wins. Otherwise a row that holds or pays for
   // more than one seat is a team, whatever checkout's original `bulk` said: a

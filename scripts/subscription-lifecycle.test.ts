@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { rosterVersion } from "../apps/web/src/subscriptions/roster-version";
 import {
   assignSubscriptionSeat,
   capacityChange,
@@ -358,6 +359,27 @@ const legacyGrant = (userId: string, deleted = false, status = "active") => ({
   deletedAt: deleted ? new Date(3000) : null,
   expiresAt: new Date(9_000_000_000),
   metadata: { status },
+});
+
+await test("duplicate legacy grants give the same roster version in either query order", () => {
+  const grants = [
+    legacyGrant("owner"),
+    { ...legacyGrant("a", true), createdAt: new Date(1000) },
+    legacyGrant("a"),
+    legacyGrant("b"),
+    { ...legacyGrant("a"), createdAt: new Date(4000) },
+  ];
+  const row = {
+    fields: { ownerId: "owner", seats: 2 },
+    rowStatus: "active",
+    rowCreatedAt: new Date(1000),
+    merchantOwnerId: null,
+  };
+  const page = adoptLegacySubscriptionState({ ...row, grants });
+  const locked = adoptLegacySubscriptionState({ ...row, grants: grants.toReversed() });
+  assert.equal(rosterVersion(page), rosterVersion(locked));
+  assert.equal(locked.assignments.length, 3);
+  assert.equal(locked.assignments.find((member) => member.userId === "a")?.assignedAt, 2000);
 });
 
 await test("legacy rows: the invite page and the seat writer agree on availability", () => {
