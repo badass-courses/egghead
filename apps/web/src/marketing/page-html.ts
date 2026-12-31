@@ -11,6 +11,21 @@ export type Page =
 const support = '<a href="mailto:support@egghead.io">support@egghead.io</a>';
 const topicHeading = "<h1>Do you want to stop our newsletters, announcements and offers?</h1>";
 const receipts = "You’ll still get receipts, renewal notices and <span>sign-in</span> links.";
+const inTransit = "An email that’s already on its way may still arrive.";
+const questions = `<p>Questions? Email ${support}.</p>`;
+const missing = `<h1>We couldn’t unsubscribe you here.</h1>
+  <p>Please email ${support} from the address that gets our emails, and we’ll take it off the list.</p>`;
+const closed = `<h1>We couldn’t turn your emails back on here.</h1>
+  <p>Please email ${support} from the address you want them at.</p>`;
+
+function retry(action: Action, button: string) {
+  const stop = "contact" in action;
+  const operation = stop ? "unsubscribe you" : "turn your emails back on";
+  const address = stop ? "that gets our emails" : "you want them at";
+  return `<h1>We couldn’t ${operation} yet. Please try again.</h1>
+    ${button}
+    <p>If it keeps failing, please email ${support} from the address ${address}, and we’ll do it for you.</p>`;
+}
 
 function form(action: Action, label: string, inline = false) {
   const [path, name, value] =
@@ -20,30 +35,34 @@ function form(action: Action, label: string, inline = false) {
   // Only a validated contact or a base64url receipt can enter the markup.
   if (!/^[A-Za-z0-9_.-]+$/.test(value)) throw new Error("Invalid form value");
   return `<form action="/api/marketing/${path}" method="post"${inline ? ' class="inline"' : ""}>
-    <input type="hidden" name="${name}" value="${value}"><button type="submit">${label}</button></form>`;
+    <input type="hidden" name="${name}" value="${value}"><button type="submit">${label}</button>
+    <template class="retry">${retry(action, "<slot></slot>")}</template>
+    <template class="refused">${"contact" in action ? missing : closed}</template></form>`;
 }
 
 function content(page: Page): string {
   switch (page.view) {
     case "auto":
     case "manual":
-      return `<div class="question">${topicHeading}${form(page, "Unsubscribe")}</div>`;
+      return `${topicHeading}<p>${receipts}</p>${form(page, "Unsubscribe")}${questions}`;
     case "saved":
       return `<h1>You’ve been unsubscribed from egghead’s newsletters, announcements and offers.</h1>
         <p>${receipts}</p>
-        ${page.signedIn ? `<p>That’s for the account you’re signed in with, and for the address this link was sent to. If another address still gets our emails, please email ${support} and we’ll take it off the list.</p>` : ""}
+        ${
+          page.signedIn
+            ? `<p>${inTransit}</p>
+               <p>We’ve unsubscribed the account you’re signed in with and the address your email came to. If another address still gets our emails, please email ${support} and we’ll take it off the list.</p>`
+            : `<p>${inTransit} If they keep coming, email ${support} from the address that gets them, and we’ll stop them.</p>`
+        }
         <div class="after">If this was a mistake, ${page.proof ? `you can ${form({ proof: page.proof }, "get our emails again", true)}.` : `please email ${support}.`}</div>`;
     case "topic":
       return `${topicHeading}
         <p>We can’t stop just the kind of email this link came with. This button stops our newsletters, announcements and offers. ${receipts}</p>
-        ${form(page, "Unsubscribe")}`;
+        ${form(page, "Unsubscribe")}${questions}`;
     case "missing":
-      return `<h1>We couldn’t unsubscribe you here.</h1>
-        <p>Please email ${support} from the address that gets our emails, and we’ll take it off the list.</p>`;
+      return missing;
     case "retry":
-      return `<h1>That didn’t work. Please try again.</h1>
-        ${form(page.action, "Try again")}
-        <p>If it keeps failing, please email ${support} and we’ll do it for you.</p>`;
+      return retry(page.action, form(page.action, "Try again"));
     case "ask":
       return `<h1>Do you want our emails again?</h1>
         <p>You’ll get our newsletters, announcements and offers. You can unsubscribe at any time.</p>
@@ -51,8 +70,7 @@ function content(page: Page): string {
     case "confirmed":
       return "<h1>You’ll get our emails again.</h1><p>You can unsubscribe at any time.</p>";
     case "closed":
-      return `<h1>We couldn’t turn your emails back on here.</h1>
-        <p>Please email ${support} from the address you want them at.</p>`;
+      return closed;
     case "support":
       return `<h1>We couldn’t turn your emails back on here.</h1>
         <p>Please <a href="/login">sign in</a> and open this page again, or email ${support} from the address you want them at.</p>`;
@@ -62,55 +80,79 @@ function content(page: Page): string {
   }
 }
 
-// A plain document keeps the mail link out of the app shell. Even with scripts
-// disabled the response and every button are HTML. Only the initial save runs
-// automatically. Retry and confirmation always wait for a click.
-function automatic(contact: string, nonce: string) {
-  return `<template id="retry">${content({ view: "retry", action: { contact } })}</template>
-  <script nonce="${nonce}">
-    const result = document.querySelector("section");
-    const question = result.firstElementChild;
-    const form = question.querySelector("form");
-    const retry = document.querySelector("#retry");
-    let askWhenRestored = false;
-    function askOnReturn() {
-      askWhenRestored = true;
-      history.replaceState(null, "", "/unsubscribed?cio_id=" +
-        encodeURIComponent(form.elements.cio_id.value) + "&ask=1");
-    }
-    function show(node) {
+// Only an ordinary link can submit without a click. Keep the HTML form
+// available when scripts are blocked or the browser lacks fetch.
+const automatic = `
+    const navigation = window.performance && typeof performance.getEntriesByType === "function"
+      && performance.getEntriesByType("navigation")[0];
+    function start() {
+      const heading = document.createElement("h1");
+      heading.textContent = "Unsubscribing you…";
       result.textContent = "";
-      result.appendChild(node);
+      result.appendChild(heading);
+      save(initial, false);
     }
-    async function save(afterClick) {
+    if (!navigation || navigation.type !== "back_forward") {
+      if (document.prerendering) document.addEventListener("prerenderingchange", start, {once:true});
+      else start();
+    }`;
+
+function script(page: Page, nonce: string) {
+  if (!("contact" in page || page.view === "retry" || ("proof" in page && page.proof))) return "";
+  return `<script nonce="${nonce}">
+  (function () {
+    const result = document.querySelector("section");
+    const initial = result.querySelector("form");
+    if (!window.fetch || !window.AbortController || !window.URLSearchParams ||
+        !window.FormData || !initial.querySelector("template").content) return;
+    const first = result.cloneNode(true);
+    let busy = false;
+    function askOnReturn() {
+      if (result.dataset.choice === "auto") {
+        history.replaceState(null, "", "/unsubscribed?cio_id=" +
+          encodeURIComponent(initial.elements.cio_id.value) + "&ask=1");
+      }
+    }
+    function show(source) {
+      const copy = source.cloneNode(true);
+      result.textContent = "";
+      while (copy.firstChild) result.appendChild(copy.firstChild);
+    }
+    async function save(form, afterClick) {
+      if (busy) return;
+      busy = true;
+      const button = form.querySelector("button");
+      button.disabled = true;
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 10000);
       try {
-        const heading = document.createElement("h1");
-        heading.textContent = "Unsubscribing you…";
-        show(heading);
+        if (form.elements.proof) askOnReturn();
         const response = await fetch(form.getAttribute("action"), {
           method:"POST", body:new URLSearchParams(new FormData(form)),
           signal:controller.signal, redirect:"error", keepalive:true
         });
+        if (!response.ok && response.status !== 403) throw new Error();
         const answer = new DOMParser().parseFromString(await response.text(),"text/html");
         const saved = answer.querySelector("section[data-choice]");
-        if (!saved || (!response.ok && response.status !== 403)) throw new Error();
-        if (response.ok) askWhenRestored = false;
-        else askOnReturn();
-        result.textContent = "";
-        while (saved.firstChild) result.appendChild(saved.firstChild);
-        const undo = result.querySelector("form");
-        if (undo) undo.addEventListener("submit", askOnReturn);
-      } catch (error) {
-        show(retry.content.cloneNode(true));
-        result.querySelector("form").addEventListener("submit", event => {
-          event.preventDefault();
-          save(true);
-        });
+        if (response.status === 403) {
+          askOnReturn();
+          show(saved || form.querySelector(".refused").content);
+          return;
+        }
+        if (!saved) throw new Error();
+        show(saved);
+      } catch {
+        // A firewall can return plain text. Reuse this form, including its
+        // original action and hidden field, even after repeated failures.
+        show(form.querySelector(".retry").content);
+        button.textContent = "Try again";
+        form.className = "";
+        result.querySelector("slot").replaceWith(form);
         askOnReturn();
       } finally {
         clearTimeout(timer);
+        button.disabled = false;
+        busy = false;
         if (afterClick) {
           const title = result.querySelector("h1");
           title.tabIndex = -1;
@@ -118,17 +160,17 @@ function automatic(contact: string, nonce: string) {
         }
       }
     }
-    // A history entry restored from memory doesn't request the manual page.
-    addEventListener("pageshow", event => {
-      if (event.persisted && askWhenRestored) show(question);
+    result.addEventListener("submit", event => {
+      event.preventDefault();
+      save(event.target, true);
     });
-    const navigation = window.performance && typeof performance.getEntriesByType === "function"
-      && performance.getEntriesByType("navigation")[0];
-    if ((!navigation || navigation.type !== "back_forward")
-        && window.fetch && window.AbortController && window.URLSearchParams && retry.content) {
-      if (document.prerendering) document.addEventListener("prerenderingchange",() => save(false),{once:true});
-      else save(false);
-    }
+    // A later visit in this tab may have changed the choice. Restore the
+    // original form without repeating the request or replaying an answer.
+    addEventListener("pageshow", event => {
+      if (event.persisted) show(first);
+    });
+    ${page.view === "auto" ? automatic : ""}
+  })();
   </script>`;
 }
 
@@ -156,8 +198,8 @@ export function mailPage(page: Page, status = 200) {
             <circle cx="66" cy="56" r="9" fill="#fdf8ec"/><circle cx="66" cy="56" r="4" fill="#f7c948" stroke="none"/>
           </g>
         </svg>
-        <section data-choice aria-live="polite" aria-atomic="true">${content(page)}</section>
-      </article></main>${page.view === "auto" ? automatic(page.contact, nonce) : ""}</body></html>`,
+        <section data-choice="${page.view}" aria-live="polite" aria-atomic="true">${content(page)}</section>
+      </article></main>${script(page, nonce)}</body></html>`,
     {
       status,
       headers: {

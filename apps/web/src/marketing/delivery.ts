@@ -267,7 +267,9 @@ async function guard(db: Database, event: Event, check: Check) {
         .from(stops)
         .where(matches(ids))
         .for("update");
-      if (prior.length) {
+      // An exact link contact adds only its own profile, never an account
+      // or address. An earlier owner may have moved since that mail.
+      if (prior.length && !contactOnly) {
         const links = await tx
           .select()
           .from(stops)
@@ -415,26 +417,20 @@ async function deliverOne(
   return final === "current" ? "delivered" : final;
 }
 
-// Preparation commits a profile link before a possible mark. If the
-// refusal ended before completion, even a later retry must flag that race.
+// The report itself may already name the profile, so preparation won't
+// add another row. Either source can precede an unconfirmed mark.
 async function ended(db: Database, id: string) {
   const [row] = await db
     .select({ eventKey: stops.eventKey, delivered: sql<number>`deliveredAt IS NOT NULL` })
     .from(stops)
     .where(eq(stops.id, id));
   if (!row || row.delivered) return "ended";
-  const [link] = await db
+  const [profile] = await db
     .select({ id: stops.id })
     .from(stops)
-    .where(
-      and(
-        eq(stops.eventKey, row.eventKey),
-        eq(stops.kind, "cio"),
-        eq(stops.source, reportSources.link),
-      ),
-    )
+    .where(and(eq(stops.eventKey, row.eventKey), eq(stops.kind, "cio")))
     .limit(1);
-  if (!link) return "ended";
+  if (!profile) return "ended";
   deliveryAlert("ended-after-mark", id);
   return "ended-after-mark";
 }

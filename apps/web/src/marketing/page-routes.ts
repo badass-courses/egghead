@@ -8,7 +8,13 @@ import { mailPagesEnabled, mailRestartEnabled } from "./page-enabled";
 import { mailPage, privateHeaders } from "./page-html";
 
 const closed = () => new Response(null, { status: 404, headers: privateHeaders });
-const topics = new Set(["onboarding", "course_completions", "5day_cursor_workshop"]);
+const topics = new Set([
+  "onboarding",
+  "course_completions",
+  "5day_cursor_workshop",
+  "online_presence",
+  "portfolio_foundations",
+]);
 
 function contactFrom(params: URLSearchParams) {
   // The template calls the Rails contact cio_id. Never use a tracking cookie.
