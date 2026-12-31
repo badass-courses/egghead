@@ -222,6 +222,7 @@ describe("the statements", () => {
     "replace into `egghead_MarketingOptOut` (`id`) values (?)",
     "select * from `egghead_Purchase`",
     "select * from `egghead_User`, `egghead_Purchase`",
+    "select * from `egghead_User` `u`, `egghead_Purchase` `p`",
     "select * from `egghead_User` inner join `egghead_Purchase` on 1",
     "select (select `token` from `egghead_Session` limit 1) from `egghead_User`",
     "select * from information_schema.tables",
