@@ -183,11 +183,26 @@ The database operator checks it before any of these switches goes on:
 `EGGHEAD_MARKETING_PAGES`, `EGGHEAD_MARKETING_CONFIRM`,
 `EGGHEAD_MARKETING_CIO_REPORTS` and `EGGHEAD_MARKETING_DELIVERY`.
 
-1. Set `MARKETING_LIST_DATABASE_URL` for production and deploy. While the
+1. Look the password up in PlanetScale and confirm that it belongs to the
+   **main** branch. The address doesn't show it, and a restored branch has the
+   marker too.
+2. Set `MARKETING_LIST_DATABASE_URL` for production and deploy. While the
    switches are off nothing opens it.
-2. Run [list-login-check.sql](list-login-check.sql) with that login. It must
-   end without an error and show the marker row. It changes nothing.
-3. After the first switch, watch for `marketing-list-login`. It means that the
+3. Run [list-login-check.sql](list-login-check.sql) with that login. It must
+   end without an error and show the marker row. It changes nothing. If it
+   stops at an error, close the connection.
+4. Read the newest member's ID with that login and with the site's own, right
+   after each other. Both must give the same one. If they differ, read both
+   again: somebody may have just joined.
+
+   ```sql
+   SELECT id FROM egghead_User ORDER BY createdAt DESC LIMIT 1;
+   ```
+
+5. The SQL can't show that the site accepts the setting. It refuses another
+   host or a login that another setting already uses, and that shows only
+   after the first switch, as `marketing-list-login`.
+6. After the first switch, watch for `marketing-list-login`. It means that the
    setting is missing or was refused. The site never falls back to the reader:
    the pages and the receiver answer 500 and jobs retry. A login that opens but
    can't write shows up as `marketing-save`, `marketing-report-retry` or

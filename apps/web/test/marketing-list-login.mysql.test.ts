@@ -1,6 +1,7 @@
-// The site's own login can only read here, as on live. Everything that saves or
-// locks a choice goes in through its real entry, so one that opens the wrong
-// database fails. Needs MARKETING_MYSQL_URL on a disposable `marketing_test`.
+// The site's own login can only read here, as on live. Everything that saves,
+// locks or looks up a choice goes in through its real entry. One that saves or
+// locks through the site's login is refused by MySQL, and after each test nobody
+// may have asked for that login at all, which covers those that only read. Needs MARKETING_MYSQL_URL on a disposable `marketing_test`.
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -16,16 +17,21 @@ import { assertLocalDockerDatabaseUrl } from "../src/db/local-docker";
 import { marketingOptOut } from "../src/db/marketing-opt-out";
 import { inngest } from "../src/inngest/client";
 import { marketingRecover } from "../src/inngest/marketing-delivery";
-import { closeMarketingListDatabase } from "../src/marketing/list-database";
+import {
+  closeMarketingListDatabase,
+  getMarketingListDatabase,
+} from "../src/marketing/list-database";
 import { markerRow } from "../src/marketing/marker";
 import { confirmationPage, mailPost } from "../src/marketing/page-routes";
 import { parseReport } from "../src/marketing/report";
 import { checkPreference, sealPreference } from "../src/marketing/report-preferences";
+import { mapInOrder } from "../src/subscriptions/grants/in-order";
 import { runDeliveryJob } from "./content/marketing-delivery-job";
 
 const session = vi.hoisted(() => ({ id: "member" }));
 const later = vi.hoisted((): Promise<unknown>[] => []);
 vi.mock("next/server", () => ({ after: (work: Promise<unknown>) => void later.push(work) }));
+vi.mock("../src/db/adapter", { spy: true });
 vi.mock("../src/coursebuilder/current-user", () => ({ getCurrentUser: async () => session }));
 
 const origin = "http://localhost:3000";
@@ -108,6 +114,9 @@ afterEach(async () => {
   await Promise.all(later);
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  const asked = vi.mocked(getEggheadDatabase).mock.calls.length;
+  vi.mocked(getEggheadDatabase).mockClear();
+  expect(asked).toBe(0);
 });
 
 /** One profile, which a stop turns off. */
@@ -185,6 +194,7 @@ it("has a site login that can neither write the list nor lock it", async () => {
   );
   await expect(site.select().from(marketingOptOut).for("update")).rejects.toMatchObject(denied);
   expect(await site.select().from(marketingOptOut)).toHaveLength(1);
+  vi.mocked(getEggheadDatabase).mockClear();
 });
 
 it("passes the operator's check, and the site's own login doesn't", async () => {
@@ -264,6 +274,60 @@ it("delivers the stop, keeps the choices, and finds one that is left", async () 
   ]);
   expect((await rows()).find((row) => row["id"] === refusalId)?.["deliveredAt"]).not.toBeNull();
   expect(alarms).toEqual([]);
+});
+
+/** The database answers this statement with an error, and the connection stays open. */
+async function failing(statement: string) {
+  const connection = await admin.getConnection();
+  const prototype: unknown = Object.getPrototypeOf(connection);
+  connection.release();
+  assert.ok(prototype instanceof Object && "query" in prototype);
+  const { query } = prototype;
+  assert.ok(typeof query === "function");
+  let times = 0;
+  const spy = vi.fn(function (this: unknown, ...asked: unknown[]): unknown {
+    const [options] = asked;
+    if (!(options instanceof Object && "sql" in options && options.sql === statement))
+      return Reflect.apply(query, this, asked);
+    times += 1;
+    return Promise.reject(new Error("synthetic refusal"));
+  });
+  Object.defineProperty(prototype, "query", { value: spy, configurable: true, writable: true });
+  return () => {
+    Reflect.deleteProperty(prototype, "query");
+    return times;
+  };
+}
+
+it.each([
+  ["begin", unsubscribe],
+  ["set transaction isolation level read committed", report],
+])("still has a connection after `%s` failed five times", async (statement, save) => {
+  const works = await failing(statement);
+  try {
+    // The pool has four.
+    const answers = await mapInOrder([1, 2, 3, 4, 5], async () => (await save()).status);
+    expect(answers).toEqual([500, 500, 500, 500, 500]);
+  } finally {
+    expect(works()).toBe(5);
+  }
+  expect(await kinds()).toEqual([]);
+  expect((await save()).status).toBe(200);
+});
+
+it("keeps nothing of a save whose rollback failed", async () => {
+  const list = getMarketingListDatabase();
+  const works = await failing("rollback");
+  const { id: _marker, ...row } = markerRow(key);
+  const saving = list.transaction(async (tx) => {
+    await tx.insert(marketingOptOut).values({ ...row, id: "left", eventKey: "left", kind: "cio" });
+    throw new Error("changed its mind");
+  });
+  await expect(saving).rejects.toThrow("synthetic refusal");
+  expect(works()).toBe(1);
+  // On the same connection this would have kept the row.
+  await list.transaction(async () => {});
+  expect(await rows()).toEqual([]);
 });
 
 it("says so and answers no 200 when the login can't be used", async () => {

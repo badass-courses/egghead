@@ -1,6 +1,7 @@
 import { drizzle, type MySql2Database } from "drizzle-orm/mysql2";
 import type mysql from "mysql2/promise";
 
+import { closeNow } from "../db/close-connection";
 import { createPool } from "../db/create-pool";
 import {
   assertLocalDockerDatabaseUrl,
@@ -49,11 +50,15 @@ export function allowedListStatement(statement: string) {
   return WRITTEN.includes(write?.[1] ?? write?.[2] ?? "");
 }
 
-function check(statement: unknown) {
+/** Drizzle sends these before its own cleanup starts, or as the cleanup. If one fails, the
+ * connection would never come back to the pool, or come back with a transaction still open. A
+ * failed `commit` isn't here: Drizzle's rollback follows it and needs the connection. */
+const LEAVES_IT_UNCLEAN = /^(?:set|start|begin|rollback)\b/i;
+
+const textOf = (statement: unknown) => {
   const sql = statement instanceof Object && "sql" in statement ? statement.sql : statement;
-  if (typeof sql !== "string" || !allowedListStatement(sql))
-    throw new Error("Statement outside the marketing list");
-}
+  return typeof sql === "string" ? sql : "";
+};
 
 /** Only what Drizzle needs of the driver. A transaction's connection has the same checks. */
 function listConnection<T extends mysql.Pool | mysql.PoolConnection>(target: T): T {
@@ -67,8 +72,15 @@ function listConnection<T extends mysql.Pool | mysql.PoolConnection>(target: T):
       if (property === "release" && "release" in target) return () => target.release();
       if (property === "query")
         return async (...asked: Parameters<typeof target.query>) => {
-          check(asked[0]);
-          return target.query(...asked);
+          const sql = textOf(asked[0]);
+          try {
+            if (!allowedListStatement(sql)) throw new Error("Statement outside the marketing list");
+            return await target.query(...asked);
+          } catch (error) {
+            // Closed, it leaves the pool, and a later release does nothing.
+            if ("release" in target && LEAVES_IT_UNCLEAN.test(sql)) closeNow(target);
+            throw error;
+          }
         };
       return undefined;
     },

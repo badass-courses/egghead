@@ -1,3 +1,4 @@
+import { createHmac } from "node:crypto";
 import { eq } from "drizzle-orm";
 import type { PoolOptions } from "mysql2";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -22,6 +23,7 @@ vi.mock("mysql2/promise", async (importOriginal) => {
       return [[], []];
     };
     release = () => driver.sent.push("release");
+    destroy = () => driver.sent.push("destroy");
   }
   class Pool extends Connection {
     pool = {
@@ -103,6 +105,7 @@ describe("the login", () => {
     ["no login", { MARKETING_LIST_DATABASE_URL: undefined }],
     ["an empty one", { MARKETING_LIST_DATABASE_URL: "" }],
     ["not a URL", { MARKETING_LIST_DATABASE_URL: "synthetic-password" }],
+    ["no name", { MARKETING_LIST_DATABASE_URL: `mysql://:synthetic-password@${HOST}/egghead` }],
     ["no password", { MARKETING_LIST_DATABASE_URL: `mysql://list@${HOST}/egghead` }],
     ["another database", { MARKETING_LIST_DATABASE_URL: login("list", "other") }],
     [
@@ -112,9 +115,16 @@ describe("the login", () => {
     ["a local host", { MARKETING_LIST_DATABASE_URL: login("list", "egghead", "127.0.0.1") }],
     ["the reader's login", { MARKETING_LIST_DATABASE_URL: login("reader") }],
     ["the sign-in login", { MARKETING_LIST_DATABASE_URL: login("auth") }],
+    ["a name that can't be decoded", { MARKETING_LIST_DATABASE_URL: login("abc%zz") }],
     ["the progress login", { PROGRESS_WRITER_DATABASE_URL: login("list") }],
     ["the membership login", { SUBSCRIPTION_WRITER_DATABASE_URL: login("list") }],
+    ["a shared login written another way", { AUTH_DATABASE_URL: login("%6Cist") }],
     ["the grant login", { GRANT_WRITER_DATABASE_URL: login("list") }],
+    ["the grant map login", { GRANT_MAP_PROVISION_DATABASE_URL: login("list") }],
+    ["the grant smoke login", { GRANT_PS_SMOKE_DATABASE_URL: login("list") }],
+    ["the renewal login", { RENEWAL_DATABASE_URL: login("list") }],
+    ["the renewal reader", { RENEWAL_READER_DATABASE_URL: login("list") }],
+    ["the Stripe shadow login", { STRIPE_SHADOW_DATABASE_URL: login("list") }],
     ["a preview", { VERCEL_ENV: "preview" }],
     ["another project", { VERCEL_PROJECT_ID: "prj_other" }],
     ["read-only mode", { EGGHEAD_DB_READ_ONLY: "session" }],
@@ -124,6 +134,13 @@ describe("the login", () => {
     expect(getMarketingListDatabase).toThrow(REFUSED);
     expect(driver.asked).toEqual([]);
     expect(alarms).toEqual(["marketing_list_login count=1 alert=marketing-list-login"]);
+  });
+
+  it("isn't stopped by a typo in another login", async () => {
+    const { getMarketingListDatabase } = await load({ RENEWAL_DATABASE_URL: login("abc%zz") });
+    getMarketingListDatabase();
+    expect(driver.asked.map(({ user }) => user)).toEqual(["list"]);
+    expect(alarms).toEqual([]);
   });
 
   it("is the shared database in a local run, or a local one of its own", async () => {
@@ -182,6 +199,38 @@ describe("the entries", () => {
     expect(alarms).toEqual([
       "marketing_list_login count=1 alert=marketing-list-login",
       "marketing_page_failed count=1 alert=marketing-save",
+    ]);
+    expect(driver.asked).toEqual([]);
+  });
+
+  it("answer an unsaved report with 500 and the same alarm", async () => {
+    live({
+      MARKETING_LIST_DATABASE_URL: undefined,
+      EGGHEAD_MARKETING_CIO_REPORTS: "true",
+      EGGHEAD_MARKETING_OPT_OUT: "true",
+      CUSTOMERIO_WEBHOOK_SIGNING_KEY: "synthetic-signing",
+      EGGHEAD_MARKETING_HMAC_KEY: "synthetic-marketing",
+    });
+    const timestamp = String(Math.floor(Date.now() / 1000));
+    const body = JSON.stringify({
+      event_id: "notice",
+      metric: "unsubscribed",
+      timestamp: Number(timestamp),
+      data: { recipient: "member@example.invalid", customer_id: "co_123456789abcd" },
+    });
+    const signature = createHmac("sha256", "synthetic-signing")
+      .update(`v0:${timestamp}:${body}`)
+      .digest("hex");
+    const headers = {
+      "content-type": "application/json",
+      "x-cio-signature": signature,
+      "x-cio-timestamp": timestamp,
+    };
+    const notice = new Request(`${origin}/api/marketing/cio`, { method: "POST", body, headers });
+    expect((await POST(notice)).status).toBe(500);
+    expect(alarms).toEqual([
+      "marketing_list_login count=1 alert=marketing-list-login",
+      "marketing_report count=1 alert=marketing-report-retry",
     ]);
     expect(driver.asked).toEqual([]);
   });
@@ -252,5 +301,11 @@ describe("the statements", () => {
       list.transaction((tx) => tx.delete(marketingOptOut).where(eq(marketingOptOut.id, "x"))),
     ).rejects.toThrow(outside);
     expect(driver.sent).toEqual(["begin", "rollback", "release"]);
+    // Drizzle hasn't started its cleanup yet when it sends this one.
+    driver.sent.length = 0;
+    await expect(
+      list.transaction(async () => {}, { isolationLevel: "serializable" }),
+    ).rejects.toThrow(outside);
+    expect(driver.sent).toEqual(["destroy"]);
   });
 });
