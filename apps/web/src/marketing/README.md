@@ -215,6 +215,8 @@ stands in [customer-io.ts](../coursebuilder/customer-io.ts), so no setting can
 send the site's identity anywhere else. The site signs in with its deployment
 identity, so there is no password to set. The relay finds a person by address,
 reads one person and marks one person as unsubscribed. It can do nothing else.
+Only [old one-click links](../old-mail/README.md) go to Customer.io without it,
+and those need no key.
 
 An answer counts only if the relay marks it as Customer.io's own. Everything
 else is a failure, a 404 too: a relay that's gone must never read as "nobody has
