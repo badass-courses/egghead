@@ -1457,10 +1457,16 @@ void test("the list of old open stops picks what the hourly recovery picks", asy
   await pool.query(
     "UPDATE egghead_MarketingOptOut SET refusedAt=refusedAt - INTERVAL 8 DAY WHERE kind<>'key'",
   );
+  // Neither source existed before December 2026, so the list starts there.
+  const click = { kind: "contact", source: "mail-page", identifier: contact } as const;
+  await db.insert(stops).values([
+    { ...click, id: "q-before", eventKey: "q", refusedAt: new Date("2026-11-30T23:59:59.999Z") },
+    { ...click, id: "r-first", eventKey: "r", refusedAt: new Date("2026-12-01T00:00:00Z") },
+  ]);
   assert.deepEqual((await recoveryPage(db, now, true)).ids, []);
   assert.deepEqual(
     (await list()).map((row) => row.id),
-    ids,
+    ["r-first", ...ids],
   );
 
   // The next list, as its comment says.

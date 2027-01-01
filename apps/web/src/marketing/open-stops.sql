@@ -5,6 +5,9 @@
 SELECT refusal.id, refusal.refusedAt
 FROM egghead_MarketingOptOut AS refusal
 WHERE refusal.refusedAt < UTC_TIMESTAMP(3) - INTERVAL 7 DAY
+  -- Neither source below existed before. Without this limit the query reads every
+  -- older import first, and can run into the time limit of the database.
+  AND refusal.refusedAt >= '2026-12-01'
   -- To go on after the last row of a list, fill in both of its values:
   -- AND (refusal.refusedAt, refusal.id) > ('last refusedAt', 'last id')
   AND refusal.originalId IS NULL
