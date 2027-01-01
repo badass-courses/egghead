@@ -49,8 +49,8 @@ import { defaultGateInputs } from "./access-delta-run";
 const mysqlUrl = process.env["ACCESS_DELTA_MYSQL_URL"];
 const KEY = "synthetic-access-fixture-key";
 const NOW_MS = Date.parse(NOW_ISO);
-const LATER = "2027-06-01 00:00:00.000";
-const SOONER = "2027-01-01 00:00:00.000";
+const LATER = "2036-06-01 00:00:00.000";
+const SOONER = "2036-01-01 00:00:00.000";
 const PAST = "2026-01-01 00:00:00.000";
 
 type Table = UndoRow["table"];
@@ -650,7 +650,7 @@ void describe(
     });
 
     void test("the same when the grant writer moves ends before and during the undo", async () => {
-      const ends = [LATER, "2027-09-01 00:00:00.000", SOONER, PAST, null] as const;
+      const ends = [LATER, "2036-09-01 00:00:00.000", SOONER, PAST, null] as const;
       const seen = { left: 0, kept: 0, lookedAgain: 0, gaveMore: 0 };
       const seeds = Array.from({ length: 60 }, (_, index) => index + 101);
       await seeds.reduce(async (previous, seed) => {
@@ -729,7 +729,7 @@ void describe(
       const others = { egghead_Organization: [], egghead_OrganizationMembership: [] };
       const people = [person("p1"), person("p2")];
       // Later than the import's end, between the two ends, and exactly the old one.
-      const ends = ["2027-07-01 00:00:00.000", "2027-03-01 00:00:00.000", SOONER, null];
+      const ends = ["2036-07-01 00:00:00.000", "2036-03-01 00:00:00.000", SOONER, null];
       await ends.reduce(async (previous, renewed) => {
         await previous;
         const rows = await imported(
@@ -847,7 +847,7 @@ void describe(
       const { start, progress, end } = await undo.undoImport(db, rows, {
         now,
         onProgress: async ({ batches }) => {
-          if (batches.length === 1) await writerMoves("own", "2027-07-01 00:00:00.000");
+          if (batches.length === 1) await writerMoves("own", "2036-07-01 00:00:00.000");
         },
       });
       assert.deepEqual([leftIn(start), keptIn(start)], [["own changed gave more"], ["longer"]]);
@@ -1131,14 +1131,14 @@ void describe(
           "the import's own grant, renewed since",
           [world([], [teams(SOONER)]), world([open], [teams(LATER)])],
           "start",
-          () => writerMoves("teams", "2027-07-01 00:00:00.000"),
+          () => writerMoves("teams", "2036-07-01 00:00:00.000"),
           ["teams changed", "s1 in_use"],
         ],
         [
           "the import's own grant, back already and then renewed",
           [world([], [teams(LATER)]), world([open], [teams(SOONER)])],
           "later",
-          () => writerMoves("teams", "2027-07-01 00:00:00.000"),
+          () => writerMoves("teams", "2036-07-01 00:00:00.000"),
           ["teams changed", "s1 in_use"],
         ],
       ];
