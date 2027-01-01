@@ -265,6 +265,11 @@ const endedSchema = z.strictObject({
   paidTo: z.iso.datetime().nullable(),
 });
 export type EndedPlan = z.infer<typeof endedSchema>;
+const keptSchema = z.strictObject({
+  source: z.string(),
+  type: z.string(),
+  expiresAt: z.iso.datetime().nullable(),
+});
 const planShape = z.strictObject({
   format: z.literal(PLAN_FORMAT),
   createdAt: z.iso.datetime(),
@@ -294,10 +299,11 @@ const planShape = z.strictObject({
   noAccess: z.array(personSchema).optional(),
   /** What else gives these people access, by its source. It stays as it is. */
   alsoHas: z.array(z.string()),
-  /** The same for a plan, by person. Whoever isn't here has nothing else. */
-  keeps: z.array(z.strictObject({ userId: id, sources: z.array(z.string()).min(1) })).optional(),
+  /** The same for a plan, by person: what it is and until when. Whoever isn't here has
+   * nothing else. */
+  keeps: z.array(z.strictObject({ userId: id, rows: z.array(keptSchema).min(1) })).optional(),
 });
-/** Only a plan can be without people: a shared row, and nobody has a seat any more. */
+/** Only a plan can be without people: its rows change, and nobody's access does. */
 const planSchema = planShape.refine((plan) => plan.people.length > 0 || plan.oldPlan !== undefined);
 export type AccessPlan = z.infer<typeof planSchema>;
 export const planText = (plan: AccessPlan) => `${canonicalBridge(plan)}\n`;
@@ -327,8 +333,9 @@ export type AccessReceipt = z.infer<typeof accessReceiptSchema>;
 export type Person = z.infer<typeof personSchema> & {
   /** Banned, erased, or with an address nobody can sign in with. */
   readonly unavailable: boolean;
-  /** By the old site. The new one doesn't ask, so a seat still gives them access. */
-  readonly banned: boolean;
+  /** The same apart from a ban. This site doesn't ask about the old site's bans, so somebody
+   * banned still gets access by a seat. */
+  readonly noSignIn: boolean;
   readonly blocked: boolean;
 };
 export type Facts = {
@@ -338,15 +345,13 @@ export type Facts = {
   readonly rows: readonly AccessRow[];
   /** For a plan that is to end: Stripe's word that it's over. */
   readonly ended: EndedPlan | null;
-  /** For a plan: who has a seat through which of its shared rows. */
+  /** For a plan: whom its rows open for by a seat. */
   readonly seated: readonly { readonly rowId: string; readonly userId: string }[];
   /** For a plan: every open row that gives one of its people something. */
-  readonly opened: readonly {
+  readonly opened: readonly (z.infer<typeof keptSchema> & {
     readonly rowId: string;
     readonly userId: string;
-    readonly source: string;
-    readonly expiresAt: string | null;
-  }[];
+  })[];
   /** For one person's seat on a company team: all rows of that team. */
   readonly team: readonly AccessRow[];
   /** What a seat on another team opens for them, by its source. */
@@ -496,7 +501,19 @@ const names = (sources: readonly string[]) =>
 
 const listed = (person: Person) => ({ userId: person.userId, email: person.email });
 /** They can't sign in, so a seat gives them nothing. */
-const shutOut = (person: Person) => person.blocked || (person.unavailable && !person.banned);
+const shutOut = (person: Person) => person.blocked || person.noSignIn;
+/** Each once: a team has a row for every seat, and they all say the same. */
+const kept = (rows: Facts["opened"]) =>
+  [
+    ...new Map(
+      rows.map(({ source, type, expiresAt }) => {
+        const what = { source, type, expiresAt };
+        return [canonicalBridge(what), what] as const;
+      }),
+    ),
+  ]
+    .toSorted(([a], [b]) => a.localeCompare(b))
+    .map(([, what]) => what);
 
 /** Judge the request on the facts, and say exactly which rows change to what. */
 export function draftPlan(
@@ -566,7 +583,7 @@ export function draftPlan(
       if (person && !person.blocked && !person.unavailable) return true;
       leftOut.set(
         userId,
-        person ?? { userId, email: "", blocked: false, banned: false, unavailable: true },
+        person ?? { userId, email: "", blocked: false, unavailable: true, noSignIn: true },
       );
       return false;
     })
@@ -606,13 +623,13 @@ export function draftPlan(
       ? affected.filter(({ userId }) => !leftOut.has(userId))
       : affected.filter((who) => !receipt || !shutOut(who));
   const keeps = people.flatMap(({ userId }) => {
-    const sources = facts.opened.filter(
+    const rows = facts.opened.filter(
       (row) =>
         row.userId === userId &&
         !changed.has(row.rowId) &&
         isLive({ closed: false, expiresAt: row.expiresAt }, now),
     );
-    return sources.length === 0 ? [] : [{ userId, sources: names(sources.map((s) => s.source)) }];
+    return rows.length === 0 ? [] : [{ userId, rows: kept(rows) }];
   });
   return {
     format: PLAN_FORMAT,
@@ -644,7 +661,7 @@ export function draftPlan(
               .map((row) => row.sourceType),
             ...facts.seats.map((seat) => seat.source),
           ])
-        : names(keeps.flatMap(({ sources }) => sources)),
+        : names(keeps.flatMap(({ rows }) => rows.map(({ source }) => source))),
     ...(oldPlan === null ? {} : { keeps }),
   };
 }

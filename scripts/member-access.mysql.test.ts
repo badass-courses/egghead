@@ -1180,7 +1180,8 @@ const notThere = () => {
     code: "resource_missing",
   });
 };
-type Invoice = { total: number; periods: number[]; more?: boolean };
+type Line = { amount: number; end: number; off?: number };
+type Invoice = { lines: Line[]; more?: boolean };
 /** A Stripe that can only be read: one plan, what was paid for it, and what else its customer
  * and other customers have. Nothing says which product any of them is for. */
 function stripeWith(plan: Partial<StripePlan> | null, others: Partial<StripePlan>[] = []) {
@@ -1188,12 +1189,15 @@ function stripeWith(plan: Partial<StripePlan> | null, others: Partial<StripePlan
     plan,
     others,
     customers: new Map<string, Partial<StripePlan>[]>(),
+    /** What was paid for the plan itself, and for any other, by its id. */
     invoices: [] as Invoice[],
+    paidFor: new Map<string, Invoice[]>(),
     /** The rest of an invoice with more lines than a list shows. */
-    lines: { periods: [] as number[], more: false },
+    lines: { lines: [] as Line[], more: false },
     more: false,
     asked: 0,
     looked: [] as string[],
+    plans: [] as string[],
   };
   const { stripe } = new StripePaymentAdapter({
     stripeToken: "sk_test_synthetic",
@@ -1207,16 +1211,24 @@ function stripeWith(plan: Partial<StripePlan> | null, others: Partial<StripePlan
     ended_at: HOUR_AGO,
     ...one,
   });
-  const linesTo = (until: number[]) => until.map((end) => ({ period: { start: HOUR_AGO, end } }));
+  const asStripe = (lines: Line[]) =>
+    lines.map(({ amount, end, off }) => ({
+      amount,
+      discount_amounts: off === undefined ? null : [{ amount: off, discount: "di_synthetic" }],
+      period: { start: HOUR_AGO, end },
+    }));
+  let itself = "";
   Object.assign(stripe.subscriptions, {
     retrieve: async (id: string) => {
       state.asked += 1;
+      itself = id;
       return state.plan ? full(state.plan, id) : down();
     },
     list: async ({ customer, status }: { customer: string; status: string }) => {
       assert.equal(status, "all");
       state.looked.push(customer);
-      const own = customer === "cus_synthetic" ? [state.plan ?? {}, ...state.others] : null;
+      const own =
+        customer === "cus_synthetic" ? [{ id: itself, ...state.plan }, ...state.others] : null;
       const found = own ?? state.customers.get(customer) ?? notThere();
       return { has_more: state.more, data: found.map((one, n) => full(one, `sub_Listed${n}`)) };
     },
@@ -1227,16 +1239,18 @@ function stripeWith(plan: Partial<StripePlan> | null, others: Partial<StripePlan
     list: async ({ subscription, status }: { subscription: string; status: string }) => {
       assert.match(subscription, /^sub_/);
       assert.equal(status, "paid");
-      const data = state.invoices.map(({ total, periods: until, more }, n) => ({
+      state.plans.push(subscription);
+      const own = subscription === itself ? state.invoices : [];
+      const data = (state.paidFor.get(subscription) ?? own).map(({ lines, more }, n) => ({
         id: `in_${n}`,
-        total,
-        lines: { has_more: more === true, data: linesTo(until) },
+        total: lines.reduce((sum, line) => sum + line.amount - (line.off ?? 0), 0),
+        lines: { has_more: more === true, data: asStripe(lines) },
       }));
       return { has_more: false, data };
     },
     listLineItems: async (id: string) => {
       assert.match(id, /^in_\d$/);
-      return { has_more: state.lines.more, data: linesTo(state.lines.periods) };
+      return { has_more: state.lines.more, data: asStripe(state.lines.lines) };
     },
   });
   const how: Connect = async ({ stripe: needed, ...options }) => {
@@ -1349,7 +1363,8 @@ void test("a plan that is over at Stripe ends for everybody on it, and an undo p
 
   // An undo doesn't ask Stripe: `connect` refuses to be asked for it.
   const undo = await undone(plan);
-  assert.equal(undo.confirm, team.number);
+  // It takes nothing away. The command in the runbook has `--confirm` all the same.
+  assert.deepEqual([undo.confirm, undo.result["takesAway"]], [team.number, false]);
   assert.deepEqual(await access(), [true, true, false]);
   assert.equal(await ends(team.own), team.until.toISOString());
   await undoRefused(plan, "CHANGED_SINCE");
@@ -1406,6 +1421,21 @@ void test("a ban closes somebody's own row, but their seat still counts, and the
   assert.deepEqual([await opens(team.mate), await isClosed(team.own)], [true, true]);
 });
 
+void test("somebody banned who can't sign in either isn't said to get access back", async () => {
+  const team = await oldTeam();
+  const { how } = stripeWith({});
+  const plan = await dryRun(team.end, how);
+  await apply(plan, undefined, how);
+  await db.query("UPDATE egghead_User SET role = 'banned', email = 'not an address' WHERE id = ?", [
+    team.late.userId,
+  ]);
+  const saved = await planOf(await undone(plan));
+  assert.deepEqual(
+    [ids(saved.people), ids(saved.leftOut), ids(saved.noAccess)],
+    [[team.mate.userId], [], [team.late.userId]],
+  );
+});
+
 void test("an undo works when nobody is left to list", async () => {
   // Everybody has left since.
   const gone = await oldTeam();
@@ -1436,12 +1466,28 @@ void test("an undo works when nobody is left to list", async () => {
 
 void test("the list has only people whose access changes, and what each of them keeps", async () => {
   const { how } = stripeWith({});
-  // The shared row is closed already. One of the two still has a row of their own.
+  // The shared row is closed already, and one of the two still has a row of their own. It
+  // names the team, so it opens for the other one, too, and both lose access.
   const half = await oldTeam();
   await db.query("UPDATE egghead_Entitlement SET deletedAt = '2026-01-01' WHERE id = ?", [
     half.shared,
   ]);
-  assert.deepEqual(ids((await planOf(await dryRun(half.end, how))).people), [half.mate.userId]);
+  const both = () => mapInOrder([half.mate, half.late], (who) => opens(who));
+  assert.deepEqual(await both(), [true, true]);
+  const rest = await dryRun(half.end, how);
+  assert.deepEqual(
+    ids((await planOf(rest)).people),
+    [half.mate.userId, half.late.userId].toSorted(),
+  );
+  await apply(rest, undefined, how);
+  assert.deepEqual(await both(), [false, false]);
+  // Without the team's number, as for somebody who joined since, it opens only for them.
+  const alone = await oldTeam();
+  await db.query("UPDATE egghead_Entitlement SET deletedAt = '2026-01-01' WHERE id = ?", [
+    alone.shared,
+  ]);
+  await db.query("UPDATE egghead_Entitlement SET organizationId = NULL WHERE id = ?", [alone.own]);
+  assert.deepEqual(ids((await planOf(await dryRun(alone.end, how))).people), [alone.mate.userId]);
 
   // A row whose day is over closes too, and says so. It gave nobody anything.
   const team = await oldTeam();
@@ -1453,6 +1499,11 @@ void test("the list has only people whose access changes, and what each of them 
   await memberOf(team.mate, `org-${elsewhere.number}`, true);
   await bought(team.mate, "7701", "10");
   await row(team.mate, "rails_gift", "77:1", { ends: inDays(-1) });
+  // None of these opens anything: a team they own and have no seat on, an old role nobody
+  // could place, and a purchase without a course.
+  await memberOf(team.late, `org-${elsewhere.number}`, false);
+  await row(team.late, "rails_user_role", "pro:1", { type: "egghead_legacy_pro_quarantine" });
+  await row(team.late, "rails_sellable_purchase", "7702", { type: COURSE });
   const plan = await dryRun(team.end, how);
   const saved = await planOf(plan);
   assert.deepEqual(ids(saved.people), [team.mate.userId, team.late.userId].toSorted());
@@ -1461,7 +1512,12 @@ void test("the list has only people whose access changes, and what each of them 
     saved.changes.map(({ row: changed }) => (changed.id === over ? { ranOut: true } : {})),
   );
   const sources = ["rails_account_subscription", "rails_sellable_purchase"];
-  assert.deepEqual(saved.keeps, [{ userId: team.mate.userId, sources }]);
+  // The other team has a row of its own and one for a seat. That's one thing to keep.
+  const keeps = [
+    { source: sources[0], type: PRO, expiresAt: elsewhere.until.toISOString() },
+    { source: sources[1], type: COURSE, expiresAt: null },
+  ];
+  assert.deepEqual(saved.keeps, [{ userId: team.mate.userId, rows: keeps }]);
   assert.deepEqual(plan.result["alsoHas"], sources);
   await apply(plan, undefined, how);
   assert.deepEqual([await isClosed(over), await opens(team.mate)], [true, true]);
@@ -1499,34 +1555,66 @@ void test("any plan that runs stops it, whoever of them pays and whatever it is 
   state.looked = [];
   await dryRun(team.end, how);
   assert.deepEqual(state.looked.toSorted(), ["cus_Late", "cus_Mate", "cus_Owner", "cus_synthetic"]);
+  // The owner is found, too, when only somebody's own row is still open.
+  await db.query("UPDATE egghead_Entitlement SET deletedAt = '2026-01-01' WHERE id = ?", [
+    team.shared,
+  ]);
+  await db.query("UPDATE egghead_Entitlement SET organizationId = NULL WHERE id = ?", [team.own]);
+  state.customers.set("cus_Owner", [{ status: "active", ended_at: null }]);
+  await refused(team.end, "ANOTHER_PLAN_RUNS", how);
 });
 
+const paid = (...until: number[]) => until.map((end) => ({ amount: 15_000, end }));
 void test("a plan that was paid for longer doesn't end", async () => {
   const team = await oldTeam();
   const { how, state } = stripeWith({});
   const seconds = (days: number) => inDays(days).getTime() / 1000;
   const [before, later] = [seconds(-30), seconds(40)];
   const day = inDays(40).toISOString().slice(0, 10);
-  state.invoices = [
-    { total: 15_000, periods: [before, later] },
-    { total: 15_000, periods: [before] },
-  ];
+  state.invoices = [{ lines: paid(before, later) }, { lines: paid(before) }];
   assert.equal((await refused(team.end, "PAID_FOR_LONGER", how))["paidTo"], day);
-  // Nothing was paid for the longer one. That also goes for a trial.
+  // Credit from a bigger plan paid for it: the invoice is over nothing, or less.
+  state.invoices = [{ lines: [{ amount: -20_000, end: before }, ...paid(later)] }];
+  assert.equal((await refused(team.end, "PAID_FOR_LONGER", how))["paidTo"], day);
+  state.invoices = [{ lines: [{ amount: 15_000, end: later, off: 14_999 }] }];
+  await refused(team.end, "PAID_FOR_LONGER", how);
+  // Nothing was paid for the longer one: a trial, a discount of all of it, a credit.
   state.invoices = [
-    { total: 0, periods: [later] },
-    { total: 15_000, periods: [before] },
+    {
+      lines: [
+        { amount: 0, end: later },
+        { amount: 15_000, end: later, off: 15_000 },
+        { amount: -500, end: later },
+      ],
+    },
+    { lines: paid(before) },
   ];
   const saved = await planOf(await dryRun(team.end, how));
   assert.equal(saved.stripe?.paidTo, inDays(-30).toISOString());
   // An invoice with more lines than the list shows.
-  state.invoices = [{ total: 15_000, periods: [before], more: true }];
-  state.lines = { periods: [before, later], more: false };
+  state.invoices = [{ lines: paid(before), more: true }];
+  state.lines = { lines: paid(before, later), more: false };
   await refused(team.end, "PAID_FOR_LONGER", how);
-  state.lines = { periods: [before], more: true };
+  state.lines = { lines: paid(before), more: true };
   await refused(team.end, "STRIPE_UNCLEAR", how);
-  state.lines = { periods: [before], more: false };
+  state.lines = { lines: paid(before), more: false };
   await dryRun(team.end, how);
+
+  // Another plan that is over, and was paid for longer: of the same customer, and of the owner.
+  await paysAs(team.owner, "cus_Yearly");
+  state.customers.set("cus_Yearly", [{ id: "sub_Yearly" }]);
+  state.others = [{ id: "sub_Second" }];
+  await mapInOrder(["sub_Yearly", "sub_Second"], async (id) => {
+    state.paidFor.set(id, [{ lines: paid(later) }]);
+    assert.equal((await refused(team.end, "PAID_FOR_LONGER", how))["paidTo"], day);
+    state.paidFor.set(id, [{ lines: paid(before) }]);
+  });
+  state.plans = [];
+  const last = await planOf(await dryRun(team.end, how));
+  // Each plan is asked about once, and the file has the day of the one that ends.
+  const itself = `sub_Old${team.number}`;
+  assert.deepEqual(state.plans.toSorted(), ["sub_Second", "sub_Yearly", itself].toSorted());
+  assert.equal(last.stripe?.paidTo, inDays(-30).toISOString());
 });
 
 void test("a receipt from before plans could end still loads, with the same hash", async () => {
@@ -1545,7 +1633,7 @@ void test("a receipt from before plans could end still loads, with the same hash
     people: plan.people.map((who) => ({
       ...who,
       unavailable: false,
-      banned: false,
+      noSignIn: false,
       blocked: false,
     })),
     rows: plan.changes.map(({ row: one, before }) => {
@@ -1674,4 +1762,9 @@ void test("an old plan can only be looked at or ended, and a look asks nobody", 
   const look = { version: 1, action: "look", oldPlan: team.number };
   const result = await run(["--request", await save(folder, look), "--plan", plan]);
   assert.deepEqual(result, { mode: "look", people: 2, rows: 2, seats: 0, refused: null });
+  // The list names the owner, who has no seat and so is in no plan file.
+  const people = z.array(z.object({ userId: z.string(), email: z.string() }));
+  const list = z.object({ people, owners: people }).parse(JSON.parse(await readFile(plan, "utf8")));
+  assert.deepEqual(list.owners, [{ userId: team.owner.userId, email: team.owner.email }]);
+  assert.equal(ids(list.people)?.includes(team.owner.userId), false);
 });

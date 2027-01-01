@@ -273,18 +273,16 @@ export const usersBy = (db: Connection, column: "id" | "email", value: string, l
     [value],
   );
 
-export const isBanned = (user: User) =>
-  user.role === "banned" || [true, "true", 1, "1"].some((flag) => flag === user.fields["isBanned"]);
-/** Banned, erased, or with an address nobody can sign in with. */
-export function cannotSignIn(user: User) {
+/** Erased, or with an address nobody can sign in with. */
+export function hasNoSignIn(user: User) {
   const canonical = parseBetaAuthEmail(user.email);
-  return (
-    isBanned(user) ||
-    isErasureSentinelUser(user) ||
-    !canonical.success ||
-    canonical.data !== user.email
-  );
+  return isErasureSentinelUser(user) || !canonical.success || canonical.data !== user.email;
 }
+/** The same, or banned by the old site. */
+export const cannotSignIn = (user: User) =>
+  user.role === "banned" ||
+  [true, "true", 1, "1"].some((flag) => flag === user.fields["isBanned"]) ||
+  hasNoSignIn(user);
 /** They asked us to delete them or never to write, and nobody has lifted that. */
 export async function isBlocked(db: Connection, address: string) {
   const readers = mysqlSignupRouteReaders(db);

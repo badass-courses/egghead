@@ -30,7 +30,7 @@ It changes one person, one company team or one plan per run. There is no list an
   purchase with the rows it got when courses were merged, and a lifetime membership with the
   role that came with it. If it can't tell what belongs together, it stops. For a plan, it
   closes the access of everybody on it, and only if Stripe says that the plan is over and
-  nobody has paid for longer.
+  that nothing was paid for longer.
 - **`move`** changes the last day.
 - **`give`** opens everything, one course, or a place on a company team.
 
@@ -82,6 +82,9 @@ Each row in `list.json` has a `sourceType` and a `sourceId`. The request names t
 plan from the old site, `sourceType` is `rails_account_subscription`, and `sourceId` is the
 number for `oldPlan`.
 
+With `oldPlan`, `owners` has the address of whoever owns the team. They often have no seat, and
+then `plan.json` doesn't name them. You need it in step 4.
+
 ## Make the change
 
 1. Write `request.json` in the private folder. Every request has these:
@@ -116,12 +119,14 @@ number for `oldPlan`.
    - **`oldPlan` ends the plan for everybody on it.** The script asks Stripe, in the dry run
      and again before it changes anything. It goes on only if all of this is true:
      - Stripe has the plan as `canceled` or `incomplete_expired`.
-     - The last period that was paid for is over.
-     - No plan of any kind still runs for the plan's customer, or for any other customer that
-       we know belongs to the owner or to somebody on the plan.
-   - **Before you apply an `oldPlan` request, have Support look in Stripe for the addresses**
-     of the owner and of everybody in `people`. They may have bought again under a customer
-     that we don't know of. If a plan runs there, stop.
+     - The last period that was paid for is over. Credit counts as paid.
+     - The same goes for every other plan, of any kind, of the plan's customer and of any other
+       customer that we know belongs to the owner or to somebody on the plan: none runs, and
+       none was paid for longer.
+
+     It can't see a customer that we don't know of, or an invoice that isn't for a plan. That's
+     step 4.
+
    - **`paidTo` is the day the team has paid to, by Stripe.** The script adds the usual 30
      days of grace. `lastDay` gets nothing on top.
    - They have access until the end of `lastDay`, in UTC. `"none"` means it never ends.
@@ -142,19 +147,25 @@ number for `oldPlan`.
    - `changes` has each row before and after. For a purchase, check the course numbers.
    - For a plan, `stripe` has what Stripe said: the status, when the plan ended, and the end
      of the last period that was paid for. `people` has whoever loses access, so not an owner
-     without a seat. `keeps` says, by person, what else gives them access.
+     without a seat. `keeps` says, by person, what else gives them access: the kind, and until
+     when. One course (`egghead_playlist_access`) is much less than they had.
    - `takesAway` says whether somebody has less afterwards.
    - `leftOut` and `noAccess` are about an undo. See [Undo](#undo).
    - `alsoHas` says what else gives this person access, or anybody on this plan. When you end
      something and it isn't empty, they may still have access afterwards. Tell Support. For a
      company team it isn't looked at, and is always empty.
    - In the output, `"ranOut": true` marks a row whose last day was over already. It closes
-     too, but nobody loses anything by it. `"nobodyListed": true` means that the plan's row
-     changes and nobody has a seat on it.
+     too, but nobody loses anything by it. `"nobodyListed": true` means that nobody's access
+     changes. There may still be people with seats.
 
-4. Apply that exact plan, within 24 hours of the dry run. If `takesAway` is `true`, name the
+4. **Only for `oldPlan`: have Support look in Stripe** for the address of the owner (`owners` in
+   the list from [`look`](#look-first)) and of everybody in `people`. They may have bought again
+   under a customer that we don't know of. **Stop if a plan runs there, or if any payment covers
+   a day after today**, also a single invoice without a plan.
+
+5. Apply that exact plan, within 24 hours of the dry run. If `takesAway` is `true`, name the
    person, team or plan again: `confirm` from the dry run, which is the person's hash, or the
-   team's or plan's number. Leave `--confirm` out otherwise.
+   team's or plan's number. Otherwise `--confirm` isn't needed, and does no harm.
 
    ```sh
    PLAN_SHA="planSha256 from the dry run"
@@ -167,7 +178,7 @@ number for `oldPlan`.
 
    `"state":"done"` means it's saved. Everything happens at once or not at all.
 
-5. Keep the whole folder. `receipt.json` is the only way to undo.
+6. Keep the whole folder. `receipt.json` is the only way to undo.
 
 ## If it stops
 
@@ -187,8 +198,8 @@ lists them.
 
 **A plan also has one shared row, for whoever has a seat on it. That one always comes back.**
 
-- Somebody who was blocked or erased gets nothing from it, because they can't sign in.
-  `noAccess` lists them.
+- Somebody who was blocked or erased, or has an address nobody can sign in with, gets nothing
+  from it. `noAccess` lists them.
 - A ban from the old site doesn't count on this one. So somebody banned who still has a seat
   gets access back, and is in `people`. If that's wrong, take them off the team with
   [`pnpm old-team:member`](old-team-member.md).
@@ -238,7 +249,7 @@ list.
 | `NOTHING_OPEN`                                                         | Nothing open with this `source` and `sourceId`. Use `look`, and check the address.                                                                                                           |
 | `PLAN_STILL_RUNS`                                                      | Stripe doesn't have this plan as over. Cancel it there, or wait until it has ended.                                                                                                          |
 | `ANOTHER_PLAN_RUNS`                                                    | A plan still runs for the same customer, or for another customer of the owner or of somebody on the plan. It doesn't have to be ours or for this team. A person has to look at it in Stripe. |
-| `PAID_FOR_LONGER`                                                      | The plan is over, but somebody paid for a period that isn't: `paidTo` says when that one ends. Wait until then. A refund doesn't change this answer.                                         |
+| `PAID_FOR_LONGER`                                                      | This plan is over, or another one of the same people, but it was paid for longer: `paidTo` says until when. Wait until then. A refund doesn't change this answer.                            |
 | `STRIPE_UNCLEAR`                                                       | We have no Stripe plan for this number, as with gifts and invoices by hand, or Stripe's answer doesn't fit. A person has to look at the plan in Stripe.                                      |
 | `STRIPE_FAILED`                                                        | Stripe didn't answer, or the key may not read subscriptions. Run the same command again.                                                                                                     |
 | `SEVERAL_PURCHASES`                                                    | They have more than one lifetime purchase, open or named here, and one role for all of them. A person has to decide.                                                                         |
