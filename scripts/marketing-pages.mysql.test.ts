@@ -10,7 +10,12 @@ import { marketingOptOut as stops } from "../apps/web/src/db/marketing-opt-out";
 import { markerRow } from "../apps/web/src/marketing/marker";
 import { saveMarketingOptOut } from "../apps/web/src/marketing/opt-out";
 import { confirm, offerConfirmation, unsubscribe } from "../apps/web/src/marketing/page-choices";
+import {
+  closeMarketingListDatabase,
+  getMarketingListDatabase,
+} from "../apps/web/src/marketing/list-database";
 import { mailPage } from "../apps/web/src/marketing/page-html";
+import { useSiteLogins } from "./marketing-logins";
 
 process.env["EGGHEAD_RUNTIME"] = "local";
 const url = process.env["MARKETING_MYSQL_URL"];
@@ -19,8 +24,11 @@ assert.equal(assertLocalDockerDatabaseUrl(url).database, "marketing_test");
 const setup = await mysql.createConnection(url);
 await setup.query("CREATE DATABASE marketing_pages_test");
 await setup.end();
-const pool = mysql.createPool(new URL("/marketing_pages_test", url).href);
-const db = drizzle(pool);
+const testUrl = new URL("/marketing_pages_test", url).href;
+const pool = mysql.createPool(testUrl);
+await useSiteLogins(pool, testUrl);
+const db = getMarketingListDatabase();
+after(closeMarketingListDatabase);
 after(() => pool.end());
 const key = "synthetic-marketing";
 const blockKey = "synthetic-block";

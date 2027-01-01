@@ -208,6 +208,8 @@ await test("actual operator CLI: reader-only custody, frozen hash, real Ruby fre
           activeLifts: expected === 2 ? 1 : 0,
           missing: 0,
           nextCommand: expected === 2 ? "pnpm erasure:rearm" : null,
+          readFirst:
+            expected === 2 ? "docs/runbooks/returned-payer-lift.md#a-first-account-here" : null,
         });
     };
     await t.test(

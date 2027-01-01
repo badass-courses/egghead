@@ -167,6 +167,47 @@ Check the linked events and profile history with the list owner before retrying.
    follows the direct link, keeps other members' copies and retains address
    hashes without a verified deletion block.
 
+## The site's login for the list
+
+The unsubscribe pages, the Customer.io receiver, its preference checks and
+delivery save through `MARKETING_LIST_DATABASE_URL`. The site's own
+`DATABASE_URL` can only read. The new login needs read and write rights on
+the main branch, on the same host and database name, and no other setting may use
+the same one. It opens in production only, never on beta or a preview. Local
+runs use the shared database unless the setting names a local one.
+[list-database.ts](list-database.ts) lets it write the refusals and the saved
+choices and nothing else, and read or lock only the tables these paths need.
+A signup still copies refusals with the membership login.
+
+The database operator checks it before any of these switches goes on:
+`EGGHEAD_MARKETING_PAGES`, `EGGHEAD_MARKETING_CONFIRM`,
+`EGGHEAD_MARKETING_CIO_REPORTS` and `EGGHEAD_MARKETING_DELIVERY`.
+
+1. Look the password up in PlanetScale and confirm that it belongs to the
+   **main** branch. The address doesn't show it, and a restored branch has the
+   marker too.
+2. Set `MARKETING_LIST_DATABASE_URL` for production and deploy. While the
+   switches are off nothing opens it.
+3. Run [list-login-check.sql](list-login-check.sql) with that login. It must
+   end without an error and show the marker row. It changes nothing. If it
+   stops at an error, close the connection.
+4. Read the newest member's ID with that login and with the site's own, right
+   after each other. Both must give the same one. If they differ, read both
+   again: somebody may have just joined.
+
+   ```sql
+   SELECT id FROM egghead_User ORDER BY createdAt DESC LIMIT 1;
+   ```
+
+5. The SQL can't show that the site accepts the setting. It refuses another
+   host or a login that another setting already uses, and that shows only
+   after the first switch, as `marketing-list-login`.
+6. After the first switch, watch for `marketing-list-login`. It means that the
+   setting is missing or was refused. The site never falls back to the reader:
+   the pages and the receiver answer 500 and jobs retry. A login that opens but
+   can't write shows up as `marketing-save`, `marketing-report-retry` or
+   `marketing-delivery-worker`.
+
 ## Mail links
 
 Leave `EGGHEAD_MARKETING_PAGES` unset. By default `/unsubscribed` and
@@ -231,8 +272,8 @@ no undo offer if both delivery and confirmation are enabled.
 Before activation, verify the [delivery schema](migrations/0002-marketing-delivery.sql)
 and [completion timestamp](migrations/0003-marketing-delivered.sql). Run fresh
 erasure dry runs with tools that cover saved choices for both site and
-old-site-only accounts. Check the marker, both list keys, read, insert and
-update permissions, the read-only `CUSTOMERIO_APP_API_KEY` and the separate
+old-site-only accounts. Check the marker, both list keys,
+[the site's login for the list](#the-sites-login-for-the-list), the read-only `CUSTOMERIO_APP_API_KEY` and the separate
 `CUSTOMERIO_TRACK_SITE_ID` and `CUSTOMERIO_TRACK_API_KEY`. Verify monitoring
 and the nightly comparison. Test with approved profiles only.
 
@@ -320,8 +361,8 @@ Leave `EGGHEAD_MARKETING_CIO_REPORTS` unset. This keeps
 Read-only hosts always refuse it. This setting never opens the mail pages,
 changes a provider profile or enables sends.
 
-Before enabling, check the list switch, marker, erasure key and database
-permissions. Stop the old service's writes to Customer.io and drain pending
+Before enabling, check the list switch, marker, erasure key and
+[the site's login for the list](#the-sites-login-for-the-list). Stop the old service's writes to Customer.io and drain pending
 writes first. Otherwise automated marks from past deletions can look like
 new choices. An earlier start requires a separate review path for those
 recipientless reports. This receiver has no such path yet.
