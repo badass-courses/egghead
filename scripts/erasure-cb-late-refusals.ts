@@ -2,21 +2,27 @@
 // final scan looks for the account id and the address in every text column. A refusal can
 // name somebody by neither: only by their contact number, their profile number, or the
 // list's own hash of the address. The sealed plan has the rows that were deleted, and
-// those say which numbers were theirs. Reads only.
+// those say which numbers were theirs. The same goes for the shortcuts from old mails to a
+// contact number: they have hashes only. Reads only.
 import { z } from "zod";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
+import { contactHash, linkTable } from "../apps/web/src/old-mail/identity";
+import { oldMailSources } from "../apps/web/src/old-mail/stops";
 import { date } from "./erasure-cb-date";
+import { openedContacts } from "./erasure-cb-delivery-links";
 import { refuse } from "./erasure-cb-evidence";
 import { marketingProfileOwners, type Change, type Column, type Row } from "./erasure-cb-model";
 import { deadlineTimeout, queryRows, type Db } from "./erasure-cb-store";
 
 const LIST = "egghead_MarketingOptOut";
-/** Its key is the profile number, so a new choice for the same profile looks like the deleted
- * one. Only `refusalsLeft` can tell them apart. */
-export const CHOICES = "egghead_MarketingSavedChoice";
+const CHOICES = "egghead_MarketingSavedChoice";
+/** A row that comes back can have the key of the deleted one: a new choice for the same
+ * profile, or a shortcut that an import loads again. Only `refusalsLeft` can say what it is. */
+export const SAME_KEY_AGAIN: ReadonlySet<string> = new Set([CHOICES, linkTable]);
 
-/** A click on the site's own unsubscribe page, `source` in `marketing/page-choices.ts`. */
-const CLICKED = "mail-page";
+/** The sources that write down when somebody clicked: our own unsubscribe page, `source` in
+ * `marketing/page-choices.ts`, and the links in old mails, `oldMailSources` in `old-mail/stops.ts`. */
+const CLICKED: ReadonlySet<unknown> = new Set(["mail-page", ...Object.values(oldMailSources)]);
 
 const kinds = ["address", "contact", "cio"] as const;
 type Names = Record<(typeof kinds)[number], ReadonlySet<string>>;
@@ -30,7 +36,10 @@ type Left = {
    * somebody else's. */
   known: boolean;
 };
+/** How many shortcuts from old mails are left. `unsure` can be somebody else's. */
+type Links = { theirs: number; unsure: number };
 
+const numberOf = (row: Row) => JSON.stringify([row["kind"], row["identifier"]]);
 const shown = (rows: readonly Left[]): Left[] =>
   rows.map(({ kind, source, at, known }) => ({ kind, source, at, known }));
 const text = (value: unknown) => (typeof value === "string" && value ? [value] : []);
@@ -83,9 +92,10 @@ export async function refusalsLeft(input: {
   /** No request from before the delete is still under way after this long. */
   requestsEndAfterMs: number;
   deadlineAt: number;
-}): Promise<{ left: Left[]; later: Left[] }> {
+}): Promise<{ left: Left[]; later: Left[]; links: Links }> {
   const { db, columns, marketingKey, person } = input;
-  if (!columns.some((column) => column.table === LIST)) return { left: [], later: [] };
+  const none = { theirs: 0, unsure: 0 };
+  if (!columns.some((column) => column.table === LIST)) return { left: [], later: [], links: none };
   if (!marketingKey) return refuse("MARKETING_LIST_UNAVAILABLE");
   const read = (table: string, column: string, values: readonly string[]) =>
     values.length
@@ -97,6 +107,18 @@ export async function refusalsLeft(input: {
         )
       : Promise.resolve([]);
   const names = await namesOf(person, input.key, marketingKey);
+  const deleted = (name: string) =>
+    person.changes.flatMap(({ table, before }) => (table === name ? [before] : []));
+  // An operator's link to the deleted person is gone with them. It still says whose the number
+  // was. A line that names another member since then doesn't change that, only an operator's
+  // link to that member does.
+  const checkedTheirs = new Set(
+    deleted(LIST)
+      .filter((row) => row["source"] === "operator-link" && row["kind"] !== "user")
+      .map(numberOf),
+  );
+  const ownersOf = (owners: ReturnType<typeof marketingProfileOwners>, row: Row) =>
+    checkedTheirs.has(numberOf(row)) ? owners.checked(row) : owners.of(row);
   const values = (rows: readonly Row[], column: string) => [
     ...new Set(rows.flatMap((row) => text(row[column]))),
   ];
@@ -108,7 +130,9 @@ export async function refusalsLeft(input: {
    * that nobody knew was theirs, and that one can stand in other refusals. So it looks again
    * until no new number turns up: what it didn't say now would be out of reach once the row
    * that leads there is gone. */
-  const connected = async (known: Names): Promise<{ stops: Row[]; choices: Row[] }> => {
+  const connected = async (
+    known: Names,
+  ): Promise<{ stops: Row[]; choices: Row[]; contacts: ReadonlySet<string> }> => {
     const about = await read(LIST, "identifier", [
       ...new Set([...known.address, ...known.contact, ...known.cio]),
     ]);
@@ -125,7 +149,7 @@ export async function refusalsLeft(input: {
     const living = new Set(values(accounts, "legacyContactId").map((id) => id.toLowerCase()));
     // The pass leaves another member's number alone, so it isn't left over.
     const anothers = (row: Row) => {
-      const who = owners.of(row);
+      const who = ownersOf(owners, row);
       return who !== undefined
         ? !who.has(person.id)
         : row["kind"] === "contact" && text(row["identifier"]).some((id) => living.has(id));
@@ -165,15 +189,70 @@ export async function refusalsLeft(input: {
       cio: new Set([...known.cio, ...numbers("cio"), ...values(choices, "cioId")]),
     };
     return next.contact.size === known.contact.size && next.cio.size === known.cio.size
-      ? { stops, choices }
+      ? { stops, choices, contacts: known.contact }
       : connected(next);
   };
-  const { stops, choices } = await connected(names);
-  // Only the unsubscribe page writes down when somebody really clicked. An import's or a
+  const { stops, choices, contacts } = await connected(names);
+
+  /** A shortcut has no time and no text. Loading an old export again can bring it back. */
+  const linksLeft = async (): Promise<Links> => {
+    if (!columns.some((column) => column.table === linkTable)) return none;
+    const former = deleted("egghead_MemberEmailChange").flatMap((row) => text(row["oldHmac"]));
+    const byAddress = await read(linkTable, "blockHash", [...new Set([person.hmac, ...former])]);
+    // A deleted shortcut can be the only thing that knew its number. An import leaves that one
+    // out, by its blocked address, but not another with the same number. These numbers stay
+    // out of the search for refusals: for the pass too, a shortcut proves nothing about one.
+    const gone = deleted(linkTable);
+    const numbers = [...new Set([...contacts, ...openedContacts([...gone, ...byAddress])])];
+    const hashOf = (id: string) => contactHash(marketingKey, id);
+    const goneHashes = values(gone, "contactHash");
+    const byNumber = await read(linkTable, "contactHash", [
+      ...new Set([...numbers.map(hashOf), ...goneHashes, ...values(byAddress, "contactHash")]),
+    ]);
+    const rows = unique([...byAddress, ...byNumber], "deliveryHash");
+    if (!rows.length) return none;
+    // As in the pass: a number that another member has now, or that an operator has linked to
+    // one, is that member's. So is its shortcut, whatever address the mail went to.
+    const accounts = await read("egghead_User", "legacyContactId", numbers);
+    const about = await read(LIST, "identifier", numbers);
+    const owners = marketingProfileOwners([
+      ...about,
+      ...(await read(LIST, "eventKey", values(about, "eventKey"))),
+    ]);
+    // A deleted refusal is enough to keep a shortcut theirs: with it still there, the pass
+    // would delete the shortcut, whoever else a later line names.
+    const provenTheirs = new Set(
+      deleted(LIST)
+        .filter((row) => row["kind"] === "contact")
+        .map(numberOf),
+    );
+    const whoseNumber = (row: Row) =>
+      provenTheirs.has(numberOf(row)) ? owners.checked(row) : owners.of(row);
+    const anothers = new Set([
+      ...values(accounts, "legacyContactId").map((id) => hashOf(id.toLowerCase())),
+      ...about
+        .filter((row) => {
+          const who = row["kind"] === "contact" ? whoseNumber(row) : undefined;
+          return who?.size === 1 && !who.has(person.id);
+        })
+        .flatMap((row) => text(row["identifier"]).map(hashOf)),
+    ]);
+    // Somebody else can have a former address by now, so only mail to the blocked one proves
+    // a number.
+    const toBlocked = gone.filter((row) => row["blockHash"] === person.hmac);
+    const own = new Set([...[...names.contact].map(hashOf), ...values(toBlocked, "contactHash")]);
+    const left = rows.filter((row) => !text(row["contactHash"]).some((of) => anothers.has(of)));
+    const theirs = left.filter(
+      (row) =>
+        row["blockHash"] === person.hmac || text(row["contactHash"]).some((of) => own.has(of)),
+    ).length;
+    return { theirs, unsure: left.length - theirs };
+  };
+  // Only these pages write down when somebody really clicked. An import's or a
   // report's time can be the moment it was saved, for a refusal from before the delete.
   const clicked = new Set(
     values(
-      stops.filter((row) => row["source"] === CLICKED),
+      stops.filter((row) => CLICKED.has(row["source"])),
       "eventKey",
     ),
   );
@@ -212,5 +291,6 @@ export async function refusalsLeft(input: {
   return {
     left: shown(found.filter((row) => !row.isLater)),
     later: shown(found.filter((row) => row.isLater)),
+    links: await linksLeft(),
   };
 }

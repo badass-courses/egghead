@@ -22,7 +22,7 @@ import {
   legacyIndexRemaining,
 } from "./erasure-cb-legacy-index-db";
 import { assertNativeSignupErased } from "./erasure-cb-native-signup";
-import { CHOICES, refusalsLeft } from "./erasure-cb-late-refusals";
+import { SAME_KEY_AGAIN, refusalsLeft } from "./erasure-cb-late-refusals";
 const row = z.record(z.string(), scalar),
   snapshot = z.record(z.string(), z.array(row)),
   change = z.object({ table: z.string(), key: row, before: row, set: row.nullable() });
@@ -209,7 +209,7 @@ export async function finishReadback(input: {
       )
         refuse("FINAL_USER_READBACK_FAILED");
       await sequence(
-        changeBatches(candidate.changes.filter(({ table }) => table !== CHOICES)),
+        changeBatches(candidate.changes.filter(({ table }) => !SAME_KEY_AGAIN.has(table))),
         (batch) => verifyBatch(input.getDb(), columns, batch, deadlineAt),
       );
       await assertNativeSignupErased(input.getDb(), columns, candidate, deadlineAt);
@@ -284,7 +284,7 @@ export async function finishReadback(input: {
     try {
       await input.beforeRead?.("refusals-readback", person.id, input.getDb());
       const committedAt = committed.get(subjectOf(person)) ?? null;
-      const { left, later } = await refusalsLeft({
+      const { left, later, links } = await refusalsLeft({
         db: input.getDb(),
         columns,
         key,
@@ -294,8 +294,9 @@ export async function finishReadback(input: {
         requestsEndAfterMs: input.laterScanMs ?? LATER_SCAN_MS,
         deadlineAt: performance.now() + input.readBudget,
       });
-      if (left.length) refused.add(person.id);
-      if (left.length || later.length)
+      const linked = links.theirs + links.unsure > 0;
+      if (left.length || linked) refused.add(person.id);
+      if (left.length || later.length || linked)
         await journal({
           event: "refusals_after_delete",
           prefix: person.hmac.slice(0, 16),
@@ -304,6 +305,7 @@ export async function finishReadback(input: {
           deleteTimeKnown: committedAt !== null,
           left,
           later,
+          links,
         });
     } catch (error) {
       if (!isReadBudgetError(error)) throw error;
