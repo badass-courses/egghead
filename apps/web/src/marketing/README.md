@@ -290,17 +290,19 @@ missed since the last line with `reads=works`:
    reports don't come in.
 3. Send the event `egghead/marketing.deliver` in Inngest with
    `{ "refusalId": "<row>" }` for every row logged as
-   `marketing_delivery missing_member_profile=1`, and for every row that's still
-   open (no `deliveredAt`, no `endedAt`) and older than seven days. The job reads
-   the profile again and stops it if need be, no matter how old the row is or
-   whether it's settled. Send at most three events a minute and about 250 a day,
-   so that normal unsubscribes still get through. Rows you send a second time
-   count, too.
+   `marketing_delivery missing_member_profile=1`, and for the old open rows: those
+   that [open-stops.sql](open-stops.sql) lists, and no others. Recovery gives up on
+   them after seven days. Don't search for open rows in another way: every imported
+   refusal looks open, too. The job reads the profile again and stops it if need
+   be, no matter how old the row is or whether it's settled. Send at most three
+   events a minute and about 250 a day, so that normal unsubscribes still get
+   through. Rows you send a second time count, too.
 4. Check that each of these runs ends in `delivered`. `ended` is fine too: that
-   refusal no longer applies. If runs end in anything else, pause and find out why.
-   Then send those rows again. If one ends the same way twice, look into it. After
-   `missing-address`, sending it again can't help: the address isn't in the row.
-   The comparison in step 5 finds it.
+   refusal no longer applies, but its row stays on the list, so go on after it. If
+   runs end in anything else, pause and find out why. Then send those rows again.
+   If one ends the same way twice, look into it. After `missing-address`, sending
+   it again can't help: the address isn't in the row. The comparison in step 5
+   finds it.
 5. Run the full comparison for preference reports. One that found no profile saved
    nothing and only raised `marketing-report-identity`.
 

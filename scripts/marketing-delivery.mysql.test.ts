@@ -1409,6 +1409,74 @@ void test("automatic recovery ends after seven days, without ending the refusal"
   assert.equal((await rows())[0]?.endedAt, null);
 });
 
+void test("the list of old open stops picks what the hourly recovery picks", async () => {
+  const now = Date.now();
+  const refusals = [
+    // A click by somebody signed in has an event for the contact and one for the account.
+    ["a-contact", "click", "contact", "mail-page"],
+    ["b-account", "click-account", "user", "mail-page"],
+    ["c-found", "click", "cio", "customerio-link"],
+    ["d-copied", "click", "address", "mail-page", { originalId: "a-contact" }],
+    // The first row of a report stands for the others, but not a copied or a found one.
+    ["d-copied-report", "report", "user", "customerio-webhook", { originalId: "e-report" }],
+    ["d-found", "report", "cio", "customerio-link"],
+    ["e-report", "report", "address", "customerio-webhook"],
+    ["f-report", "report", "contact", "customerio-webhook"],
+    ["g-report", "report", "cio", "customerio-webhook"],
+    // Without its first row, the next one does.
+    ["h-released", "report-2", "address", "customerio-webhook", { endedAt: new Date(now) }],
+    ["i-remains", "report-2", "cio", "customerio-webhook"],
+    ["j-address-only", "report-3", "address", "customerio-webhook"],
+    ["j-copied", "report-3", "contact", "customerio-webhook", { originalId: "j-address-only" }],
+    ["k-delivered", "click-2", "contact", "mail-page"],
+    ["l-ended", "click-3", "contact", "mail-page", { endedAt: new Date(now) }],
+    ["m-conflict", "conflict", "contact", "customerio-conflict"],
+    ["n-imported", "import", "address", "kit"],
+    ["o-imported", "import-2", "contact", "customerio"],
+    ["p-imported", "import-3", "user", "rails-opt-out"],
+  ] as const;
+  await db.insert(stops).values(
+    refusals.map(([id, eventKey, kind, source, more], index) =>
+      // Older by a minute each, so that the order isn't the order of the ids.
+      Object.assign(
+        { id, eventKey, kind, source, identifier: id },
+        { refusedAt: new Date(now - index * 60_000) },
+        more,
+      ),
+    ),
+  );
+  await pool.query("UPDATE egghead_MarketingOptOut SET deliveredAt=NOW(3) WHERE id='k-delivered'");
+  const sql = migration("marketing/open-stops.sql");
+  const found = z.array(z.object({ id: z.string(), refusedAt: z.date() }));
+  const list = async (query = sql) => found.parse((await pool.query(query))[0]);
+  const { ids } = await recoveryPage(db, now, true);
+  assert.deepEqual(ids, ["i-remains", "e-report", "b-account", "a-contact"]);
+  assert.deepEqual(await list(), []);
+
+  await pool.query(
+    "UPDATE egghead_MarketingOptOut SET refusedAt=refusedAt - INTERVAL 8 DAY WHERE kind<>'key'",
+  );
+  assert.deepEqual((await recoveryPage(db, now, true)).ids, []);
+  assert.deepEqual(
+    (await list()).map((row) => row.id),
+    ids,
+  );
+
+  // The next list, as its comment says.
+  const [last] = await pool.query(
+    "SELECT CAST(refusedAt AS CHAR) at FROM egghead_MarketingOptOut WHERE id='e-report'",
+  );
+  const at = z.array(z.object({ at: z.string() })).parse(last)[0]?.at ?? "";
+  const next = sql
+    .replace("-- AND (refusal.refusedAt", "AND (refusal.refusedAt")
+    .replace("last refusedAt", at)
+    .replace("last id", "e-report");
+  assert.deepEqual(
+    (await list(next)).map((row) => row.id),
+    ["b-account", "a-contact"],
+  );
+});
+
 void test("every press rechecks all open page work even after delivery", async (t) => {
   const { people, writes } = provider(t);
   await unsubscribe(db, contact, "member");
