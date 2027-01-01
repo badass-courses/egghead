@@ -38,14 +38,21 @@ type Left = {
 };
 /** How many shortcuts from old mails are left. `unsure` can be somebody else's. */
 type Links = { theirs: number; unsure: number };
+/** A row that names them, but not as theirs for sure: a later line names another member, or
+ * only a mail to their address knew the number. The pass leaves these alone, so they are no
+ * fault. Somebody has to find out whose they are, so they are never left out without a word. */
+type Disputed = {
+  kind: string;
+  source: string | null;
+  at: string | null;
+  /** Who else has the number: a member by a line on the list, another account, or nobody. */
+  claimedBy: "member" | "account" | null;
+};
 type Found = {
   left: Left[];
   later: Left[];
   links: Links;
-  /** Rows that name them, but not as theirs for sure: a later line names another member, or
-   * only a mail to their address knew the number. The pass leaves these alone, so they are no
-   * fault. Somebody has to find out whose they are, so they are never left out without a word. */
-  disputed: number;
+  disputed: Disputed[];
   /** False: no deleted account had the blocked address, so nobody could look for the list's
    * own hash of it. */
   addressSearched: boolean;
@@ -54,6 +61,7 @@ type Found = {
 const numberOf = (row: Row) => JSON.stringify([row["kind"], row["identifier"]]);
 const shown = (rows: readonly Left[]): Left[] =>
   rows.map(({ kind, source, at, known }) => ({ kind, source, at, known }));
+const numbered = (row: Row) => row["kind"] === "contact" || row["kind"] === "cio";
 /** A saved choice as the list would name its profile. */
 const profileOf = (row: Row): Row => ({ kind: "cio", identifier: row["cioId"] ?? null });
 const text = (value: unknown) => (typeof value === "string" && value ? [value] : []);
@@ -86,7 +94,8 @@ async function namesOf(
       ),
   );
   return {
-    address: new Set(addresses.flat()),
+    // The pass deletes an address refusal only for the blocked address.
+    address: new Set([...addresses.flat(), ...of("address")]),
     contact: new Set([
       ...users.flatMap((row) => text(row["legacyContactId"])).map((id) => id.toLowerCase()),
       ...of("contact"),
@@ -111,7 +120,7 @@ export async function refusalsLeft(input: {
   const none = { theirs: 0, unsure: 0 };
   const has = (table: string) => columns.some((column) => column.table === table);
   if (![LIST, CHOICES, linkTable].some(has))
-    return { left: [], later: [], links: none, disputed: 0, addressSearched: true };
+    return { left: [], later: [], links: none, disputed: [], addressSearched: true };
   if (!marketingKey) return refuse("MARKETING_LIST_UNAVAILABLE");
   const read = (table: string, column: string, values: readonly string[]) =>
     values.length && has(table)
@@ -186,13 +195,14 @@ export async function refusalsLeft(input: {
    * until no new number turns up: what it didn't say now would be out of reach once the row
    * that leads there is gone. */
   const connected = async (
-    known: Names,
+    start: Names,
+    known: Names = start,
   ): Promise<{
     stops: Row[];
     choices: Row[];
     contacts: ReadonlySet<string>;
     later: ReadonlySet<string>;
-    disputed: string[];
+    inDoubt: { stops: Row[]; choices: Row[] };
   }> => {
     const about = await read(LIST, "identifier", [
       ...new Set([...known.address, ...known.contact, ...known.cio]),
@@ -207,7 +217,7 @@ export async function refusalsLeft(input: {
     const accounts = await read(
       "egghead_User",
       "legacyContactId",
-      [...known.contact].filter((id) => !names.contact.has(id)),
+      [...known.contact].filter((id) => !start.contact.has(id)),
     );
     const living = new Set(values(accounts, "legacyContactId").map((id) => id.toLowerCase()));
     // The pass leaves another member's number alone, so it isn't left over.
@@ -265,13 +275,13 @@ export async function refusalsLeft(input: {
       cio: new Set([...known.cio, ...numbers("cio"), ...values(choices, "cioId")]),
     };
     if (next.contact.size !== known.contact.size || next.cio.size !== known.cio.size)
-      return connected(next);
+      return connected(start, next);
     const reasons = await read(LIST, "id", values(everyChoice, "refusalId"));
     const later = saidLater(unique([...all, ...savedFor, ...reasons], "id"));
     const theirNumber = (row: Row) =>
       (row["kind"] === "contact" || row["kind"] === "cio") &&
       text(row["identifier"]).some((id) =>
-        names[row["kind"] === "cio" ? "cio" : "contact"].has(id),
+        start[row["kind"] === "cio" ? "cio" : "contact"].has(id),
       );
     const inDoubt = (row: Row) => anothers(row) && !settled(owners, row);
     return {
@@ -279,28 +289,26 @@ export async function refusalsLeft(input: {
       choices,
       contacts: known.contact,
       later,
-      disputed: [
-        ...values(
-          all.filter((row) => theirNumber(row) && inDoubt(row)),
-          "id",
-        ).filter((id) => !later.has(id)),
-        ...values(
-          everyChoice.filter(
-            (row) =>
-              inDoubt(profileOf(row)) &&
-              !choiceIsLater(row, later) &&
-              (theirNumber(profileOf(row)) ||
-                text(row["refusalId"]).some((id) => goneIds.includes(id))),
-          ),
-          "cioId",
-        ).map((id) => `choice ${id}`),
-      ],
+      inDoubt: {
+        stops: all.filter((row) => theirNumber(row) && inDoubt(row)),
+        choices: everyChoice.filter(
+          (row) =>
+            inDoubt(profileOf(row)) &&
+            (theirNumber(profileOf(row)) ||
+              text(row["refusalId"]).some((id) => goneIds.includes(id))),
+        ),
+      },
     };
   };
-  const { stops, choices, contacts, later, disputed } = await connected(names);
+  const proven = await connected(names);
+  const { stops, choices, contacts, later } = proven;
 
   /** A shortcut has no time and no text. Loading an old export again can bring it back. */
-  const linksLeft = async (): Promise<{ links: Links; disputed: string[] }> => {
+  const linksLeft = async (): Promise<{
+    links: Links;
+    disputed: Disputed[];
+    mailed: readonly string[];
+  }> => {
     const former = deleted("egghead_MemberEmailChange").flatMap((row) => text(row["oldHmac"]));
     const byAddress = await read(linkTable, "blockHash", [...new Set([person.hmac, ...former])]);
     // A deleted shortcut can be the only thing that knew its number. An import leaves that one
@@ -351,27 +359,110 @@ export async function refusalsLeft(input: {
     const namesThem = (row: Row) => row["blockHash"] === person.hmac || hashIn(row, own);
     const left = rows.filter((row) => !hashIn(row, anothers));
     const theirs = left.filter(namesThem).length;
-    const isSettled = (id: string) => settled(owners, { kind: "contact", identifier: id });
-    const settledHashes = new Set(numbers.filter(isSettled).map(hashOf));
-    // For the pass a mail proves nothing about a refusal, so one that only it leads to stays.
-    const said = saidLater(all);
-    const onlyMailed = about.filter(
-      (row) =>
-        row["kind"] === "contact" &&
-        text(row["identifier"]).some((id) => mailed.includes(id) && !isSettled(id)),
+    const settledHashes = new Set(
+      numbers.filter((id) => settled(owners, { kind: "contact", identifier: id })).map(hashOf),
+    );
+    const onAccount = new Set(
+      values(accounts, "legacyContactId").map((id) => hashOf(id.toLowerCase())),
     );
     return {
       links: { theirs, unsure: left.length - theirs },
-      disputed: [
-        ...values(
-          rows.filter(
-            (row) => hashIn(row, anothers) && !hashIn(row, settledHashes) && namesThem(row),
-          ),
-          "deliveryHash",
-        ).map((id) => `link ${id}`),
-        ...values(onlyMailed, "id").filter((id) => !said.has(id)),
-      ],
+      disputed: rows
+        .filter((row) => hashIn(row, anothers) && !hashIn(row, settledHashes) && namesThem(row))
+        .map((row) => ({
+          kind: "shortcut",
+          source: null,
+          at: null,
+          claimedBy: hashIn(row, onAccount) ? "account" : "member",
+        })),
+      mailed,
     };
+  };
+  const shortcuts = await linksLeft();
+
+  /** Every row in doubt, with the rows that only it leads to: once it's settled and gone,
+   * nobody could find those any more. */
+  const disputes = async (): Promise<Disputed[]> => {
+    // For the pass a mail proves nothing about a refusal, so what only it leads to stays.
+    const wide = shortcuts.mailed.length
+      ? await connected({ ...names, contact: new Set([...names.contact, ...shortcuts.mailed]) })
+      : proven;
+    const reported = new Set(values(stops, "id"));
+    const reportedChoices = new Set(values(choices, "cioId"));
+    const first = unique([...wide.stops, ...wide.inDoubt.stops], "id").filter(
+      (row) => !text(row["id"]).some((id) => reported.has(id)),
+    );
+    const beside = await read(LIST, "eventKey", values(first, "eventKey"));
+    const rows = unique([...first, ...beside.filter(numbered)], "id");
+    const profiles = values(
+      rows.filter((row) => row["kind"] === "cio"),
+      "identifier",
+    );
+    const saved = unique(
+      [
+        ...wide.inDoubt.choices,
+        ...(await read(CHOICES, "refusalId", values(rows, "id"))),
+        ...(await read(CHOICES, "cioId", profiles)),
+      ],
+      "cioId",
+    );
+    if (!rows.length && !saved.length) return [];
+    const contactsOf = values(
+      rows.filter((row) => row["kind"] === "contact"),
+      "identifier",
+    );
+    const about = await read(LIST, "identifier", [
+      ...new Set([...contactsOf, ...profiles, ...values(saved, "cioId")]),
+    ]);
+    const all = unique(
+      [
+        ...rows,
+        ...about,
+        ...(await read(LIST, "eventKey", values([...rows, ...about], "eventKey"))),
+        ...(await read(LIST, "id", values(saved, "refusalId"))),
+      ],
+      "id",
+    );
+    const owners = marketingProfileOwners(all);
+    const said = saidLater(all);
+    const accounts = new Set(
+      values(await read("egghead_User", "legacyContactId", contactsOf), "legacyContactId").map(
+        (id) => id.toLowerCase(),
+      ),
+    );
+    const claimedBy = (row: Row): Disputed["claimedBy"] => {
+      if ([...(owners.of(row) ?? [])].some((member) => member !== person.id)) return "member";
+      return row["kind"] === "contact" && text(row["identifier"]).some((id) => accounts.has(id))
+        ? "account"
+        : null;
+    };
+    return [
+      ...rows
+        .filter(
+          (row) =>
+            !settled(owners, row) &&
+            !text(row["id"]).some((id) => reported.has(id) || said.has(id)),
+        )
+        .map((row) => ({
+          kind: z.string().parse(row["kind"]),
+          source: z.string().parse(row["source"]),
+          at: z.string().parse(row["refusedAt"]),
+          claimedBy: claimedBy(row),
+        })),
+      ...saved
+        .filter(
+          (row) =>
+            !settled(owners, profileOf(row)) &&
+            !choiceIsLater(row, said) &&
+            !text(row["cioId"]).some((id) => reportedChoices.has(id)),
+        )
+        .map((row) => ({
+          kind: "saved-choice",
+          source: null,
+          at: z.string().parse(row["readAt"]),
+          claimedBy: claimedBy(profileOf(row)),
+        })),
+    ].toSorted((a, b) => a.at.localeCompare(b.at) || a.kind.localeCompare(b.kind));
   };
   const found = [
     ...stops.map((row) => ({
@@ -391,13 +482,11 @@ export async function refusalsLeft(input: {
       at: z.string().parse(row["readAt"]),
     })),
   ].toSorted((a, b) => a.at.localeCompare(b.at) || a.kind.localeCompare(b.kind));
-  const shortcuts = await linksLeft();
-  const reported = new Set(values(stops, "id"));
   return {
     left: shown(found.filter((row) => !row.isLater)),
     later: shown(found.filter((row) => row.isLater)),
     links: shortcuts.links,
-    disputed: new Set([...disputed, ...shortcuts.disputed].filter((id) => !reported.has(id))).size,
+    disputed: [...(await disputes()), ...shortcuts.disputed],
     addressSearched: names.address.size > 0,
   };
 }

@@ -281,6 +281,7 @@ export async function finishReadback(input: {
   // What the scan can't see: a refusal that names them by a number or a hash only.
   const refused = new Set<string>();
   const doubtful = new Set<string>();
+  let addressNotSearched = 0;
   await sequence(plan.deleted, async (person) => {
     try {
       await input.beforeRead?.("refusals-readback", person.id, input.getDb());
@@ -298,8 +299,9 @@ export async function finishReadback(input: {
       const linked = links.theirs + links.unsure > 0;
       if (left.length || linked) refused.add(person.id);
       // No fault, so the run doesn't stop for it. The person isn't done all the same.
-      if (disputed) doubtful.add(person.id);
-      if (left.length || later.length || linked || disputed || !addressSearched)
+      if (disputed.length) doubtful.add(person.id);
+      if (!addressSearched) addressNotSearched++;
+      if (left.length || later.length || linked || disputed.length || !addressSearched)
         await journal({
           event: "refusals_after_delete",
           prefix: person.hmac.slice(0, 16),
@@ -333,22 +335,33 @@ export async function finishReadback(input: {
     ];
     return { prefix, subject: subjectOf(person), why };
   });
+  const notDone = [
+    ...people.filter(({ why }) => why.length),
+    ...notDeleted.map((subject) => ({
+      subject,
+      // Their COMMIT could still be under way.
+      why: [
+        ...(tooSoon && unanswered && subject === subjectOf(unanswered) ? ["too_soon"] : []),
+        "not_deleted",
+      ],
+    })),
+  ];
+  const reasons = notDone.flatMap(({ why }) => why);
   await journal({
     event: "people_done",
+    /** How many people have each reason. Whether the next run may start depends on these. */
+    notDoneWhy: Object.fromEntries(
+      [...new Set(reasons)].map((reason) => [
+        reason,
+        reasons.filter((other) => other === reason).length,
+      ]),
+    ),
+    /** For so many, done or not, nobody looked for the list's own hash of their address. */
+    addressNotSearched,
     done: people
       .filter(({ why }) => !why.length)
       .map(({ prefix, subject }) => ({ prefix, subject })),
-    notDone: [
-      ...people.filter(({ why }) => why.length),
-      ...notDeleted.map((subject) => ({
-        subject,
-        // Their COMMIT could still be under way.
-        why: [
-          ...(tooSoon && unanswered && subject === subjectOf(unanswered) ? ["too_soon"] : []),
-          "not_deleted",
-        ],
-      })),
-    ],
+    notDone,
   });
 
   const pendingCodes = new Map<string, string>();

@@ -70,6 +70,9 @@ const peopleDone = (rows: Journal) => {
     notDone: Object.fromEntries(event.notDone.map((person) => [person.subject, person.why])),
   };
 };
+/** How many people aren't done, per reason. */
+const reasonCounts = (rows: Journal) =>
+  rows.find((row) => row.event === "people_done")?.["notDoneWhy"];
 /** The held people it noticed a change on, so it did compare them. */
 const compared = (rows: Journal) =>
   rows.filter((row) => row.event === "held_data_changed").map((row) => row.subject);
@@ -841,6 +844,8 @@ void test("nobody is done while requests from before the delete can still be und
       done: [],
       notDone: { [subject("target")]: ["too_soon"], [subject("second")]: ["too_soon"] },
     });
+    assert.deepEqual(reasonCounts(early.rows), { too_soon: 2 });
+    assert.deepEqual(reasonCounts((await readbackLater(f)).rows), {});
     assert.deepEqual(peopleDone((await readbackLater(f)).rows), {
       done: [subject("target"), subject("second")].toSorted(),
       notDone: {},
