@@ -122,6 +122,7 @@ beforeEach(() => {
   vi.spyOn(console, "error").mockImplementation(() => {});
 });
 afterEach(() => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
 });
@@ -1217,6 +1218,8 @@ describe("required key configuration and health", () => {
     ).toThrow("EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY");
   });
   it("the actual signed POST parks if the key disappears after successful startup", async () => {
+    // The route reads the clock itself: give it the fixture's.
+    vi.useFakeTimers({ now: now * 1000, toFake: ["Date"] });
     const f = fixture();
     const priceId = EGGHEAD_STRIPE_CATALOGUE.prices[0];
     if (!priceId) throw new Error("Catalogue fixture missing");

@@ -79,8 +79,8 @@ const { member, subscription } = await import("./access-delta.fixtures");
 type SubscriptionSnapshot = z.infer<typeof lifecycle.subscriptionSnapshotSchema>;
 
 const NOW = Date.parse("2026-11-18T12:00:00.000Z");
-// Far enough ahead that the database's own clock (access SQL) still sees it live.
-const PERIOD_END = Math.floor(NOW / 1000) + 400 * 24 * 3600;
+// Counted from today, not from NOW: the access SQL reads the database's own clock.
+const PERIOD_END = Math.floor(Date.now() / 1000) + 400 * 24 * 3600;
 const FRESH_PERIOD_END = PERIOD_END + 30 * 24 * 3600;
 const RUN = `h${Date.now().toString(36)}`;
 // Rails ids never start with 0, and the store refuses one that does.
@@ -294,6 +294,7 @@ const release = (
     }),
   });
 
+/** As the team page does it, on a team we own. */
 const onTeamPage = (team: Team, userId: string) => ({
   subscriptionId: handoverRowIds(team.stripeSubscriptionId, team.customerId).subscription,
   ownerId: team.owner,
@@ -2411,7 +2412,6 @@ await test("a team an operator changed here moves over as it is here, reads back
   assert.equal((await adopt(team)).status, "adopted");
 });
 
-/** As the team page does it, on a team we own. */
 const peopleSince = async (team: Team) => {
   const people = await readPeopleSinceMove(team.stripeSubscriptionId);
   return people && [people.added, people.takenOff];

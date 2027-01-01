@@ -11,7 +11,7 @@ const api = vi.hoisted(() => ({
   sleep: vi.fn(),
   publish: vi.fn(),
 }));
-vi.mock("../../src/db/adapter", () => ({ getEggheadDatabase: api.db }));
+vi.mock("../../src/marketing/list-database", () => ({ getMarketingListDatabase: api.db }));
 vi.mock("../../src/marketing/delivery", () => ({ deliverRefusal: api.deliver }));
 vi.mock("../../src/marketing/delivery-recovery", () => ({ recoveryPage: api.scan }));
 vi.mock("../../src/inngest/client", () => ({

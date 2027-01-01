@@ -109,6 +109,27 @@ begin
       [Doorkeeper::AccessToken, Doorkeeper::AccessGrant].sum { |model| model.where(resource_owner_id: user.id, created_at: from..).count } +
       SessionActivation.where(user_id: user.id, created_at: from..).count
   end
+  # Asking for a sign-in link makes an account, also if nobody ever clicks it. Whether
+  # this is such an account: it still has the mark that only the link takes away, no
+  # sign-in, no change since it was made, and nothing that belongs to it. Its contact and
+  # its role `user` come with every account, so they don't count. Rails writes the row
+  # again when it makes that contact and the mark, so its two times are a little apart. A
+  # column that isn't there counts as used, except for `stripe_customer_id`, which this
+  # Rails doesn't have: the pass looks for customers by address itself.
+  unused_columns = %w[current_sign_in_at last_sign_in_at confirmed_at managed_subscription_id discord_id]
+  never_used_columns = unused_columns + %w[sign_in_count created_at updated_at]
+  made_within_seconds = 5
+  never_used = lambda do |user|
+    next false unless never_used_columns.all? { |name| user.has_attribute?(name) }
+    next false unless user[:sign_in_count] == 0 && unused_columns.all? { |name| user[name].nil? }
+    next false unless user.created_at && user.updated_at && (0..made_within_seconds).cover?(user.updated_at - user.created_at)
+    next false unless user.respond_to?(:unverified_email?) && user.unverified_email?
+    next false if user.has_attribute?(:stripe_customer_id) && !user[:stripe_customer_id].to_s.empty?
+    ErasureCbSupport.fact_family('activity')
+    [Subscription, AccountUser, SellablePurchase, Gift, Transaction, LessonView, SeriesProgress, SessionActivation].all? { |model| model.where(user_id: user.id).count.zero? } &&
+      [Doorkeeper::AccessToken, Doorkeeper::AccessGrant].all? { |model| model.where(resource_owner_id: user.id).count.zero? } &&
+      Account.with_role(:account_owner, user).to_a.empty?
+  end
   ErasureCbSupport.fact_family('transaction')
   ActiveRecord::Base.transaction do
     ActiveRecord::Base.connection.execute('SET TRANSACTION READ ONLY')
@@ -176,9 +197,11 @@ begin
       newer_accounts = []
       if apart
         users = [own]
-        User.where(id: newer_ids).select(:id, :created_at).to_a.each do |user|
-          newer_accounts << { railsUserId: user.id.to_s, createdAt: iso.call(user.created_at) }
+        newer_fields = %w[id created_at] | ((never_used_columns + %w[stripe_customer_id]) & User.column_names)
+        User.where(id: newer_ids).select(newer_fields).to_a.each do |user|
+          newer_accounts << { railsUserId: user.id.to_s, createdAt: iso.call(user.created_at), neverUsed: never_used.call(user) }
         end
+        ErasureCbSupport.fact_family('bound_users')
       else
         users = User.where(id: user_ids[digest].compact.uniq).select(user_fields).to_a
       end

@@ -100,6 +100,21 @@ describe("the login", () => {
   });
 
   it.each([
+    ["the progress login in the marketing list's", login("progress")],
+    ["a name that can't be decoded in the marketing list's", login("abc%zz")],
+    ["no address in the marketing list's", "typo"],
+  ])("isn't stopped by %s", async (_what, url) => {
+    const { completeResourceForUser } = await load({ MARKETING_LIST_DATABASE_URL: url });
+    await expect(completeResourceForUser(save)).rejects.toThrow("no database in this test");
+    expect(driver.asked.map(({ user }) => user)).toEqual(["progress"]);
+  });
+
+  it("isn't stopped by a typo in another login", async () => {
+    const { completeResourceForUser } = await load({ GRANT_WRITER_DATABASE_URL: login("abc%zz") });
+    await expect(completeResourceForUser(save)).rejects.toThrow("no database in this test");
+  });
+
+  it.each([
     ["no login", { PROGRESS_WRITER_DATABASE_URL: undefined }],
     ["not a URL", { PROGRESS_WRITER_DATABASE_URL: "synthetic-password" }],
     ["no password", { PROGRESS_WRITER_DATABASE_URL: `mysql://progress@${HOST}/egghead` }],

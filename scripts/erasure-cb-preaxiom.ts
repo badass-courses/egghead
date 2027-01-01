@@ -18,6 +18,8 @@ export const newerRailsAccountSchema = z
   .object({
     railsUserId: z.string().regex(/^[1-9][0-9]*$/),
     createdAt: z.iso.datetime().nullable(),
+    /** Only asked for: nobody ever signed in to it, and it has nothing. Missing in older evidence. */
+    neverUsed: z.boolean().optional(),
   })
   .strict();
 export type NewerRailsAccount = z.infer<typeof newerRailsAccountSchema>;
@@ -118,6 +120,8 @@ export function preAxiomHold(input: {
   stripe: ReturnType<StripeEvidence["get"]>;
   /** Only newerAccountHold sets this, once it has checked every other account. */
   otherAccountsAreNewer?: boolean;
+  /** All they paid is from before their deletion (erasure-cb-earlier-payment.ts). */
+  paidOnlyBefore?: boolean;
   /** Organizations from our import that this person can leave (erasure-cb-organization.ts). */
   importedOrganizations?: ReadonlyMap<string, unknown>;
 }): PreAxiomHold | null {
@@ -226,7 +230,7 @@ export function preAxiomHold(input: {
   if (
     stripe.live > 0 ||
     stripe.openDisputes > 0 ||
-    stripe.recentPaid ||
+    (stripe.recentPaid && input.paidOnlyBefore !== true) ||
     (stripe.paidChargesAfterErasure ?? 0) > 0 ||
     rails.preAxiomLiveSubscriptions > 0
   )
@@ -251,6 +255,7 @@ export function newerAccountHold(input: {
   rails: RailsFacts;
   selected: ReadonlyMap<string, Row[]>;
   stripe: ReturnType<StripeEvidence["get"]>;
+  paidOnlyBefore?: boolean;
 }): PreAxiomHold | null {
   const { user, rails, selected } = input;
   const own = boundRailsId(user);
