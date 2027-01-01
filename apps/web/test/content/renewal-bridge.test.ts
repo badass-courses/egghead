@@ -221,19 +221,47 @@ it("stops waiting when the answer begins and then stalls", async () => {
   expect(logged()).toEqual([expect.stringContaining("warning=renewal-bridge-unread")]);
 });
 
-it("keeps the page and its other access when our own code fails", async () => {
+const hasCourse = async () =>
+  (await evaluateContentAccessForUser({ userId: "member", legacyRailsPlaylistId: 4 })).granted;
+it("a log line that fails breaks no page and changes no answer", async () => {
+  vi.useFakeTimers({ toFake: ["Date"], now: ENDED * 1000 });
+  const at = (seconds: number) => vi.setSystemTime((ENDED + seconds) * 1000);
+  for (const log of ["info", "warn", "error"] as const)
+    vi.mocked(console[log]).mockImplementation(() => {
+      throw new Error("synthetic");
+    });
+  expect(await granted()).toBe(true);
+  // A yes stays without an answer, and a no is a no.
+  at(20);
+  stripe.mockRejectedValue(new TypeError("fetch failed"));
+  expect(await granted()).toBe(true);
+  at(40);
+  says({ ...renewed, status: "canceled" });
+  expect(await granted()).toBe(false);
+  at(60);
+  says(renewed);
+  expect(await granted()).toBe(true);
+  at(80);
+  says({ error: {} }, 401);
+  expect(await granted()).toBe(false);
+  expect(console.info).toHaveBeenCalledTimes(3);
+  expect(console.warn).toHaveBeenCalledOnce();
+  expect(console.error).toHaveBeenCalledOnce();
+
+  // And whoever has one course keeps it, whichever line fails.
   db.open = [
     row({ entitlementType: "egghead_playlist_access", sellableType: "Playlist", sellableId: "4" }),
   ];
-  vi.mocked(console.info).mockImplementation(() => {
-    throw new Error("synthetic");
-  });
-  const course = await evaluateContentAccessForUser({ userId: "member", legacyRailsPlaylistId: 4 });
-  expect(course.granted).toBe(true);
-  expect(await granted()).toBe(false);
-  expect(vi.mocked(console.warn).mock.calls.flat()).toEqual([
-    expect.stringContaining("warning=renewal-bridge-unread"),
-  ]);
+  at(100);
+  stripe.mockRejectedValue(new TypeError("fetch failed"));
+  expect(await hasCourse()).toBe(true);
+  db.failure = new Error("synthetic loss");
+  expect(await hasCourse()).toBe(true);
+  db.failure = null;
+  at(120);
+  vi.stubEnv("SUBSCRIPTION_STRIPE_READ_KEY", "");
+  vi.stubEnv("STRIPE_SECRET_TOKEN", "");
+  expect(await hasCourse()).toBe(true);
 });
 
 it("logs nothing of what an error says", async () => {

@@ -84,7 +84,7 @@ export async function readJustEndedPlans(
     return plans.filter((plan) => plan !== null);
   } catch (error) {
     // Then the answer is what it was without this look: no access.
-    reportUnreadable("renewal-bridge-unread", error);
+    unread(error);
     return [];
   }
 }
@@ -109,12 +109,22 @@ export function renewalAnswer(raw: unknown, endedAt: number) {
   return "open";
 }
 
+/** A log line that fails changes no answer, and no page breaks over it. */
+function quietly(report: () => void) {
+  try {
+    report();
+  } catch {
+    // There is nowhere left to say so.
+  }
+}
+const unread = (error: unknown) => quietly(() => reportUnreadable("renewal-bridge-unread", error));
+
 /** Stripe's yes or no. Null, or an error, is no answer. */
 async function askStripe({ stripeId, endedAt }: JustEndedPlan): Promise<boolean | null> {
   // Live has the first key only. The second is a developer's own, in test mode.
   const key = process.env["SUBSCRIPTION_STRIPE_READ_KEY"] || getEnv("STRIPE_SECRET_TOKEN");
   if (!key) {
-    reportUnreadable("renewal-bridge-unread", NOT_CONFIGURED);
+    unread(NOT_CONFIGURED);
     return false;
   }
   const response = await fetch(
@@ -128,7 +138,7 @@ async function askStripe({ stripeId, endedAt }: JustEndedPlan): Promise<boolean 
   );
   if (!response.ok) {
     const refused = response.status === 401 || response.status === 403;
-    reportUnreadable("renewal-bridge-unread", {
+    unread({
       name: "StripeAnswer",
       type: refused ? "StripePermissionError" : "other",
       code: `http-${response.status}`,
@@ -136,7 +146,7 @@ async function askStripe({ stripeId, endedAt }: JustEndedPlan): Promise<boolean 
     return response.status === 429 || response.status >= 500 ? null : false;
   }
   const answer = renewalAnswer(await response.json(), endedAt);
-  reportSubscriptionReceipt("renewal-bridge", { answer });
+  quietly(() => reportSubscriptionReceipt("renewal-bridge", { answer }));
   return answer === "open";
 }
 
@@ -153,7 +163,7 @@ function stillRuns(plan: JustEndedPlan): Promise<boolean> {
   if (before && now < before.asked + KEEP_MS) return before.open;
   const open = askStripe(plan)
     .catch((error: unknown) => {
-      reportUnreadable("renewal-bridge-unread", error);
+      unread(error);
       return null;
     })
     .then((answer) => answer ?? before?.open ?? false);

@@ -674,7 +674,8 @@ about that one plan, with `SUBSCRIPTION_STRIPE_READ_KEY`.
 - No answer within a second is a no. An answer is kept for 20 seconds, then Stripe is asked
   again. If Stripe doesn't answer that time, the last answer counts.
 - Each server instance keeps its own answers. So while Stripe is slow, a page can open and
-  its video be refused.
+  its video be refused. And an instance that gets no answer can still keep an earlier yes
+  after another one has heard a no, at most until the 15 minutes are over.
 - Nobody else leads to a question: not a visitor, a member with access, a gift, or
   access given by hand.
 - `receipt=renewal-bridge` says what the answer was, without naming the plan.
