@@ -292,8 +292,11 @@ line with `reads=works`:
    `{ "refusalId": "<row>" }` for every row logged as
    `marketing_delivery missing_member_profile=1`. The job reads the profile again
    and stops it if need be, no matter how old the row is or whether it's settled.
+   Send at most five events a minute and about 400 a day, so that normal
+   unsubscribes still get through.
 4. Check that each of these runs ends in `delivered`. `ended` is fine too: that
-   refusal no longer applies. Look into every other answer.
+   refusal no longer applies. Send every row again that ended in anything else. If
+   it ends the same way twice, look into it.
 5. Run the full comparison for preference reports. One that found no profile saved
    nothing and only raised `marketing-report-identity`.
 
