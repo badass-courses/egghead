@@ -671,7 +671,10 @@ about that one plan, with `SUBSCRIPTION_STRIPE_READ_KEY`.
   scheduled, and the stored date is where one of Stripe's periods meets the next. A date
   set by hand on a running plan therefore still counts.
 - It only reads. The stored date changes when the message arrives.
-- No answer within a second is a no. An answer is kept for 20 seconds.
+- No answer within a second is a no. An answer is kept for 20 seconds, then Stripe is asked
+  again. If Stripe doesn't answer that time, the last answer counts.
+- Each server instance keeps its own answers. So while Stripe is slow, a page can open and
+  its video be refused.
 - Nobody else leads to a question: not a visitor, a member with access, a gift, or
   access given by hand.
 - `receipt=renewal-bridge` says what the answer was, without naming the plan.

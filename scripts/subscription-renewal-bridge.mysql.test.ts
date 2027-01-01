@@ -148,6 +148,49 @@ void test("an old plan opens through the map: the payer, a seat of their own, a 
   assert.deepEqual(asked, []);
 });
 
+void test("a team plan bought here opens through the organization, and not for who left", async () => {
+  await member("new-teammate", "team-new", true);
+  await member("new-left", "team-new", true);
+  const plan = { organizationId: "team-new", stripeId: "sub_NewTeam1", secondsAgo: 3 };
+  await grant(plan);
+  assert.equal(await granted("new-teammate"), true);
+  assert.equal(await granted("new-left"), true);
+  await db.query("DELETE FROM egghead_OrganizationMembership WHERE userId = 'new-left'");
+  assert.equal(await granted("new-left"), false);
+  // The writer gives every seat a row of its own, and takes it back when they leave.
+  await grant({ ...plan, userId: "own-row" });
+  assert.equal(await granted("own-row"), true);
+  await grant({ ...plan, userId: "own-row-left", deleted: true });
+  assert.equal(await granted("own-row-left"), false);
+  assert.deepEqual(new Set(asked), new Set(["sub_NewTeam1"]));
+});
+
+void test("a seat that was taken away stays closed, also while the answer is kept", async () => {
+  const old = "rails_account_subscription";
+  await map("503", "sub_Old3");
+  // Each with a row of their own, as a team from the old site has it, and one on the team's.
+  await grant({ userId: "seat-kept", source: old, sourceId: "503", secondsAgo: 3 });
+  await grant({ userId: "seat-gone", source: old, sourceId: "503", secondsAgo: 3 });
+  await member("role-gone", "team-503", true);
+  await grant({ organizationId: "team-503", source: old, sourceId: "503", secondsAgo: 3 });
+  assert.deepEqual(await mapInOrder(["seat-kept", "seat-gone", "role-gone"], granted), [
+    true,
+    true,
+    true,
+  ]);
+  await db.query("UPDATE egghead_Entitlement SET deletedAt = NOW() WHERE userId = 'seat-gone'");
+  await db.query(
+    "UPDATE egghead_OrganizationMembership SET fields = JSON_SET(fields, '$.hasAccountMemberRole', FALSE) WHERE userId = 'role-gone'",
+  );
+  asked.length = 0;
+  assert.deepEqual(await mapInOrder(["seat-kept", "seat-gone", "role-gone"], granted), [
+    true,
+    false,
+    false,
+  ]);
+  assert.deepEqual(asked, []);
+});
+
 void test("nothing else leads to a question", async () => {
   await map("601", "sub_gift_not_in_stripe_1");
   const old = "rails_account_subscription";

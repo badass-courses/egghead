@@ -28,6 +28,8 @@ import type { AccessEntitlementRow } from "./evaluate";
 const ANSWER_MS = 1000;
 /** A page and its video ask for the same plan, seconds apart. */
 const KEEP_MS = 20_000;
+/** The window of the query below. */
+const WINDOW_MS = 15 * 60_000;
 
 /** Only a date that passed in the last 15 minutes leads to a question. */
 export const JUST_ENDED_PLANS_SQL = `
@@ -107,52 +109,55 @@ export function renewalAnswer(raw: unknown, endedAt: number) {
   return "open";
 }
 
-async function askStripe({ stripeId, endedAt }: JustEndedPlan): Promise<boolean> {
+/** Stripe's yes or no. Null, or an error, is no answer. */
+async function askStripe({ stripeId, endedAt }: JustEndedPlan): Promise<boolean | null> {
   // Live has the first key only. The second is a developer's own, in test mode.
   const key = process.env["SUBSCRIPTION_STRIPE_READ_KEY"] || getEnv("STRIPE_SECRET_TOKEN");
   if (!key) {
     reportUnreadable("renewal-bridge-unread", NOT_CONFIGURED);
     return false;
   }
-  try {
-    const response = await fetch(
-      `https://api.stripe.com/v1/subscriptions/${encodeURIComponent(stripeId)}`,
-      {
-        redirect: "error",
-        cache: "no-store",
-        headers: { Authorization: `Bearer ${key}`, "Stripe-Version": "2024-06-20" },
-        signal: AbortSignal.timeout(ANSWER_MS),
-      },
-    );
-    if (!response.ok) {
-      const refused = response.status === 401 || response.status === 403;
-      reportUnreadable("renewal-bridge-unread", {
-        name: "StripeAnswer",
-        type: refused ? "StripePermissionError" : "other",
-        code: `http-${response.status}`,
-      });
-      return false;
-    }
-    const answer = renewalAnswer(await response.json(), endedAt);
-    reportSubscriptionReceipt("renewal-bridge", { answer });
-    return answer === "open";
-  } catch (error) {
-    reportUnreadable("renewal-bridge-unread", error);
-    return false;
+  const response = await fetch(
+    `https://api.stripe.com/v1/subscriptions/${encodeURIComponent(stripeId)}`,
+    {
+      redirect: "error",
+      cache: "no-store",
+      headers: { Authorization: `Bearer ${key}`, "Stripe-Version": "2024-06-20" },
+      signal: AbortSignal.timeout(ANSWER_MS),
+    },
+  );
+  if (!response.ok) {
+    const refused = response.status === 401 || response.status === 403;
+    reportUnreadable("renewal-bridge-unread", {
+      name: "StripeAnswer",
+      type: refused ? "StripePermissionError" : "other",
+      code: `http-${response.status}`,
+    });
+    return response.status === 429 || response.status >= 500 ? null : false;
   }
+  const answer = renewalAnswer(await response.json(), endedAt);
+  reportSubscriptionReceipt("renewal-bridge", { answer });
+  return answer === "open";
 }
 
-const kept = new Map<string, { until: number; open: Promise<boolean> }>();
+const kept = new Map<string, { asked: number; open: Promise<boolean> }>();
 
-/** One question per plan and date for a while, also when several come at once. */
+/** One question per plan and date for a while, also when several come at once. When a later
+ * question gets no answer, the last one counts, so a member doesn't lose the lesson they are
+ * in. A cancellation does count: Stripe's message about it can leave a passed date as it is. */
 function stillRuns(plan: JustEndedPlan): Promise<boolean> {
   const now = Date.now();
-  for (const [key, { until }] of kept) if (until <= now) kept.delete(key);
+  for (const [key, { asked }] of kept) if (asked + WINDOW_MS <= now) kept.delete(key);
   const key = `${plan.stripeId} ${plan.endedAt}`;
   const before = kept.get(key);
-  if (before) return before.open;
-  const open = askStripe(plan);
-  kept.set(key, { until: now + KEEP_MS, open });
+  if (before && now < before.asked + KEEP_MS) return before.open;
+  const open = askStripe(plan)
+    .catch((error: unknown) => {
+      reportUnreadable("renewal-bridge-unread", error);
+      return null;
+    })
+    .then((answer) => answer ?? before?.open ?? false);
+  kept.set(key, { asked: now, open });
   return open;
 }
 

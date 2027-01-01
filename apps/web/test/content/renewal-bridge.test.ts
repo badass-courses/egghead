@@ -5,7 +5,7 @@ const db = vi.hoisted(() => ({
   ended: [] as object[],
   plans: new Map<string, string>(),
   asked: [] as string[],
-  broken: false,
+  failure: null as Error | null,
   closed: 0,
 }));
 vi.mock("../../src/db/local-docker", () => ({
@@ -18,7 +18,7 @@ vi.mock("../../src/db/local-docker", () => ({
       }
       if (!sql.includes("INTERVAL 15 MINUTE")) return [db.open];
       db.asked.push("ended");
-      if (db.broken) throw new Error("synthetic loss");
+      if (db.failure) throw db.failure;
       return [db.ended];
     },
     end: async () => {
@@ -31,6 +31,7 @@ import {
   evaluateContentAccessForUser,
   readAccessEntitlementsForUser,
 } from "../../src/access/evaluate";
+import { mapInOrder } from "../../src/subscriptions/grants/in-order";
 
 const ENDED = 2_100_000_000;
 const MONTH = 2_592_000;
@@ -73,7 +74,7 @@ beforeEach(() => {
     ended: [row()],
     plans: new Map(),
     asked: [],
-    broken: false,
+    failure: null,
     closed: 0,
   });
   stripe.mockReset();
@@ -202,6 +203,68 @@ it("stops waiting for Stripe after a second", async () => {
   expect(logged()).toEqual([expect.stringContaining("warning=renewal-bridge-unread")]);
 });
 
+it("stops waiting when the answer begins and then stalls", async () => {
+  stripe.mockImplementation(async (_, init) => {
+    const body = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"status":"active",'));
+        init?.signal?.addEventListener("abort", () => controller.error(init.signal?.reason));
+      },
+    });
+    return new Response(body, { status: 200 });
+  });
+  const from = performance.now();
+  expect(await granted()).toBe(false);
+  const waited = performance.now() - from;
+  expect(waited).toBeGreaterThan(900);
+  expect(waited).toBeLessThan(2000);
+  expect(logged()).toEqual([expect.stringContaining("warning=renewal-bridge-unread")]);
+});
+
+it("keeps the page and its other access when our own code fails", async () => {
+  db.open = [
+    row({ entitlementType: "egghead_playlist_access", sellableType: "Playlist", sellableId: "4" }),
+  ];
+  vi.mocked(console.info).mockImplementation(() => {
+    throw new Error("synthetic");
+  });
+  const course = await evaluateContentAccessForUser({ userId: "member", legacyRailsPlaylistId: 4 });
+  expect(course.granted).toBe(true);
+  expect(await granted()).toBe(false);
+  expect(vi.mocked(console.warn).mock.calls.flat()).toEqual([
+    expect.stringContaining("warning=renewal-bridge-unread"),
+  ]);
+});
+
+it("logs nothing of what an error says", async () => {
+  const secrets = [plan, "member@example.test", "rk_live_synthetic"];
+  const message = `No such plan ${secrets.join(" ")}`;
+  const cause = Object.assign(new Error(message), { sql: message, parameters: secrets });
+  const error = Object.assign(new Error(message, { cause }), {
+    code: "ER_SYNTHETIC",
+    raw: { message },
+    headers: { authorization: `Bearer ${secrets[2]}` },
+  });
+  const ways = [
+    () => stripe.mockRejectedValue(error),
+    // JSON's own error quotes the beginning of what it can't read.
+    () => stripe.mockImplementation(async () => new Response(message)),
+    () => says({ error: { message } }, 500),
+    () => says({ status: message }),
+    () => {
+      db.failure = error;
+    },
+  ];
+  await mapInOrder([...ways.entries()], async ([index, set]) => {
+    db.ended = [row({ endedAt: ENDED + index })];
+    set();
+    expect(await granted()).toBe(false);
+  });
+  expect(logged()).toHaveLength(ways.length);
+  for (const line of logged())
+    for (const secret of secrets) expect(JSON.stringify(line)).not.toContain(secret);
+});
+
 it.each([
   ["can't be reached", () => stripe.mockRejectedValue(new TypeError("fetch failed")), "warning"],
   ["has a fault", () => says({ error: {} }, 500), "warning"],
@@ -226,7 +289,7 @@ it("answers as before when the look itself fails", async () => {
   db.open = [
     row({ entitlementType: "egghead_playlist_access", sellableType: "Playlist", sellableId: "4" }),
   ];
-  db.broken = true;
+  db.failure = new Error("synthetic loss");
   const course = await evaluateContentAccessForUser({ userId: "member", legacyRailsPlaylistId: 4 });
   expect(course.granted).toBe(true);
   expect(stripe).not.toHaveBeenCalled();
@@ -249,6 +312,49 @@ it("asks once for a page and its video, and again after 20 seconds", async () =>
   vi.setSystemTime(ENDED * 1000 + 20_000);
   expect(await granted()).toBe(false);
   expect(stripe).toHaveBeenCalledTimes(2);
+});
+
+it("keeps a yes when the next question gets no answer, until Stripe says no", async () => {
+  vi.useFakeTimers({ toFake: ["Date"], now: ENDED * 1000 });
+  const at = (seconds: number) => vi.setSystemTime((ENDED + seconds) * 1000);
+  expect(await granted()).toBe(true);
+  at(20);
+  stripe.mockRejectedValue(new TypeError("fetch failed"));
+  expect(await granted()).toBe(true);
+  at(40);
+  says({ error: {} }, 503);
+  expect(await granted()).toBe(true);
+  at(60);
+  says({ error: {} }, 429);
+  expect(await Promise.all([granted(), granted()])).toEqual([true, true]);
+  expect(stripe).toHaveBeenCalledTimes(4);
+  at(80);
+  says({ ...renewed, status: "canceled" });
+  expect(await granted()).toBe(false);
+  // And then it is the no that counts.
+  at(100);
+  says({ error: {} }, 503);
+  expect(await granted()).toBe(false);
+});
+
+it.each([401, 403, 404])("a yes ends when Stripe answers with %s", async (status) => {
+  vi.useFakeTimers({ toFake: ["Date"], now: ENDED * 1000 });
+  expect(await granted()).toBe(true);
+  vi.setSystemTime((ENDED + 20) * 1000);
+  says({ error: {} }, status);
+  expect(await granted()).toBe(false);
+});
+
+it("keeps a no for 20 seconds, also when it was no answer", async () => {
+  vi.useFakeTimers({ toFake: ["Date"], now: ENDED * 1000 });
+  stripe.mockRejectedValue(new TypeError("fetch failed"));
+  expect(await granted()).toBe(false);
+  says(renewed);
+  vi.setSystemTime((ENDED + 19) * 1000);
+  expect(await granted()).toBe(false);
+  expect(stripe).toHaveBeenCalledOnce();
+  vi.setSystemTime((ENDED + 20) * 1000);
+  expect(await granted()).toBe(true);
 });
 
 it("keeps an answer only for the date it was about", async () => {
