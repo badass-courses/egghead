@@ -1,7 +1,7 @@
 import Link from "next/link";
 import type { RowDataPacket } from "mysql2";
 import { courseResourceCondition } from "../../content/home-course";
-import { listedResourceSql } from "../../content/publication";
+import { listedResourceSql, routeableLessonResourceSql } from "../../content/publication";
 import { getEggheadMysqlPool } from "../../db/local-docker";
 import type { TeamSubscriptionMember } from "../../subscriptions/team";
 
@@ -31,13 +31,24 @@ type Scope = { seats: TeamSubscriptionMember[]; course: string | undefined; less
 async function completions({ seats, course, lessonIds }: Scope, filter: Filter, page: number) {
   const courseSql = courseResourceCondition("r");
   const lessonSql = "(r.type='lesson' OR (r.type='post' AND r.fields->>'$.postType'='lesson'))";
+  // Only counted curriculum lessons may bypass listing. Keep standalone
+  // lessons and courses subject to the catalog's normal visibility rules.
+  const courseRows = `(${courseSql} ${listedResourceSql("r")}${course ? " AND p.resourceId=?" : ""})`;
+  const counted = lessonIds.length
+    ? `p.resourceId IN (${lessonIds.map(() => "?").join(",")}) ${routeableLessonResourceSql("r")}`
+    : "FALSE";
+  const visible = course ? counted : `(TRUE ${listedResourceSql("r")}) OR (${counted})`;
+  const lessonRows = `(${lessonSql} AND (${visible}))`;
   const kind =
     filter === "Courses"
-      ? courseSql
+      ? courseRows
       : filter === "Lessons"
-        ? lessonSql
-        : `(${courseSql} OR ${lessonSql})`;
-  const resources = course ? [course, ...lessonIds] : [];
+        ? lessonRows
+        : `(${courseRows} OR ${lessonRows})`;
+  const resources = [
+    ...(course && filter !== "Lessons" ? [course] : []),
+    ...(filter === "Courses" ? [] : lessonIds),
+  ];
   const where = seats.map(() => "(p.userId=? AND p.completedAt>=FROM_UNIXTIME(?))").join(" OR ");
   // Read progress directly so standalone lessons appear and shared lessons appear only once.
   const [rows] = await getEggheadMysqlPool().execute<(RowDataPacket & Completion)[]>(
@@ -46,8 +57,7 @@ async function completions({ seats, course, lessonIds }: Scope, filter: Filter, 
  IF(${courseSql},'course','lesson') kind,CAST(UNIX_TIMESTAMP(p.completedAt)*1000 AS UNSIGNED) ms
  FROM egghead_ResourceProgress p JOIN egghead_ContentResource r ON p.resourceId=r.id
  WHERE (${where}) AND p.completedAt<=NOW(3) AND r.deletedAt IS NULL
- ${listedResourceSql("r")} AND ${kind}
- ${resources.length ? `AND p.resourceId IN (${resources.map(() => "?").join(",")})` : ""}
+ AND ${kind}
  ORDER BY p.completedAt DESC,p.userId,p.resourceId
  LIMIT ${pageSize + 1} OFFSET ${(page - 1) * pageSize}
  `,

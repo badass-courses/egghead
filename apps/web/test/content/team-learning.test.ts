@@ -94,7 +94,8 @@ it("counts distinct current lessons since joining without inferring proof from l
     ],
     [currentLesson, { ...currentLesson, id: "old", fields: { slug: "first", state: "retired" } }],
   );
-  expect(result).toEqual([
+  expect(result.lessonIds).toEqual(["l"]);
+  expect(result.records).toEqual([
     {
       userId: "a",
       courseId: "c",
@@ -109,7 +110,7 @@ it("counts distinct current lessons since joining without inferring proof from l
 
 it("uses the recorded completion date even when the curriculum has changed", () => {
   const event = { userId: "a", courseId: "c", title: "Types", lessonId: null, ms: start };
-  expect(courseRecords(seats, [event], [])).toMatchObject([
+  expect(courseRecords(seats, [event], []).records).toMatchObject([
     { completed: start, latest: start, finished: 0, total: 0 },
   ]);
 });
@@ -118,7 +119,24 @@ it("keeps later lessons in recent activity without redating the certificate", ()
   const course = { userId: "a", courseId: "c", title: "Types", lessonId: null, ms: start };
   const later = { ...course, lessonId: "l", ms: current };
   const curriculum = [{ courseId: "c", id: "l", position: 1, fields: { slug: "new" } }];
-  expect(courseRecords(seats, [later, course], curriculum)).toMatchObject([
+  expect(courseRecords(seats, [later, course], curriculum).records).toMatchObject([
     { completed: start, latest: current, finished: 1, total: 1 },
   ]);
+});
+
+it("limits course log exceptions to counted curriculum lessons in scope", () => {
+  const item = {
+    courseId: "c",
+    id: "retired",
+    position: 1,
+    fields: { slug: "retired", state: "retired" },
+  };
+  const events = [
+    { userId: "a", courseId: "c", title: "Types", lessonId: "retired", ms: start },
+    { userId: "a", courseId: "d", title: "Other", lessonId: "other", ms: start },
+  ];
+  const lessons = [item, { ...item, courseId: "d", id: "other" }];
+  expect(courseRecords(seats, events, lessons).lessonIds).toEqual(["retired", "other"]);
+  expect(courseRecords(seats, events, lessons, "c").lessonIds).toEqual(["retired"]);
+  expect(courseRecords(seats, events, lessons, "missing").lessonIds).toEqual([]);
 });

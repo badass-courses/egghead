@@ -39,13 +39,19 @@ function groupRows<T>(rows: T[], key: (row: T) => string) {
   return groups;
 }
 
-export function courseRecords(seats: Seat[], events: EventRow[], lessons: Lesson[]) {
+export function courseRecords(
+  seats: Seat[],
+  events: EventRow[],
+  lessons: Lesson[],
+  course?: string,
+) {
   const since = new Map(seats.map((s) => [s.userId, s.joinedAt.getTime()]));
   const curriculum = new Map<string, Set<string>>();
   for (const [id, group] of groupRows(lessons, (l) => l.courseId)) {
     curriculum.set(id, new Set(collapseCourseCurriculumRows(group).map((l) => l.id)));
   }
   const results: CourseRecord[] = [];
+  const counted = new Set<string>();
   for (const [courseId, group] of groupRows(events, (e) => e.courseId)) {
     const ids = curriculum.get(courseId);
     for (const [userId, history] of groupRows(group, (e) => e.userId)) {
@@ -57,8 +63,10 @@ export function courseRecords(seats: Seat[], events: EventRow[], lessons: Lesson
       for (const event of history) {
         if (!(event.ms >= joined)) continue;
         if (event.lessonId === null) completed = event.ms;
-        else if (ids?.has(event.lessonId)) finished.add(event.lessonId);
-        else continue;
+        else if (ids?.has(event.lessonId)) {
+          finished.add(event.lessonId);
+          if (!course || courseId === course) counted.add(event.lessonId);
+        } else continue;
         latest = Math.max(latest, event.ms);
       }
       const first = history[0];
@@ -74,7 +82,7 @@ export function courseRecords(seats: Seat[], events: EventRow[], lessons: Lesson
         });
     }
   }
-  return results.toSorted((a, b) => b.latest - a.latest);
+  return { records: results.toSorted((a, b) => b.latest - a.latest), lessonIds: [...counted] };
 }
 
 // Use the owner's current seats only. A lesson may count toward several curricula,
@@ -122,10 +130,5 @@ export async function readCourseRecords(seats: Seat[], course?: string) {
  `,
     [...ids, ...ids],
   );
-  return {
-    records: courseRecords(seats, events, lessons),
-    lessonIds: course
-      ? collapseCourseCurriculumRows(lessons.filter((l) => l.courseId === course)).map((l) => l.id)
-      : [],
-  };
+  return courseRecords(seats, events, lessons, course);
 }
