@@ -795,6 +795,17 @@ void test("somebody only on the old site holds whenever they aren't only there, 
         "DELETE FROM egghead_User",
       ],
       [
+        // They came back with a first account of their own, and that lifted the block.
+        "an account at the address, whose block is lifted",
+        ["OLD_SITE_ACCOUNT_HERE", "OLD_SITE_ALREADY_BLOCKED", "OLD_SITE_FOUND_ELSEWHERE"],
+        async () => {
+          await w.person("here", OLD_ONLY);
+          await w.blockedByRails(OLD_ONLY);
+          await w.db.query("UPDATE egghead_ErasureSuppression SET liftedAt = UTC_TIMESTAMP()");
+        },
+        "DELETE u, b FROM egghead_User u CROSS JOIN egghead_ErasureSuppression b",
+      ],
+      [
         "an account that came from this one",
         ["OLD_SITE_ACCOUNT_HERE"],
         () => w.person("here", "elsewhere@example.invalid", "101"),

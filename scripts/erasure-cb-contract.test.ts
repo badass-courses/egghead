@@ -1103,6 +1103,284 @@ function guestRetryCharge(id: string) {
   };
 }
 
+// A small Stripe that filters and pages as the real one does, newest first.
+function chargesApi(charges: { id: string; created: number }[]) {
+  const asked: { from: number; until: number | null }[] = [];
+  let open = 0;
+  const seen = { most: 0, pages: 0 };
+  const http = async (raw: Parameters<typeof fetch>[0]) => {
+    const url = new URL(raw instanceof Request ? raw.url : raw);
+    if (url.pathname !== "/v1/charges" || url.searchParams.has("customer"))
+      return Response.json({ data: [], has_more: false });
+    open++;
+    seen.pages++;
+    seen.most = Math.max(seen.most, open);
+    await new Promise((resolve) => setImmediate(resolve));
+    open--;
+    const from = Number(url.searchParams.get("created[gte]"));
+    const lt = url.searchParams.get("created[lt]");
+    const until = lt === null ? null : Number(lt);
+    const cursor = url.searchParams.get("starting_after");
+    if (!cursor) asked.push({ from, until });
+    const fitting = charges
+      .filter(({ created }) => created >= from && (until === null || created < until))
+      .toSorted((a, b) => b.created - a.created || a.id.localeCompare(b.id));
+    const start = cursor ? fitting.findIndex(({ id }) => id === cursor) + 1 : 0;
+    return Response.json({
+      data: fitting.slice(start, start + 100),
+      has_more: fitting.length > start + 100,
+    });
+  };
+  return { http, asked, seen };
+}
+const YEAR = 365 * 86400;
+/** Without a customer at Stripe. Somebody deleted more than a year ago makes the read longer. */
+async function deletedLately(): Promise<BillingIdentity> {
+  const target = await identity();
+  target.customerIds = [];
+  if (target.rails) target.rails.erasureAt = new Date(Date.now() - 30 * 86400_000).toISOString();
+  return target;
+}
+const guestAt = (id: string, created: number, email: string | null = "erase@example.invalid") => ({
+  ...guestRetryCharge(id),
+  created,
+  billing_details: { email },
+});
+
+void test("guest charges read in three stretches of time are the ones a single read finds", async (t) => {
+  const now = Date.parse("2026-12-31T20:00:00.500Z");
+  t.mock.timers.enable({ apis: ["Date"], now });
+  const target = await deletedLately();
+  const last = Math.floor(now / 1000);
+  const since = Math.floor(now / 1000 - YEAR);
+  const read = async (
+    charges: Parameters<typeof chargesApi>[0],
+    guestWindows: number | undefined,
+  ) => {
+    const api = chargesApi(charges);
+    const ledger = createGuestLedger();
+    await readStripe({
+      key: "synthetic",
+      hmacKey: key,
+      identities: [target],
+      asOf: now,
+      guestLedger: ledger,
+      onFault: () => {},
+      http: api.http,
+      ...(guestWindows === undefined ? {} : { guestWindows }),
+    });
+    assert.equal(ledger.state.kind, "ready");
+    return { api, ledger, found: (ledger.matches.get(target.id) ?? []).map(({ id }) => id) };
+  };
+
+  const { api: empty } = await read([], 3);
+  const stretches = empty.asked.toSorted((a, b) => a.from - b.from);
+  assert.equal(stretches.length, 3);
+  assert.equal(stretches[0]?.from, since);
+  assert.equal(stretches[1]?.from, stretches[0]?.until);
+  assert.equal(stretches[2]?.from, stretches[1]?.until);
+  assert.equal(stretches[2]?.until, null, "what is paid while we read has to be found too");
+
+  // On each border, a second to either side, and enough in between for several pages.
+  const edges = [...stretches.map(({ from }) => from), last].flatMap((at) => [at - 1, at, at + 1]);
+  const charges = [
+    ...edges.map((at, n) => guestAt(`ch_edge_${n}`, at)),
+    ...edges.map((at, n) => guestAt(`ch_nameless_${n}`, at, null)),
+    ...Array.from({ length: 900 }, (_, n) =>
+      guestAt(
+        `ch_${String(n).padStart(4, "0")}`,
+        since + Math.floor((n * YEAR) / 900),
+        n % 3 ? "somebody@example.invalid" : "erase@example.invalid",
+      ),
+    ),
+  ];
+  const single = await read(charges, undefined);
+  const three = await read(charges, 3);
+  assert.equal(single.api.asked.length, 1);
+  assert.equal(single.api.seen.most, 1);
+  assert.equal(three.api.seen.most, 3);
+  assert.equal(single.found.length, 300 + edges.length - 1, "one edge is before the year");
+  assert.equal(new Set(three.found).size, three.found.length, "nobody's charge counts twice");
+  assert.deepEqual(three.found.toSorted(), single.found.toSorted());
+  assert.deepEqual([...three.ledger.seen].toSorted(), [...single.ledger.seen].toSorted());
+  assert.equal(three.ledger.unattributedPaidCharges, single.ledger.unattributedPaidCharges);
+  assert.equal(three.ledger.unattributedPaidCharges, edges.length - 1);
+  assert.deepEqual(three.ledger.state, single.ledger.state);
+
+  // The later reads stay one request each, from the time the first one began.
+  t.mock.timers.setTime(now + 600_000);
+  const later = chargesApi([guestAt("ch_later", last)]);
+  await readStripe({
+    key: "synthetic",
+    hmacKey: key,
+    identities: [target],
+    asOf: now,
+    guestLedger: three.ledger,
+    guestWindows: 3,
+    onFault: () => {},
+    http: later.http,
+  });
+  assert.deepEqual(later.asked, [{ from: last, until: null }]);
+  assert.ok(three.ledger.matches.get(target.id)?.some(({ id }) => id === "ch_later"));
+});
+
+for (const failure of ["503", "pagination", "429", "429 once"] as const)
+  void test(`one stretch of guest charges with ${failure} never leaves a part missing`, async () => {
+    const now = Date.now();
+    const target = await deletedLately();
+    const charges = Array.from({ length: 900 }, (_, n) =>
+      guestAt(`ch_${String(n).padStart(4, "0")}`, Math.floor(now / 1000 - YEAR + 1 + n * 35000)),
+    );
+    const api = chargesApi(charges);
+    const waits: number[] = [];
+    let refused = 0;
+    const ledger = createGuestLedger();
+    const run = readStripe({
+      key: "synthetic",
+      hmacKey: key,
+      identities: [target],
+      asOf: now,
+      guestLedger: ledger,
+      guestWindows: 3,
+      onFault: () => {},
+      wait: async (ms) => {
+        waits.push(ms);
+      },
+      http: async (raw) => {
+        const url = new URL(raw instanceof Request ? raw.url : raw);
+        const middle =
+          url.pathname === "/v1/charges" &&
+          url.searchParams.has("created[lt]") &&
+          Number(url.searchParams.get("created[gte]")) > now / 1000 - YEAR + 5;
+        if (middle && url.searchParams.has("starting_after")) {
+          if (failure === "503") return new Response("", { status: 503 });
+          if (failure === "pagination") return Response.json({ data: [], has_more: true });
+          if (failure === "429" || refused++ === 0) return new Response("", { status: 429 });
+        }
+        return api.http(raw);
+      },
+    });
+    if (failure === "429") {
+      await assert.rejects(run, /STRIPE_RATE_LIMIT_RETRIES_EXHAUSTED/);
+      return;
+    }
+    const evidence = await run;
+    if (failure === "429 once") {
+      assert.deepEqual(waits, [250]);
+      assert.equal(ledger.state.kind, "ready");
+      assert.equal(ledger.matches.get(target.id)?.length, 900);
+      return;
+    }
+    assert.equal(ledger.state.kind, "unavailable");
+    assert.ok(evidence.get(target.id)?.coverageGaps?.includes("GUEST_CHARGES_UNCHECKED"));
+    const { guestFailure } = guestLedgerDiagnostics(ledger);
+    assert.equal(guestFailure?.code, failure === "503" ? "http" : "pagination_invalid");
+    assert.ok((guestFailure?.failingPageMs ?? -1) >= 0);
+    assert.equal(guestLedgerDiagnostics(ledger).unattributedPaidGuestCharges, null);
+  });
+
+void test("a number of stretches that would leave some charges unread is refused", async () => {
+  const target = await deletedLately();
+  await sequence([0, -1, 2.5, Number.NaN], async (guestWindows) => {
+    const ledger = createGuestLedger();
+    await assert.rejects(
+      readStripe({
+        key: "synthetic",
+        hmacKey: key,
+        identities: [target],
+        asOf: Date.now(),
+        guestLedger: ledger,
+        guestWindows,
+        onFault: () => {},
+        http: chargesApi([]).http,
+      }),
+      /INVALID_GUEST_WINDOWS/,
+    );
+    assert.equal(ledger.state.kind, "initial");
+  });
+});
+
+/** The last stretch fails at once. The first one's answer comes a little later. */
+async function twoFailures(second: () => Response, first = 400) {
+  const now = Date.now();
+  const target = await deletedLately();
+  const ledger = createGuestLedger();
+  const evidence = await readStripe({
+    key: "synthetic",
+    hmacKey: key,
+    identities: [target],
+    asOf: now,
+    guestLedger: ledger,
+    guestWindows: 3,
+    onFault: () => {},
+    wait: async () => {},
+    http: async (raw) => {
+      const url = new URL(raw instanceof Request ? raw.url : raw);
+      if (url.pathname !== "/v1/charges" || url.searchParams.has("customer"))
+        return Response.json({ data: [], has_more: false });
+      if (!url.searchParams.has("created[lt]")) return new Response("", { status: first });
+      if (Number(url.searchParams.get("created[gte]")) > now / 1000 - YEAR + 5)
+        return Response.json({ data: [], has_more: false });
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      return second();
+    },
+  });
+  return { ledger, gaps: evidence.get(target.id)?.coverageGaps };
+}
+void test("a failure that has to stop the run isn't hidden by a milder one before it", async () => {
+  await assert.rejects(
+    twoFailures(() => new Response("", { status: 429 })),
+    /STRIPE_RATE_LIMIT_RETRIES_EXHAUSTED/,
+  );
+  await assert.rejects(
+    twoFailures(() => new Response("", { status: 401 })),
+    /STRIPE_READ_FAILED_HTTP_401/,
+  );
+  await assert.rejects(
+    twoFailures(() => Response.json({ data: "none", has_more: false })),
+    /STRIPE_GUEST_SHAPE_INVALID/,
+  );
+  // The same the other way round.
+  await assert.rejects(
+    twoFailures(() => new Response("", { status: 400 }), 401),
+    /STRIPE_READ_FAILED_HTTP_401/,
+  );
+  const { ledger, gaps } = await twoFailures(() => Response.json({ data: [], has_more: false }));
+  assert.deepEqual(gaps, ["GUEST_CHARGES_UNCHECKED"]);
+  const { guestFailure } = guestLedgerDiagnostics(ledger);
+  assert.equal(guestFailure?.code === "http" && guestFailure.status, 400);
+  // Its own time, not the wait for the others.
+  assert.ok((guestFailure?.failingPageMs ?? 0) < 300, String(guestFailure?.failingPageMs));
+  assert.ok((guestFailure?.elapsedMs ?? 0) >= 300);
+});
+
+void test("the other stretches stop once one has failed", async () => {
+  const now = Date.now();
+  const target = await deletedLately();
+  const charges = Array.from({ length: 6000 }, (_, n) =>
+    guestAt(`ch_${String(n).padStart(4, "0")}`, Math.floor(now / 1000 - YEAR + 1 + n * 5250)),
+  );
+  const api = chargesApi(charges);
+  const ledger = createGuestLedger();
+  await readStripe({
+    key: "synthetic",
+    hmacKey: key,
+    identities: [target],
+    asOf: now,
+    guestLedger: ledger,
+    guestWindows: 3,
+    onFault: () => {},
+    http: async (raw) => {
+      const url = new URL(raw instanceof Request ? raw.url : raw);
+      if (url.pathname === "/v1/charges" && !url.searchParams.has("created[lt]"))
+        return new Response("", { status: 400 });
+      return api.http(raw);
+    },
+  });
+  assert.equal(ledger.state.kind, "unavailable");
+  assert.ok(api.seen.pages <= 6, `${api.seen.pages} pages after the failure`);
+});
+
 void test("guest page transient retry keeps the later cursor and attributes each charge once", async () => {
   const target = await identity();
   target.customerIds = [];

@@ -1,5 +1,5 @@
 import { membershipDestination } from "@egghead/core/membership-offer";
-import { sameMysqlTarget } from "../db/mysql-target";
+import { mysqlUser, sameMysqlTarget } from "../db/mysql-target";
 import { loginOnlyRequested } from "../membership-host";
 import type { PoolOptions } from "mysql2/promise";
 import { PRO_PRODUCT } from "./public-offer";
@@ -78,15 +78,15 @@ export function subscriptionWriterOptions(env: Environment = process.env) {
       [...writer.searchParams].some(([key, value]) => key !== "sslaccept" || value !== "strict")
     )
       unavailable();
+    // A name that can't be read is nobody's. A typo in another setting must not
+    // stop sales. The marketing list refuses a shared login on its own side.
     for (const name of [
       "DATABASE_URL",
       "AUTH_DATABASE_URL",
       "GRANT_WRITER_DATABASE_URL",
       "RENEWAL_DATABASE_URL",
-    ]) {
-      const other = env[name];
-      if (other && decodeURIComponent(new URL(other).username) === user) unavailable();
-    }
+    ])
+      if (mysqlUser(env[name]) === user) unavailable();
     return {
       host: writer.hostname,
       port: 3306,

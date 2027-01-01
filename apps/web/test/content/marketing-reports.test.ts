@@ -19,7 +19,7 @@ const api = vi.hoisted(() => ({
   },
 }));
 vi.mock("next/server", () => ({ after: api.after }));
-vi.mock("../../src/db/adapter", () => ({ getEggheadDatabase: api.db }));
+vi.mock("../../src/marketing/list-database", () => ({ getMarketingListDatabase: api.db }));
 vi.mock("../../src/marketing/report-save", () => ({
   saveReport: api.save,
   recordedReport: api.recorded,

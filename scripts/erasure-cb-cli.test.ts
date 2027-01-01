@@ -71,7 +71,7 @@ import {
   temporalEvidence,
   railsEvidenceSchema,
 } from "./erasure-cb-evidence";
-import { readAccess, afterKey, pageSql, READ_PAGE_SIZE } from "./erasure-cb-page";
+import { readAccess, afterKey, pageSql, nextScanPageSize, READ_PAGE_SIZE } from "./erasure-cb-page";
 import { decryptTransport, transportLineFromCapture } from "./erasure-cb-transport";
 import { collectAuthority } from "./erasure-cb-authority";
 import { axiomAuthoritySchema, parseCompletedAuthority } from "./erasure-cb-authority-contract";
@@ -288,7 +288,152 @@ void test("page SQL accepts only bounded integer sizes and preserves its default
       () => pageSql({ ...input, pageSize }),
       (error: unknown) => error instanceof ErasureError && error.code === "INVALID_READ_PAGE_SIZE",
     );
+  for (const pageSize of [1, 250, 1000])
+    assert.match(pageSql({ ...input, pageSize, scan: true }), new RegExp(`LIMIT ${pageSize}$`));
+  for (const larger of [
+    { pageSize: 1001, scan: true },
+    { pageSize: 251, scan: true, lock: true },
+    { pageSize: 0, scan: true },
+  ])
+    assert.throws(
+      () => pageSql({ ...input, ...larger }),
+      (error: unknown) => error instanceof ErasureError && error.code === "INVALID_READ_PAGE_SIZE",
+    );
 });
+const pageAfter = (size: number, ms: number, characters: number) =>
+  nextScanPageSize({ size, ms, characters });
+void test("the scan's pages grow while they are fast and small, and shrink before one is slow", () => {
+  assert.equal(pageAfter(250, 100, 50_000), 500);
+  assert.equal(pageAfter(1000, 100, 50_000), 1000);
+  assert.equal(pageAfter(750, 100, 50_000), 1000);
+  assert.equal(pageAfter(1000, 700, 50_000), 1000);
+  assert.equal(pageAfter(1000, 100, 1_500_000), 1000);
+  assert.equal(pageAfter(1000, 1600, 50_000), 500);
+  assert.equal(pageAfter(1000, 100, 4_500_000), 500);
+  assert.equal(pageAfter(300, 1600, 50_000), 250);
+});
+const chargeName = (n: number) => String(n).padStart(6, "0");
+void test("the scan reads every row once, whatever its pages' size, and says what each table cost", async () =>
+  fixture(async (f) => {
+    // Rows 250, 750, 1750, 2750 and so on are the last of a page, if the first two grow.
+    const total = 9000;
+    const planted = new Set([1, 249, 250, 251, 750, 751, 1750, 1751, 2750, 2751, 8750, 8751, 9000]);
+    await sequence(
+      Array.from({ length: total / 500 }, (_, batch) => batch),
+      async (batch) => {
+        const rows = Array.from({ length: 500 }, (_, index) => batch * 500 + index + 1);
+        await f.db.query(
+          "INSERT INTO egghead_MerchantCharge(id,userId,identifier,merchantAccountId,merchantProductId,merchantCustomerId) VALUES " +
+            rows.map(() => "(?, 'unrelated', ?, 'fixture', 'fixture', 'fixture')").join(","),
+          rows.flatMap((n) => [
+            "charge_" + chargeName(n),
+            planted.has(n) ? `note ${n} for erase@example.invalid` : "ch_" + chargeName(n),
+          ]),
+        );
+      },
+    );
+    // Short ones, so only their table keeps the pages small.
+    await f.db.query(
+      "INSERT INTO egghead_ContentResourceVersion(id,resourceId,versionNumber,createdById,fields) SELECT CONCAT('version_',id),id,1,'unrelated','{}' FROM egghead_MerchantCharge LIMIT 1200",
+    );
+    const reader = await connect(f.raw);
+    try {
+      const sizes: number[] = [];
+      const versionSizes: number[] = [];
+      const plain = reader.query.bind(reader);
+      Object.assign(reader, {
+        query: (options: mysql.QueryOptions, values?: mysql.QueryValues) => {
+          const size =
+            /^SELECT .* FROM `egghead_MerchantCharge` FORCE INDEX \(`PRIMARY`\) WHERE (?:1=1|\(\(`id` > \?\)\)) .*LIMIT (\d+)$/.exec(
+              options.sql,
+            )?.[1];
+          if (size && options.sql.includes("`identifier`")) sizes.push(Number(size));
+          const versions =
+            /^SELECT .*`fields`.* FROM `egghead_ContentResourceVersion` .*LIMIT (\d+)$/.exec(
+              options.sql,
+            )?.[1];
+          if (versions) versionSizes.push(Number(versions));
+          return plain(options, values);
+        },
+      });
+      const found = await discover(reader, await inventory(reader), key);
+      assert.deepEqual(
+        found.hits
+          .filter((hit) => hit.table === "egghead_MerchantCharge" && hit.kind === "email")
+          .map((hit) => z.string().parse(hit.key["id"]))
+          .toSorted((a, b) => a.localeCompare(b)),
+        [...planted].map((n) => "charge_" + chargeName(n)),
+      );
+      const cost = found.scans.filter(({ table }) => table === "egghead_MerchantCharge");
+      assert.equal(cost.length, 1);
+      assert.equal(cost[0]?.rows, total);
+      assert.equal(cost[0]?.pages, sizes.length);
+      assert.ok(sizes.length < 20, `${sizes.length} pages`);
+      assert.equal(sizes[0], 250);
+      assert.ok(Math.max(...sizes) > 250);
+      assert.ok(versionSizes.length >= 5);
+      assert.deepEqual([...new Set(versionSizes)], [250]);
+      assert.equal(
+        found.scans.reduce((n, { rows }) => n + rows, 0),
+        found.scannedRows,
+      );
+    } finally {
+      await reader.end();
+    }
+  }));
+
+void test("only the plain scan's pages grow, not those with long rows or a filter", async () =>
+  fixture(async (f) => {
+    await f.db.query(
+      "CREATE TABLE egghead_PageProbe(z varchar(16) NOT NULL,a varchar(16) NOT NULL,owner varchar(16) NOT NULL,body mediumtext NOT NULL,PRIMARY KEY(a,z),KEY owner_only(owner))",
+    );
+    // The first two pages end with the last row, and four rows share each first key.
+    const numbers = Array.from({ length: 750 }, (_, n) => String(n).padStart(6, "0"));
+    await f.db.query(
+      "INSERT INTO egghead_PageProbe(z,a,owner,body) VALUES " +
+        numbers.map(() => "(?,?,'target','short')").join(","),
+      numbers.flatMap((name, n) => [name, "part_" + String(Math.floor(n / 4)).padStart(4, "0")]),
+    );
+    const reader = await connect(f.raw);
+    try {
+      const columns = await inventory(reader);
+      const limits: number[] = [];
+      const plain = reader.query.bind(reader);
+      Object.assign(reader, {
+        query: (options: mysql.QueryOptions, values?: mysql.QueryValues) => {
+          const limit = /FROM `egghead_PageProbe` .*LIMIT (\d+)$/.exec(options.sql)?.[1];
+          if (limit) limits.push(Number(limit));
+          return plain(options, values);
+        },
+      });
+      const read = async (filter?: { filter: string; values: string[] }) => {
+        limits.length = 0;
+        const found: string[] = [];
+        await walk({
+          db: reader,
+          columns,
+          table: "egghead_PageProbe",
+          select: ["z", "body"],
+          grow: true,
+          ...filter,
+          page: async (rows) => {
+            found.push(...rows.map((row) => z.string().parse(row["z"])));
+          },
+        });
+        assert.deepEqual(found, numbers);
+        return [...limits];
+      };
+      assert.deepEqual(await read(), [250, 500, 1000]);
+      assert.deepEqual(
+        await read({ filter: "`owner` IN (?)", values: ["target"] }),
+        [250, 250, 250, 250],
+      );
+      await f.db.query("UPDATE egghead_PageProbe SET body=REPEAT('x',5000)");
+      assert.deepEqual(await read(), [250, 250, 250, 250]);
+    } finally {
+      await reader.end();
+    }
+  }));
 
 void test("all thirteen approved predicates use current secondary ranges and exclude old schema pins", async () =>
   fixture(async (f) => {
@@ -3627,6 +3772,9 @@ for (const failure of ["timeout", "503", "pagination"] as const)
         const url = new URL(raw instanceof Request ? raw.url : raw);
         if (url.pathname !== "/v1/charges" || url.searchParams.has("customer"))
           return f.http(raw, init);
+        // Two of the three stretches are read whole, and the last one fails.
+        if (url.searchParams.has("created[lt]"))
+          return Response.json({ data: [], has_more: false });
         const cursor = url.searchParams.get("starting_after") ?? "";
         cursors.push(cursor);
         if (!cursor)
@@ -3678,7 +3826,7 @@ for (const failure of ["timeout", "503", "pagination"] as const)
         failure === "503" ? "http" : failure === "timeout" ? "timeout" : "pagination_invalid",
       );
       assert.equal(audit.guestFailure.status, failure === "503" ? 503 : undefined);
-      assert.equal(audit.guestFailure.pagesRead, 1);
+      assert.equal(audit.guestFailure.pagesRead, 3);
       assert.ok(audit.guestFailure.elapsedMs >= audit.guestFailure.failingPageMs);
       assert.ok(audit.guestMaxPageMs >= audit.guestFailure.failingPageMs);
       assert.ok(audit.guestFullScanMs >= audit.guestFailure.elapsedMs);
@@ -3759,7 +3907,9 @@ void test("unattributed paid guests are a global receipt count, never universal 
     assert.equal(clean?.guestFullScans, 1);
     assert.equal(clean?.guestDeltaScans, 2);
     assert.equal(clean?.unattributedPaidGuestCharges, 1);
-    assert.equal(since.filter((from) => from < created - 86400).length, 2);
+    // The whole time once for each command, in three stretches.
+    const whole = since.filter((from) => from < created - 86400);
+    assert.deepEqual([whole.length, new Set(whole.slice(0, 3)).size], [6, 3]);
   }));
 const RENEWAL_CLAIM_MIGRATION =
   "../apps/web/src/subscriptions/renewal/migrations/0001-renewal-notice-claim.sql";

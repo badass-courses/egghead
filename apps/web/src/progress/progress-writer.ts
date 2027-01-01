@@ -1,16 +1,10 @@
 import type { ResultSetHeader, RowDataPacket } from "mysql2";
-import mysql from "mysql2/promise";
+import type mysql from "mysql2/promise";
 
 import { closeNow } from "../db/close-connection";
-import { createPool } from "../db/create-pool";
-import {
-  assertDatabaseUrlForRuntime,
-  getEggheadMysqlPool,
-  mysqlConnectionOptionsFromUrl,
-} from "../db/local-docker";
-import { sameMysqlTarget } from "../db/mysql-target";
+import { getEggheadMysqlPool } from "../db/local-docker";
+import { openWriterPool } from "../db/writer-login";
 import { getEggheadRuntime } from "../runtime";
-import { WEB_PROJECT } from "../subscriptions/production";
 
 /** All the SQL the progress login sends. Callers name a statement and never
  * pass SQL, so progress code cannot reach another table or delete a row.
@@ -77,71 +71,17 @@ export type ProgressTransaction = {
   write: (statement: keyof typeof PROGRESS_WRITES, values: readonly string[]) => Promise<number>;
 };
 
-const OTHER_LOGINS = [
-  "DATABASE_URL",
-  "AUTH_DATABASE_URL",
-  "GRANT_WRITER_DATABASE_URL",
-  "GRANT_MAP_PROVISION_DATABASE_URL",
-  "GRANT_PS_SMOKE_DATABASE_URL",
-  "RENEWAL_DATABASE_URL",
-  "RENEWAL_READER_DATABASE_URL",
-  "STRIPE_SHADOW_DATABASE_URL",
-  "SUBSCRIPTION_WRITER_DATABASE_URL",
-];
-
-/** Production only, with the host and database name the site reads, and a login
- * of its own. It can only see the logins set in this deployment, and an address
- * does not say which branch a login opens.
- */
-function writerOptions(env: NodeJS.ProcessEnv = process.env): mysql.PoolOptions {
-  try {
-    const raw = env["PROGRESS_WRITER_DATABASE_URL"] ?? "";
-    const writer = new URL(raw);
-    const reader = new URL(env["DATABASE_URL"] ?? "");
-    const taken = OTHER_LOGINS.flatMap((name) => {
-      const other = env[name];
-      return other ? [new URL(other).username] : [];
-    });
-    if (
-      assertDatabaseUrlForRuntime(raw).runtime !== "production" ||
-      env["VERCEL_ENV"] !== "production" ||
-      env["VERCEL_PROJECT_ID"] !== WEB_PROJECT ||
-      env["EGGHEAD_DB_READ_ONLY"] ||
-      !writer.username ||
-      !writer.password ||
-      !sameMysqlTarget(writer, reader) ||
-      taken.includes(writer.username)
-    )
-      throw new Error("refused");
-    return {
-      ...mysqlConnectionOptionsFromUrl(raw),
-      database: "@primary",
-      timezone: "Z",
-      connectionLimit: 4,
-      connectTimeout: 5_000,
-      queueLimit: 50,
-      multipleStatements: false,
-    };
-  } catch {
-    // Even a URL parser's error can contain the password.
-    throw new Error("Progress writer configuration is unavailable");
-  }
-}
-
 let writer: mysql.Pool | undefined;
 
 /** Local runs share the disposable database. Never fall back to the site's reader. */
 function writerPool() {
   if (getEggheadRuntime() === "local") return getEggheadMysqlPool();
-  if (writer) return writer;
-  const pool = createPool(writerOptions(), "progress");
-  pool.pool.on("connection", (connection) => {
-    connection.query("SET time_zone = '+00:00'", (error) => {
-      if (error) connection.destroy();
-    });
-  });
-  writer = pool;
-  return pool;
+  writer ??= openWriterPool(
+    "PROGRESS_WRITER_DATABASE_URL",
+    "progress",
+    "Progress writer configuration is unavailable",
+  );
+  return writer;
 }
 
 const STEP_LIMIT_MS = 5_000;

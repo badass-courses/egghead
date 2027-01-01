@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { getEggheadDatabase } from "../db/adapter";
+import { getMarketingListDatabase } from "../marketing/list-database";
 import { deliverRefusal } from "../marketing/delivery";
 import { deliveryAlert, deliveryEnabled } from "../marketing/delivery-request";
 import { recoveryPage } from "../marketing/delivery-recovery";
@@ -30,7 +30,7 @@ export const marketingDeliver = inngest.createFunction(
     const attempt = async (last = false) => {
       if (!deliveryEnabled()) return "inactive";
       try {
-        const db = getEggheadDatabase();
+        const db = getMarketingListDatabase();
         const status = await deliverRefusal(db, request, last);
         return status === "changed" ? await deliverRefusal(db, { refusalId: row }, last) : status;
       } catch {
@@ -72,7 +72,7 @@ export const marketingRecover = inngest.createFunction(
     const scan = async (page: number, cursor?: { time: number; id: string }): Promise<void> => {
       if (!deliveryEnabled()) return;
       const result = await step.run("Read refusals " + page, () =>
-        recoveryPage(getEggheadDatabase(), now, full, cursor),
+        recoveryPage(getMarketingListDatabase(), now, full, cursor),
       );
       if (result.ids.length) {
         await step.sendEvent(

@@ -74,7 +74,9 @@ jobs:
               "apps/web/src/old-mail/**" \
               "apps/web/src/app/api/old-mail/**" \
               "apps/web/src/app/unsubscribe/**" \
+              "apps/web/src/app/api/marketing/**" \
               "scripts/marketing-*" \
+              "apps/web/test/marketing-*.mysql.test.ts" \
               "apps/web/src/signup/**" \
               "scripts/legacy-identity-index*" \
               "scripts/legacy-identity-seal.ts" \

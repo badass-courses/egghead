@@ -1164,6 +1164,26 @@ describe("Apex checkout activation", () => {
     },
   );
   it.each([
+    ["a login of its own", `mysql://list:synthetic@${host}`],
+    ["the membership login", `mysql://buyer:synthetic@${host}`],
+    ["a name that can't be decoded", `mysql://abc%zz:synthetic@${host}`],
+    ["no address", "synthetic-password"],
+  ])("sells whatever the marketing list's setting holds: %s", (_what, url) => {
+    const sales = { ...active, MARKETING_LIST_DATABASE_URL: url };
+    expect(subscriptionCheckoutReady(sales)).toBe(true);
+    expect(subscriptionWriterOptions(sales).user).toBe("buyer");
+  });
+  it.each(["GRANT_WRITER_DATABASE_URL", "RENEWAL_DATABASE_URL"])(
+    "isn't stopped by a typo in %s, only by a shared login",
+    (name) => {
+      const holding = (url: string) => subscriptionCheckoutReady({ ...active, [name]: url });
+      expect(holding(`mysql://abc%zz:synthetic@${host}`)).toBe(true);
+      expect(holding("synthetic-password")).toBe(true);
+      expect(holding(`mysql://buyer:other@${host}`)).toBe(false);
+      expect(holding(`mysql://%62uyer:other@${host}`)).toBe(false);
+    },
+  );
+  it.each([
     { VERCEL_ENV: "preview" },
     { VERCEL_PROJECT_NAME: "beta-egghead" },
     { VERCEL_PROJECT_PRODUCTION_URL: "beta.egghead.io" },
