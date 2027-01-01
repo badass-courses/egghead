@@ -234,7 +234,7 @@ void test("off and read-only hosts need neither the relay nor a choices table", 
   const { reads } = provider(t);
   const work = await visit();
   delete process.env["EGGHEAD_MARKETING_DELIVERY"];
-  delete process.env["EGGHEAD_CUSTOMER_IO_RELAY_URL"];
+  delete process.env["VERCEL_OIDC_TOKEN"];
   await pool.query("RENAME TABLE egghead_MarketingSavedChoice TO paused");
   try {
     await unsubscribe(db, contact, null);
@@ -1508,6 +1508,7 @@ for (const [failure, answer] of Object.entries(relayFailures))
     void test("no answer for " + step + " keeps the stop open, relay " + failure, async (t) => {
       const { behavior, writes } = provider(t);
       const log = t.mock.method(console, "error", () => {});
+      t.mock.method(console, "warn", () => {});
       const work = await visit();
       Object.assign(behavior, { failure: answer, failsAt });
       const run = await runDeliveryJob(work, async () => {});
@@ -1535,6 +1536,7 @@ for (const [failure, answer] of Object.entries(relayFailures))
   void test("a member isn't settled as missing by a relay " + failure, async (t) => {
     const { behavior } = provider(t, []);
     const log = t.mock.method(console, "error", () => {});
+    t.mock.method(console, "warn", () => {});
     await unsubscribe(db, contact, "member");
     const member = (await rows()).find((r) => r.kind === "user");
     assert.ok(member);

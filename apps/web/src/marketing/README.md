@@ -210,38 +210,73 @@ The database operator checks it before any of these switches goes on:
 
 ## The relay to Customer.io
 
-This site holds no key for Customer.io. A relay of ours holds it, and
-`EGGHEAD_CUSTOMER_IO_RELAY_URL` names it: an `https` origin without a slash at the
-end. The site signs in with its deployment identity, so there is no password to
-set. The relay finds a person by address, reads one person and marks one person
-as unsubscribed. It can do nothing else.
+This site holds no key for Customer.io. A relay of ours holds it. Its address
+stands in [customer-io.ts](../coursebuilder/customer-io.ts), so no setting can
+send the site's identity anywhere else. The site signs in with its deployment
+identity, so there is no password to set. The relay finds a person by address,
+reads one person and marks one person as unsubscribed. It can do nothing else.
 
 An answer counts only if the relay marks it as Customer.io's own. Everything
 else is a failure, a 404 too: a relay that's gone must never read as "nobody has
 this profile". After a failure the refusal stays open and the jobs try again. An
 unanswered stop ends in `marketing-delivery-unconfirmed`, and the hourly
 recovery keeps trying for seven days.
-`marketing-relay-day-limit` means that the relay has answered all the calls it
-allows in a day. Find out what used them up. The hourly recovery passes open
-refusals on the next day. It can't help a report that names only an address, or
-a preference check that gave up with `marketing-report-preference`: find those
-with the full comparison.
+
+The log says why there was no answer, as `marketing_relay failed=` and one word:
+
+- **`token`:** the site couldn't read its deployment identity. Check that it's
+  switched on for this project.
+- **`unreachable`:** the relay didn't answer in eight seconds.
+- **`refused`:** the relay didn't accept the site's identity or the call.
+- **`limit`:** the relay has answered as many calls as it allows.
+- **`unavailable`:** the relay has no key, or Customer.io refused, didn't answer
+  or said something the relay doesn't know.
+- **`unmarked`:** something else answered at the relay's address.
+- **`unexpected`, `unreadable`:** the answer has Customer.io's mark, but not its
+  form.
+
+`marketing-relay-day-mostly-used` means that the relay has answered most of the
+calls it allows in a day. Find out what uses them up. After
+`marketing-relay-day-limit`, the hourly recovery passes open refusals on the next
+day. It can't help a report that names only an address, or a preference check that
+gave up with `marketing-report-preference`: find those with the full comparison.
 
 `EGGHEAD_MARKETING_RELAY_CHECK` names a test profile of ours: its address, its
-contact and its profile number, with commas between them. While it's set,
-`marketing-relay-check` reads that profile through the relay at 8:20 every
-morning, Los Angeles time, by address and by both numbers. It changes nothing.
+contact and its profile number, with commas between them. Never name a real
+person: the check unsubscribes this profile. While the setting is there,
+`marketing-relay-check` runs at 8:20 every morning, Los Angeles time. It finds the
+profile by its address and both numbers, asks for a made-up number that nobody
+has, then stops the profile and reads it back. It stops nobody unless all three
+identities agree.
 
-- **`marketing_relay check=works`:** all three reads found the profile.
-- **`marketing-relay-check`:** `reason` says what failed. After `no-answer`, look
-  at the relay and its key. After `not-found-by-address`, switch delivery off
-  until the check works, and check the key.
+- **`marketing_relay reads=works stop=accepted`:** the usual line. The profile was
+  unsubscribed already, so this proves the reads and that a stop is accepted, but
+  not that it takes effect.
+- **`marketing_relay reads=works stop=seen`:** the profile was subscribed, and the
+  stop took effect.
+- **`marketing-relay-check`:** `at` names the part that failed. `reason` is a word
+  from the list above or one of these:
+  - `not-found`, `found`, `unclear`: switch the receiver and delivery off until
+    the check works, and check the key. `unclear` can also mean that the profile
+    came back without its unsubscribe flag.
+  - `not-stopped`: Customer.io accepted the stop, but the profile is still
+    subscribed. Switch the receiver and delivery off.
+  - `malformed`: the setting isn't an address and two numbers.
 
-Before the receiver or delivery goes on, and after every change of the key, run
-the check by hand in Inngest and read `works` in the log.
+Before the receiver or delivery first goes on, and around every change of the key:
+
+1. Switch the receiver and delivery off.
+2. Change the key.
+3. Subscribe the test profile again, by hand in Customer.io.
+4. Run `marketing-relay-check` by hand in Inngest. The log must say `stop=seen`.
+5. Switch both on again.
+
+After `not-found`, `found` or `unclear`, also look at every row logged as
+`marketing_delivery missing_member_profile=1` since the last `reads=works`.
 
 To take the relay away, first switch off the receiver and delivery here, as
-described below. Then remove the setting, then the relay.
+described below. Then remove the check's setting, or it raises its alarm every
+morning. Then take the relay away.
 
 ## Mail links
 

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { checkProfile } from "../coursebuilder/customer-io";
+import { findTestProfile, stopTestProfile } from "../coursebuilder/customer-io";
 import { inngest } from "./client";
 
 /** A test profile of ours: its address, its contact and its profile number, with
@@ -9,35 +9,43 @@ export const relayCheckEnabled = () => !!process.env[SETTING];
 
 const settingSchema = z.tuple([z.email(), z.string().min(1), z.string().min(1)]);
 
-const alert = (reason: string) =>
-  console.error("marketing_relay count=1 alert=marketing-relay-check reason=" + reason);
-
-async function check() {
+function testProfile() {
   const values = (process.env[SETTING] ?? "").split(",").map((value) => value.trim());
   const setting = settingSchema.safeParse(values);
-  if (!setting.success) return "setting-malformed";
+  if (!setting.success) throw new Error("Relay check failed: at=setting reason=malformed");
   const [email, contact, cio] = setting.data;
-  return checkProfile({ email, contact, cio }).catch(() => {
-    throw new Error("No answer");
-  });
+  return { email, contact, cio };
+}
+
+/** Inngest hands a failed step's error on as plain data, so only its message is left. */
+function reasonOf(error: unknown) {
+  const message: unknown =
+    typeof error === "object" && error !== null ? Reflect.get(error, "message") : null;
+  return /^Relay check failed: (at=[a-z]+ reason=[a-z-]+)$/.exec(String(message))?.[1];
 }
 
 /**
- * Every morning: does the relay still find a profile that we know is there? It reads
- * only, and has to work before the receiver and delivery go on.
+ * Every morning: does the relay still find a profile that we know is there, and is a
+ * stop still accepted? The profile is a test profile of ours and stays unsubscribed,
+ * so only somebody who switches it on first sees a stop work: then the line says so.
  */
 export const marketingRelayCheck = inngest.createFunction(
   {
     id: "marketing-relay-check",
     retries: 3,
     concurrency: { limit: 1 },
-    onFailure: () => alert("no-answer"),
+    onFailure: ({ error }) =>
+      console.error(
+        "marketing_relay count=1 alert=marketing-relay-check " +
+          (reasonOf(error) ?? "at=unknown reason=unknown"),
+      ),
   },
   { cron: "TZ=America/Los_Angeles 20 8 * * *" },
   async ({ step }) => {
-    const result = await step.run("check", check);
-    if (result === "works") console.info("marketing_relay check=works");
-    else alert(result);
-    return result;
+    const before = await step.run("Find the test profile", () => findTestProfile(testProfile()));
+    await step.run("Stop it", () => stopTestProfile(testProfile()));
+    const stop = before === "subscribed" ? "seen" : "accepted";
+    console.info("marketing_relay reads=works stop=" + stop);
+    return stop;
   },
 );

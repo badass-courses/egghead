@@ -1,14 +1,12 @@
 import assert from "node:assert/strict";
 import { z } from "zod";
+import { CUSTOMER_IO_RELAY } from "../../src/coursebuilder/customer-io";
 
 const part = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
 const identity = [part({ alg: "RS256" }), part({ exp: 4102444800 }), "synthetic"].join(".");
 
-/** The settings a test needs to reach a relay of its own. */
-export const relaySettings = {
-  EGGHEAD_CUSTOMER_IO_RELAY_URL: "https://relay.example.invalid",
-  VERCEL_OIDC_TOKEN: identity,
-};
+/** What a test needs so that the site can sign in to the relay. */
+export const relaySettings = { VERCEL_OIDC_TOKEN: identity };
 
 /** An answer that the relay passes on from Customer.io. */
 export function marked(response: Response) {
@@ -31,13 +29,14 @@ export function relayCall(url: unknown, init: RequestInit | undefined) {
   const body: unknown = JSON.parse(init.body);
   // The relay wants exactly this text.
   assert.equal(JSON.stringify(body), init.body);
-  const path = String(url).slice(relaySettings.EGGHEAD_CUSTOMER_IO_RELAY_URL.length);
+  assert.ok(String(url).startsWith(CUSTOMER_IO_RELAY + "/"));
+  const path = String(url).slice(CUSTOMER_IO_RELAY.length);
   if (path === "/find") return { find: z.strictObject({ email: z.string() }).parse(body).email };
   if (path === "/person") {
     assert.deepEqual(Object.keys(person.parse(body)), ["id", "by"]);
     return { person: person.parse(body) };
   }
-  assert.equal(String(url), "https://relay.example.invalid/stop");
+  assert.equal(path, "/stop");
   return { stop: z.strictObject({ cio: z.string() }).parse(body).cio };
 }
 

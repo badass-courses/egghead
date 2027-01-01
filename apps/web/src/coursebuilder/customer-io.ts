@@ -64,39 +64,50 @@ const preferences = z.object({
     .optional(),
 });
 
-function relayUrl(path: RelayCall["path"]) {
-  const address = process.env["EGGHEAD_CUSTOMER_IO_RELAY_URL"] ?? "";
-  if (!URL.canParse(address)) return null;
-  const { origin, protocol } = new URL(address);
-  return protocol === "https:" && address === origin ? origin + path : null;
-}
+/** Our relay to Customer.io. Written down here so that no setting can send the
+ * site's identity anywhere else. */
+export const CUSTOMER_IO_RELAY = "https://relay.example.invalid";
 
 type RelayCall =
   | { path: "/find"; body: { email: string } }
   | { path: "/person"; body: { id: string; by: "contact" | "cio" } }
   | { path: "/stop"; body: { cio: string } };
 
+/** Why there's no answer, in one fixed word. An error of the runtime or of a
+ * parser can quote an address. */
+class NoAnswer extends Error {
+  constructor(readonly reason: string) {
+    super("No answer: " + reason);
+  }
+}
+
+function fail(reason: string): never {
+  console.warn("marketing_relay failed=" + reason);
+  throw new NoAnswer(reason);
+}
+
 /** Ask Customer.io through the relay, which holds the key. Only an answer that
  * the relay marks came from Customer.io. Without the mark every answer is a
  * failure, a 404 too. */
 async function askRelay({ path, body }: RelayCall) {
-  const url = relayUrl(path);
-  if (!url) throw new Error("Relay unavailable");
-  const response = await fetch(url, {
+  const token = await getVercelOidcToken().catch(() => fail("token"));
+  const response = await fetch(CUSTOMER_IO_RELAY + path, {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: "Bearer " + (await getVercelOidcToken()),
-    },
+    headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
     body: JSON.stringify(body),
     redirect: "error",
     cache: "no-store",
     signal: AbortSignal.timeout(8000),
-  });
+  }).catch(() => fail("unreachable"));
+  if (response.headers.has("x-customer-io-relay-day"))
+    console.error("marketing_relay count=1 alert=marketing-relay-day-mostly-used");
   if (response.headers.has("x-customer-io-relay")) return response;
-  if (response.status === 429 && (await response.text()) === '{"error":"day"}')
+  if (response.status === 403) return fail("refused");
+  if (response.status === 502) return fail("unavailable");
+  if (response.status !== 429) return fail("unmarked");
+  if ((await response.text().catch(() => "")) === '{"error":"day"}')
     console.error("marketing_relay count=1 alert=marketing-relay-day-limit");
-  throw new Error("Relay unavailable");
+  return fail("limit");
 }
 
 type ReadCall = Exclude<RelayCall, { path: "/stop" }>;
@@ -106,34 +117,13 @@ async function readAnswer(call: ReadCall): Promise<unknown> {
   // Nobody has this number. A search answers with an empty list instead, so its
   // callers take this null for a failure.
   if (response.status === 404) return null;
-  if (response.status !== 200) throw new Error("Profile read unavailable");
-  return response.json();
+  if (response.status !== 200) return fail("unexpected");
+  return response.json().catch(() => fail("unreadable"));
 }
 
 async function readCustomer(call: ReadCall, forStop = false) {
   if (!(forStop ? deliveryEnabled() : reportsEnabled())) throw new Error("Reader unavailable");
   return readAnswer(call);
-}
-
-/** Whether a profile we know is found by its address and by both its numbers.
- * Reads only, and needs neither switch. */
-export async function checkProfile(known: { email: string; contact: string; cio: string }) {
-  const hits = results.parse(
-    await readAnswer({ path: "/find", body: { email: known.email } }),
-  ).results;
-  if (!hits.some((hit) => hit.cio_id === known.cio)) return "not-found-by-address";
-  const isKnown = async (body: { id: string; by: "contact" | "cio" }) => {
-    const answer = await readAnswer({ path: "/person", body });
-    if (answer === null) return false;
-    const found = z.object({ customer }).parse(answer).customer;
-    return (
-      reportId(found.identifiers?.cio_id, found.attributes.cio_id, found.cio_id) === known.cio &&
-      reportId(found.identifiers?.id, found.id) === known.contact
-    );
-  };
-  if (!(await isKnown({ id: known.contact, by: "contact" }))) return "not-found-by-contact";
-  if (!(await isKnown({ id: known.cio, by: "cio" }))) return "not-found-by-number";
-  return "works";
 }
 
 async function profile(id: string, providerId: boolean): Promise<z.infer<typeof customer> | null> {
@@ -274,9 +264,12 @@ function oneValue(values: (string | null | undefined)[]) {
 
 export async function deliveryProfile(id: string, by: "contact" | "cio") {
   if (!reportId(id)) throw new Error("Missing identifier");
-  const response = await readCustomer({ path: "/person", body: { id, by } }, true);
-  if (response === null) return null;
-  const found = z.object({ customer }).parse(response).customer;
+  const answer = await readCustomer({ path: "/person", body: { id, by } }, true);
+  return answer === null ? null : verifiedProfile(answer, id, by);
+}
+
+function verifiedProfile(answer: unknown, id: string, by: "contact" | "cio") {
+  const found = z.object({ customer }).parse(answer).customer;
   const { identifiers, attributes } = found;
   const cioId = profileNumber.parse(
     oneValue([identifiers?.cio_id, attributes.cio_id, found.cio_id]),
@@ -318,9 +311,64 @@ export async function deliveryProfilesByEmail(email: string) {
 
 // Only the provider number goes to the relay. It fixes the rest of the update,
 // so a stop can neither create nor change a profile in any other way.
+const askStop = (id: string) => askRelay({ path: "/stop", body: { cio: profileNumber.parse(id) } });
+
+/** A test profile of ours: its address, its contact and its profile number. */
+export type TestProfile = { email: string; contact: string; cio: string };
+
+/** One part of the morning check. Its error names the part and a fixed reason. */
+async function part<T>(name: string, work: () => Promise<T>) {
+  return work().catch((error: unknown) => {
+    const reason = error instanceof NoAnswer ? error.reason : "unclear";
+    throw new Error(`Relay check failed: at=${name} reason=${reason}`);
+  });
+}
+
+async function readOwn(own: TestProfile, by: "contact" | "cio") {
+  const id = by === "cio" ? own.cio : own.contact;
+  const answer = await readAnswer({ path: "/person", body: { id, by } });
+  const found = answer === null ? null : verifiedProfile(answer, id, by);
+  if (
+    found?.cioId !== own.cio ||
+    found.contact !== own.contact ||
+    normalizeSuppressionEmail(found.email) !== normalizeSuppressionEmail(own.email)
+  )
+    throw new NoAnswer("not-found");
+  return found;
+}
+
+/** Is the test profile found by its address and both numbers, and nobody by a
+ * made-up one? Needs neither switch and changes nothing. */
+export async function findTestProfile(own: TestProfile) {
+  await part("address", async () => {
+    const answer = await readAnswer({ path: "/find", body: { email: own.email } });
+    const hits = results.parse(answer).results;
+    if (hits.length !== 1 || hits[0]?.cio_id !== own.cio) throw new NoAnswer("not-found");
+  });
+  await part("contact", () => readOwn(own, "contact"));
+  const { marked } = await part("number", () => readOwn(own, "cio"));
+  await part("nobody", async () => {
+    const body = { id: "marketing-relay-check-nobody", by: "contact" } as const;
+    if ((await readAnswer({ path: "/person", body })) !== null) throw new NoAnswer("found");
+  });
+  return marked ? "stopped" : "subscribed";
+}
+
+/** Stop the test profile and read it back. It's read again right before, on every
+ * try: unless all three of its identities still agree, nobody is stopped. */
+export async function stopTestProfile(own: TestProfile) {
+  const { cioId } = await part("number", () => readOwn(own, "cio"));
+  await part("stop", async () => {
+    const response = await askStop(cioId);
+    if (response.status !== 200) throw new NoAnswer("unexpected");
+  });
+  await part("readback", async () => {
+    if (!(await readOwn(own, "cio")).marked) throw new NoAnswer("not-stopped");
+  });
+}
+
 export async function markStopped(person: DeliveryProfile) {
   if (!deliveryEnabled() || person.marked) throw new Error("Update unavailable");
-  const cio = profileNumber.parse(person.cioId);
-  const response = await askRelay({ path: "/stop", body: { cio } });
+  const response = await askStop(person.cioId);
   if (response.status !== 200) throw new Error("Update unavailable");
 }

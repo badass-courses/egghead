@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { POST } from "../../src/app/api/marketing/cio/route";
 import { marketingPreferenceCheck } from "../../src/inngest/marketing-preferences";
 import { checkPreference } from "../../src/marketing/report-preferences";
+import { CUSTOMER_IO_RELAY } from "../../src/coursebuilder/customer-io";
 import { parseReport } from "../../src/marketing/report";
 import { marked, relayCall, relayFailures, relaySettings } from "./marketing-relay";
 
@@ -14,6 +15,7 @@ const api = vi.hoisted(() => ({
   fetch: vi.fn(),
   alarm: vi.fn(),
   info: vi.fn(),
+  warn: vi.fn(),
   after: vi.fn(),
   failure: async (_input: unknown) => {
     throw new Error("Missing failure handler");
@@ -70,13 +72,14 @@ beforeEach(() => {
     marked(await api.fetch(relayCall(url, init))),
   );
   vi.spyOn(console, "info").mockImplementation(api.info);
+  vi.spyOn(console, "warn").mockImplementation(api.warn);
   vi.spyOn(console, "error").mockImplementation(api.alarm);
   api.send.mockResolvedValue({ ids: ["queued"] });
   api.save.mockResolvedValue("saved");
   api.db.mockReturnValue({});
 });
 afterEach(() => {
-  const logs = JSON.stringify([api.alarm.mock.calls, api.info.mock.calls]);
+  const logs = JSON.stringify([api.alarm.mock.calls, api.info.mock.calls, api.warn.mock.calls]);
   vi.restoreAllMocks();
   vi.resetAllMocks();
   vi.unstubAllEnvs();
@@ -437,7 +440,7 @@ const alarmFor = (failure: string) =>
 it.each(Object.keys(relayFailures))(
   "a check without an answer from the provider fails and is tried again: %s",
   async (failure) => {
-    vi.stubGlobal("fetch", vi.fn(relayFailures[failure]));
+    vi.stubGlobal("fetch", async () => relayFailures[failure]?.());
     const check = async (fields: unknown) => {
       await POST(signed({ ...preferences, data: fields }));
       const payload = api.send.mock.lastCall?.[0].data.payload;
@@ -450,22 +453,17 @@ it.each(Object.keys(relayFailures))(
   },
 );
 
-it.each([
-  undefined,
-  "",
-  "http://relay.example.invalid",
-  "https://relay.example.invalid/",
-  "https://relay.example.invalid/else",
-  "https://someone@relay.example.invalid",
-  "relay.example.invalid",
-])("without a proper address for the relay nothing is asked (%s)", async (value) => {
-  vi.stubEnv("EGGHEAD_CUSTOMER_IO_RELAY_URL", value);
+it("asks one fixed address, and nobody without the site's own identity", async () => {
+  expect(new URL(CUSTOMER_IO_RELAY).origin).toBe(CUSTOMER_IO_RELAY);
+  expect(CUSTOMER_IO_RELAY).toMatch(/^https:/);
+  vi.stubEnv("VERCEL_OIDC_TOKEN", undefined);
   const ask = vi.fn();
   vi.stubGlobal("fetch", ask);
   await POST(signed(preferences));
   const payload = api.send.mock.calls[0]?.[0].data.payload;
   await expect(checkPreference(payload)).rejects.toThrow(/^Preference check failed$/);
   expect(ask).not.toHaveBeenCalled();
+  expect(api.warn.mock.calls).toEqual([["marketing_relay failed=token"]]);
 });
 
 it("preserves contact case on lookup and distinguishes a missing profile from mail enabled", async () => {
