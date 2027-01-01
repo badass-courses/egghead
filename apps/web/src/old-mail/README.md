@@ -99,7 +99,8 @@ and its proven copies. Preserve other refusals and erasure blocks.
 
 An empty 200 for a one-click POST means the site saved the stop, the
 provider accepted it while reports were enabled, or an erasure block
-already covers the recipient. Count an unknown delivery once by month.
+already covers the recipient. Count each unknown request by delivery month,
+including retries.
 If it cannot be forwarded, return an empty 404. If the provider request
 fails and there is no local save, return 503 so the mail app can retry.
 
@@ -131,7 +132,10 @@ Unexpected formats stop the pass. A changed layout gets the full text scan.
 Time a read-only batch on PlanetScale after loading, before the first deletion
 relies on it. Verify the scan and per-person locks fit their time budgets.
 
-Check the provider response with a test delivery. Forwarding requires both
+Before moving traffic, verify that a test delivery produces a saved refusal
+through the receiver and that the provider rejects an invented delivery.
+If reports are off while forwarding is configured, investigate
+`old-mail-reports`. Forwarding requires both
 `EGGHEAD_OLD_MAIL_FORWARD=true` and `EGGHEAD_MARKETING_CIO_REPORTS=true`
 on each request. For a moved address without a contact, the provider
 can accept the stop without a local save. Its report brings that stop
