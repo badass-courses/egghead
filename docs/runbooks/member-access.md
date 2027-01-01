@@ -1,7 +1,7 @@
 # Give one person access, end it, or change its last day
 
-`pnpm member:access` does this by hand for one person, or for one company team. It also
-undoes a change it made. It is an operator script: there is no page for it.
+`pnpm member:access` does this by hand for one person, or for one company team. It can also
+end the access from one plan that is over at Stripe. And it undoes a change it made. It is an operator script: there is no page for it.
 
 Support decides who may ask, and checks it. This page starts after that.
 
@@ -11,27 +11,31 @@ Support decides who may ask, and checks it. This page starts after that.
 - **A company team paid again.** These are the old teams with a list of people of their own
   (`rails_managed_subscription`). Their access has a last day, and nothing moves it.
 - **A company team has left** and its people still have access.
+- **A plan from the old site is over at Stripe**, and its people still have access here.
 - **Support owes somebody access.**
 
 Not for these:
 
 - **A running plan.** Stripe's messages keep its dates. The script names the plan and stops
-  (`KEPT_BY_A_PLAN`). Change the plan in Stripe.
+  (`KEPT_BY_A_PLAN`). Change the plan in Stripe. That goes for one person's part of a plan,
+  too, even if the plan is over.
 - **Somebody on or off a team with a plan.** That's
   [`pnpm old-team:member`](old-team-member.md), or the team page.
 
 ## What it changes
 
-It changes one person or one company team per run. There is no list and no "all".
+It changes one person, one company team or one plan per run. There is no list and no "all".
 
 - **`end`** closes the access at once. It closes everything that stands for the same thing: a
   purchase with the rows it got when courses were merged, and a lifetime membership with the
-  role that came with it. If it can't tell what belongs together, it stops.
+  role that came with it. If it can't tell what belongs together, it stops. For a plan, it
+  closes the access of everybody on it, and only if Stripe says that the plan is over and
+  that nothing was paid for longer.
 - **`move`** changes the last day.
 - **`give`** opens everything, one course, or a place on a company team.
 
 The reason and the case go into the row, so that anybody who looks at it later knows why.
-It never touches Stripe and sends no email. A refund is made in Stripe, before this.
+It changes nothing in Stripe and sends no email. A refund is made in Stripe, before this.
 
 It prints codes, hashes and numbers. It never prints an address, a name or a Stripe id.
 
@@ -43,7 +47,9 @@ open again what was closed here, and take away a day that was set here. Its dry 
 - A short-lived database login that can read and write, never the app's own.
 - These environment variables, from approved credential injection and never from shell
   history: `EGGHEAD_RUNTIME`, `DATABASE_URL` and `EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY`.
-  `EGGHEAD_DB_READ_ONLY` must be unset or empty for an apply. It needs no Stripe key.
+  `EGGHEAD_DB_READ_ONLY` must be unset or empty for an apply.
+- To end a plan, and only then, `STRIPE_SECRET_TOKEN` in the same way. A key that can only
+  read subscriptions and invoices is enough. The dry run needs it, and so does the apply.
 - A new private folder for each attempt, on durable storage outside the repository. Its
   mode is 0700, and every file in it is 0600:
 
@@ -60,7 +66,7 @@ open again what was closed here, and take away a day that was set here. Its dry 
 ## Look first
 
 `look` lists what somebody has, open and closed. It writes only the file, and that one is
-private. Write `look.json`, with `email` or with `companyTeam`:
+private. Write `look.json`, with `email`, with `companyTeam` or with `oldPlan`:
 
 ```json
 { "version": 1, "action": "look", "email": "the address of their account" }
@@ -72,7 +78,13 @@ pnpm member:access --request "$PRIVATE/look.json" --plan "$PRIVATE/list.json" \
 ```
 
 Each row in `list.json` has a `sourceType` and a `sourceId`. The request names them as
-`source` and `sourceId`. For a course, `sellableId` is its number on the old site.
+`source` and `sourceId`. For a course, `sellableId` is its number on the old site. For a
+plan from the old site, `sourceType` is `rails_account_subscription`, and `sourceId` is the
+number for `oldPlan`.
+
+With `oldPlan`, `owners` has the address of whoever owns the team. They often have no seat, and
+then `plan.json` doesn't name them. You need it in step 4. If `owners` is empty, or an owner
+has no address there, stop: a person has to find out who owns the team.
 
 ## Make the change
 
@@ -95,6 +107,7 @@ Each row in `list.json` has a `sourceType` and a `sourceId`. The request names t
    | ----------------------------------- | ------------------------------------------------------------------------------------------------------- |
    | End a purchase                      | `"action": "end", "email": "…", "source": "rails_sellable_purchase", "sourceId": "123"`                 |
    | End a whole company team            | `"action": "end", "companyTeam": "7"`                                                                   |
+   | End a plan that is over at Stripe   | `"action": "end", "oldPlan": "123"`                                                                     |
    | Take one person off a company team  | `"action": "end", "email": "…", "source": "rails_managed_subscription", "sourceId": "7:123"`            |
    | A company team paid again           | `"action": "move", "companyTeam": "7", "paidTo": "2028-01-16"`                                          |
    | Another last day for a company team | `"action": "move", "companyTeam": "7", "lastDay": "2028-01-16"`                                         |
@@ -104,6 +117,17 @@ Each row in `list.json` has a `sourceType` and a `sourceId`. The request names t
    | Put somebody on a company team      | `"action": "give", "email": "…", "opens": "company_team", "companyTeam": "7"`                           |
    - **To end a whole team, name the team, not its people one by one.** Once the last one is
      off, the script takes the team for ended, and no single person can be put back.
+   - **`oldPlan` ends the plan for everybody on it.** The script asks Stripe, in the dry run
+     and again before it changes anything. It goes on only if all of this is true:
+     - Stripe has the plan as `canceled` or `incomplete_expired`.
+     - The last period that was paid for is over. Credit counts as paid.
+     - The same goes for every other plan, of any kind, of the plan's customer and of any other
+       customer that we know belongs to the owner or to somebody on the plan: none runs, and
+       none was paid for longer.
+
+     It can't see a customer that we don't know of, or an invoice that isn't for a plan. That's
+     step 4.
+
    - **`paidTo` is the day the team has paid to, by Stripe.** The script adds the usual 30
      days of grace. `lastDay` gets nothing on top.
    - They have access until the end of `lastDay`, in UTC. `"none"` means it never ends.
@@ -122,14 +146,28 @@ Each row in `list.json` has a `sourceType` and a `sourceId`. The request names t
    wrong person or team.
    - `people` has the address of everybody whose access changes.
    - `changes` has each row before and after. For a purchase, check the course numbers.
+   - For a plan, `stripe` has what Stripe said: the status, when the plan ended, and the end
+     of the last period that was paid for. `people` has whoever loses access, so not an owner
+     without a seat. `keeps` says, by person, what else gives them access: the kind, and until
+     when. One course (`egghead_playlist_access`) is much less than they had, and with `country` it
+     opens only there.
    - `takesAway` says whether somebody has less afterwards.
-   - `leftOut` has the people an undo leaves without access. See [Undo](#undo).
-   - `alsoHas` says what else gives this person access. When you end something and it isn't
-     empty, they may still have access afterwards. Tell Support.
+   - `leftOut` and `noAccess` are about an undo. See [Undo](#undo).
+   - `alsoHas` says what else gives this person access, or anybody on this plan. When you end
+     something and it isn't empty, they may still have access afterwards. Tell Support. For a
+     company team it isn't looked at, and is always empty.
+   - In the output, `"ranOut": true` marks a row whose last day was over already. It closes
+     too, but nobody loses anything by it. `"nobodyListed": true` means that nobody's access
+     changes. There may still be people with seats.
 
-4. Apply that exact plan, within 24 hours of the dry run. If `takesAway` is `true`, name the
-   person or team again: `confirm` from the dry run, which is the person's hash or the team's
-   number. Leave `--confirm` out otherwise.
+4. **Only for `oldPlan`: have Support look in Stripe** for the address of the owner (`owners` in
+   the list from [`look`](#look-first)) and of everybody in `people`. They may have bought again
+   under a customer that we don't know of. **Stop if a plan runs there, or if any payment covers
+   a day after today**, also a single invoice without a plan.
+
+5. Apply that exact plan, within 24 hours of the dry run. If `takesAway` is `true`, name the
+   person, team or plan again: `confirm` from the dry run, which is the person's hash, or the
+   team's or plan's number. Otherwise `--confirm` isn't needed, and does no harm.
 
    ```sh
    PLAN_SHA="planSha256 from the dry run"
@@ -142,7 +180,7 @@ Each row in `list.json` has a `sourceType` and a `sourceId`. The request names t
 
    `"state":"done"` means it's saved. Everything happens at once or not at all.
 
-5. Keep the whole folder. `receipt.json` is the only way to undo.
+6. Keep the whole folder. `receipt.json` is the only way to undo.
 
 ## If it stops
 
@@ -153,10 +191,29 @@ was saved, and otherwise makes it now. That is also the way to find out after
 ## Undo
 
 It puts every row back as it was. Access it gave is closed. Somebody who comes back to a
-company team gets the day the team has by now.
+company team gets the day the team has by now. It doesn't ask Stripe, so it opens a plan's
+access again although the plan is over.
 
 When a whole team comes back, somebody who was blocked, banned or erased since stays without
-access. The dry run prints how many as `leftOut`, and `plan.json` lists them.
+access. Their own row stays closed: the dry run prints how many as `leftOut`, and `plan.json`
+lists them.
+
+**On a plan, somebody's row can also have opened for the others with a seat.** If it stays
+closed and nothing else of the plan opens for them, they get nothing back, although nobody
+blocked them. `noAccess` lists them, too. Compare it with `leftOut`, and ask Support what the
+others should have. [`give`](#make-the-change) gives them access of their own.
+
+If nothing would come back at all, the undo stops with `NOBODY_TO_RESTORE`. Then `people` in
+the `plan.json` of the change itself has everybody who lost access.
+
+**A plan also has one shared row, for whoever has a seat on it. That one always comes back, if
+the change closed it.**
+
+- Somebody who was blocked or erased, or has an address nobody can sign in with, gets nothing
+  from it. `noAccess` lists them.
+- A ban from the old site doesn't count on this one. So somebody banned who still has a seat
+  gets access back, and is in `people`. If that's wrong, take them off the team with
+  [`pnpm old-team:member`](old-team-member.md).
 
 Make a new private folder, keep the old one, and do a dry run:
 
@@ -179,7 +236,7 @@ EGGHEAD_MEMBER_ACCESS_APPROVED=true pnpm member:access \
 ```
 
 It refuses with `CHANGED_SINCE` when something changed the same rows since, when somebody
-joined the company team since, when the person's company team has ended since, or when the
+joined the company team or the plan since, when the person's company team has ended since, or when the
 change was undone already. Undo the newest change
 first. An undone change can't be applied again: make a new request.
 
@@ -197,27 +254,34 @@ list.
 
 ## Refusals
 
-| Code                                                                   | What to do                                                                                                                                                                          |
-| ---------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `KEPT_BY_A_PLAN`                                                       | A plan gives this access, and `keptBy` names it. Change or cancel it in Stripe.                                                                                                     |
-| `NOTHING_OPEN`                                                         | Nothing open with this `source` and `sourceId`. Use `look`, and check the address.                                                                                                  |
-| `SEVERAL_PURCHASES`                                                    | They have more than one lifetime purchase, open or named here, and one role for all of them. A person has to decide.                                                                |
-| `RECORDS_DISAGREE`                                                     | The rows don't fit together: one half is closed already, a row names another purchase, or people on one team have different last days. A person has to look, with `look`.           |
-| `MOVE_THE_WHOLE_TEAM`                                                  | Everybody on a company team has the same last day. Name the team, not the person.                                                                                                   |
-| `TEAM_NOT_FOUND`                                                       | No open access from a company team with this number.                                                                                                                                |
-| `COURSE_NOT_FOUND`                                                     | No published course has this number.                                                                                                                                                |
-| `ALREADY_HAS_ACCESS`                                                   | They have this already, for at least as long.                                                                                                                                       |
-| `NOTHING_TO_CHANGE`                                                    | It has this last day already.                                                                                                                                                       |
-| `DATE_UNUSABLE`                                                        | The day is over, or later than January 16, 2038, which the database can't store. To take access away, use `end`.                                                                    |
-| `PERSON_NOT_FOUND`                                                     | No account here has this address. Ask Support for the address they sign in with.                                                                                                    |
-| `PERSON_BLOCKED`                                                       | Their account was deleted at their request, or they asked us never to write. A later last day counts as giving, too. Don't work around it. Support asks a person who may lift that. |
-| `PERSON_UNAVAILABLE`                                                   | Their account is banned or erased, or nobody can sign in with this address.                                                                                                         |
-| `CONFIRMATION_MISSING`                                                 | Somebody would lose access. Read `plan.json` again, then name the person or team with `--confirm`.                                                                                  |
-| `TRY_AGAIN`, `COMMIT_UNKNOWN`, `UNEXPECTED_FAILURE`                    | Run the same command again. If it repeats, a person has to look.                                                                                                                    |
-| `PLAN_EXPIRED`                                                         | The dry run is over 24 hours old. Do a new one in a new folder.                                                                                                                     |
-| `PLAN_MISMATCH`                                                        | The files or `--expect-plan` are wrong, or something changed since the dry run. Check the files against `dry-run.txt`, then do a new dry run in a new folder.                       |
-| `CHANGED_SINCE`                                                        | See [Undo](#undo).                                                                                                                                                                  |
-| `APPROVAL_REQUIRED`, `WRONG_DATABASE`, `KEY_MISMATCH`, `INPUT_INVALID` | The command, its files or its credentials are wrong. This run wrote nothing.                                                                                                        |
+| Code                                                                   | What to do                                                                                                                                                                                   |
+| ---------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `KEPT_BY_A_PLAN`                                                       | A plan gives this access, and `keptBy` names it. Change or cancel it in Stripe.                                                                                                              |
+| `OPENS_FOR_OTHERS`                                                     | This row also opens for others with a seat on the same team, and the list wouldn't name them. Nothing was changed. A person has to look at the rows.                                         |
+| `NOTHING_OPEN`                                                         | Nothing open with this `source` and `sourceId`. Use `look`, and check the address.                                                                                                           |
+| `PLAN_STILL_RUNS`                                                      | Stripe doesn't have this plan as over. Cancel it there, or wait until it has ended.                                                                                                          |
+| `ANOTHER_PLAN_RUNS`                                                    | A plan still runs for the same customer, or for another customer of the owner or of somebody on the plan. It doesn't have to be ours or for this team. A person has to look at it in Stripe. |
+| `PAID_FOR_LONGER`                                                      | This plan is over, or another one of the same people, but it was paid for longer: `paidTo` says until when. Wait until then. A refund doesn't change this answer.                            |
+| `STRIPE_UNCLEAR`                                                       | We have no Stripe plan for this number, as with gifts and invoices by hand, or Stripe's answer doesn't fit. A person has to look at the plan in Stripe.                                      |
+| `STRIPE_FAILED`                                                        | Stripe didn't answer, or the key may not read subscriptions. Run the same command again.                                                                                                     |
+| `SEVERAL_PURCHASES`                                                    | They have more than one lifetime purchase, open or named here, and one role for all of them. A person has to decide.                                                                         |
+| `RECORDS_DISAGREE`                                                     | The rows don't fit together: one half is closed already, a row names another purchase, or people on one team have different last days. A person has to look, with `look`.                    |
+| `MOVE_THE_WHOLE_TEAM`                                                  | Everybody on a company team has the same last day. Name the team, not the person.                                                                                                            |
+| `TEAM_NOT_FOUND`                                                       | No open access from a company team with this number.                                                                                                                                         |
+| `COURSE_NOT_FOUND`                                                     | No published course has this number.                                                                                                                                                         |
+| `ALREADY_HAS_ACCESS`                                                   | They have this already, for at least as long.                                                                                                                                                |
+| `NOTHING_TO_CHANGE`                                                    | It has this last day already.                                                                                                                                                                |
+| `DATE_UNUSABLE`                                                        | The day is over, or later than January 16, 2038, which the database can't store. To take access away, use `end`.                                                                             |
+| `PERSON_NOT_FOUND`                                                     | No account here has this address. Ask Support for the address they sign in with.                                                                                                             |
+| `PERSON_BLOCKED`                                                       | Their account was deleted at their request, or they asked us never to write. A later last day counts as giving, too. Don't work around it. Support asks a person who may lift that.          |
+| `PERSON_UNAVAILABLE`                                                   | Their account is banned or erased, or nobody can sign in with this address.                                                                                                                  |
+| `CONFIRMATION_MISSING`                                                 | Somebody would lose access. Read `plan.json` again, then name the person, team or plan with `--confirm`.                                                                                     |
+| `TRY_AGAIN`, `COMMIT_UNKNOWN`, `UNEXPECTED_FAILURE`                    | Run the same command again. If it repeats, a person has to look.                                                                                                                             |
+| `PLAN_EXPIRED`                                                         | The dry run is over 24 hours old. Do a new one in a new folder.                                                                                                                              |
+| `PLAN_MISMATCH`                                                        | The files or `--expect-plan` are wrong, or something changed since the dry run. Check the files against `dry-run.txt`, then do a new dry run in a new folder.                                |
+| `CHANGED_SINCE`                                                        | See [Undo](#undo).                                                                                                                                                                           |
+| `NOBODY_TO_RESTORE`                                                    | Every row that would come back belongs to somebody who is blocked, banned or gone. See [Undo](#undo) for the others on the plan.                                                             |
+| `APPROVAL_REQUIRED`, `WRONG_DATABASE`, `KEY_MISMATCH`, `INPUT_INVALID` | The command, its files or its credentials are wrong. This run wrote nothing.                                                                                                                 |
 
 ## Prove it once in production
 
