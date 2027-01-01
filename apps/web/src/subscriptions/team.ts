@@ -1,7 +1,14 @@
 import { and, desc, eq, gt, inArray, isNull, or } from "drizzle-orm";
 
 import { getCourseBuilderAdapter, getEggheadDatabase } from "../db/adapter";
-import { entitlements, merchantSubscription, products, subscription, users } from "../db/schema";
+import {
+  entitlements,
+  merchantSubscription,
+  organizationMemberships,
+  products,
+  subscription,
+  users,
+} from "../db/schema";
 import {
   CURRENT_SUBSCRIPTION_STATUSES,
   EGGHEAD_SUBSCRIPTION_ENTITLEMENT,
@@ -27,6 +34,7 @@ export type TeamSubscriptionMember = {
   email: string;
   entitlementId: string;
   isOwner: boolean;
+  /** When they came to this team, and never earlier: see `joinDates`. */
   joinedAt: Date;
   name: string | null;
   userId: string;
@@ -169,6 +177,45 @@ export async function getTeamInviteDetails(
   };
 }
 
+/**
+ * A team from the old site came with the plan's first day on every seat, and the day a person
+ * joined is only on their membership of the organization. So the later of the two counts. If the
+ * membership has no date that can be right, it's the day the plan was saved here: a date shown to
+ * the owner may be late, but never before the person joined.
+ */
+async function joinDates(
+  plan: { organizationId: string | null; createdAt: Date | null },
+  seats: ReadonlyArray<{ userId: string; seatedAt: number }>,
+): Promise<Map<string, Date>> {
+  const userIds = seats.map((seat) => seat.userId);
+  const rows =
+    plan.organizationId && userIds.length
+      ? await getEggheadDatabase()
+          .select({
+            userId: organizationMemberships.userId,
+            createdAt: organizationMemberships.createdAt,
+          })
+          .from(organizationMemberships)
+          .where(
+            and(
+              eq(organizationMemberships.organizationId, plan.organizationId),
+              inArray(organizationMemberships.userId, userIds),
+            ),
+          )
+      : [];
+  const now = Date.now();
+  return new Map(
+    seats.map(({ userId, seatedAt }) => {
+      const known = rows
+        .filter((row) => row.userId === userId)
+        .map((row) => row.createdAt?.getTime() ?? Number.NaN)
+        .filter((at) => at > 0 && at <= now);
+      const since = known.length ? known : [plan.createdAt?.getTime() ?? now];
+      return [userId, new Date(Math.max(seatedAt, ...since))];
+    }),
+  );
+}
+
 export async function getOwnedTeamSubscription(
   userId: string,
 ): Promise<(OwnedTeamSubscription & { learningEnabled: boolean }) | null> {
@@ -265,6 +312,19 @@ export async function getOwnedTeamSubscription(
       : []
     : [];
   const usersById = new Map(assignedUsers.map((user) => [user.id, user]));
+  const joined = await joinDates(
+    ownedSubscription,
+    state.success
+      ? state.data.assignments.map(({ userId: id, assignedAt }) => ({
+          userId: id,
+          seatedAt: assignedAt,
+        }))
+      : seatEntitlements.flatMap((entitlement) =>
+          entitlement.user
+            ? [{ userId: entitlement.user.id, seatedAt: entitlement.createdAt.getTime() }]
+            : [],
+        ),
+  );
   const members = state.success
     ? state.data.assignments.flatMap<TeamSubscriptionMember>((assignment) => {
         const user = usersById.get(assignment.userId);
@@ -274,7 +334,7 @@ export async function getOwnedTeamSubscription(
                 email: user.email,
                 entitlementId: subscriptionGrantId(stripeSubscriptionId, user.id),
                 isOwner: user.id === parsedFields.ownerId,
-                joinedAt: new Date(assignment.assignedAt),
+                joinedAt: joined.get(user.id) ?? new Date(),
                 name: user.name ?? null,
                 userId: user.id,
               },
@@ -288,7 +348,7 @@ export async function getOwnedTeamSubscription(
                 email: entitlement.user.email,
                 entitlementId: entitlement.id,
                 isOwner: entitlement.user.id === parsedFields.ownerId,
-                joinedAt: entitlement.createdAt,
+                joinedAt: joined.get(entitlement.user.id) ?? new Date(),
                 name: entitlement.user.name,
                 userId: entitlement.user.id,
               },

@@ -12,6 +12,7 @@
 // carry a run-unique prefix. It deletes nothing except the triggers it creates.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
@@ -69,6 +70,12 @@ const {
 } = await import("../apps/web/src/subscriptions/handover-readback");
 const { getEggheadDatabase } = await import("../apps/web/src/db/adapter");
 const { getOwnedTeamSubscription } = await import("../apps/web/src/subscriptions/team");
+const { applyDeltaOps } = await import("../apps/web/src/access/rails-access-delta-store");
+const { newCursor, planSha256 } = await import("../apps/web/src/access/rails-access-delta-plan");
+const { projectionIds } = await import("../apps/web/src/access/rails-access-delta");
+const { analyze } = await import("./access-delta-run");
+const { EMPTY, railsExport } = await import("./access-delta-scenario.fixtures");
+const { member, subscription } = await import("./access-delta.fixtures");
 type SubscriptionSnapshot = z.infer<typeof lifecycle.subscriptionSnapshotSchema>;
 
 const NOW = Date.parse("2026-11-18T12:00:00.000Z");
@@ -286,6 +293,8 @@ const release = (
       stripeCustomerId: options.customerId ?? team.customerId,
     }),
   });
+
+const sqlFile = (name: string) => readFileSync(new URL(`sql/${name}.sql`, import.meta.url), "utf8");
 
 /** Poll until the check passes, up to five seconds. */
 async function waitFor(check: () => Promise<boolean>, deadline = Date.now() + 5000): Promise<void> {
@@ -1671,6 +1680,128 @@ await test("S5 runner: the renewal read gives the adopted row's period end, and 
   assert.equal(await readAdoptedPeriodEnd(team.stripeSubscriptionId), PERIOD_END);
   assert.equal((await release(team)).status, "released");
   assert.equal(await readAdoptedPeriodEnd(team.stripeSubscriptionId), null, "released");
+});
+
+await test("/team dates a taken-over seat from when the person joined, not from the plan's first day", async () => {
+  const PLAN_DAY = "2025-02-01T00:00:00.000Z";
+  const JOINED = "2026-05-04T00:00:00.000Z";
+  const n = ++sequence;
+  const railsId = (index: number) => `2${RUN_NUMBER}${n}${index}`;
+  const railsIds = [railsId(1), railsId(2), railsId(3)];
+  const [ownerRails, lateRails, undatedRails] = railsIds;
+  assert.ok(ownerRails && lateRails && undatedRails);
+  const [sourceId, accountId] = [railsId(8), railsId(9)];
+  const source = railsExport(
+    [
+      {
+        ...subscription(
+          sourceId,
+          accountId,
+          "active",
+          3,
+          new Date(PERIOD_END * 1000).toISOString(),
+          [member(`${ownerRails}5`, ownerRails, { member: true, owner: true })],
+        ),
+        createdAt: PLAN_DAY,
+        members: [
+          {
+            ...member(`${ownerRails}5`, ownerRails, { member: true, owner: true }),
+            createdAt: PLAN_DAY,
+          },
+          {
+            ...member(`${lateRails}5`, lateRails, { member: true, owner: false }),
+            createdAt: JOINED,
+          },
+          // Only a role in Rails, and no row that says since when.
+          { ...member(null, undatedRails, { member: true, owner: false }), createdAt: null },
+        ],
+      },
+    ],
+    NOW,
+    railsIds,
+  );
+
+  // The real import, then the real handover.
+  process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"] ??= "synthetic-handover-fixture-key";
+  // The import reads the block list: both hand-applied files, unless an earlier suite did it.
+  await pool.query(
+    sqlFile("erasure-suppression").replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS "),
+  );
+  const blockList = await rows("SHOW COLUMNS FROM egghead_ErasureSuppression");
+  if (!blockList.some((column) => column["Field"] === "railsReturnedAt"))
+    await pool.query(sqlFile("returned-payer-lift").split(";\n\n")[0] ?? "");
+  const { ops } = analyze(source, EMPTY, NOW).plan;
+  const cursor = newCursor(
+    { exportSha256: "0".repeat(64), database: "fixture", planSha256: planSha256(ops), ops },
+    new Date(NOW).toISOString(),
+  );
+  await applyDeltaOps(getEggheadDatabase(), ops, cursor, {
+    batchSize: 50,
+    now: () => new Date(NOW),
+    saveCursor: async () => {},
+  });
+  const members = railsIds.map((id) => projectionIds.user(id));
+  const [owner, late, undated] = members;
+  assert.ok(owner && late && undated);
+  const team: Team = {
+    n,
+    owner,
+    members,
+    people: members,
+    railsIds,
+    railsIdOf: new Map(members.map((id, index) => [id, railsIds[index] ?? ""])),
+    sourceId,
+    organizationId: projectionIds.organization(accountId),
+    stripeSubscriptionId: `sub_${RUN}x${n}`,
+    customerId: `cus_${RUN}x${n}`,
+  };
+  await pool.query(
+    "INSERT INTO GrantSubscriptionMap (stripeSubscriptionId, sourceId) VALUES (?, ?)",
+    [team.stripeSubscriptionId, sourceId],
+  );
+  // A later membership of some other organization says nothing about this team.
+  await pool.query(
+    "INSERT INTO egghead_OrganizationMembership (id, organizationId, invitedById, userId, createdAt) VALUES (?, ?, ?, ?, '2026-10-01')",
+    [`eh_orgmem_${RUN}_${n}_elsewhere`, `eh_org_${RUN}_${n}_elsewhere`, late, late],
+  );
+  const joined = async () => {
+    const page = await getOwnedTeamSubscription(owner);
+    return [owner, late, undated].map((id) =>
+      page?.members.find(({ userId }) => userId === id)?.joinedAt.toISOString(),
+    );
+  };
+  assert.equal((await adopt(team)).status, "adopted");
+
+  const IMPORTED = new Date(NOW).toISOString();
+  assert.deepEqual(await joined(), [PLAN_DAY, JOINED, IMPORTED]);
+
+  // A membership without a date, or with one that can't be: the day the plan was saved here.
+  await pool.query(
+    "UPDATE egghead_OrganizationMembership SET createdAt = IF(userId = ?, NULL, '2037-01-01') WHERE organizationId = ? AND userId IN (?, ?)",
+    [late, team.organizationId, late, undated],
+  );
+  const [saved] = await rows(
+    "SELECT createdAt FROM egghead_Subscription WHERE organizationId = ?",
+    [team.organizationId],
+  );
+  const savedAt = z.date().parse(saved?.["createdAt"]).toISOString();
+  assert.ok(savedAt > JOINED);
+  assert.deepEqual(await joined(), [PLAN_DAY, savedAt, savedAt]);
+
+  // A seat given later than the membership keeps its own day, also on a row without state.
+  await pool.query(
+    "UPDATE egghead_OrganizationMembership SET createdAt = ? WHERE organizationId = ?",
+    [new Date(JOINED), team.organizationId],
+  );
+  await pool.query(
+    "UPDATE egghead_Entitlement SET createdAt = IF(userId = ?, '2026-08-01', ?) WHERE organizationId = ? AND sourceType = 'stripe_subscription'",
+    [late, new Date(PLAN_DAY), team.organizationId],
+  );
+  await pool.query(
+    "UPDATE egghead_Subscription SET fields = JSON_REMOVE(fields, '$.membershipState') WHERE organizationId = ?",
+    [team.organizationId],
+  );
+  assert.deepEqual(await joined(), [JOINED, "2026-08-01T00:00:00.000Z", JOINED]);
 });
 
 await test("S5 runner: the read-back passes an adoption, /team included, and names each broken fact", async () => {
