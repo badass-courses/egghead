@@ -208,6 +208,43 @@ The database operator checks it before any of these switches goes on:
    can't write shows up as `marketing-save`, `marketing-report-retry` or
    `marketing-delivery-worker`.
 
+## The relay to Customer.io
+
+This site holds no key for Customer.io. A relay of ours holds it, and
+`EGGHEAD_CUSTOMER_IO_RELAY_URL` names it: an `https` origin without a slash at the
+end. The site signs in with its deployment identity, so there is no password to
+set. The relay finds a person by address, reads one person and marks one person
+as unsubscribed. It can do nothing else.
+
+An answer counts only if the relay marks it as Customer.io's own. Everything
+else is a failure, a 404 too: a relay that's gone must never read as "nobody has
+this profile". After a failure the refusal stays open and the jobs try again. An
+unanswered stop ends in `marketing-delivery-unconfirmed`, and the hourly
+recovery keeps trying for seven days.
+`marketing-relay-day-limit` means that the relay has answered all the calls it
+allows in a day. Find out what used them up. The hourly recovery passes open
+refusals on the next day. It can't help a report that names only an address, or
+a preference check that gave up with `marketing-report-preference`: find those
+with the full comparison.
+
+`EGGHEAD_MARKETING_RELAY_CHECK` names a test profile of ours: its address, its
+contact and its profile number, with commas between them. While it's set,
+`marketing-relay-check` reads that profile through the relay at 8:20 every
+morning, Los Angeles time, by address and by both numbers. It changes nothing.
+
+- **`marketing_relay check=works`:** all three reads found the profile.
+- **`marketing-relay-check`:** `reason` says what failed. After `no-answer`, look
+  at the relay and its key. After `not-found-by-address`, suspect a key for
+  another workspace: it answers every search with an empty list, and the last
+  attempt for a signed-in reader takes that as "no profile". Switch delivery off
+  until the check works.
+
+Before the receiver or delivery goes on, and after every change of the key, run
+the check by hand in Inngest and read `works` in the log.
+
+To take the relay away, first switch off the receiver and delivery here, as
+described below. Then remove the setting, then the relay.
+
 ## Mail links
 
 Leave `EGGHEAD_MARKETING_PAGES` unset. By default `/unsubscribed` and
@@ -273,8 +310,7 @@ Before activation, verify the [delivery schema](migrations/0002-marketing-delive
 and [completion timestamp](migrations/0003-marketing-delivered.sql). Run fresh
 erasure dry runs with tools that cover saved choices for both site and
 old-site-only accounts. Check the marker, both list keys,
-[the site's login for the list](#the-sites-login-for-the-list), the read-only `CUSTOMERIO_APP_API_KEY` and the separate
-`CUSTOMERIO_TRACK_SITE_ID` and `CUSTOMERIO_TRACK_API_KEY`. Verify monitoring
+[the site's login for the list](#the-sites-login-for-the-list), and [the relay to Customer.io](#the-relay-to-customerio). Verify monitoring
 and the nightly comparison. Test with approved profiles only.
 
 Have the firewall rate limit in place when delivery starts. Cover only
@@ -300,8 +336,8 @@ The writer checks the current choice and ownership under lock on each side
 of the update. It preserves the first explicit topic and channel choices
 before a mark and never repoints them. A page press requires a global
 stop. A provider report can also confirm an existing channel or topic
-stop without an update. Only the provider number goes in the Track
-path. The update sets only `unsubscribed` and `_update` to true. Read back the
+stop without an update. Only the provider number goes to the relay, which sets
+`unsubscribed` and `_update` to true and nothing else. Read back the
 same profile, contact, address and stop. Retry unresolved stops at one, five
 and thirty minutes. Never create, unblock or rename a profile.
 
@@ -368,7 +404,8 @@ new choices. An earlier start requires a separate review path for those
 recipientless reports. This receiver has no such path yet.
 
 Use a separate reporting webhook with its own
-`CUSTOMERIO_WEBHOOK_SIGNING_KEY` and a read-only `CUSTOMERIO_APP_API_KEY`.
+`CUSTOMERIO_WEBHOOK_SIGNING_KEY`. Preference checks also need
+[the relay to Customer.io](#the-relay-to-customerio).
 Set `EGGHEAD_MARKETING_CIO_REPORTS=true`, verify that Inngest registered
 `marketing-preference-check`, then direct the second webhook here. Keep the
 old webhook running. Use a plain URL without query parameters. Verify the

@@ -4,6 +4,7 @@ import { POST } from "../../src/app/api/marketing/cio/route";
 import { marketingPreferenceCheck } from "../../src/inngest/marketing-preferences";
 import { checkPreference } from "../../src/marketing/report-preferences";
 import { parseReport } from "../../src/marketing/report";
+import { marked, relayCall, relayFailures, relaySettings } from "./marketing-relay";
 
 const api = vi.hoisted(() => ({
   save: vi.fn(),
@@ -64,8 +65,10 @@ beforeEach(() => {
   vi.stubEnv("EGGHEAD_RUNTIME", "local");
   vi.stubEnv("EGGHEAD_MARKETING_HMAC_KEY", "fixture-list");
   vi.stubEnv("CUSTOMERIO_WEBHOOK_SIGNING_KEY", signingKey);
-  vi.stubEnv("CUSTOMERIO_APP_API_KEY", "fixture-reader");
-  vi.stubGlobal("fetch", api.fetch);
+  for (const [name, value] of Object.entries(relaySettings)) vi.stubEnv(name, value);
+  vi.stubGlobal("fetch", async (url: string, init: RequestInit) =>
+    marked(await api.fetch(relayCall(url, init))),
+  );
   vi.spyOn(console, "info").mockImplementation(api.info);
   vi.spyOn(console, "error").mockImplementation(api.alarm);
   api.send.mockResolvedValue({ ids: ["queued"] });
@@ -378,10 +381,10 @@ it.each([off, JSON.stringify({ channels: { email: "false" } })])(
       .mockResolvedValueOnce(attributes(setting));
     await POST(signed(preferences));
     await checkPreference(api.send.mock.calls[0]?.[0].data.payload);
-    const urls = api.fetch.mock.calls.map((call) => String(call[0]));
-    expect(urls[0]).toContain("/" + contact + "/attributes");
-    expect(urls[1]).toContain("/" + profile + "/attributes?id_type=cio_id");
-    expect(api.fetch.mock.calls[0]?.[1].redirect).toBe("error");
+    expect(api.fetch.mock.calls).toEqual([
+      [{ person: { id: contact, by: "contact" } }],
+      [{ person: { id: profile, by: "cio" } }],
+    ]);
     expect(api.save).toHaveBeenCalledOnce();
   },
 );
@@ -389,7 +392,7 @@ it("falls back to the address and never invents a profile", async () => {
   api.fetch.mockImplementation(async () => Response.json({ results: [] }));
   await POST(signed({ ...preferences, data: { recipient: address } }));
   await checkPreference(api.send.mock.calls[0]?.[0].data.payload);
-  expect(String(api.fetch.mock.calls[0]?.[0])).toContain("?email=Reader%40example.invalid");
+  expect(api.fetch.mock.calls[0]).toEqual([{ find: address }]);
   expect(api.save).not.toHaveBeenCalled();
 });
 it("an address-only notice checks the current profile, and only an off channel adds its IDs", async () => {
@@ -429,6 +432,40 @@ it("retries failed profile reads with a fixed error and rejects changed job data
   expect(api.save).not.toHaveBeenCalled();
 });
 
+const alarmFor = (failure: string) =>
+  failure === "over the day" ? [["marketing_relay count=1 alert=marketing-relay-day-limit"]] : [];
+it.each(Object.keys(relayFailures))(
+  "a check without an answer from the provider fails and is tried again: %s",
+  async (failure) => {
+    vi.stubGlobal("fetch", vi.fn(relayFailures[failure]));
+    const check = async (fields: unknown) => {
+      await POST(signed({ ...preferences, data: fields }));
+      const payload = api.send.mock.lastCall?.[0].data.payload;
+      await expect(checkPreference(payload)).rejects.toThrow(/^Preference check failed$/);
+    };
+    await check({ recipient: address });
+    expect(api.alarm.mock.calls).toEqual(alarmFor(failure));
+    if (!failure.startsWith("a marked")) await check(data);
+    expect(api.save).not.toHaveBeenCalled();
+  },
+);
+
+it.each([
+  undefined,
+  "",
+  "http://relay.example.invalid",
+  "https://relay.example.invalid/",
+  "https://relay.example.invalid/else",
+  "https://someone@relay.example.invalid",
+  "relay.example.invalid",
+])("without a proper address for the relay nothing is asked (%s)", async (value) => {
+  vi.stubEnv("EGGHEAD_CUSTOMER_IO_RELAY_URL", value);
+  await POST(signed(preferences));
+  const payload = api.send.mock.calls[0]?.[0].data.payload;
+  await expect(checkPreference(payload)).rejects.toThrow(/^Preference check failed$/);
+  expect(api.fetch).not.toHaveBeenCalled();
+});
+
 it("preserves contact case on lookup and distinguishes a missing profile from mail enabled", async () => {
   api.fetch
     .mockResolvedValueOnce(new Response(null, { status: 404 }))
@@ -437,7 +474,7 @@ it("preserves contact case on lookup and distinguishes a missing profile from ma
   const mixed = "co_MixedCase";
   await POST(signed({ ...preferences, data: { identifiers: { ...data.identifiers, id: mixed } } }));
   expect(await checkPreference(api.send.mock.calls[0]?.[0].data.payload)).toBe("missing");
-  expect(String(api.fetch.mock.calls[0]?.[0])).toContain("/" + mixed + "/attributes");
+  expect(api.fetch.mock.calls[0]).toEqual([{ person: { id: mixed, by: "contact" } }]);
   expect(api.alarm).toHaveBeenCalledExactlyOnceWith(
     expect.stringContaining("marketing-report-identity event=test-notice"),
   );
@@ -698,9 +735,7 @@ it("checks the reported profile even when the contact returns a different enable
   api.save.mockResolvedValueOnce("conflict");
   await POST(signed(preferences));
   expect(await checkPreference(api.send.mock.calls[0]?.[0].data.payload)).toBe("conflict");
-  expect(String(api.fetch.mock.calls[1]?.[0])).toContain(
-    "/" + profile + "/attributes?id_type=cio_id",
-  );
+  expect(api.fetch.mock.calls[1]).toEqual([{ person: { id: profile, by: "cio" } }]);
   expect(api.save).toHaveBeenCalledWith(
     {},
     expect.objectContaining({ profiles: [profile, "other"] }),

@@ -1,4 +1,5 @@
 import { normalizeSuppressionEmail } from "@egghead/core/erasure-suppression";
+import { getVercelOidcToken } from "@vercel/oidc";
 import { z } from "zod";
 import { deliveryEnabled } from "../marketing/delivery-request";
 import { mapInOrder } from "../subscriptions/grants/in-order";
@@ -63,27 +64,84 @@ const preferences = z.object({
     .optional(),
 });
 
-async function readCustomer(path: string, forStop = false): Promise<unknown> {
-  const key = process.env["CUSTOMERIO_APP_API_KEY"];
-  if (!(forStop ? deliveryEnabled() : reportsEnabled()) || !key?.trim())
-    throw new Error("Reader unavailable");
-  const response = await fetch("https://api.customer.io/v1/customers" + path, {
-    headers: { Authorization: "Bearer " + key },
+function relayUrl(path: RelayCall["path"]) {
+  const address = process.env["EGGHEAD_CUSTOMER_IO_RELAY_URL"] ?? "";
+  if (!URL.canParse(address)) return null;
+  const { origin, protocol } = new URL(address);
+  return protocol === "https:" && address === origin ? origin + path : null;
+}
+
+type RelayCall =
+  | { path: "/find"; body: { email: string } }
+  | { path: "/person"; body: { id: string; by: "contact" | "cio" } }
+  | { path: "/stop"; body: { cio: string } };
+
+/** Ask Customer.io through the relay, which holds the key. Only an answer that
+ * the relay marks came from Customer.io. Without the mark even a 404 is a
+ * failure: read as "nobody has this profile", it would lose an unsubscribe. */
+async function askRelay({ path, body }: RelayCall) {
+  const url = relayUrl(path);
+  if (!url) throw new Error("Relay unavailable");
+  const response = await fetch(url, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: "Bearer " + (await getVercelOidcToken()),
+    },
+    body: JSON.stringify(body),
     redirect: "error",
     cache: "no-store",
-    signal: AbortSignal.timeout(5000),
+    signal: AbortSignal.timeout(8000),
   });
-  if (response.status === 404) return null;
+  if (response.headers.has("x-customer-io-relay")) return response;
+  if (response.status === 429 && (await response.text()) === '{"error":"day"}')
+    console.error("marketing_relay count=1 alert=marketing-relay-day-limit");
+  throw new Error("Relay unavailable");
+}
+
+type ReadCall = Exclude<RelayCall, { path: "/stop" }>;
+
+async function readAnswer(call: ReadCall): Promise<unknown> {
+  const response = await askRelay(call);
+  // A search without a match is an empty list, never a 404.
+  if (response.status === 404 && call.path === "/person") return null;
   if (response.status !== 200) throw new Error("Profile read unavailable");
   return response.json();
+}
+
+async function readCustomer(call: ReadCall, forStop = false) {
+  if (!(forStop ? deliveryEnabled() : reportsEnabled())) throw new Error("Reader unavailable");
+  return readAnswer(call);
+}
+
+/** Whether a profile we know is found by its address and by both its numbers.
+ * Reads only, and needs neither switch. */
+export async function checkProfile(known: { email: string; contact: string; cio: string }) {
+  const hits = results.parse(
+    await readAnswer({ path: "/find", body: { email: known.email } }),
+  ).results;
+  if (!hits.some((hit) => hit.cio_id === known.cio)) return "not-found-by-address";
+  const isKnown = async (body: { id: string; by: "contact" | "cio" }) => {
+    const answer = await readAnswer({ path: "/person", body });
+    if (answer === null) return false;
+    const found = z.object({ customer }).parse(answer).customer;
+    return (
+      reportId(found.identifiers?.cio_id, found.attributes.cio_id, found.cio_id) === known.cio &&
+      reportId(found.identifiers?.id, found.id) === known.contact
+    );
+  };
+  if (!(await isKnown({ id: known.contact, by: "contact" }))) return "not-found-by-contact";
+  if (!(await isKnown({ id: known.cio, by: "cio" }))) return "not-found-by-number";
+  return "works";
 }
 
 async function profile(id: string, providerId: boolean): Promise<z.infer<typeof customer> | null> {
   if (!id) return null;
   if (!reportId(id)) throw new Error("Invalid profile");
-  const result = await readCustomer(
-    "/" + encodeURIComponent(id) + "/attributes" + (providerId ? "?id_type=cio_id" : ""),
-  );
+  const result = await readCustomer({
+    path: "/person",
+    body: { id, by: providerId ? "cio" : "contact" },
+  });
   if (result === null) return null;
   const found = z.object({ customer }).parse(result).customer;
   return {
@@ -100,8 +158,7 @@ async function profile(id: string, providerId: boolean): Promise<z.infer<typeof 
 
 async function byEmail([email, ...others]: string[]): Promise<z.infer<typeof customer> | null> {
   if (!email) return null;
-  const result = await readCustomer("?email=" + encodeURIComponent(email));
-  if (result === null) return byEmail(others);
+  const result = await readCustomer({ path: "/find", body: { email } });
   const list = results.parse(result).results;
   if (list.length > 1) throw new Error("Ambiguous address");
   const match = list[0];
@@ -216,10 +273,7 @@ function oneValue(values: (string | null | undefined)[]) {
 
 export async function deliveryProfile(id: string, by: "contact" | "cio") {
   if (!reportId(id)) throw new Error("Missing identifier");
-  const response = await readCustomer(
-    "/" + encodeURIComponent(id) + "/attributes" + (by === "cio" ? "?id_type=cio_id" : ""),
-    true,
-  );
+  const response = await readCustomer({ path: "/person", body: { id, by } }, true);
   if (response === null) return null;
   const found = z.object({ customer }).parse(response).customer;
   const { identifiers, attributes } = found;
@@ -255,32 +309,17 @@ export type DeliveryProfile = NonNullable<Awaited<ReturnType<typeof deliveryProf
 export async function deliveryProfilesByEmail(email: string) {
   const spellings = [...new Set([email, normalizeSuppressionEmail(email)])];
   const groups = await mapInOrder(spellings, async (spelling) => {
-    const result = await readCustomer("?email=" + encodeURIComponent(spelling), true);
+    const result = await readCustomer({ path: "/find", body: { email: spelling } }, true);
     return results.parse(result).results.map((row) => profileNumber.parse(row.cio_id));
   });
   return [...new Set(groups.flat())];
 }
 
-// Track v1 requires the cio_ prefix for a provider number. No other
-// identifier goes in the path or body, even when a profile is missing.
+// Only the provider number goes to the relay. It fixes the rest of the update,
+// so a stop can neither create nor change a profile in any other way.
 export async function markStopped(person: DeliveryProfile) {
-  const site = process.env["CUSTOMERIO_TRACK_SITE_ID"];
-  const key = process.env["CUSTOMERIO_TRACK_API_KEY"];
-  if (!deliveryEnabled() || !site?.trim() || !key?.trim() || person.marked)
-    throw new Error("Update unavailable");
-  const response = await fetch(
-    "https://track.customer.io/api/v1/customers/cio_" + profileNumber.parse(person.cioId),
-    {
-      method: "PUT",
-      redirect: "error",
-      cache: "no-store",
-      signal: AbortSignal.timeout(5000),
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: "Basic " + Buffer.from(site + ":" + key).toString("base64"),
-      },
-      body: JSON.stringify({ unsubscribed: true, _update: true }),
-    },
-  );
+  if (!deliveryEnabled() || person.marked) throw new Error("Update unavailable");
+  const cio = profileNumber.parse(person.cioId);
+  const response = await askRelay({ path: "/stop", body: { cio } });
   if (response.status !== 200) throw new Error("Update unavailable");
 }
