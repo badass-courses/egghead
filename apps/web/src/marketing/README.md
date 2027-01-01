@@ -285,8 +285,9 @@ After `not-found`, `found` or `unclear`, repair what was settled since the last
 line with `reads=works`:
 
 1. Get the check to work, with a real stop proven.
-2. Switch delivery on. While it's off, nobody takes the events of the next step,
-   and they don't come back.
+2. Switch both on. While delivery is off, nobody takes the events of the next
+   step, and they don't come back. While the receiver is off, new preference
+   reports don't come in.
 3. Send the event `egghead/marketing.deliver` in Inngest with
    `{ "refusalId": "<row>" }` for every row logged as
    `marketing_delivery missing_member_profile=1`. The job reads the profile again
