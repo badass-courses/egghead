@@ -79,6 +79,7 @@ const { proSeatCents, PRO_PRODUCT } = await import("../apps/web/src/subscription
 const { parseRailsUserId } = await import("../apps/web/src/signup/legacy-identity-index");
 const { checkoutAnnouncer, handleCheckoutSessionCompleted } =
   await import("../apps/web/src/inngest/stripe-subscription");
+const { linkCodeIn } = await import("../apps/web/src/signup/link-code");
 const { welcomeAnnouncedSignup } = await import("../apps/web/src/signup/native-signup-welcome");
 const { hasCheckoutReceipt, reportCheckoutFailure } =
   await import("../apps/web/src/subscriptions/checkout-receipts");
@@ -3912,7 +3913,7 @@ for (const days of [4, 400])
       const restarted: string[] = [];
       const outcome = await continueSignupCheckout(
         {
-          linkToken: new URL(plan.url).searchParams.get("t"),
+          linkToken: linkCodeIn(new URL(plan.url).hash),
           selection: {
             plan: "monthly",
             country: "US",

@@ -6,6 +6,7 @@ import { AUTH_QUERY_FINGERPRINTS } from "../db/auth-query-fingerprints";
 import { SIGNIN_LINK_TTL_MS, signInLinksAvailable } from "../signup/signin-link";
 import type { TeamInvitePayload } from "./team-invite-token";
 import { teamWritesAllowed } from "./write-policy";
+import { withLinkCode } from "../signup/link-code";
 
 /**
  * Invitee sign-in (team seats, slice 4): a first-time invitee has no CB user,
@@ -116,9 +117,7 @@ export function teamInvitePath(inviteToken: string) {
 }
 
 /** The emailed link: a GET page with a button, so a mail scanner's fetch
- * cannot burn it. The secret rides in the query; the click POSTs both. */
+ * cannot burn it. The secret rides behind the `#`; the click POSTs both. */
 export function teamInviteJoinUrl(origin: string, inviteToken: string, secret: string) {
-  const url = new URL(`${teamInvitePath(inviteToken)}/join`, origin);
-  url.searchParams.set("t", secret);
-  return url.href;
+  return withLinkCode(new URL(`${teamInvitePath(inviteToken)}/join`, origin).href, secret);
 }

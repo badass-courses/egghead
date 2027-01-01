@@ -42,8 +42,8 @@ const nextConfig: NextConfig = {
           { key: "Pragma", value: "no-cache" },
         ],
       })),
-      // A sign-in link and a continue-to-checkout link carry their secret in ?t= too,
-      // for a button whose POST needs its Origin (the join link's note below).
+      // A sign-in link and a continue-to-checkout link sent before have their secret in ?t=
+      // too, for a button whose POST needs its Origin (the join link's note below).
       ...["/signin/link/:path*", "/signup/checkout"].map((source) => ({
         source,
         headers: [{ key: "Referrer-Policy", value: "strict-origin" }],
@@ -69,7 +69,7 @@ const nextConfig: NextConfig = {
           ],
         }),
       ),
-      // An invitee's join link carries its single-use secret in ?t=.
+      // An invitee's join link sent before has its single-use secret in ?t=.
       // strict-origin sends only the origin as Referer, never the path or
       // query, and keeps a real Origin on the join form's same-origin POST.
       // no-referrer would send Origin: null there, and the join route's

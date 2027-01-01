@@ -7,13 +7,9 @@ import {
 import { admitLoginOnlyRequest } from "../coursebuilder/login-only-response-floor";
 import { GET as authGet } from "../server/auth";
 import { ConsumedSignupLink, mintLoginOnlyTokenForConsumedLink } from "../server/login-only-token";
+import { parseSignInLinkSecret } from "./link-code";
 import { signInHop } from "./signin-hop";
-import {
-  oldAccountsBack,
-  parseSignInLinkSecret,
-  signInLinkNext,
-  signInLinksAvailable,
-} from "./signin-link";
+import { oldAccountsBack, signInLinkNext, signInLinksAvailable } from "./signin-link";
 import { runtimeSignInOrigin } from "./signin-origin";
 
 export const SIGNIN_LINK_FAILURE = "[signup] Sign-in link failed alert=signin-link-failed";

@@ -10,7 +10,7 @@ import {
   mintLoginOnlyTokenForClaimedInvite,
 } from "../server/login-only-token";
 import { signInHop } from "../signup/signin-hop";
-import { parseSignInLinkSecret } from "../signup/signin-link";
+import { parseSignInLinkSecret } from "../signup/link-code";
 import { runtimeSignInOrigin } from "../signup/signin-origin";
 import {
   claimTeamInviteSeat,

@@ -27,6 +27,7 @@ import { parseReport } from "../src/marketing/report";
 import { checkPreference, sealPreference } from "../src/marketing/report-preferences";
 import { mapInOrder } from "../src/subscriptions/grants/in-order";
 import { runDeliveryJob } from "./content/marketing-delivery-job";
+import { marked, relayCall, relaySettings } from "./content/marketing-relay";
 
 const session = vi.hoisted(() => ({ id: "member" }));
 const later = vi.hoisted((): Promise<unknown>[] => []);
@@ -85,9 +86,7 @@ beforeEach(async () => {
     EGGHEAD_MARKETING_HMAC_KEY: key,
     EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: "synthetic-block",
     CUSTOMERIO_WEBHOOK_SIGNING_KEY: signingKey,
-    CUSTOMERIO_APP_API_KEY: "synthetic-reader",
-    CUSTOMERIO_TRACK_SITE_ID: "site",
-    CUSTOMERIO_TRACK_API_KEY: "synthetic-writer",
+    ...relaySettings,
   }))
     vi.stubEnv(name, value);
   await admin.query(
@@ -125,19 +124,20 @@ function customerIo() {
   let unsubscribed = false;
   const identifiers = { id: contact, cio_id: "profile", email };
   const answer = async (url: string, init: RequestInit) => {
-    if (init.method === "PUT") {
-      unsubscribed = true;
-      return new Response(null, { status: 200 });
-    }
-    return new URL(url).searchParams.has("email")
-      ? Response.json({ results: [identifiers] })
-      : Response.json({
-          customer: {
-            identifiers,
-            unsubscribed,
-            attributes: { cio_subscription_preferences: preferences },
-          },
-        });
+    const call = relayCall(url, init);
+    if (call.stop) unsubscribed = true;
+    if (call.stop) return marked(Response.json({}));
+    return marked(
+      call.find
+        ? Response.json({ results: [{ cio_id: identifiers.cio_id }] })
+        : Response.json({
+            customer: {
+              identifiers,
+              unsubscribed,
+              attributes: { cio_subscription_preferences: preferences },
+            },
+          }),
+    );
   };
   vi.stubGlobal("fetch", vi.fn(answer));
 }

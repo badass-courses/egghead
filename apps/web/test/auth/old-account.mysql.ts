@@ -28,6 +28,7 @@ import {
   parseLegacyIdentityExport,
   planLegacyIdentityLoad,
 } from "../../src/signup/legacy-identity-load";
+import { linkCodeIn } from "../../src/signup/link-code";
 import { sealedAddressIn } from "../../src/signup/sealed-address";
 import { identityTokenIdentifiers } from "../../src/signup/native-signup-identifiers";
 import { markerRow } from "../../src/marketing/marker";
@@ -232,9 +233,7 @@ async function press(link = links.at(-1)) {
       headers: { origin: BASE, "content-type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({
         // An ordinary sign-in link has a token, and one of ours the sealed address.
-        ...(searchParams.has("t")
-          ? { t: searchParams.get("t") ?? "" }
-          : { a: sealedAddressIn(hash) ?? "" }),
+        ...(linkCodeIn(hash) ? { t: linkCodeIn(hash) ?? "" } : { a: sealedAddressIn(hash) ?? "" }),
         next: searchParams.get("next") ?? "",
       }),
     }),
