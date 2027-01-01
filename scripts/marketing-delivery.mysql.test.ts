@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { liftColumns, suppressionTable } from "./marketing-lift-fixture";
-import { closeEggheadDatabase } from "../apps/web/src/db/adapter";
+import { useSiteLogins } from "./marketing-logins";
 import { runDeliveryJob } from "../apps/web/test/content/marketing-delivery-job";
 import { readFileSync } from "node:fs";
 import { after, beforeEach, test } from "node:test";
@@ -9,6 +9,10 @@ import { ne } from "drizzle-orm";
 import mysql from "mysql2/promise";
 import { assertLocalDockerDatabaseUrl } from "../apps/web/src/db/local-docker";
 import { marketingOptOut as stops } from "../apps/web/src/db/marketing-opt-out";
+import {
+  closeMarketingListDatabase,
+  getMarketingListDatabase,
+} from "../apps/web/src/marketing/list-database";
 import { markerRow } from "../apps/web/src/marketing/marker";
 import { unsubscribe } from "../apps/web/src/marketing/page-choices";
 import { saveMarketingOptOut } from "../apps/web/src/marketing/opt-out";
@@ -28,10 +32,11 @@ assert.equal(assertLocalDockerDatabaseUrl(databaseUrl).database, "marketing_test
 const setup = await mysql.createConnection(databaseUrl);
 await setup.query("CREATE DATABASE marketing_delivery_test");
 await setup.end();
-process.env["DATABASE_URL"] = new URL("/marketing_delivery_test", databaseUrl).href;
-const pool = mysql.createPool(process.env["DATABASE_URL"]);
-after(closeEggheadDatabase);
-const db = drizzle(pool);
+const testUrl = new URL("/marketing_delivery_test", databaseUrl).href;
+const pool = mysql.createPool(testUrl);
+await useSiteLogins(pool, testUrl);
+const db = getMarketingListDatabase();
+after(closeMarketingListDatabase);
 after(() => pool.end());
 const key = "synthetic-marketing";
 const block = "synthetic-block";

@@ -1,6 +1,6 @@
 import { openLookup, sealLookup } from "./job-lookup";
 import { readPreference } from "../coursebuilder/customer-io";
-import { getEggheadDatabase } from "../db/adapter";
+import { getMarketingListDatabase } from "./list-database";
 import { marketingEnabled } from "./opt-out";
 import { reportAlert, reportsEnabled, type Report } from "./report";
 import { recordedReport, saveReport } from "./report-save";
@@ -29,7 +29,7 @@ export async function checkPreference(payload: string, after?: "recheck" | "awai
     if (current.status === "unchanged" && !after) return "awaiting-refusal";
     const result =
       current.status === "refused"
-        ? await saveReport(getEggheadDatabase(), current.report)
+        ? await saveReport(getMarketingListDatabase(), current.report)
         : "unchanged";
     if (result === "conflict-recheck") {
       reportAlert("conflict", report);
@@ -39,7 +39,9 @@ export async function checkPreference(payload: string, after?: "recheck" | "awai
       console.info("marketing_report count=1 partial_topics");
     if (current.status === "unchanged") {
       const expected = report.kind === "refusal" && after === "awaiting-refusal";
-      const prior = expected ? await recordedReport(getEggheadDatabase(), report.key) : undefined;
+      const prior = expected
+        ? await recordedReport(getMarketingListDatabase(), report.key)
+        : undefined;
       if (current.conflict || prior === "conflict") reportAlert("conflict", report);
       else if (expected && !prior) reportAlert("unsubscribe-unconfirmed", report);
       return prior ?? "unchanged";

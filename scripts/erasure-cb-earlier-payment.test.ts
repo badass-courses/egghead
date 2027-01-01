@@ -338,6 +338,111 @@ void test("a payment that never held anybody leaves no mark, and older purchases
   assert.equal(refundedSince.target.commitment, target.commitment);
 });
 
+/** Rails 17 was deleted, and has paid only by the old site. Others have the address since. */
+const besideNewer = async (
+  accounts: NonNullable<RailsFacts["newerRailsAccounts"]>,
+  { facts, stripe }: Pick<Case, "facts" | "stripe"> = {},
+  change?: (input: Awaited<ReturnType<typeof person>>) => void,
+) => {
+  const input = await person({
+    facts: {
+      firstDeletionStartedAt: ERASED,
+      lastDeletionCompletedAt: ERASED,
+      resolvedRailsUserId: null,
+      railsUserCount: 1 + accounts.length,
+      ownRailsUserId: "17",
+      newerRailsAccounts: accounts,
+      preAxiomBindings: [
+        {
+          railsUserId: "17",
+          optOutSource: "login",
+          scrambled: true,
+          namesClear: true,
+          canContact: false,
+          otherLiveUsers: accounts.length,
+        },
+      ],
+      ...facts,
+    },
+    ...(stripe ? { stripe } : {}),
+  });
+  for (const table of [
+    "MerchantCustomer",
+    "MerchantSubscription",
+    "Subscription",
+    "MerchantCharge",
+    "Purchase",
+  ])
+    input.snapshot[`egghead_${table}`] = [];
+  change?.(input);
+  const [candidate] = (await planFixture(input)).candidates;
+  assert.ok(candidate);
+  return candidate;
+};
+const unused = { railsUserId: "18", createdAt: "2026-06-01T00:00:42.000Z", neverUsed: true };
+
+void test("a newer account nobody ever used doesn't bring an earlier payment back", async () => {
+  const cleared = await besideNewer([unused]);
+  assert.equal(cleared.group, "delete");
+  assert.deepEqual(cleared.blockers, []);
+  assert.deepEqual(cleared.clearedDespiteEarlierPayment?.kinds, ["bought", "plan"]);
+  assert.deepEqual(cleared.newerRailsUserIds, ["18"], "still named");
+  const second = { ...unused, railsUserId: "19" };
+  assert.equal((await besideNewer([unused, second])).group, "delete", "two of them");
+
+  // The payment holds again as soon as one of them was used, or nobody knows.
+  const { neverUsed: _, ...unknown } = unused;
+  await sequence(
+    [[{ ...unused, neverUsed: false }], [unknown], [unused, { ...second, neverUsed: false }]],
+    async (accounts) => {
+      const held = await besideNewer(accounts);
+      assert.equal(held.group, "paid");
+      assert.deepEqual(held.blockers, ["paid"]);
+      assert.equal(held.clearedDespiteEarlierPayment, undefined);
+    },
+  );
+
+  // It answers for the payment alone.
+  const live = { createdAt: "2024-01-01T00:00:00.000Z", live: true };
+  const paid: [string, Pick<Case, "facts" | "stripe">][] = [
+    ["a plan that runs at Stripe", { stripe: { live: 1 } }],
+    ["a plan that runs in Rails", { facts: { subscriptions: [live] } }],
+    ["a running plan Rails only counted", { facts: { preAxiomLiveSubscriptions: 1 } }],
+    ["an open dispute", { stripe: { openDisputes: 1 } }],
+    ["a payment since the deletion", { stripe: { paidSinceErasure: true } }],
+    ["an open invoice", { stripe: { moneyInFlight: true } }],
+  ];
+  await sequence(paid, async ([name, more]) => {
+    const held = await besideNewer([unused], more);
+    assert.notEqual(held.group, "delete", name);
+    assert.deepEqual(held.blockers, ["paid"], name);
+  });
+  const others: [string, Pick<Case, "facts" | "stripe">, string][] = [
+    [
+      "an account from before the deletion",
+      { facts: { newerRailsAccounts: [{ ...unused, createdAt: "2026-05-31T23:59:59.000Z" }] } },
+      "newer_account_unclear",
+    ],
+    [
+      "a live account nobody named",
+      { facts: { newerRailsAccounts: [unused], preAxiomBindings: undefined } },
+      "newer_account_unclear",
+    ],
+    ["the facts are another account's", { facts: { ownRailsUserId: "20" } }, "binding_unclear"],
+  ];
+  await sequence(others, async ([name, more, reason]) => {
+    const held = await besideNewer([unused], more);
+    assert.equal(held.group, "held: unresolved coverage", name);
+    assert.deepEqual(held.blockers, [reason], name);
+  });
+  const usedHere = await besideNewer([unused], {}, (input) => {
+    input.snapshot["egghead_Session"] = [
+      { id: "s", userId: "synthetic", createdAt: "2026-01-01 00:00:00.000" },
+    ];
+  });
+  assert.notEqual(usedHere.group, "delete");
+});
+
 /** One plan payment at this time. */
 const planPaidAt = (iso: string): Case => ({
   stripe: { earlierCharges: [COURSE, { ...PLAN, at: time(iso) }] },
@@ -644,6 +749,10 @@ void test("invoices and payments that aren't over are read for whoever is about 
       JSON.stringify(unfinished),
     ),
   );
+  const beside = { facts: { newerRailsAccounts: [unused] } };
+  assert.deepEqual((await askStripe(beside)).lateReads, all, "beside an unused newer account");
+  const invoiced = { "invoices open": [{ id: "in_x", status: "open" }] };
+  assert.equal((await askStripe({ ...beside, unfinished: invoiced })).state.moneyInFlight, true);
   // Over, or left behind at a checkout: the person would have to start again.
   await sequence(
     ["succeeded", "canceled", "requires_payment_method", "requires_confirmation"],
@@ -670,6 +779,10 @@ void test("invoices and payments that aren't over are read for whoever is about 
     ["an open dispute", { disputes: [{ status: "under_review", customer: "cus_x" }] }],
     ["disputes nobody could read", { disputes: "fails" }],
     ["an incomplete answer", { facts: { coverage: "partial" } }],
+    [
+      "a newer account somebody used",
+      { facts: { newerRailsAccounts: [{ ...unused, neverUsed: false }] } },
+    ],
   ];
   await sequence(others, async ([name, input]) =>
     assert.deepEqual((await askStripe(input)).lateReads, [], name),
