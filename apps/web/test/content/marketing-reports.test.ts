@@ -754,7 +754,11 @@ it("checks the reported profile even when the contact returns a different enable
 });
 
 it.each([
-  ["no unsubscribe flag", { attributes: { cio_subscription_preferences: JSON.stringify(off) } }],
+  ["no unsubscribe flag", { attributes: {} }],
+  [
+    "no unsubscribe flag and one topic off",
+    { attributes: { cio_subscription_preferences: { topics: { topic_5: false } } } },
+  ],
   [
     "choices nobody can read",
     { unsubscribed: false, attributes: { cio_subscription_preferences: "{private" } },
@@ -769,6 +773,48 @@ it.each([
     readPreference(parseReport(Buffer.from(JSON.stringify(preferences)))),
   ).rejects.toThrow(/^(Missing unsubscribe flag|Unreadable choices)$/);
   await expect(checkPreference(payload)).rejects.toThrow(/^Preference check failed$/);
+  expect(api.save).not.toHaveBeenCalled();
+});
+
+it.each([{ channels: { email: false } }, { topics: { topic_5: false, topic_6: false } }])(
+  "saves a clear no from a profile without an unsubscribe flag (%j)",
+  async (setting) => {
+    api.fetch.mockImplementation(async () =>
+      Response.json({
+        customer: {
+          id: contact,
+          identifiers: { cio_id: profile },
+          attributes: { cio_subscription_preferences: JSON.stringify(setting) },
+        },
+      }),
+    );
+    await POST(signed(preferences));
+    expect(await checkPreference(api.send.mock.calls[0]?.[0].data.payload)).toBe("saved");
+    expect(api.save).toHaveBeenCalledOnce();
+  },
+);
+
+const unflagged = (id: string) => () =>
+  Response.json({ customer: { id: contact, identifiers: { cio_id: id }, attributes: {} } });
+
+it("saves one profile's no even if the other has no unsubscribe flag", async () => {
+  api.fetch
+    .mockImplementationOnce(async () => unflagged("other")())
+    .mockResolvedValueOnce(attributes(off));
+  api.save.mockResolvedValueOnce("conflict");
+  await POST(signed(preferences));
+  expect(await checkPreference(api.send.mock.calls[0]?.[0].data.payload)).toBe("conflict");
+  expect(api.save).toHaveBeenCalledOnce();
+});
+
+it("doesn't take two profiles for a yes if one has no unsubscribe flag", async () => {
+  api.fetch
+    .mockImplementationOnce(async () => unflagged("other")())
+    .mockResolvedValueOnce(attributes({}));
+  await POST(signed(preferences));
+  await expect(checkPreference(api.send.mock.calls[0]?.[0].data.payload)).rejects.toThrow(
+    /^Preference check failed$/,
+  );
   expect(api.save).not.toHaveBeenCalled();
 });
 

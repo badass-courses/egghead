@@ -1563,6 +1563,22 @@ void test("a stop that was closed by mistake goes through when its event is sent
   assert.deepEqual(writes, ["profile-A"]);
 });
 
+void test("a stop that settled on a wrong answer goes through when its event is sent again", async (t) => {
+  const person = { ...profile(), unsubscribed: true };
+  const { writes } = provider(t, [person]);
+  const work = await visit();
+  assert.equal((await runDeliveryJob(work, async () => {})).result, "delivered");
+  assert.ok(await delivered(work.refusalId));
+  assert.deepEqual(writes, []);
+  await pool.query(
+    "UPDATE egghead_MarketingOptOut SET refusedAt=refusedAt - INTERVAL 8 DAY WHERE kind<>'key'",
+  );
+  // In truth nobody had stopped this profile.
+  person.unsubscribed = false;
+  assert.equal((await runDeliveryJob(work, async () => {})).result, "delivered");
+  assert.deepEqual(writes, ["profile-A"]);
+});
+
 type Step = (call: ReturnType<typeof relayCall>) => boolean;
 const steps: Record<string, Step> = {
   "the contact": (call) => call.person?.by === "contact",

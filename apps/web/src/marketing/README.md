@@ -276,32 +276,30 @@ stops nobody unless all three identities agree.
     profile was still subscribed. Switch the receiver and delivery off.
   - `malformed`: the setting isn't a test address and two numbers.
 
-Before the receiver or delivery first goes on, and around every change of the key:
-
-1. Switch the receiver and delivery off.
-2. Change the key, and delete the old one.
-3. By hand in Customer.io, subscribe the test profile again and turn one topic
-   off, for example Announcements (5). A stop wipes the topics, so this is needed
-   every time.
-4. Start a new run of `marketing-relay-check` in Inngest. Never resume or rerun an
-   old one: it can hold answers from the old key. The log must say
-   `stop=seen topics=seen`. If it says `stop=accepted`, a first try had already
-   stopped the profile. Go back to step 3.
-5. Switch both on again.
+Before the receiver or delivery first goes on, and around every change of the key,
+both stay off until a real stop is proven: `stop=seen topics=seen`. The relay's own
+README has the steps, under "Prove a real stop" and "Change the key". Follow only
+those, so that there's one order.
 
 After `not-found`, `found` or `unclear`, repair what was settled since the last
-line with `reads=works`. First get the check to work. Then:
+line with `reads=works`:
 
-- **Stops:** send the event `egghead/marketing.deliver` in Inngest with
-  `{ "refusalId": "<row>" }` for every row logged as
-  `marketing_delivery missing_member_profile=1`. The job reads the profile again
-  and stops it if need be, no matter how old the row is or whether it's settled.
-- **Preference reports:** run the full comparison. One that found no profile saved
-  nothing and only raised `marketing-report-identity`.
+1. Get the check to work, with a real stop proven.
+2. Switch delivery on. While it's off, nobody takes the events of the next step,
+   and they don't come back.
+3. Send the event `egghead/marketing.deliver` in Inngest with
+   `{ "refusalId": "<row>" }` for every row logged as
+   `marketing_delivery missing_member_profile=1`. The job reads the profile again
+   and stops it if need be, no matter how old the row is or whether it's settled.
+4. Check that each of these runs ends in `delivered`. `ended` is fine too: that
+   refusal no longer applies. Look into every other answer.
+5. Run the full comparison for preference reports. One that found no profile saved
+   nothing and only raised `marketing-report-identity`.
 
-To take the relay away, first switch off the receiver and delivery here, as
-described below. Remove the check's setting last, or it raises its alarm every
-morning.
+To take the relay away, follow "Take it away" in the relay's README. It starts with
+the replacement, switches the receiver and delivery off as described below, and
+deletes the key at Customer.io as well as the relay. Remove the check's setting
+last, or it raises its alarm every morning.
 
 ## Mail links
 

@@ -174,10 +174,11 @@ function readChoices(raw: unknown): unknown {
 
 function choice(found: z.infer<typeof customer>) {
   const flags = [found.unsubscribed, found.attributes.unsubscribed];
-  if (flags.every((value) => value == null)) throw new Error("Missing unsubscribe flag");
   if (flags.some((value) => value === true || value === "true")) return "off";
+  // Without a flag only a clear "off" counts. Nothing else shows they want mail.
+  const unflagged = flags.every((value) => value == null);
   const raw = found.attributes.cio_subscription_preferences;
-  if (raw == null || raw === "") return "unchanged";
+  if (raw == null || raw === "") return unflagged ? "unclear" : "unchanged";
   const { channels, topics } = preferences.parse(readChoices(raw));
   if (channels?.email === false || channels?.email === "false") return "off";
   const count = [topics?.topic_5, topics?.topic_6].filter(
@@ -187,6 +188,7 @@ function choice(found: z.infer<typeof customer>) {
     (value) => value === true || value === "true",
   );
   if (count === 2 && !otherTopicOn) return "off";
+  if (unflagged) return "unclear";
   return count ? "partial" : "unchanged";
 }
 
@@ -237,6 +239,8 @@ export async function readPreference(report: Report) {
     new Set(addresses.map(normalizeSuppressionEmail)).size > 1;
   const partial = checks.some((check) => check.choice === "partial");
   if (!checks.some((check) => check.choice === "off")) {
+    if (checks.some((check) => check.choice === "unclear"))
+      throw new Error("Missing unsubscribe flag");
     return { status: "unchanged", conflict, partial } as const;
   }
   return {
