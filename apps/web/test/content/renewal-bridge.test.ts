@@ -259,8 +259,13 @@ it("a log line that fails breaks no page and changes no answer", async () => {
   expect(await hasCourse()).toBe(true);
   db.failure = null;
   at(120);
+  says(renewed);
+  expect(await granted()).toBe(true);
+  // Without a key there is no question. That's a no, and the yes from before doesn't stay.
+  at(140);
   vi.stubEnv("SUBSCRIPTION_STRIPE_READ_KEY", "");
   vi.stubEnv("STRIPE_SECRET_TOKEN", "");
+  expect(await granted()).toBe(false);
   expect(await hasCourse()).toBe(true);
 });
 
