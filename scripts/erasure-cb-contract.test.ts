@@ -143,7 +143,8 @@ void test("all recursive migration and scripts/sql CREATEs have explicit erasure
   // 21: egghead_OldAddress, paths of lessons and courses only. Both columns start with a slash and
   // can't hold an @ (apps/web/src/routing/old-address.ts), so no row equals an id or an address.
   // 22: egghead_MarketingSavedChoice. No writer until erasure follows refusalId.
-  assert.equal(result.tables, 22);
+  // 23: egghead_MarketingDeliveryLink, deleted by block hash or contact hash.
+  assert.equal(result.tables, 23);
   assert.ok(result.files >= 10);
 });
 /** Every place a source file adds an email change, up to the end of the statement. */

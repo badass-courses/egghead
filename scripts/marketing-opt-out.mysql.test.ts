@@ -687,6 +687,18 @@ void test("after a move an address-only click follows the last holder until rele
   assert.equal((await all()).filter((r) => r.identifier === "held").length, 1);
 });
 
+void test("a lift alone never permits marketing mail", async () => {
+  const email = "typed-lift@example.invalid";
+  const userId = "typed-lift";
+  await pool.execute("INSERT INTO egghead_User (id,email) VALUES (?,?)", [userId, email]);
+  const candidate = { ...noLinks, userId, email };
+  assert.equal(await maySendMarketing(candidate), true);
+  await pool.execute("INSERT INTO egghead_ErasureSuppression VALUES (?,NOW())", [
+    await suppressionHmac(email, key),
+  ]);
+  assert.equal(await maySendMarketing(candidate), false);
+});
+
 void test("an address block leaves a live member and their profile protected only from their arrival", async () => {
   const email = "lifted-again@example.invalid";
   const hash = await suppressionHmac(email, key);

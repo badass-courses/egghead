@@ -622,6 +622,24 @@ void test("comparison knows our own page and the link of a report, and still cou
     refusedAt: new Date(),
     cioIds: ["linked"],
   });
+  await saveMarketingOptOut(db, {
+    source: "old-mail-contact",
+    eventId: "old-link",
+    refusedAt: new Date(),
+    contactGuids: ["co_old"],
+  });
+  await saveMarketingOptOut(db, {
+    source: "old-mail-address",
+    eventId: "old-form",
+    refusedAt: new Date(),
+    email: "old-form@example.invalid",
+  });
+  await saveMarketingOptOut(db, {
+    source: "old-mail-typed",
+    eventId: "old-typed",
+    refusedAt: new Date(),
+    email: "typed@example.invalid",
+  });
   const known = await compare();
   assert.equal(known.exit, 0, known.output);
   assert.equal(known.result["unexplained"], 0);
