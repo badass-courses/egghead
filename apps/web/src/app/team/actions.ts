@@ -29,6 +29,7 @@ import {
   verifyTeamInviteToken,
 } from "../../subscriptions/team-invite-token";
 import { emailScopedInvite, teamInviteSignInAvailable } from "../../subscriptions/team-invite-link";
+import { TEAM_OWNER_SEES } from "../../subscriptions/team-owner-sees";
 import { runtimeSignInOrigin } from "../../signup/signin-origin";
 import {
   deferTeamInviteSignIn,
@@ -194,8 +195,8 @@ export async function inviteTeamMember(formData: FormData) {
       from: getEnv("POSTMARK_FROM_EMAIL") ?? "egghead development <no-reply@egghead.local>",
       to: email.data,
       subject: "Join your egghead team",
-      text: `You've been invited to an egghead team membership. Sign in with this email address and accept your seat: ${inviteUrl}`,
-      html: `<p>You've been invited to an egghead team membership.</p><p><a href="${inviteUrl}">Accept your team seat</a></p><p>Sign in with the email address that received this invitation.</p>`,
+      text: `You've been invited to an egghead team membership. ${TEAM_OWNER_SEES} Sign in with this email address and accept your seat: ${inviteUrl}`,
+      html: `<p>You've been invited to an egghead team membership.</p><p>${TEAM_OWNER_SEES}</p><p><a href="${inviteUrl}">Accept your team seat</a></p><p>Sign in with the email address that received this invitation.</p>`,
     });
   } catch {
     redirect("/team?error=invite-email-failed");

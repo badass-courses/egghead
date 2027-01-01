@@ -49,6 +49,10 @@ changes ownership at checkout.
   the cancel flow. With the production writer every portal session names a pinned profile and
   none uses the account default; without the writer, Manage opens on the account default and
   cancel is refused.
+- The team invitation page, the page an emailed join link opens and the invitation email say what
+  the team's owner can see, before the button or link. The profile says it to everybody with a seat
+  on somebody else's team. All four use `TEAM_OWNER_SEES`. An owner isn't told about themselves
+  (render tests: `team-invite-signin`, `profile-past-due`).
 - The owner of an adopted Rails team opens billing through the builder's `adopted-portal`
   action. Web requires an `adopted` handover record and the renewal resolver naming this user
   as the one owner, and refuses a banned user. The builder requires CourseBuilder to own the

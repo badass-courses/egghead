@@ -17,6 +17,7 @@ import {
   emailScopedInvite,
   teamInviteSignInAvailable,
 } from "../../../../subscriptions/team-invite-link";
+import { TEAM_OWNER_SEES } from "../../../../subscriptions/team-owner-sees";
 import { NavAccountFollows } from "../../../nav-account-follows";
 import { acceptTeamInvite, requestTeamInviteSignIn } from "../../actions";
 
@@ -249,6 +250,12 @@ async function TeamInviteContent({
           >
             This invite link isn’t tied to an email address. Sign in with your egghead account, or
             ask the team owner to invite your email address.
+          </p>
+        ) : null}
+
+        {currentUser?.id !== inviteDetails.ownerId ? (
+          <p className="text-pretty text-center text-sm font-semibold text-muted-foreground">
+            {TEAM_OWNER_SEES}
           </p>
         ) : null}
 

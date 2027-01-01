@@ -2,6 +2,7 @@
 
 import type { ReactNode } from "react";
 import { linkCodeIn, parseSignInLinkSecret } from "../../../../../signup/link-code";
+import { TEAM_OWNER_SEES } from "../../../../../subscriptions/team-owner-sees";
 import { CheckingLink, useLinkHash } from "../../../../link-hash";
 
 export function JoinButton({
@@ -12,7 +13,8 @@ export function JoinButton({
   readonly secret: string;
 }) {
   return (
-    <form action="/team/invite/join" method="post">
+    <form action="/team/invite/join" className="grid gap-4" method="post">
+      <p className="text-pretty text-sm font-semibold text-muted-foreground">{TEAM_OWNER_SEES}</p>
       <input name="t" type="hidden" value={secret} />
       <input name="invite" type="hidden" value={invite} />
       <button

@@ -81,6 +81,8 @@ export type TeamInviteDetails = TeamMembershipAccess & {
   totalSeats: number;
 };
 
+/** The team this person has a seat on. Somebody else's team comes before one they own, so that
+ * an owner with a seat on both still learns what the other owner can see. */
 export async function getTeamMembershipForUser(
   userId: string,
 ): Promise<TeamMembershipAccess | null> {
@@ -112,21 +114,24 @@ export async function getTeamMembershipForUser(
       inArray(subscription.status, CURRENT_SUBSCRIPTION_STATUSES),
     ),
   });
-  const teamSubscription = subscriptions.find((candidate) => {
+  const teams = subscriptions.flatMap((candidate) => {
     const fields = teamSubscriptionFieldsSchema.safeParse(candidate.fields);
-    return fields.success && isTeamSubscription(candidate.fields);
+    return fields.success && isTeamSubscription(candidate.fields)
+      ? [{ teamSubscription: candidate, ownerId: fields.data.ownerId }]
+      : [];
   });
-  const fields = teamSubscriptionFieldsSchema.safeParse(teamSubscription?.fields);
-  if (!teamSubscription || !fields.success) return null;
+  const found = teams.find(({ ownerId }) => ownerId !== userId) ?? teams[0];
+  if (!found) return null;
+  const { teamSubscription, ownerId } = found;
 
   const [owner, product] = await Promise.all([
-    adapter.getUserById(fields.data.ownerId),
+    adapter.getUserById(ownerId),
     db.query.products.findFirst({ where: eq(products.id, teamSubscription.productId) }),
   ]);
 
   return {
     ownerEmail: owner?.email ?? null,
-    ownerId: fields.data.ownerId,
+    ownerId,
     ownerName: owner?.name ?? null,
     productName: product?.name ?? "egghead team membership",
     subscriptionId: teamSubscription.id,

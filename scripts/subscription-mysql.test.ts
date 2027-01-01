@@ -126,6 +126,7 @@ const getCurrentSubscriptionForUser = readAtNow(subscriptionStatus.getCurrentSub
 const getBillingSubscriptionForUser = readAtNow(subscriptionStatus.getBillingSubscriptionForUser);
 const getOwnedTeamSubscription = readAtNow(subscriptionTeam.getOwnedTeamSubscription);
 const getTeamInviteDetails = readAtNow(subscriptionTeam.getTeamInviteDetails);
+const getTeamMembershipForUser = readAtNow(subscriptionTeam.getTeamMembershipForUser);
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -652,6 +653,57 @@ await test("a legacy team over capacity can confirm the roster before its first 
   assert.deepEqual(await activeGrantUsers(seeded), [owner, keep].toSorted());
   assert.equal((await getOwnedTeamSubscription(owner))?.capacityReviewRequired, false);
   assert.equal((await store.prepareReduction(selection)).status, "invalid-selection");
+});
+
+await test("a team owner with a seat on somebody else's team reads that team, whichever came first", async () => {
+  const people = { boss: `seat-boss-${RUN}`, first: `seat-a-${RUN}`, second: `seat-b-${RUN}` };
+  await pool.query(`INSERT INTO egghead_User (id, email) VALUES ?`, [
+    Object.values(people).map((id) => [id, `${id}@example.test`]),
+  ]);
+  const team = async (assigned: string[], event: string) => {
+    const seeded = await seed({ seats: 3, assigned });
+    const paid = billing(seeded, { seats: 3, event: { id: event, createdAt: 100 } });
+    assert.equal((await reconcileAs(paid)).status, "applied");
+    return seeded.subscriptionId;
+  };
+  await team([people.first], "evt_own_first");
+  const others = await team([people.boss, people.first, people.second], "evt_others");
+  const own = await team([people.second], "evt_own_second");
+  assert.equal((await getTeamMembershipForUser(people.first))?.ownerId, people.boss);
+  assert.equal((await getTeamMembershipForUser(people.second))?.subscriptionId, others);
+  // Without a seat elsewhere it's their own.
+  await store.removeSeat({ subscriptionId: others, ownerId: people.boss, userId: people.second });
+  assert.equal((await getTeamMembershipForUser(people.second))?.subscriptionId, own);
+});
+
+await test("somebody who left a team and came back joined on the day they came back", async () => {
+  const [owner, member] = [`back-owner-${RUN}`, `back-member-${RUN}`];
+  await pool.query(`INSERT INTO egghead_User (id, email) VALUES ?`, [
+    [owner, member].map((id) => [id, `${id}@example.test`]),
+  ]);
+  const seeded = await seed({ seats: 3, assigned: [owner, member] });
+  const seat = { subscriptionId: seeded.subscriptionId, ownerId: owner, userId: member };
+  await pool.query(
+    `INSERT INTO egghead_OrganizationMembership (id, organizationId, invitedById, userId, createdAt) VALUES ?`,
+    [
+      [owner, member].map((id) => [
+        `first-${id}`,
+        seeded.organizationId,
+        owner,
+        id,
+        new Date(NOW - 9 * DAY_MS),
+      ]),
+    ],
+  );
+  const joined = async () =>
+    (await getOwnedTeamSubscription(owner))?.members
+      .find(({ userId }) => userId === member)
+      ?.joinedAt.getTime();
+  assert.equal(await joined(), NOW - 1000);
+  assert.equal((await store.removeSeat(seat)).status, "removed");
+  assert.equal(await joined(), undefined);
+  assert.equal((await store.assignSeat(seat)).status, "assigned");
+  assert.equal(await joined(), NOW);
 });
 
 await test("a legacy row's owner page reads every grant, so it agrees with the seat writer", async () => {
