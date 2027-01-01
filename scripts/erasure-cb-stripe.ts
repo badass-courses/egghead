@@ -137,6 +137,12 @@ function transientGuestFailure(cause: GuestFailureCause): boolean {
     (cause.code === "http" && cause.status >= 500)
   );
 }
+const hasUnknownShape = (error: unknown): boolean =>
+  ["BOUNDARY_DATA_INVALID", "JSON_INVALID"].includes(errorCode(error));
+/** A guest page that can't be read because of a 5xx only leaves the charges unchecked. */
+const stopsTheRun = (error: unknown): boolean =>
+  hasUnknownShape(error) ||
+  (isRunLevelStripeFailure(error) && !transientGuestFailure(guestFailureCause(error)));
 // initial --full--> ready(cursor); ready --delta--> ready(cursor).
 // Page retries keep the cursor; exhausted failure is terminal unavailable.
 export type GuestLedger = {
@@ -201,7 +207,11 @@ export async function readStripe(input: {
   http?: typeof fetch;
   wait?: (ms: number) => Promise<void>;
   guestLedger?: GuestLedger;
+  /** How many stretches of time the first guest scan reads side by side. */
+  guestWindows?: number;
 }): Promise<StripeEvidence> {
+  const windows = input.guestWindows ?? 1;
+  if (!Number.isInteger(windows) || windows < 1) refuse("INVALID_GUEST_WINDOWS");
   const http = input.http ?? fetch;
   const wait =
     input.wait ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
@@ -257,12 +267,29 @@ export async function readStripe(input: {
     if (refresh) ledger.deltaScans++;
     else ledger.fullScans++;
     let pagesRead = 0;
-    let pageStarted = start;
+    // A charge keeps its date, so it is in exactly one stretch. The last one has no end:
+    // what is paid while we read belongs to it.
+    type Stretch = { from: number; until?: number; pageStarted: number };
+    const count = refresh ? 1 : windows;
+    const length = Math.ceil((cursorSeconds - since) / count);
+    const stretches: Stretch[] =
+      length < 1
+        ? [{ from: since, pageStarted: start }]
+        : Array.from({ length: count }, (_, index) => ({
+            from: since + index * length,
+            ...(index + 1 < count ? { until: since + (index + 1) * length } : {}),
+            pageStarted: start,
+          }));
+    // The first failure stops the others at their next page. It is also the one that
+    // counts, unless a request still under way fails in a way that has to stop the run.
+    let failed: { error: unknown; pageMs: number; stopsRun: boolean } | undefined;
     const guestPage = async (
+      stretch: Stretch,
       params: URLSearchParams,
       attempt = 0,
     ): Promise<z.infer<typeof chargePage>> => {
-      pageStarted = performance.now();
+      const pageStarted = performance.now();
+      stretch.pageStarted = pageStarted;
       let outcome:
         | { kind: "page"; page: z.infer<typeof chargePage> }
         | { kind: "failure"; error: unknown };
@@ -276,21 +303,24 @@ export async function readStripe(input: {
       if (outcome.kind === "page") return outcome.page;
       if (attempt < 3 && transientGuestFailure(guestFailureCause(outcome.error))) {
         await wait(250 * 2 ** attempt);
-        return guestPage(params, attempt + 1);
+        return guestPage(stretch, params, attempt + 1);
       }
       throw outcome.error;
     };
     try {
-      const pages = async (cursor: string): Promise<void> => {
+      const pages = async (stretch: Stretch, cursor: string): Promise<void> => {
+        if (failed) return;
+        const { from, until } = stretch;
         const params = new URLSearchParams({
           limit: "100",
-          "created[gte]": String(since),
+          "created[gte]": String(from),
+          ...(until === undefined ? {} : { "created[lt]": String(until) }),
           "expand[]": "data.invoice",
         });
         if (cursor) params.set("starting_after", cursor);
-        const page = await guestPage(params);
+        const page = await guestPage(stretch, params);
         await sequence(page.data, async (charge) => {
-          if (charge.created < since || charge.customer) return;
+          if (charge.created < from || charge.customer) return;
           if (ledger.seen.has(charge.id)) {
             // Scans overlap, and a pending charge can settle in between. The newer copy counts.
             for (const [id, held] of ledger.matches)
@@ -328,23 +358,32 @@ export async function readStripe(input: {
           const next = page.data.at(-1)?.id;
           if (!next || next === cursor) refuse("STRIPE_PAGINATION_INVALID");
           pagesRead++;
-          ledger.maxPageMs = Math.max(ledger.maxPageMs, performance.now() - pageStarted);
-          await pages(next);
+          ledger.maxPageMs = Math.max(ledger.maxPageMs, performance.now() - stretch.pageStarted);
+          await pages(stretch, next);
         } else {
           pagesRead++;
-          ledger.maxPageMs = Math.max(ledger.maxPageMs, performance.now() - pageStarted);
+          ledger.maxPageMs = Math.max(ledger.maxPageMs, performance.now() - stretch.pageStarted);
         }
       };
-      await pages("");
+      await Promise.all(
+        stretches.map(async (stretch) => {
+          try {
+            await pages(stretch, "");
+          } catch (error) {
+            const stopsRun = stopsTheRun(error);
+            if (!failed || (stopsRun && !failed.stopsRun))
+              failed = { error, pageMs: performance.now() - stretch.pageStarted, stopsRun };
+          }
+        }),
+      );
+      if (failed) throw failed.error;
       ledger.state = { kind: "ready", cursorSeconds };
     } catch (error) {
-      if (["BOUNDARY_DATA_INVALID", "JSON_INVALID"].includes(errorCode(error)))
-        refuse("STRIPE_GUEST_SHAPE_INVALID");
+      if (hasUnknownShape(error)) refuse("STRIPE_GUEST_SHAPE_INVALID");
       const cause = guestFailureCause(error);
-      // Guest GET-only 5xx exhaustion is incomplete coverage. Customer reads
-      // still use the unchanged run-level predicate and never enter this retry.
-      if (isRunLevelStripeFailure(error) && !transientGuestFailure(cause)) throw error;
-      const failingPageMs = performance.now() - pageStarted;
+      // Customer reads still use the unchanged run-level predicate and never enter this retry.
+      if (stopsTheRun(error)) throw error;
+      const failingPageMs = failed?.pageMs ?? performance.now() - start;
       ledger.maxPageMs = Math.max(ledger.maxPageMs, failingPageMs);
       ledger.state = {
         kind: "unavailable",
