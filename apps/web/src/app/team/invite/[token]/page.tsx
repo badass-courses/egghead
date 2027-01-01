@@ -17,6 +17,7 @@ import {
   emailScopedInvite,
   teamInviteSignInAvailable,
 } from "../../../../subscriptions/team-invite-link";
+import { TEAM_OWNER_SEES } from "../../../../subscriptions/team-owner-sees";
 import { NavAccountFollows } from "../../../nav-account-follows";
 import { acceptTeamInvite, requestTeamInviteSignIn } from "../../actions";
 
@@ -42,13 +43,13 @@ function invitePath(token: string) {
   return `/team/invite/${encodeURIComponent(token)}`;
 }
 
-function TeamAdminContact({ email, name }: { email: string | null; name: string | null }) {
+function TeamOwnerContact({ email, name }: { email: string | null; name: string | null }) {
   if (!email && !name) return null;
 
   return (
     <div className="rounded-2xl border border-border-strong bg-well px-5 py-4 text-left shadow-well">
-      <p className="text-xs font-black uppercase tracking-wide text-muted-foreground">Team admin</p>
-      <p className="mt-1 font-extrabold">{name?.trim() || "Team owner"}</p>
+      <p className="text-xs font-black uppercase tracking-wide text-muted-foreground">Team owner</p>
+      {name?.trim() ? <p className="mt-1 font-extrabold">{name.trim()}</p> : null}
       {email ? (
         <a
           className="mt-0.5 block break-words text-sm font-semibold text-muted-foreground underline decoration-border-strong underline-offset-4 hover:text-foreground"
@@ -89,7 +90,7 @@ function InviteMessage({
           <h1 className="mt-2 text-balance text-4xl font-black tracking-tight">{title}</h1>
           <p className="mt-3 text-pretty font-semibold text-muted-foreground">{description}</p>
         </div>
-        <TeamAdminContact email={ownerEmail} name={ownerName} />
+        <TeamOwnerContact email={ownerEmail} name={ownerName} />
         {children}
       </section>
     </Container>
@@ -223,7 +224,7 @@ async function TeamInviteContent({
           </p>
         </header>
 
-        <TeamAdminContact email={inviteDetails.ownerEmail} name={inviteDetails.ownerName} />
+        <TeamOwnerContact email={inviteDetails.ownerEmail} name={inviteDetails.ownerName} />
 
         {!emailMatches || error === "email-mismatch" ? (
           <p
@@ -249,6 +250,12 @@ async function TeamInviteContent({
           >
             This invite link isn’t tied to an email address. Sign in with your egghead account, or
             ask the team owner to invite your email address.
+          </p>
+        ) : null}
+
+        {currentUser?.id !== inviteDetails.ownerId ? (
+          <p className="text-pretty text-center text-sm font-semibold text-muted-foreground">
+            {TEAM_OWNER_SEES}
           </p>
         ) : null}
 

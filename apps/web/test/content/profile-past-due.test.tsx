@@ -4,6 +4,7 @@ import { beforeEach, expect, it, vi } from "vitest";
 import type { MemberBilling } from "../../src/subscriptions/billing";
 import type { PrivateAccountProfile } from "../../src/profile/data";
 import type { OwnedTeamSubscription, TeamMembershipAccess } from "../../src/subscriptions/team";
+import { TEAM_OWNER_SEES_SINCE_JOINING } from "../../src/subscriptions/team-owner-sees";
 
 const deps = vi.hoisted(() => ({
   billing: vi.fn<() => Promise<MemberBilling | "unavailable" | null>>(),
@@ -334,6 +335,20 @@ it.each([
   expect(html).not.toContain("Contact support to manage this access.");
   expect(html).not.toContain("plan of your own");
   expect(html).not.toContain("Yearly");
+});
+
+it("everybody with a seat reads what the owner can see, and the owner doesn't", async () => {
+  const says = async () =>
+    (await render()).replaceAll("&#x27;", "'").includes(TEAM_OWNER_SEES_SINCE_JOINING);
+  deps.billing.mockResolvedValue(null);
+  deps.seat.mockResolvedValue(seat);
+  expect(await says()).toBe(true);
+  deps.billing.mockResolvedValue(billing(false));
+  expect(await says()).toBe(true);
+  deps.seat.mockResolvedValue({ ...seat, ownerId: "owner" });
+  expect(await says()).toBe(false);
+  deps.seat.mockResolvedValue(null);
+  expect(await says()).toBe(false);
 });
 
 it("a teammate who also pays for a plan of their own can manage and cancel it", async () => {

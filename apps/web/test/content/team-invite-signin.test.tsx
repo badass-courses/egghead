@@ -5,6 +5,8 @@
 import * as React from "react";
 import { renderToReadableStream, renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
+import type { OutboundEmail } from "../../src/coursebuilder/email-delivery";
+import { TEAM_OWNER_SEES } from "../../src/subscriptions/team-owner-sees";
 
 const deps = vi.hoisted(() => ({
   user: vi.fn<() => Promise<{ id: string; email: string } | null>>(async () => null),
@@ -13,6 +15,14 @@ const deps = vi.hoisted(() => ({
   defer: vi.fn<(input: unknown) => Promise<"accepted" | "busy">>(async () => "accepted"),
   available: true,
   writes: true,
+  send: vi.fn<(email: OutboundEmail) => Promise<{ status: string }>>(),
+}));
+vi.mock("../../src/coursebuilder/email-delivery", async (original) => ({
+  ...(await original<object>()),
+  sendEmail: deps.send,
+}));
+vi.mock("../../src/subscriptions/store", () => ({
+  getSubscriptionStore: () => ({ owns: async () => true }),
 }));
 vi.mock("../../src/coursebuilder/current-user", () => ({ getCurrentUser: deps.user }));
 vi.mock("../../src/subscriptions/team", () => ({
@@ -50,7 +60,7 @@ vi.mock("next/navigation", () => ({
 }));
 
 vi.stubEnv("AUTH_SECRET", "synthetic-team-invite-secret");
-const { requestTeamInviteSignIn } = await import("../../src/app/team/actions");
+const { inviteTeamMember, requestTeamInviteSignIn } = await import("../../src/app/team/actions");
 const { default: TeamInvitePage } = await import("../../src/app/team/invite/[token]/page");
 const { createTeamInviteToken } = await import("../../src/subscriptions/team-invite-token");
 const { emailScopedInvite } = await import("../../src/subscriptions/team-invite-link");
@@ -74,6 +84,7 @@ const ask = (token: string) =>
 const openTeam = {
   inviteState: "open",
   productName: "egghead Pro",
+  ownerId: "owner",
   ownerEmail: "owner@example.test",
   ownerName: "Owner",
 };
@@ -195,6 +206,70 @@ it.each([
 ] as const)("offers no link form when %s", async (_, setup, token) => {
   setup();
   expect((await render(token)).html).not.toContain("Email me a link to join");
+});
+
+/** The sentence as HTML has it. */
+const ownerSees = renderToStaticMarkup(<>{TEAM_OWNER_SEES}</>);
+const before = (html: string, button: string) => {
+  const [said, pressed] = [html.indexOf(ownerSees), html.indexOf(button)];
+  return said !== -1 && said < pressed && html.split(ownerSees).length === 2;
+};
+
+it.each([
+  ["a visitor who can get a link", null, scoped, "Email me a link to join"],
+  ["a visitor with a copied link", null, copyLink, "Sign in to accept"],
+  [
+    "a member who can accept",
+    { id: "member", email: EMAIL },
+    scoped,
+    "Accept team invitation</button>",
+  ],
+])("tells %s what the owner can see, before the button", async (_, user, token, button) => {
+  deps.user.mockResolvedValue(user);
+  const { html, errors } = await render(token);
+  expect(errors).toEqual([]);
+  expect(before(html, button)).toBe(true);
+});
+
+it.each([
+  ["Robin Vale", ">Robin Vale</p>"],
+  [null, ">owner@example.test</a>"],
+])("names the team's owner (%s) as the owner, once", async (ownerName, shown) => {
+  deps.details.mockResolvedValue({ ...openTeam, ownerName });
+  const { html } = await render(scoped);
+  expect(html.split("Team owner")).toHaveLength(2);
+  expect(html).toContain(shown);
+});
+
+it("doesn't tell the owner about themselves", async () => {
+  deps.user.mockResolvedValue({ id: "owner", email: "owner@example.test" });
+  const { html, errors } = await render(copyLink);
+  expect(errors).toEqual([]);
+  expect(html).toContain("Accept team invitation");
+  expect(html).not.toContain(ownerSees);
+});
+
+it("tells somebody who joins from their email, before the button", () => {
+  const html = renderToStaticMarkup(
+    <JoinFrom hash={`#t=${"A".repeat(43)}`} invite={scoped} over="over" />,
+  );
+  expect(before(html, "Join your team</button>")).toBe(true);
+});
+
+it("the invitation email says it before the link, as text and as HTML", async () => {
+  deps.user.mockResolvedValue({ id: "owner", email: "owner@example.test" });
+  deps.send.mockResolvedValue({ status: "sent" });
+  const data = new FormData();
+  data.set("subscriptionId", "subscription-team");
+  data.set("email", EMAIL);
+  await expect(inviteTeamMember(data)).rejects.toThrow("redirect:/team?notice=invite-sent");
+  expect(deps.send).toHaveBeenCalledOnce();
+  const mail = deps.send.mock.calls[0]?.[0];
+  expect(mail?.to).toBe(EMAIL);
+  for (const body of [mail?.text ?? "", mail?.html ?? ""]) {
+    expect(body).toContain(TEAM_OWNER_SEES);
+    expect(body.indexOf(TEAM_OWNER_SEES)).toBeLessThan(body.indexOf("https://"));
+  }
 });
 
 // The answer must not say whether a link went out, so it can't reveal a
