@@ -254,8 +254,9 @@ function instructions(input: Request, { rows, preferences }: Snapshot) {
           Object.keys(parsed.data.topics ?? {}).length),
       "CHOICES_UNKNOWN",
     );
-    // Delivery saves the first set of choices and never replaces it.
-    if (original.endedAt) return { cioId, unsubscribed: false, choices: "ask the person" };
+    // The first saved choices can predate a manual stop or a later change of topics.
+    if (supportStop || original.endedAt)
+      return { cioId, unsubscribed: false, choices: "ask the person" };
     return { cioId, unsubscribed: false, choices: parsed.data };
   });
   return { profiles };
@@ -322,7 +323,7 @@ async function run(args: string[]) {
         // Readback reconstructs the approved before-image from exactly this request's changes.
         const rows = verify ? state.rows.map((r) => (own(r) ? { ...r, ...clear } : r)) : state.rows;
         const digest = eventDigest(
-          "support-plan-v4",
+          "support-plan-v5",
           target,
           key,
           undo ? "undo" : "resume",

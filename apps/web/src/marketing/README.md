@@ -420,8 +420,8 @@ Before approval, check the person's refusal row IDs for any past
 - `byHand` counts each listed contact or profile without a recorded link to
   this mailbox or account, even if it has no row here. For any positive
   count, have a second person compare all the IDs and the mailbox at Customer.io.
-- `ask` counts profiles with choices from an earlier stop and profiles
-  without saved choices when ending a Support stop. If the count is positive
+- `ask` counts every listed profile when ending a Support stop. Otherwise it
+  counts profiles with choices from an earlier stop. If the count is positive
   or an alert matched, get the person's choices **before applying**.
 
 Obtain approval for that exact plan before applying. A single open refusal
@@ -460,6 +460,9 @@ for 30 days for undo, then remove it.
 
 - If either readback fails after a Customer.io change, immediately set
   `unsubscribed: true` there again and verify it before investigating.
+  Save the current topic choices first. If you can't, stop the profile
+  anyway. After this stop, ask the person for their choices, even where
+  the file says `leave as they are`, and in any later request too.
   The delivery job marks a profile only once.
 - If an account appeared between apply and readback (`MEMBER_REQUIRED` or
   `IDENTITY_CONFLICT`), [record a Support stop](#recording-a-stop-through-support)
@@ -475,8 +478,12 @@ for 30 days for undo, then remove it.
   the request, ask for fresh confirmation. Damaged or mismatched choices
   need manual review. Never infer a topic choice. On an interrupted apply,
   read back with the approved plan before considering another write.
-- For a wrong change, restore and verify the provider stop by hand first
-  if there is a profile. Review the local undo plan and get separate approval.
+- For a wrong change, restore and verify the provider stop by hand before
+  undo if there is a profile.
+  Save the current topic choices first. If you can't, stop the profile
+  anyway. After this stop, ask the person for their choices, even where
+  the file says `leave as they are`, and in any later request too.
+  Review the local undo plan and get separate approval.
   A new account, an address change or a stop in progress can prevent undo.
   If undo refuses or the original file is gone, immediately
   [record a fresh stop through Support](#recording-a-stop-through-support).

@@ -338,7 +338,7 @@ void test("readback requires every planned row to have ended", async () => {
   assert.notEqual((await verify(digest)).exit, 0);
 });
 
-void test("an open Support stop requires fresh choices for every listed profile without saved choices", async () => {
+void test("an open Support stop requires fresh choices for every profile, even with saved choices", async () => {
   await input({ profiles: [profile, "second", "third"] });
   await db.insert(stops).values({
     id: "manual",
@@ -348,10 +348,10 @@ void test("an open Support stop requires fresh choices for every listed profile 
     source: "support",
     refusedAt,
   });
-  assert.equal((await run()).ask, 2);
+  assert.equal((await run()).ask, 3);
   assert.deepEqual(await throughReadback(), {
     profiles: [
-      { cioId: profile, unsubscribed: false, choices },
+      { cioId: profile, unsubscribed: false, choices: "ask the person" },
       { cioId: "second", unsubscribed: false, choices: "ask the person" },
       { cioId: "third", unsubscribed: false, choices: "ask the person" },
     ],
