@@ -1042,7 +1042,7 @@ void test("a click on a discounted link that lost its offer counts and emails a 
       [[buyer, "Continue to your egghead membership"]],
     );
     // The link in that email works, and has the offer.
-    const token = /[?&]t=([^&\s]+)/.exec(sent[0]?.text ?? "")?.[1] ?? "";
+    const token = /#t=([^&\s]+)/.exec(sent[0]?.text ?? "")?.[1] ?? "";
     assert.deepEqual(
       await store.reviewSignupQuote(writer, decodeURIComponent(token), new Date()),
       SIGNUP_QUOTE,

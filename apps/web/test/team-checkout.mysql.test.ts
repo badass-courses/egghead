@@ -44,6 +44,7 @@ import { profile as portalProfile } from "../../builder-egghead/test/content/mem
 import { mapInOrder } from "../src/subscriptions/grants/in-order";
 import { closeEggheadDatabase } from "../src/db/adapter";
 import { runtimeSignupStartDeps, signupIdentityHmac } from "../src/signup/native-signup-runtime";
+import { linkCodeIn } from "../src/signup/link-code";
 import { planSignupStartEmail } from "../src/signup/native-signup-start";
 import {
   claimSignupCheckoutLink,
@@ -1245,7 +1246,7 @@ async function fulfill(checkout: Checkout, state: "paid" | "parked" | "unpaid" |
     expect(link.origin).toBe(MEMBERSHIP_ORIGIN);
     expect(link.pathname).toBe("/signin/link");
     expect(link.searchParams.get("next")).toBe("/team");
-    const secret = link.searchParams.get("t");
+    const secret = linkCodeIn(link.hash);
     assert.ok(secret);
     const consume = () => ConsumedSignupLink.consume(secret, new Date());
     const first = await consume();
@@ -4160,7 +4161,7 @@ for (const form of ["the same team form", "a team form with more seats", "the in
     const checkout = await start("annual", 5, true);
     const mail = await startEmail(checkout, "cb_new");
     assert.ok(mail.kind === "continue_checkout");
-    const linkToken = new URL(mail.url).searchParams.get("t");
+    const linkToken = linkCodeIn(new URL(mail.url).hash);
     assert.ok(linkToken);
     const creates = checkout.creates();
     checkout.pay();
@@ -4975,7 +4976,7 @@ async function lostClick(
     deps,
   );
 }
-const newLink = (url: string) => new URL(url).searchParams.get("t") ?? "";
+const newLink = (url: string) => linkCodeIn(new URL(url).hash) ?? "";
 const shownFor = (link: {
   readonly quote: { readonly selection: string; readonly key: string };
 }) => ({

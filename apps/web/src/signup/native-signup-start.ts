@@ -10,6 +10,7 @@ import type { SignupLinkEmailKind } from "./signup-emails";
 import type { RailsRouteReason, SignupRoute } from "./signup-route";
 import { knownErrorCode } from "../db/known-error-code";
 import { reportSubscriptionWarning } from "../subscriptions/alerts";
+import { withLinkCode } from "./link-code";
 
 export type SignupStartPlanDeps = {
   /** Slice 1's start-time route, read fresh. Throws on a suppression or CB read failure. */
@@ -91,14 +92,11 @@ export function signupCheckoutUrl(
   selection?: string,
   returnTo?: string | null,
 ) {
-  const url = new URL("/signup/checkout", origin);
-  url.searchParams.set("t", linkToken);
-  if (team) {
-    url.searchParams.set("checkout", "team");
-    url.searchParams.set("quantity", String(team.quantity));
-    url.searchParams.set("plan", team.interval);
-  } else if (plan) url.searchParams.set("plan", plan);
-  return team ? url.href : url.href + discountQuery(selection) + returnQuery(returnTo);
+  const choice = team
+    ? `&checkout=team&quantity=${team.quantity}&plan=${team.interval}`
+    : (plan ? `&plan=${plan}` : "") + discountQuery(selection) + returnQuery(returnTo);
+  const { href } = new URL("/signup/checkout" + choice.replace("&", "?"), origin);
+  return withLinkCode(href, linkToken);
 }
 
 /** Back to the plan they chose, once they are signed in. */
@@ -122,9 +120,8 @@ export function signInLinkUrl(
   returnTo?: string | null,
 ) {
   const url = new URL("/signin/link", origin);
-  url.searchParams.set("t", secret);
   url.searchParams.set("next", signInNext(plan, team, selection, returnTo));
-  return url.href;
+  return withLinkCode(url.href, secret);
 }
 
 /**
