@@ -37,6 +37,7 @@ import {
   afterKey,
   pageSql,
   READ_PAGE_SIZE,
+  nextScanPageSize,
 } from "./erasure-cb-page";
 import { errorCode } from "./erasure-cb-evidence";
 import {
@@ -72,7 +73,15 @@ export type Discovery = {
   blockers: string[];
   userBlockers: Map<string, string[]>;
   scannedRows: number;
+  /** What each scan of a whole table cost. */
+  scans: { table: string; rows: number; pages: number; ms: number }[];
 };
+function charactersIn(rows: readonly Row[]) {
+  let total = 0;
+  for (const row of rows)
+    for (const value of Object.values(row)) if (typeof value === "string") total += value.length;
+  return total;
+}
 const binaryType = (c: Column) => /blob|binary/.test(c.dataType);
 const textType = (c: Column) => /char|text|json|enum/.test(c.dataType) || binaryType(c);
 const primary = (columns: Column[], table: string) =>
@@ -88,9 +97,16 @@ export async function walk(input: {
   deadlineAt?: number;
   decodeBinary?: boolean;
   pageSize?: number;
+  /** Let the pages grow. Only without a filter, a lock or a size of its own. */
+  grow?: boolean;
   page: (rows: Row[]) => Promise<void | false>;
 }) {
-  const pageSize = input.pageSize ?? READ_PAGE_SIZE;
+  const scan =
+    input.grow === true &&
+    input.filter === undefined &&
+    input.pageSize === undefined &&
+    !input.lock;
+  let pageSize = input.pageSize ?? READ_PAGE_SIZE;
   const declaredKeys = primary(input.columns, input.table);
   if (!declaredKeys.length) refuse("TABLE_PRIMARY_KEY_MISSING");
   let access = await readAccess(
@@ -129,6 +145,7 @@ export async function walk(input: {
   const selected = [...new Set([...keys, ...access.order, ...input.select])];
   const next = async (cursor: Cell[] | null): Promise<void> => {
     const boundary = afterKey(access.order, cursor);
+    const size = pageSize;
     const where = [boundary.where];
     const values = [...boundary.values];
     let window: Row[] | undefined;
@@ -142,7 +159,7 @@ export async function walk(input: {
           order: keys,
           index: "PRIMARY",
           where: boundary.where,
-          pageSize,
+          pageSize: size,
         }),
         boundary.values,
         deadlineTimeout(input.deadlineAt, "TRANSACTION_READ_BUDGET_EXCEEDED"),
@@ -159,6 +176,7 @@ export async function walk(input: {
       where.push(input.filter);
       values.push(...(input.values ?? []));
     }
+    const asked = performance.now();
     const rows = await queryRows(
       input.db,
       pageSql({
@@ -174,16 +192,23 @@ export async function walk(input: {
         order: access.order,
         index: access.index,
         where: where.join(" AND "),
-        pageSize,
+        pageSize: size,
         ...(input.lock ? { lock: true } : {}),
+        ...(scan ? { scan: true } : {}),
       }),
       values,
       deadlineTimeout(input.deadlineAt, "TRANSACTION_READ_BUDGET_EXCEEDED"),
       `walk.${input.table}.${access.windowed ? "window_filter" : "index_page"}`,
     );
+    if (scan)
+      pageSize = nextScanPageSize({
+        size,
+        ms: performance.now() - asked,
+        characters: charactersIn(rows),
+      });
     if ((await input.page(rows)) === false) return;
     const progress = window ?? rows;
-    if (progress.length === pageSize) {
+    if (progress.length === size) {
       const last = progress.at(-1);
       if (!last) refuse("PAGE_CURSOR_MISSING");
       return next(access.order.map((k) => last[k] ?? null));
@@ -212,6 +237,11 @@ const mappedEmail = (table: string, column: string) =>
   (table === "egghead_User" && column === "email") ||
   (table === NATIVE_SIGNUP_INTENT_TABLE && column === "email") ||
   (table === "egghead_Account" && ["email", "providerAccountId", "fields"].includes(column));
+/** A row of these two can hold a whole lesson's text, so their pages never grow. */
+const scanPages = (table: string) => {
+  if (table === "egghead_ContentResource") return { pageSize: 25 };
+  return { grow: table !== "egghead_ContentResourceVersion" };
+};
 export async function discover(
   db: Db,
   columns: Column[],
@@ -236,6 +266,7 @@ export async function discover(
     blockers: [],
     userBlockers: new Map(),
     scannedRows: 0,
+    scans: [],
   };
   await walk({
     db,
@@ -304,15 +335,20 @@ export async function discover(
     if (!primary(columns, table).length) {
       refuse("UNSCANNABLE_TABLE:" + table);
     }
+    const cost = { table, rows: 0, pages: 0, ms: 0 };
+    const began = performance.now();
+    result.scans.push(cost);
     await walk({
       db,
       table,
       columns,
       select: dated.has(table) ? [...select, "createdAt"] : select,
       decodeBinary: true,
-      ...(table === "egghead_ContentResource" ? { pageSize: 25 } : {}),
+      ...scanPages(table),
       page: async (rows) => {
         result.scannedRows += rows.length;
+        cost.rows += rows.length;
+        cost.pages++;
         await sequence(rows, async (row) => {
           await sequence(select, async (column) => {
             const values = strings(row[column] ?? null);
@@ -350,6 +386,7 @@ export async function discover(
             });
           });
         });
+        cost.ms = Math.round(performance.now() - began);
       },
     });
   };

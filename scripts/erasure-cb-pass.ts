@@ -1234,6 +1234,7 @@ export async function runCli(
     const guestLedger = createGuestLedger();
     const stripeInput = {
       guestLedger,
+      guestWindows: 3,
       key: stripeKey,
       hmacKey: key,
       asOf,
@@ -1465,6 +1466,8 @@ export async function runCli(
       planningMs: monotonicNow() - planningStart,
       payloadScanMs: scannedMs,
       scannedRows: discovery.scannedRows,
+      // The slowest first. The User and Account tables are there twice: the census reads them too.
+      scans: discovery.scans.toSorted((a, b) => b.ms - a.ms).slice(0, 12),
       attestationRemainingMs: Math.max(
         0,
         Math.min(Date.parse(sourceProof.expiresAt), Date.parse(sourceProof.verifiedAt) + 3600000) -
