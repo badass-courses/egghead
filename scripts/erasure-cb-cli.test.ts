@@ -2946,6 +2946,24 @@ void test("CLI grant receipt liveness enforces strict backup time, emptiness and
       );
     }),
   ));
+/** Tells `seen` about every statement a run sends, before it is sent. Only the scan names an index to use. */
+const connectSeeing =
+  (seen: (sql: string) => Promise<void> | void): typeof connect =>
+  async (raw, mode) => {
+    const db = await connect(raw, mode);
+    const original = db.query.bind(db);
+    mock.method(
+      db,
+      "query",
+      async (option: string | mysql.QueryOptions, values?: Parameters<typeof db.query>[1]) => {
+        await seen(typeof option === "string" ? option : option.sql);
+        return original(typeof option === "string" ? { sql: option } : option, values);
+      },
+    );
+    return db;
+  };
+const readsWitness = (sql: string) => sql.startsWith("SELECT MAX(");
+const scans = (sql: string) => sql.includes(" FORCE INDEX ");
 void test("CLI reads the backup's witness before the scan, so a row from during the scan changes nothing", async () =>
   fixture(async (f) => {
     await f.db.execute(
@@ -2958,58 +2976,125 @@ void test("CLI reads the backup's witness before the scan, so a row from during 
     f.args[f.args.indexOf("--source-sha") + 1] = sha(reader);
     await f.dry();
     const apply = await f.applyArgs();
-    let added = 0;
+    const order: ("witness" | "scan")[] = [];
     const exit = await runCli(apply.argv, f.env, {
       http: f.http,
       emit: f.emit,
-      // Ten minutes ahead, as in a scan that takes longer than the five allowed.
-      beforeRead: async (phase) => {
-        if (phase !== "initial" || added++) return;
+      connect: connectSeeing(async (sql) => {
+        if (readsWitness(sql)) order.push("witness");
+        if (!scans(sql) || order.includes("scan")) return;
+        order.push("scan");
+        // Ten minutes ahead, as in a scan that takes longer than the five allowed.
         await f.db.execute(
           "INSERT INTO GrantEventReceipt(stripeEventId,observedAt,receipt) VALUES ('evt_during_scan',?,JSON_OBJECT())",
           [Date.now() + 600000],
         );
-      },
+      }),
     });
-    assert.ok(added > 0);
+    assert.deepEqual(order, ["witness", "scan"]);
     assert.equal(exit, 0);
     assert.equal(
       (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='target'"))[0]?.["n"],
       0,
     );
   }));
-void test("CLI refuses a wrong backup proof before it reads anybody", async () =>
+void test("CLI refuses a wrong backup proof before the scan and before Stripe", async () =>
   fixture(async (f) => {
     await f.dry();
     const apply = await f.applyArgs();
-    const touched: string[] = [];
-    const refusal = async (change: Record<string, unknown>, code: string) => {
+    const refusal = async (change: Record<string, unknown>, code: string, witness: boolean) => {
       const bytes = JSON.stringify({ ...apply.backup, ...change });
       await writeFile(apply.backupPath, bytes);
       const argv = [...apply.argv];
       argv[argv.indexOf("--backup-sha") + 1] = sha(bytes);
+      const sent: string[] = [];
       await assert.rejects(
         runCli(argv, f.env, {
           http: async (...request) => {
-            touched.push("stripe");
+            sent.push("stripe");
             return f.http(...request);
           },
           emit: f.emit,
-          beforeRead: async (phase) => {
-            touched.push(phase);
-          },
+          connect: connectSeeing((sql) => {
+            sent.push(sql);
+          }),
         }),
         (error: unknown) => errorCode(error) === code,
       );
+      assert.equal(sent.some(readsWitness), witness);
+      assert.equal(sent.some(scans), false);
+      assert.equal(sent.includes("stripe"), false);
     };
-    await refusal({ sourceCredentialId: "wrong" }, "BACKUP_BRANCH_BINDING_MISMATCH");
+    await refusal({ sourceCredentialId: "wrong" }, "BACKUP_BRANCH_BINDING_MISMATCH", true);
     await refusal(
       { createdAt: new Date(Date.now() - 1).toISOString() },
       "PRODUCTION_LIVENESS_NOT_NEWER_THAN_BACKUP",
+      true,
     );
-    await refusal({ destroyPolicy: "later" }, "BOUNDARY_DATA_INVALID");
-    assert.deepEqual(touched, []);
+    await refusal({ destroyPolicy: "later" }, "BOUNDARY_DATA_INVALID", false);
   }));
+void test("CLI refuses when the backup proof's hour is too short for the deletions", async () =>
+  fixture(async (f) => {
+    await f.dry();
+    const apply = await f.applyArgs();
+    const bytes = JSON.stringify({
+      ...apply.backup,
+      verifiedAt: new Date(Date.now() - 3600000 + 20000).toISOString(),
+    });
+    await writeFile(apply.backupPath, bytes);
+    apply.argv[apply.argv.indexOf("--backup-sha") + 1] = sha(bytes);
+    await assert.rejects(
+      runCli(apply.argv, f.env, { http: f.http, emit: f.emit }),
+      (error: unknown) => errorCode(error) === "APPLY_WINDOW_PROJECTION_EXCEEDED",
+    );
+    assert.equal(
+      (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='target'"))[0]?.["n"],
+      1,
+    );
+  }));
+void test("CLI refuses a backup that gets too old during the run, before the journal and before each person", async () =>
+  sequence(["preflight", "transaction"] as const, async (when) =>
+    fixture(async (f) => {
+      await f.dry();
+      const apply = await f.applyArgs();
+      const bytes = JSON.stringify({
+        ...apply.backup,
+        createdAt: new Date(Date.now() - (23 * 60 + 55) * 60000).toISOString(),
+      });
+      await writeFile(apply.backupPath, bytes);
+      apply.argv[apply.argv.indexOf("--backup-sha") + 1] = sha(bytes);
+      const realNow = Date.now.bind(Date);
+      const restore: (() => void)[] = [];
+      const sixMinutesLater = () => {
+        const clock = mock.method(Date, "now", () => realNow() + 6 * 60000);
+        restore.push(() => clock.mock.restore());
+      };
+      try {
+        await assert.rejects(
+          runCli(apply.argv, f.env, {
+            http: f.http,
+            emit: f.emit,
+            beforeRead: async (phase) => {
+              if (phase === when && !restore.length) sixMinutesLater();
+            },
+            beforeTransaction: async () => {
+              if (when === "transaction") sixMinutesLater();
+            },
+          }),
+          (error: unknown) => errorCode(error) === "BACKUP_TOO_OLD",
+        );
+      } finally {
+        restore.forEach((undo) => undo());
+      }
+      assert.equal(restore.length, 1);
+      const journal = await readFile(path.join(f.dir, "apply.jsonl"), "utf8").catch(() => null);
+      assert.equal(journal !== null, when === "transaction");
+      assert.equal(
+        (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='target'"))[0]?.["n"],
+        1,
+      );
+    }),
+  ));
 void test("CLI gates operator, receipt expiry/future, source/schema and backup identity/liveness", async () =>
   fixture(async (f) => {
     await f.dry();
