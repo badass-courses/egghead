@@ -42,7 +42,7 @@ function parseHeldLessons(value: string | undefined): HeldLessons {
       const time: unknown = list[index + 1];
       lessons.set(id, {
         id,
-        finishedAt: typeof time === "number" && Number.isFinite(time) ? time : null,
+        finishedAt: typeof time === "number" ? time : null,
       });
     }
     return { member, lessons: [...lessons.values()] };
