@@ -2991,6 +2991,15 @@ void test("CLI reads the backup's witness before the scan, so a row from during 
       0,
     );
   }));
+void test("CLI dry run takes a reader proof that names no witness", async () =>
+  fixture(async (f) => {
+    const { livenessTable: _none, ...reader } = f.sourceProof;
+    const bytes = JSON.stringify(reader);
+    await writeFile(f.sourcePath, bytes);
+    f.args[f.args.indexOf("--source-sha") + 1] = sha(bytes);
+    await f.dry();
+    assert.equal((await receiptData(f.out)).expectedDeleteCount, 1);
+  }));
 void test("CLI refuses a wrong backup proof before the scan and before Stripe", async () =>
   fixture(async (f) => {
     await f.dry();
