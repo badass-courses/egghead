@@ -1409,6 +1409,12 @@ void test("automatic recovery ends after seven days, without ending the refusal"
   assert.equal((await rows())[0]?.endedAt, null);
 });
 
+const openStops = migration("marketing/open-stops.sql");
+/** Changes the query where its comments say so. */
+const adapted = (from: string, to: string, query = openStops) => {
+  assert.equal(query.split(from).length, 2);
+  return query.replace(from, to);
+};
 void test("the list of old open stops picks what the hourly recovery picks", async () => {
   const now = Date.now();
   const refusals = [
@@ -1447,12 +1453,33 @@ void test("the list of old open stops picks what the hourly recovery picks", asy
     ),
   );
   await pool.query("UPDATE egghead_MarketingOptOut SET deliveredAt=NOW(3) WHERE id='k-delivered'");
-  const sql = migration("marketing/open-stops.sql");
-  const found = z.array(z.object({ id: z.string(), refusedAt: z.date() }));
-  const list = async (query = sql) => found.parse((await pool.query(query))[0]);
+  const found = z.array(z.object({ id: z.string(), refusedAt: z.string(), who: z.string() }));
+  const list = async (query = openStops) => found.parse((await pool.query(query))[0]);
+  const idsOf = async (query?: string) => (await list(query)).map((row) => row.id);
   const { ids } = await recoveryPage(db, now, true);
   assert.deepEqual(ids, ["i-remains", "e-report", "b-account", "a-contact"]);
   assert.deepEqual(await list(), []);
+  // Each of the changes that its comments name.
+  const anyAge = adapted("  AND refusal.refusedAt < UTC_TIMESTAMP(3) - INTERVAL 7 DAY\n", "");
+  assert.deepEqual(
+    (await list(anyAge)).map((row) => [row.id, row.who]),
+    [
+      ["i-remains", "cio i-remains"],
+      ["e-report", "cio d-found, cio g-report, contact f-report"],
+      ["b-account", "user b-account"],
+      ["a-contact", "cio c-found, contact a-contact"],
+    ],
+  );
+  const settled = (time: string) =>
+    idsOf(
+      adapted(
+        "AND refusal.deliveredAt IS NULL",
+        "AND refusal.deliveredAt >= '" + time + "'",
+        anyAge,
+      ),
+    );
+  assert.deepEqual(await settled("2026-12-01 00:00"), ["k-delivered"]);
+  assert.deepEqual(await settled("2126-12-01 00:00"), []);
 
   await pool.query(
     "UPDATE egghead_MarketingOptOut SET refusedAt=refusedAt - INTERVAL 8 DAY WHERE kind<>'key'",
@@ -1464,24 +1491,14 @@ void test("the list of old open stops picks what the hourly recovery picks", asy
     { ...click, id: "r-first", eventKey: "r", refusedAt: new Date("2026-12-01T00:00:00Z") },
   ]);
   assert.deepEqual((await recoveryPage(db, now, true)).ids, []);
-  assert.deepEqual(
-    (await list()).map((row) => row.id),
-    ["r-first", ...ids],
+  assert.deepEqual(await idsOf(), ["r-first", ...ids]);
+  const last = (await list())[2];
+  assert.equal(last?.id, "e-report");
+  const next = adapted(
+    "-- AND (refusal.refusedAt, refusal.id) > ('last refusedAt', 'last id')",
+    `AND (refusal.refusedAt, refusal.id) > ('${last.refusedAt}', '${last.id}')`,
   );
-
-  // The next list, as its comment says.
-  const [last] = await pool.query(
-    "SELECT CAST(refusedAt AS CHAR) at FROM egghead_MarketingOptOut WHERE id='e-report'",
-  );
-  const at = z.array(z.object({ at: z.string() })).parse(last)[0]?.at ?? "";
-  const next = sql
-    .replace("-- AND (refusal.refusedAt", "AND (refusal.refusedAt")
-    .replace("last refusedAt", at)
-    .replace("last id", "e-report");
-  assert.deepEqual(
-    (await list(next)).map((row) => row.id),
-    ["b-account", "a-contact"],
-  );
+  assert.deepEqual(await idsOf(next), ["b-account", "a-contact"]);
 });
 
 void test("every press rechecks all open page work even after delivery", async (t) => {

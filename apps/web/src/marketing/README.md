@@ -281,32 +281,32 @@ both stay off until a real stop is proven: `stop=seen topics=seen`. The relay's 
 README has the steps, under "Prove a real stop" and "Change the key". Follow only
 those, so that there's one order.
 
-After `not-found`, `found`, `unclear` or `not-stopped`, repair what was settled or
-missed since the last line with `reads=works`:
+### Send stops again
 
-1. Get the check to work, with a real stop proven.
-2. Switch both on. While delivery is off, nobody takes the events of the next
-   step, and they don't come back. While the receiver is off, new preference
-   reports don't come in.
-3. Send the event `egghead/marketing.deliver` in Inngest with
-   `{ "refusalId": "<row>" }` for every row logged as
-   `marketing_delivery missing_member_profile=1`, and for the old open rows: those
-   that [open-stops.sql](open-stops.sql) lists, and no others. Recovery gives up on
-   them after seven days. Don't search for open rows in another way: every imported
-   refusal looks open, too. The job reads the profile again and stops it if need
-   be, no matter how old the row is or whether it's settled. Send at most three
-   events a minute and about 250 a day, so that normal unsubscribes still get
-   through. Rows you send a second time count, too.
-4. Check that each of these runs ends in `delivered`. `ended` is fine too: that
-   refusal no longer applies, but its row stays on the list, so go on after it. If
-   runs end in anything else, pause and find out why. Then send those rows again.
-   If one ends the same way twice, look into it. After `missing-address`, sending
-   it again can't help: the address isn't in the row. The comparison in step 5
-   finds it.
-5. Run the full comparison for preference reports. One that found no profile saved
-   nothing and only raised `marketing-report-identity`.
+After every failed check, repair what was settled or missed since the last line with
+`reads=works`:
 
-To take the relay away, follow "Take it away" in the relay's README. It starts with
+1. Get the check to work. If the receiver and delivery are off, prove a real stop,
+   then switch both on. While delivery is off, nobody takes the events of the next
+   step, and they don't come back.
+2. In Inngest, send `egghead/marketing.deliver` with `{ "refusalId": "<row>" }` for
+   every row logged as `marketing_delivery missing_member_profile=1`, and for every
+   row that [open-stops.sql](open-stops.sql) lists. Recovery gives up on those after
+   seven days. Use no other search: every imported refusal looks open, too. Send at
+   most three a minute and about 250 a day, repeats included, so that normal
+   unsubscribes still get through.
+3. Each run has to end in `delivered` or `ended`. `ended` means that the refusal no
+   longer applies, but its row stays on the list, so go on after it. If runs end in
+   anything else, pause and find out why. Then send those rows again.
+4. Run the full comparison. It finds what no row can: preference reports that found
+   nobody or gave up, and reports with only an address (`missing-address`).
+5. Run the list again from the start every day, until eight days after delivery
+   works again: open rows can still turn seven days old. In the end only rows that
+   ended in `ended` may be on it.
+
+### Take the relay away
+
+Follow "Take it away" in the relay's README. It starts with
 the replacement, switches the receiver and delivery off as described below, and
 deletes the key at Customer.io as well as the relay. Remove the check's setting
 last, or it raises its alarm every morning.

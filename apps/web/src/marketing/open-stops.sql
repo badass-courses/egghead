@@ -2,17 +2,32 @@
 -- seven days. It only reads. Oldest first, as many as may be sent again in a day.
 -- Use this instead of a search of your own. Imported refusals look open, too,
 -- but there is nothing to send for them. Keep it in step with delivery-recovery.ts.
-SELECT refusal.id, refusal.refusedAt
+SELECT
+  refusal.id,
+  CAST(refusal.refusedAt AS CHAR) AS refusedAt,
+  -- Whom to stop by hand. contact: the ID in Customer.io. cio: the profile number
+  -- there. user: our account, so look for its address in Customer.io.
+  (
+    SELECT GROUP_CONCAT(known.kind, ' ', known.identifier
+      ORDER BY known.kind, known.identifier SEPARATOR ', ')
+    FROM egghead_MarketingOptOut AS known
+    WHERE known.eventKey = refusal.eventKey
+      AND known.originalId IS NULL
+      AND known.kind IN ('user', 'contact', 'cio')
+  ) AS who
 FROM egghead_MarketingOptOut AS refusal
-WHERE refusal.refusedAt < UTC_TIMESTAMP(3) - INTERVAL 7 DAY
-  -- Neither source below existed before. Without this limit the query reads every
-  -- older import first, and can run into the time limit of the database.
-  AND refusal.refusedAt >= '2026-12-01'
+-- Neither source below existed before. Without this limit the query reads every
+-- older import first, and can run into the time limit of the database.
+WHERE refusal.refusedAt >= '2026-12-01'
+  -- To see every open stop, also the newer ones, take out this line:
+  AND refusal.refusedAt < UTC_TIMESTAMP(3) - INTERVAL 7 DAY
+  -- To see what was settled since a certain time, take out the line above, too, and
+  -- put this here: AND refusal.deliveredAt >= 'time in UTC'
+  AND refusal.deliveredAt IS NULL
   -- To go on after the last row of a list, fill in both of its values:
   -- AND (refusal.refusedAt, refusal.id) > ('last refusedAt', 'last id')
   AND refusal.originalId IS NULL
   AND refusal.endedAt IS NULL
-  AND refusal.deliveredAt IS NULL
   AND (
     (refusal.source = 'mail-page' AND refusal.kind IN ('user', 'contact'))
     OR (
