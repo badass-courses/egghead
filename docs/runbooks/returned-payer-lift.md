@@ -22,7 +22,7 @@ A lift gives an address its access back. If that person is deleted later, the li
 
 1. Run the [lift check](#before-any-new-erasure-read-only-lift-check) on exactly those people's hashes, at most 30 minutes before the deletion.
 2. Keep its result with the deletion's dry run. If it is missing, failed or shows an active lift, nobody approves the deletion and nobody runs it. In Rails, start from the operator's erase template: it refuses to run without that result.
-3. **If a lift is active, stop.** Run [`erasure:rearm`](#explicit-approved-re-arm) with the approval it needs, check again, then delete. **Not if the person has [a first account here](#a-first-account-here):** a re-arm would lock them out of it. Delete nothing, and ask whoever owns the lifts. If they want [only the old account gone](#only-the-old-account), that has its own approval.
+3. **If a lift is active, stop.** **If the person has any account here, don't re-arm and don't delete them in Rails. Page Piston first:** a direct request can't follow a re-arm yet, and a session that is still open here holds the other way. Otherwise run [`erasure:rearm`](#explicit-approved-re-arm) with the approval it needs, check again, then delete. **Not if the person has [a first account here](#a-first-account-here):** a re-arm would lock them out of it. Delete nothing, and ask whoever owns the lifts. If they want [only the old account gone](#only-the-old-account), that has its own approval.
 
 **Deletions people do themselves don't go through that check.** The daily top-up doesn't notice them either: it only adds missing hashes, and this one is already on the list.
 
