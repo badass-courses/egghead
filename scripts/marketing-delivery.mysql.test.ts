@@ -1410,11 +1410,43 @@ void test("automatic recovery ends after seven days, without ending the refusal"
 });
 
 const openStops = migration("marketing/open-stops.sql");
-/** Changes the query where its comments say so. */
-const adapted = (from: string, to: string, query = openStops) => {
-  assert.equal(query.split(from).length, 2);
-  return query.replace(from, to);
-};
+const isComment = (line = "") => line.startsWith("  -- ") && !line.startsWith("  -- AND");
+/** Does what a comment of the query says, by its own words: it gets the line above
+ * the comment and the one below it, and the comment itself. */
+function follow(
+  words: string[],
+  edit: (above: string, below: string, comment: string) => [string, string],
+) {
+  const all = openStops.split("\n");
+  const end = all.findIndex((line) => line.includes(words.at(-1) ?? "missing"));
+  let start = end;
+  while (isComment(all[start - 1])) start--;
+  const comment = all
+    .slice(start, end + 1)
+    .map((line) => line.trim().slice(3))
+    .join(" ");
+  for (const word of words) assert.ok(comment.includes(word), word);
+  const [above, below] = edit(all[start - 1] ?? "", all[end + 1] ?? "", comment);
+  return [...all.slice(0, start - 1), above, below, ...all.slice(end + 2)].join("\n");
+}
+const openAnyAge = follow(["take out this line:"], (above) => [above, ""]);
+const settledSince = (time: string) =>
+  follow(["take out the line above", "replace the next line with: "], (_above, _below, comment) => [
+    "",
+    (comment.split("replace the next line with: ")[1] ?? "").replace("time in UTC", time),
+  ]);
+const openAfter = (last: { id: string; refusedAt: string }) =>
+  follow(
+    ["take away the two dashes before the next line", "fill in both of its values:"],
+    (above, below) => [
+      above,
+      below
+        .replace("-- ", "")
+        .replace("last refusedAt", last.refusedAt)
+        .replace("last id", last.id),
+    ],
+  );
+
 void test("the list of old open stops picks what the hourly recovery picks", async () => {
   const now = Date.now();
   const refusals = [
@@ -1460,9 +1492,8 @@ void test("the list of old open stops picks what the hourly recovery picks", asy
   assert.deepEqual(ids, ["i-remains", "e-report", "b-account", "a-contact"]);
   assert.deepEqual(await list(), []);
   // Each of the changes that its comments name.
-  const anyAge = adapted("  AND refusal.refusedAt < UTC_TIMESTAMP(3) - INTERVAL 7 DAY\n", "");
   assert.deepEqual(
-    (await list(anyAge)).map((row) => [row.id, row.who]),
+    (await list(openAnyAge)).map((row) => [row.id, row.who]),
     [
       ["i-remains", "cio i-remains"],
       ["e-report", "cio d-found, cio g-report, contact f-report"],
@@ -1470,16 +1501,8 @@ void test("the list of old open stops picks what the hourly recovery picks", asy
       ["a-contact", "cio c-found, contact a-contact"],
     ],
   );
-  const settled = (time: string) =>
-    idsOf(
-      adapted(
-        "AND refusal.deliveredAt IS NULL",
-        "AND refusal.deliveredAt >= '" + time + "'",
-        anyAge,
-      ),
-    );
-  assert.deepEqual(await settled("2026-12-01 00:00"), ["k-delivered"]);
-  assert.deepEqual(await settled("2126-12-01 00:00"), []);
+  assert.deepEqual(await idsOf(settledSince("2026-12-01 00:00")), ["k-delivered"]);
+  assert.deepEqual(await idsOf(settledSince("2126-12-01 00:00")), []);
 
   await pool.query(
     "UPDATE egghead_MarketingOptOut SET refusedAt=refusedAt - INTERVAL 8 DAY WHERE kind<>'key'",
@@ -1494,11 +1517,7 @@ void test("the list of old open stops picks what the hourly recovery picks", asy
   assert.deepEqual(await idsOf(), ["r-first", ...ids]);
   const last = (await list())[2];
   assert.equal(last?.id, "e-report");
-  const next = adapted(
-    "-- AND (refusal.refusedAt, refusal.id) > ('last refusedAt', 'last id')",
-    `AND (refusal.refusedAt, refusal.id) > ('${last.refusedAt}', '${last.id}')`,
-  );
-  assert.deepEqual(await idsOf(next), ["b-account", "a-contact"]);
+  assert.deepEqual(await idsOf(openAfter(last)), ["b-account", "a-contact"]);
 });
 
 void test("every press rechecks all open page work even after delivery", async (t) => {

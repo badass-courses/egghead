@@ -283,26 +283,29 @@ those, so that there's one order.
 
 ### Send stops again
 
-After every failed check, repair what was settled or missed since the last line with
-`reads=works`:
+After every failed check, repair what was settled or missed in the meantime:
 
-1. Get the check to work. If the receiver and delivery are off, prove a real stop,
+1. As soon as the check fails, switch off what the list above says. Then write down
+   the time of the last `reads=works` before the first failure, and every row logged
+   since then as `marketing_delivery missing_member_profile=1`.
+2. Get the check to work. If the receiver and delivery are off, prove a real stop,
    then switch both on. While delivery is off, nobody takes the events of the next
    step, and they don't come back.
-2. In Inngest, send `egghead/marketing.deliver` with `{ "refusalId": "<row>" }` for
-   every row logged as `marketing_delivery missing_member_profile=1`, and for every
-   row that [open-stops.sql](open-stops.sql) lists. Recovery gives up on those after
-   seven days. Use no other search: every imported refusal looks open, too. Send at
-   most three a minute and about 250 a day, repeats included, so that normal
-   unsubscribes still get through.
-3. Each run has to end in `delivered` or `ended`. `ended` means that the refusal no
+3. In Inngest, send `egghead/marketing.deliver` with `{ "refusalId": "<row>" }` for
+   every row you wrote down, and for every row that [open-stops.sql](open-stops.sql)
+   lists. Recovery gives up on those after seven days. Use no other search: every
+   imported refusal looks open, too. Send at most three a minute and about 250 a
+   day, repeats included, so that normal unsubscribes still get through. Once
+   `marketing-relay-day-mostly-used` comes, send nothing more that day.
+4. Each run has to end in `delivered` or `ended`. `ended` means that the refusal no
    longer applies, but its row stays on the list, so go on after it. If runs end in
    anything else, pause and find out why. Then send those rows again.
-4. Run the full comparison. It finds what no row can: preference reports that found
-   nobody or gave up, and reports with only an address (`missing-address`).
 5. Run the list again from the start every day, until eight days after delivery
    works again: open rows can still turn seven days old. In the end only rows that
    ended in `ended` may be on it.
+6. Run the full comparison twice, after step 4 and at the very end. It finds what no
+   row can: preference reports that found nobody or gave up, and reports with only an
+   address (`missing-address`).
 
 ### Take the relay away
 

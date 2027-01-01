@@ -21,10 +21,11 @@ FROM egghead_MarketingOptOut AS refusal
 WHERE refusal.refusedAt >= '2026-12-01'
   -- To see every open stop, also the newer ones, take out this line:
   AND refusal.refusedAt < UTC_TIMESTAMP(3) - INTERVAL 7 DAY
-  -- To see what was settled since a certain time, take out the line above, too, and
-  -- put this here: AND refusal.deliveredAt >= 'time in UTC'
+  -- To see what was settled since a certain time, take out the line above, and also
+  -- replace the next line with: AND refusal.deliveredAt >= 'time in UTC'
   AND refusal.deliveredAt IS NULL
-  -- To go on after the last row of a list, fill in both of its values:
+  -- To go on after the last row of a list, take away the two dashes before the next
+  -- line, and fill in both of its values:
   -- AND (refusal.refusedAt, refusal.id) > ('last refusedAt', 'last id')
   AND refusal.originalId IS NULL
   AND refusal.endedAt IS NULL
