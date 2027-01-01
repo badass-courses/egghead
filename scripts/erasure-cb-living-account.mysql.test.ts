@@ -104,15 +104,20 @@ async function afterwards(w: World, f: Fixture, entries: readonly Entry[], linke
     const plan = await w.dry();
     const held = plan.targets.flatMap((target) => target.blockers);
     if (!held.length) assert.equal(await w.apply(), 0);
+    const now = await maySend(site);
     const ids = async (sql: string) => (await queryRows(w.db, sql)).map((row) => row["id"]);
-    return {
+    const answer = {
       held,
       people: await ids("SELECT id FROM egghead_User ORDER BY id"),
       refusals: await ids(
         "SELECT id FROM egghead_MarketingOptOut WHERE kind <> 'key' AND id <> 'nobody' ORDER BY id",
       ),
-      maySend: await maySend(site),
+      maySend: now,
     };
+    // It was these refusals that said no: without them the site says yes.
+    await w.db.query("DELETE FROM egghead_MarketingOptOut WHERE kind <> 'key' AND id <> 'nobody'");
+    assert.equal(await maySend(site), true);
+    return answer;
   } finally {
     await w.db.query(`DROP DATABASE ${site}`);
   }

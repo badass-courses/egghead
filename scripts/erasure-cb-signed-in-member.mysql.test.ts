@@ -56,6 +56,8 @@ async function people(w: World, f: Fixture) {
   await w.db.query(
     "INSERT INTO egghead_Session (sessionToken,userId,expires) VALUES ('s-other','other','2030-01-01')",
   );
+  // What the daily check of the index compares with afterwards.
+  assert.deepEqual(await w.seal(), []);
 }
 async function member(w: World) {
   await w.person("old", HERE, "101");
@@ -150,7 +152,7 @@ void test("signed in here and alive in Rails: they go, nobody else does, and Rai
     assert.deepEqual(await w.handoff([]), [await hash(WAITING)]);
   }));
 
-void test("the index is loaded between the block and the delete: no link can lift the block, and they still go", () =>
+void test("the index is loaded between the block and the delete: sign-in doesn't find them there any more, and they still go", () =>
   inWorld(async (w, f) => {
     await people(w, f);
     const requests = [await w.request(HERE, { oldMember: true })];
@@ -175,6 +177,28 @@ void test("the index is loaded between the block and the delete: no link can lif
       ),
       [{ id: "102" }, { id: BYSTANDER[0] }],
     );
+  }));
+
+void test("they come back after the block: a later request of theirs takes its place, without a new block", () =>
+  inWorld(async (w, f) => {
+    await people(w, f);
+    const back = evidence(railsAccount("101", { lastSignInAt: "2026-06-01T10:00:00.000Z" }));
+    const first = [await w.request(HERE, { oldMember: true })];
+    await w.block(first);
+    await w.given({ requests: first }, back);
+    assert.equal((await w.dry()).expectedDeleteCount, 0);
+    const again = [
+      await w.request(HERE, { oldMember: true, requestedAt: "2026-06-02T08:00:00.000Z" }),
+    ];
+    await w.given({ requests: again }, back);
+    await assert.rejects(w.dry({}, ["--native-preflight"]), {
+      code: "NATIVE_REQUEST_ALREADY_SUPPRESSED",
+    });
+    await assert.rejects(w.block(again), { code: "NATIVE_REQUEST_ALREADY_SUPPRESSED" });
+    await w.given({ requests: again }, back);
+    assert.equal((await w.dry()).expectedDeleteCount, 1);
+    assert.equal(await w.apply(), 0);
+    await w.left({ people: ["other", "waiting"], rows: [["102", OTHER]], marks: ["101"] });
   }));
 
 void test("what they do between their request and the block, and what Rails has to say about them", () =>

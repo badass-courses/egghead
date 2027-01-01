@@ -324,7 +324,7 @@ Each step waits on the one before:
 2. **The desk writes the request file.** It is strict, canonical JSON (requests sorted by HMAC, compact, one trailing newline), and `canonicalNativeRequests` produces that form:
    `{"version":2,"approval":"<desk review ref>","requests":[{"hmac":"<64-hex suppression HMAC>","requestedAt":"<when the person's own message arrived, ISO, in UTC>","reviewer":"<name>","supportReference":"<case ref>","provenBy":"<see below>"}]}`
 
-   For an old member, `"oldMember":true` comes right after `provenBy`. Somebody who only has an account on the old site, and none here, isn't a case for the pass: [the kept file's runbook](erasure-kept-file.md#somebody-who-only-has-the-old-account) says what to do. A file in the old format refuses with `NATIVE_REQUEST_FILE_OLD_VERSION`: write it again.
+   For an old member, `"oldMember":true` comes right after `provenBy`. Somebody who only has an account on the old site, and none here, isn't a case for the pass. As long as Rails runs, delete them there. After that, [the kept file's runbook](erasure-kept-file.md#somebody-who-only-has-the-old-account) says what to do. A file in the old format refuses with `NATIVE_REQUEST_FILE_OLD_VERSION`: write it again.
 
    **`provenBy` says how the person showed that the account is theirs.** A request that nobody proved isn't filed.
    - `own-address`: they wrote from the account's address, and answered when Support wrote back to it.
@@ -335,6 +335,8 @@ Each step waits on the one before:
    **In the first two cases the answer from the account's address has to say that they want the account deleted.** "What is this about?" is an answer, and no yes. **A sign-in proves nothing:** the real member can sign in while somebody else asks. If the person can't answer from that address, don't file the request. Page Piston with the case.
 
    **Until step 4 has written the block, Support sends the person no sign-in link and doesn't ask them to sign in.** Anything dated after `requestedAt` holds them as `returned`: a sign-in, a finished lesson, and also a sign-in link that was asked for and never opened. A session that is still open doesn't. The way out is a later message of their own. If they write again from the account's address and still want it, `requestedAt` is the time that message arrived. Never change the time without one.
+
+   **If they hold as `returned` after step 4,** for example because they signed in on the old site, the block is there already. File the later message as a new request, withdraw the old file, and go on with step 5. Leave out steps 3 and 4: both would refuse with `NATIVE_REQUEST_ALREADY_SUPPRESSED`.
 
    **Copy `requestedAt` from the `Received` header our own mail provider added, normally the top one, and convert it to UTC.** The sender can write the others. Never estimate it, and never use the time it was filed. (Only `deleted-in-rails` does, because nobody wrote to us.) A date alone must be the UTC date, which can be a day off the local one. Too late a time can erase the address's new owner.
 
@@ -449,19 +451,24 @@ The account says who they are, by its own Rails id. Their request is filed like 
 
 **The order, for as long as Rails runs:**
 
-1. Delete them here, by all the steps of a direct request, up to a readback that ends with `clean_readback`.
-2. Then delete them in Rails, on the same day. Right before that, check that no account here has their address, or another address that Rails has for them: Rails opts all of those out, and the next load blocks them here. **If one does, don't delete them in Rails.** Put them on the list below.
-3. The next load of the sign-up index leaves them out by their deletion mark, whether Rails is done by then or not.
+1. **Look up first whether they ever changed their address here:** their rows in `egghead_MemberEmailChange`, by their account id. Write down in the case whether one of them is `released`. Step 2 deletes these rows, and afterwards nothing says it any more.
+2. Delete them here, by all the steps of a direct request, up to a readback that ends with `clean_readback`.
+3. Then delete them in Rails, on the same day, **unless step 1 found a released address.** Right before that, check that no account here has their address, or another address that Rails has for them: Rails opts all of those out, and the next load blocks them here. If one does, don't delete them in Rails either. Put whoever isn't deleted in Rails on the list below.
+4. The next load of the sign-up index leaves them out by their deletion mark, whether Rails is done by then or not.
 
-**Don't turn it around.** Once Rails has deleted them, that deletion decides: the direct request holds with `NATIVE_REQUEST_INELIGIBLE`, and only the ordinary path is left. There, any session that is still open here holds them as `returned`.
+**Don't turn it around.** Once Rails has deleted them, that deletion decides: the direct request holds or is refused, and only the ordinary path is left. There, any session that is still open here holds them as `returned`.
 
-Once the block is written, their sessions here stop working and no new link is sent to them. So finish on the same day. A load of the index in between changes nothing. But an apply needs an index that isn't being loaded at that moment, and the next load needs an export taken more than five minutes after it.
+Once the block is written, their sessions here stop working and no new link is sent to them. So finish on the same day. A load of the index can't open the block either. **But don't load it between the dry run and the apply:** the row of a member who changed their address here can change with it, and the apply then refuses with `DELETE_SET_DRIFT`. After the apply, the next load needs an export taken more than five minutes later.
 
-**If Rails has deleted them already,** take the ordinary path.
+**If their address was on the block list before any of this, lifted or not, don't file them and don't delete them in Rails. Page Piston.** They had an account deleted before and came back, or asked never to be contacted. A direct request refuses with `NATIVE_REQUEST_ALREADY_SUPPRESSED`.
+
+**If Rails has deleted them already,** take the ordinary path. If that holds them as `returned` only because of a session from before the deletion, page Piston.
+
+**If somebody deleted this way makes a new account on the old site,** the sign-up index leaves it out, because the block came from here. Page Piston with the case.
 
 **A member who changed their address here is still under the old one in Rails.** Rails never hears of it. So:
 
-- **Never delete them in Rails once the address they left is [released](member-email-change.md#when-someone-else-needs-the-old-address)**, also if nobody has it yet. Rails would block that address and lock its new owner out. File them with `oldMember`, and leave out step 2 above.
+- **Never delete them in Rails once the address they left is [released](member-email-change.md#when-someone-else-needs-the-old-address)**, also if nobody has it yet. Rails would block that address and lock its new owner out. File them with `oldMember`, and leave out step 3 above.
 - **If Rails deleted one of them anyway,** whoever has the address now holds with `RAILS_ACCOUNT_LEFT_ADDRESS`: they didn't ask for that, and the pass never deletes them for it. But their address is on the block list now. **The way out is theirs:** they ask for a sign-in link on the login page and open it. That proves the address and [takes it off the list](erasure-suppression.md#sign-in-and-re-registration), and the pass doesn't look at them again. Marketing mail stays off. Nobody lifts it for them. The member who left holds with `NATIVE_REQUEST_INELIGIBLE`, and no run deletes them. Page Piston with both.
 - **The same code comes when nothing says whose old account the member who left had:** their account here has no Rails id, or it was deleted by hand. The deleted one may have been theirs, so whoever has the address now holds, unless Rails deleted exactly the account they have here. Their way out is the same. Page Piston as well.
 - **The Rails evidence has to cover every address they had.** Give the [first handoff](#first-handoff-schema-and-hashed-candidates) the request file, with `--native-requests`, `--native-requests-sha` and `--native-preflight`. Its candidates file then lists those addresses too. Without them the run refuses `RAILS_CANDIDATE_SET_MISMATCH`.
