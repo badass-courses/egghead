@@ -296,7 +296,7 @@ export async function finishReadback(input: {
         requestsEndAfterMs: input.laterScanMs ?? LATER_SCAN_MS,
         deadlineAt: performance.now() + input.readBudget,
       });
-      const linked = links.theirs + links.unsure > 0;
+      const linked = links.length > 0;
       if (left.length || linked) refused.add(person.id);
       // No fault, so the run doesn't stop for it. The person isn't done all the same.
       if (disputed.length) doubtful.add(person.id);

@@ -1634,6 +1634,14 @@ const coded = z.array(z.looseObject({ row: z.string().regex(/^[a-f0-9]{16}$/) })
 /** The rows without the codes that find them again. */
 const withoutCodes = (rows: unknown): unknown[] =>
   coded.parse(rows).map(({ row: _code, ...rest }) => rest);
+/** How many shortcuts are theirs, and for how many nobody is sure. */
+const linkCounts = (rows: unknown) => {
+  const whose = coded.parse(rows).map((row) => row["whose"]);
+  const count = (which: string) => whose.filter((one) => one === which).length;
+  const counts = { theirs: count("theirs"), unsure: count("unsure") };
+  assert.equal(counts.theirs + counts.unsure, whose.length);
+  return counts;
+};
 const nothingLeft = { left: [], later: [], links: noLinks, disputed: [], addressSearched: true };
 const clean = { ...nothingLeft, code: 0, done: 1, why: [] };
 /** Nobody can say whose these are. The run goes on, the person isn't done. */
@@ -1819,7 +1827,7 @@ void test("the later scan finds a refusal that names them only by a number, and 
       // Nobody's number, hash or row id.
       assert.doesNotMatch(written, /co_|profile-|late-|"e\d"|@/i);
       assert.doesNotMatch(JSON.stringify(found ?? null), /co_|profile-|late-|"e\d"|@|[a-f0-9]{64}/);
-      codes = ["left", "later", "disputed"].flatMap((part) =>
+      codes = ["left", "later", "links", "disputed"].flatMap((part) =>
         coded.parse(found?.[part] ?? []).map(({ row }) => row),
       );
       return {
@@ -1828,7 +1836,7 @@ void test("the later scan finds a refusal that names them only by a number, and 
         why: done.notDone.map(({ why }) => why),
         left: withoutCodes(found?.["left"] ?? []),
         later: withoutCodes(found?.["later"] ?? []),
-        links: found?.["links"] ?? noLinks,
+        links: linkCounts(found?.["links"] ?? []),
         disputed: withoutCodes(found?.["disputed"] ?? []),
         addressSearched: found?.["addressSearched"] ?? true,
       };
@@ -1930,6 +1938,11 @@ void test("the later scan finds a refusal that names them only by a number, and 
     // address, then one without a number, and last one that only a former refusal leads to.
     await shortcut(1, "co_old0000000000", HERE);
     assert.deepEqual(await scan(), notDone([], [], { theirs: 1, unsure: 0 }));
+    const here = await suppressionHmac(HERE, key);
+    assert.deepEqual(
+      codes,
+      await codesOf("egghead_MarketingDeliveryLink", "deliveryHash", `blockHash = '${here}'`),
+    );
     await clear();
     await shortcut(3, "co_old0000000000", "elsewhere@example.invalid");
     await shortcut(4, null, HERE);
@@ -2013,7 +2026,8 @@ void test("the later scan finds a refusal that names them only by a number, and 
       "UPDATE egghead_User SET fields = JSON_SET(fields, '$.legacyContactId', 'CO_Other00000000') WHERE id = 'other'",
     );
     await shortcut(6, "co_other00000000", HERE);
-    assert.deepEqual(await scan(), inDoubt(doubtfulLink("account")));
+    // The member's own shortcut with that number is listed too.
+    assert.deepEqual(await scan(), inDoubt(doubtfulLink("account"), doubtfulLink("account")));
     await w.db.execute("UPDATE egghead_User SET fields = '{}' WHERE id = 'other'");
     assert.deepEqual(await scan(), notDone([], [], { theirs: 1, unsure: 1 }));
     await late("late-1", "e7", "user", "other", before, "operator-link");
@@ -2108,6 +2122,36 @@ void test("the later scan finds a refusal that names them only by a number, and 
       inDoubt(doubt("contact", null, sooner), doubt("cio", "member", before), choiceInDoubt),
     );
     await clear();
+    // The same two when the choice or the refusal is left over itself, and only the other one
+    // is somebody else's.
+    // No mail knew this profile, so nothing else leads there.
+    await late("late-1", "e9", "cio", "profile-old", before);
+    await choice("profile-stray", "late-1", before);
+    await late("late-2", "e8", "user", "q", sooner);
+    await late("late-3", "e8", "cio", "profile-stray", sooner);
+    assert.deepEqual(
+      await scan(),
+      notDone([refusal("cio", before)], [], noLinks, [
+        doubt("cio", "member", sooner),
+        choiceInDoubt,
+      ]),
+    );
+    await clear();
+    await choice("profile-old", "late-3", before);
+    await late("late-2", "e8", "user", "q", sooner);
+    await late("late-3", "e8", "contact", "co_reason", sooner);
+    assert.deepEqual(
+      await scan(),
+      notDone([saved(before)], [], noLinks, [doubt("contact", "member", sooner)]),
+    );
+    await clear();
+    // A choice whose profile an operator has linked to somebody else leads nowhere.
+    await late("late-1", "e7", "user", "q", before, "operator-link");
+    await late("late-2", "e7", "cio", "profile-old", before, "operator-link");
+    await late("late-3", "e8", "contact", "co_reason", before);
+    await choice("profile-old", "late-3", before);
+    assert.deepEqual(await scan(), clean);
+    await clear();
     // It stops at a number on another account: the rest of that one is its own.
     await w.db.execute(
       "UPDATE egghead_User SET fields = JSON_SET(fields, '$.legacyContactId', 'CO_Theirs0000000') WHERE id = 'other'",
@@ -2116,21 +2160,30 @@ void test("the later scan finds a refusal that names them only by a number, and 
     await late("late-2", "e9", "contact", "co_theirs0000000", before);
     await late("late-3", "e8", "contact", "co_theirs0000000", before);
     await shortcut(12, "co_theirs0000000", "elsewhere@example.invalid");
+    assert.deepEqual(
+      await scan(),
+      inDoubt(doubt("contact", null, sooner), doubt("contact", "account", before)),
+    );
+    // Unless a mail to this person's address has that number.
     await shortcut(13, "co_theirs0000000", HERE);
     assert.deepEqual(
       await scan(),
       inDoubt(
         doubt("contact", null, sooner),
         doubt("contact", "account", before),
+        doubt("contact", "account", before),
+        doubtfulLink("account"),
         doubtfulLink("account"),
       ),
     );
     assert.deepEqual(
-      codes.slice(-1),
-      await codesOf(
-        "egghead_MarketingDeliveryLink",
-        "deliveryHash",
-        `blockHash = '${await suppressionHmac(HERE, key)}'`,
+      new Set(codes.slice(-2)),
+      new Set(
+        await codesOf(
+          "egghead_MarketingDeliveryLink",
+          "deliveryHash",
+          `contactHash = '${contactHash(MARKETING_KEY, "co_theirs0000000")}'`,
+        ),
       ),
     );
     await w.db.execute("UPDATE egghead_User SET fields = '{}' WHERE id = 'other'");
@@ -2413,6 +2466,7 @@ void test("the later scan finds a refusal that names them only by a number, and 
         ...result,
         left: withoutCodes(result.left),
         later: withoutCodes(result.later),
+        links: linkCounts(result.links),
         disputed: withoutCodes(result.disputed),
       };
     };
@@ -2490,6 +2544,20 @@ void test("the later scan finds a refusal that names them only by a number, and 
     const known = async (to: string) =>
       (await found("egghead_MarketingDeliveryLink", await mailTo(1, "co_former0000000", to))).links;
     assert.deepEqual(await known(FORMER), { theirs: 0, unsure: 1 });
+    // It isn't proof, but it leads to a refusal, and to a shortcut that another line claims.
+    await late("late-3", "e7", "contact", "co_former0000000", before);
+    const formerMail = await mailTo(1, "co_former0000000", FORMER);
+    assert.deepEqual(await found("egghead_MarketingDeliveryLink", formerMail), {
+      ...nothing,
+      links: { theirs: 0, unsure: 1 },
+      disputed: [doubt("contact", null, before)],
+    });
+    await late("late-4", "e7", "user", "q", before);
+    assert.deepEqual(await found("egghead_MarketingDeliveryLink", formerMail), {
+      ...nothing,
+      disputed: [doubt("contact", "member", before), doubtfulLink("member")],
+    });
+    await w.db.execute("DELETE FROM egghead_MarketingOptOut WHERE id IN ('late-3', 'late-4')");
     assert.deepEqual(await known(HERE), { theirs: 1, unsure: 0 });
     // An import then gives their number to somebody else. The refusal is that member's. The
     // shortcut stays theirs, and after an operator's link to them, gone with them, the refusal
