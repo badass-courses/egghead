@@ -1,6 +1,8 @@
 "use client";
 
-import { useSyncExternalStore } from "react";
+import { useState, useSyncExternalStore } from "react";
+import { linkCodeIn } from "../signup/link-code";
+import { sealedAddressIn } from "../signup/sealed-address";
 import { PendingAction } from "./loading-states";
 
 function subscribe(changed: () => void) {
@@ -8,14 +10,26 @@ function subscribe(changed: () => void) {
   return () => window.removeEventListener("hashchange", changed);
 }
 
+const hasCode = (hash: string) => Boolean(linkCodeIn(hash)) || sealedAddressIn(hash) !== null;
+
+/** A link on the page itself takes the code out of the address, like the footer's `#top`. The
+ * link from the email is as good as before, so only another link's code takes its place. */
+export const hashToUse = (before: string | null, now: string | null) =>
+  before !== null && hasCode(before) && now !== null && !hasCode(now) ? before : now;
+
 /** What stands behind the `#`, which only the browser knows. Null until the script runs, so
  * the server renders that too, and it stays when the script never runs. */
-export const useLinkHash = () =>
-  useSyncExternalStore<string | null>(
+export function useLinkHash(): string | null {
+  const now = useSyncExternalStore<string | null>(
     subscribe,
     () => window.location.hash,
     () => null,
   );
+  const [before, setBefore] = useState(now);
+  const hash = hashToUse(before, now);
+  if (hash !== before) setBefore(hash);
+  return hash;
+}
 
 /** In place of the button for as long as the hash is null. */
 export function CheckingLink({ label }: { readonly label: string }) {

@@ -1,6 +1,7 @@
 import { redirect } from "next/navigation";
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, expect, it, vi } from "vitest";
+import { hashToUse } from "../../src/app/link-hash";
 import {
   ReviewBehindHash,
   ReviewFor,
@@ -30,31 +31,51 @@ it("leaves a redirect to Next", async () => {
   });
 });
 
-it("says that the link still works when the request fails", async () => {
+it("says that the link isn't used up when the request fails", async () => {
   ask.mockRejectedValue(new TypeError("Failed to fetch synthetic.code"));
   const html = renderToStaticMarkup(<>{await reviewOrRetry(HASH, query)}</>);
   expect(html).toContain("We couldn’t load this page");
-  expect(html).toContain("Your link still works.");
+  expect(html).toContain("Opening this page didn’t use up your link.");
   expect(html).toMatch(/<button[^>]* type="button">Try again<\/button>/);
   expect(html).not.toContain("synthetic.code");
 });
 
 it("shows an answer only for the link it was for", () => {
   const review = { hash: HASH, shown: <p>$150</p> };
-  const shown = (hash: string | null) => renderToStaticMarkup(<ReviewFor {...{ hash, review }} />);
+  const shown = (hash: string | null) =>
+    renderToStaticMarkup(<ReviewFor {...{ hash, review }} late={HASH} />);
   expect(shown(HASH)).toBe("<p>$150</p>");
   expect(shown("#t=another.code")).not.toContain("$150");
   expect(shown(null)).not.toContain("$150");
 });
 
 const waiting = (hash: string | null) =>
-  renderToStaticMarkup(<ReviewFor hash={hash} review={null} />);
+  renderToStaticMarkup(<ReviewFor hash={hash} late={null} review={null} />);
 it("speaks of JavaScript only until the script runs", () => {
   expect(waiting(null)).toContain("turn on JavaScript");
   expect(waiting(HASH)).toContain("Loading checkout details");
   expect(waiting(HASH)).not.toContain("JavaScript");
   // The server never knows what is behind the `#`.
   expect(renderToStaticMarkup(<ReviewBehindHash query={query} />)).toBe(waiting(null));
+});
+
+it("offers to ask again when the answer takes long, and keeps waiting", () => {
+  const shown = (late: string | null) =>
+    renderToStaticMarkup(<ReviewFor hash={HASH} late={late} review={null} />);
+  expect(shown(HASH)).toContain("Loading checkout details");
+  expect(shown(HASH)).toMatch(/<button[^>]* type="button">Try again<\/button>/);
+  for (const other of [null, "#t=another.code"]) expect(shown(other)).not.toContain("Try again");
+});
+
+it("keeps a link's code when a link on the page changes the address", () => {
+  const others = ["#top", "", "#", "#t=", "#a=", "#a=not%20one"];
+  for (const code of [HASH, "#a=sealed.address"])
+    for (const now of others) expect(hashToUse(code, now)).toBe(code);
+  // Another link's code takes its place, and without one there is nothing to keep.
+  expect(hashToUse(HASH, "#t=another.code")).toBe("#t=another.code");
+  expect(hashToUse(HASH, "#a=sealed.address")).toBe("#a=sealed.address");
+  for (const before of [null, ...others]) expect(hashToUse(before, "#top")).toBe("#top");
+  expect([hashToUse(null, null), hashToUse(null, HASH)]).toEqual([null, HASH]);
 });
 
 it("gets every code back from its link", () => {
