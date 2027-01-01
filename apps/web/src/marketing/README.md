@@ -299,13 +299,13 @@ After every failed check, repair what was settled or missed in the meantime:
    `marketing-relay-day-mostly-used` comes, send nothing more that day.
 4. Each run has to end in `delivered` or `ended`. `ended` means that the refusal no
    longer applies, but its row stays on the list, so go on after it. If runs end in
-   anything else, pause and find out why. Then send those rows again.
+   anything else, pause and find out why. Then send those rows again. Then run the
+   full comparison. It finds what no row can: preference reports that found nobody or
+   gave up, and reports with only an address (`missing-address`).
 5. Run the list again from the start every day, until eight days after delivery
    works again: open rows can still turn seven days old. In the end only rows that
-   ended in `ended` may be on it.
-6. Run the full comparison twice, after step 4 and at the very end. It finds what no
-   row can: preference reports that found nobody or gave up, and reports with only an
-   address (`missing-address`).
+   ended in `ended` may be on it. Then run the full comparison
+   again.
 
 ### Take the relay away
 
