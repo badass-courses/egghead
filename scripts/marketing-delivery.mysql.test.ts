@@ -4,6 +4,7 @@ import { useSiteLogins } from "./marketing-logins";
 import { runDeliveryJob } from "../apps/web/test/content/marketing-delivery-job";
 import {
   marked,
+  ownProfile,
   relayCall,
   relayFailures,
   relaySettings,
@@ -154,6 +155,8 @@ function provider(t: import("node:test").TestContext, people = [profile()]) {
     failsAt: (_call: ReturnType<typeof relayCall>): boolean => true,
     onRead: async (_id: string) => {},
     onWrite: async (_id: string) => {},
+    /** Whom a search for our test profile finds. */
+    own: [ownProfile.cio],
   };
   t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
     const call = relayCall(url, init);
@@ -172,6 +175,8 @@ function provider(t: import("node:test").TestContext, people = [profile()]) {
       return marked(Response.json({}));
     }
     reads.push(JSON.stringify(call));
+    if (call.find === ownProfile.email)
+      return marked(Response.json({ results: behavior.own.map((cio_id) => ({ cio_id })) }));
     if (call.find !== undefined)
       return marked(
         Response.json({
@@ -1464,6 +1469,7 @@ for (const failure of ["profile-A", "profile-B"]) {
   );
 }
 
+const search = (address: string) => JSON.stringify({ find: address });
 void test("only an empty member lookup at thirty minutes completes without an alert", async (t) => {
   const { reads, writes } = provider(t, []);
   await unsubscribe(db, contact, "member");
@@ -1478,7 +1484,11 @@ void test("only an empty member lookup at thirty minutes completes without an al
   });
   assert.deepEqual(first, [null]);
   assert.equal(run.result, "delivered");
-  assert.equal(reads.length, 4);
+  // Before it settles, a search has to find our test profile.
+  assert.deepEqual(reads, [
+    ...Array.from({ length: 4 }, () => search(email)),
+    search(ownProfile.email),
+  ]);
   assert.ok(await delivered(member.id));
   assert.equal(log.mock.callCount(), 0);
   assert.deepEqual(
@@ -1493,6 +1503,64 @@ void test("only an empty member lookup at thirty minutes completes without an al
     [["marketing_delivery count=1 alert=marketing-delivery-missing-contact row=" + link.id]],
   );
   assert.deepEqual(writes, []);
+});
+
+type Provider = ReturnType<typeof provider>["behavior"];
+const searches: Record<string, (behavior: Provider) => void> = {
+  "a key for another workspace": (behavior) => (behavior.own = []),
+  "another profile at our test address": (behavior) => (behavior.own = ["number-B"]),
+  "two profiles at our test address": (behavior) => (behavior.own = [ownProfile.cio, "number-B"]),
+  "no test profile named": () => delete process.env["EGGHEAD_MARKETING_RELAY_CHECK"],
+  "somebody's own address as the test profile": () =>
+    Object.assign(process.env, { EGGHEAD_MARKETING_RELAY_CHECK: email + ",contact-T,number-T" }),
+  "no answer about our test profile": (behavior) =>
+    Object.assign(behavior, {
+      failure: () => Response.json({ error: "unavailable" }, { status: 502 }),
+      failsAt: (call: ReturnType<typeof relayCall>) => call.find === ownProfile.email,
+    }),
+};
+for (const [name, change] of Object.entries(searches))
+  void test("an empty search settles nothing with " + name, async (t) => {
+    const { behavior, people, writes } = provider(t, []);
+    const log = t.mock.method(console, "error", () => {});
+    t.mock.method(console, "warn", () => {});
+    change(behavior);
+    await unsubscribe(db, contact, "member");
+    const member = (await rows()).find((r) => r.kind === "user");
+    assert.ok(member);
+    const run = await runDeliveryJob({ refusalId: member.id }, async () => {});
+    assert.equal(run.result, "unconfirmed");
+    assert.equal(await delivered(member.id), null);
+    assert.deepEqual(
+      log.mock.calls.map((c) => c.arguments),
+      [["marketing_delivery count=1 alert=marketing-delivery-unconfirmed row=" + member.id]],
+    );
+    assert.ok((await recoveryPage(db, Date.now(), true)).ids.includes(member.id));
+    // Once the search works again, the stop goes through by itself.
+    people.push(profile());
+    assert.equal(await deliverRefusal(db, { refusalId: member.id }), "delivered");
+    assert.deepEqual(writes, ["profile-A"]);
+  });
+
+// What the README says about one that was closed by mistake: its event once more.
+void test("a stop that was closed by mistake goes through when its event is sent again", async (t) => {
+  const person = profile();
+  const { people, writes } = provider(t, []);
+  t.mock.method(console, "info", () => {});
+  await unsubscribe(db, contact, "member");
+  const member = (await rows()).find((r) => r.kind === "user");
+  assert.ok(member);
+  await runDeliveryJob({ refusalId: member.id }, async () => {});
+  assert.ok(await delivered(member.id));
+  // Eight days later recovery no longer looks at it, closed or not.
+  await pool.query(
+    "UPDATE egghead_MarketingOptOut SET refusedAt=refusedAt - INTERVAL 8 DAY WHERE kind<>'key'",
+  );
+  assert.deepEqual((await recoveryPage(db, Date.now(), true)).ids, []);
+  people.push(person);
+  const again = await runDeliveryJob({ refusalId: member.id }, async () => {});
+  assert.equal(again.result, "delivered");
+  assert.deepEqual(writes, ["profile-A"]);
 });
 
 type Step = (call: ReturnType<typeof relayCall>) => boolean;

@@ -1,4 +1,5 @@
 import { request } from "node:https";
+import { setTimeout as pause } from "node:timers/promises";
 import type { OneClick } from "../old-mail/forms";
 import { expiresAt } from "../old-mail/identity";
 import { deliveryId } from "../old-mail/links";
@@ -9,6 +10,7 @@ import { deliveryEnabled } from "../marketing/delivery-request";
 import { mapInOrder } from "../subscriptions/grants/in-order";
 import { reportAddress, reportId, reportsEnabled, type Report } from "../marketing/report";
 import { marketingEnabled, maySendMarketing, type MarketingPerson } from "../marketing/opt-out";
+import { testProfile, type TestProfile } from "../marketing/relay-test-profile";
 
 export const reportSources = {
   refusal: "customerio-webhook",
@@ -160,16 +162,23 @@ async function byEmail([email, ...others]: string[]): Promise<z.infer<typeof cus
   return match ? profile(match.cio_id, true) : byEmail(others);
 }
 
+/** Choices can come as text. A parser's error would quote them. */
+function readChoices(raw: unknown): unknown {
+  if (typeof raw !== "string") return raw;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw new Error("Unreadable choices");
+  }
+}
+
 function choice(found: z.infer<typeof customer>) {
-  if (
-    [found.unsubscribed, found.attributes.unsubscribed].some(
-      (value) => value === true || value === "true",
-    )
-  )
-    return "off";
+  const flags = [found.unsubscribed, found.attributes.unsubscribed];
+  if (flags.every((value) => value == null)) throw new Error("Missing unsubscribe flag");
+  if (flags.some((value) => value === true || value === "true")) return "off";
   const raw = found.attributes.cio_subscription_preferences;
   if (raw == null || raw === "") return "unchanged";
-  const { channels, topics } = preferences.parse(typeof raw === "string" ? JSON.parse(raw) : raw);
+  const { channels, topics } = preferences.parse(readChoices(raw));
   if (channels?.email === false || channels?.email === "false") return "off";
   const count = [topics?.topic_5, topics?.topic_6].filter(
     (value) => value === false || value === "false",
@@ -283,7 +292,7 @@ function verifiedProfile(answer: unknown, id: string, by: "contact" | "cio") {
   if (!email || (by === "cio" ? cioId : contact) !== id || (contact && !reportId(contact)))
     throw new Error("Unverified profile");
   const raw = attributes.cio_subscription_preferences;
-  const settings = stored.parse(!raw ? {} : typeof raw === "string" ? JSON.parse(raw) : raw);
+  const settings = stored.parse(raw ? readChoices(raw) : {});
   const choices =
     Object.keys(settings.channels ?? {}).length || Object.keys(settings.topics ?? {}).length
       ? settings
@@ -317,9 +326,6 @@ export async function deliveryProfilesByEmail(email: string) {
 // so a stop can neither create nor change a profile in any other way.
 const askStop = (id: string) => askRelay({ path: "/stop", body: { cio: profileNumber.parse(id) } });
 
-/** A test profile of ours: its address, its contact and its profile number. */
-export type TestProfile = { email: string; contact: string; cio: string };
-
 /** One part of the morning check. Its error names the part and a fixed reason. */
 async function part<T>(name: string, work: () => Promise<T>) {
   return work().catch((error: unknown) => {
@@ -341,34 +347,51 @@ async function readOwn(own: TestProfile, by: "contact" | "cio") {
   return found;
 }
 
+async function isFound(own: TestProfile) {
+  const answer = await readAnswer({ path: "/find", body: { email: own.email } });
+  const hits = results.parse(answer).results;
+  return hits.length === 1 && hits[0]?.cio_id === own.cio;
+}
+
+/** Whether an empty search means that nobody has the address. It does only if a
+ * search still finds our test profile. */
+export async function searchFinds() {
+  const own = testProfile();
+  return own !== null && deliveryEnabled() && (await isFound(own));
+}
+
 /** Is the test profile found by its address and both numbers, and nobody by a
  * made-up one? Needs neither switch and changes nothing. */
 export async function findTestProfile(own: TestProfile) {
   await part("address", async () => {
-    const answer = await readAnswer({ path: "/find", body: { email: own.email } });
-    const hits = results.parse(answer).results;
-    if (hits.length !== 1 || hits[0]?.cio_id !== own.cio) throw new NoAnswer("not-found");
+    if (!(await isFound(own))) throw new NoAnswer("not-found");
   });
   await part("contact", () => readOwn(own, "contact"));
-  const { marked } = await part("number", () => readOwn(own, "cio"));
+  await part("number", () => readOwn(own, "cio"));
   await part("nobody", async () => {
     const body = { id: "marketing-relay-check-nobody", by: "contact" } as const;
     if ((await readAnswer({ path: "/person", body })) !== null) throw new NoAnswer("found");
   });
-  return marked ? "stopped" : "subscribed";
 }
 
 /** Stop the test profile and read it back. It's read again right before, on every
- * try: unless all three of its identities still agree, nobody is stopped. */
+ * try: unless all three of its identities still agree, nobody is stopped. Only if
+ * that read still found it subscribed has this stop been seen to work. */
 export async function stopTestProfile(own: TestProfile) {
-  const { cioId } = await part("number", () => readOwn(own, "cio"));
+  const before = await part("number", () => readOwn(own, "cio"));
   await part("stop", async () => {
-    const response = await askStop(cioId);
+    const response = await askStop(before.cioId);
     if (response.status !== 200) throw new NoAnswer("unexpected");
   });
+  // Customer.io may accept an update before its readers see it.
+  await pause(5_000);
   await part("readback", async () => {
     if (!(await readOwn(own, "cio")).marked) throw new NoAnswer("not-stopped");
   });
+  if (before.marked) return "stop=accepted";
+  const topics = Object.values(before.choices?.topics ?? {});
+  const seen = topics.some((value) => value === false || value === "false");
+  return "stop=seen topics=" + (seen ? "seen" : "none");
 }
 
 export async function markStopped(person: DeliveryProfile) {

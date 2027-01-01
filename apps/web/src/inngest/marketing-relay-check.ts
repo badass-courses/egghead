@@ -1,20 +1,11 @@
-import { z } from "zod";
 import { findTestProfile, stopTestProfile } from "../coursebuilder/customer-io";
+import { testProfile } from "../marketing/relay-test-profile";
 import { inngest } from "./client";
 
-/** A test profile of ours: its address, its contact and its profile number, with
- * commas between them. */
-const SETTING = "EGGHEAD_MARKETING_RELAY_CHECK";
-export const relayCheckEnabled = () => !!process.env[SETTING];
-
-const settingSchema = z.tuple([z.email(), z.string().min(1), z.string().min(1)]);
-
-function testProfile() {
-  const values = (process.env[SETTING] ?? "").split(",").map((value) => value.trim());
-  const setting = settingSchema.safeParse(values);
-  if (!setting.success) throw new Error("Relay check failed: at=setting reason=malformed");
-  const [email, contact, cio] = setting.data;
-  return { email, contact, cio };
+function named() {
+  const own = testProfile();
+  if (!own) throw new Error("Relay check failed: at=setting reason=malformed");
+  return own;
 }
 
 /** Inngest hands a failed step's error on as plain data, so only its message is left. */
@@ -42,10 +33,9 @@ export const marketingRelayCheck = inngest.createFunction(
   },
   { cron: "TZ=America/Los_Angeles 20 8 * * *" },
   async ({ step }) => {
-    const before = await step.run("Find the test profile", () => findTestProfile(testProfile()));
-    await step.run("Stop it", () => stopTestProfile(testProfile()));
-    const stop = before === "subscribed" ? "seen" : "accepted";
-    console.info("marketing_relay reads=works stop=" + stop);
-    return stop;
+    await step.run("Find the test profile", () => findTestProfile(named()));
+    const result = await step.run("Stop it", () => stopTestProfile(named()));
+    console.info("marketing_relay reads=works " + result);
+    return result;
   },
 );

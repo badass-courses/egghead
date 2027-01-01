@@ -1,15 +1,19 @@
 import { InngestTestEngine } from "@inngest/test";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { marketingRelayCheck, relayCheckEnabled } from "../../src/inngest/marketing-relay-check";
+import { marketingRelayCheck } from "../../src/inngest/marketing-relay-check";
+import { testProfileNamed } from "../../src/marketing/relay-test-profile";
 import { marked, relayCall, relayFailures, relaySettings } from "./marketing-relay";
+
+const pause = vi.hoisted(() => vi.fn(async (_time: number) => {}));
+vi.mock("node:timers/promises", () => ({ setTimeout: pause }));
 
 type Call = ReturnType<typeof relayCall>;
 const SETTING = "EGGHEAD_MARKETING_RELAY_CHECK";
-const email = "Test@example.invalid";
+const email = "Test+relay-check@example.invalid";
 const own = () => ({
-  identifiers: { id: "contact-A", cio_id: "number-A", email: "test@example.invalid" },
+  identifiers: { id: "contact-A", cio_id: "number-A", email: "test+relay-check@example.invalid" },
   unsubscribed: false,
-  attributes: {},
+  attributes: { cio_subscription_preferences: "" },
 });
 const nobody = { person: { id: "marketing-relay-check-nobody", by: "contact" } };
 const gone = () => Response.json({}, { status: 404 });
@@ -32,6 +36,7 @@ function customerIo(call: Call) {
 beforeEach(() => {
   calls = [];
   lines = [];
+  pause.mockClear();
   person = own();
   instead = () => undefined;
   // Neither the receiver nor delivery is on.
@@ -66,7 +71,7 @@ const alarm = (reason: string) => ["marketing_relay count=1 alert=marketing-rela
 const stops = () => calls.filter((call) => call.stop);
 
 it("finds the test profile, stops it, and says that it saw the stop", async () => {
-  expect((await execute()).result).toBe("seen");
+  expect((await execute()).result).toBe("stop=seen topics=none");
   const number = { person: { id: "number-A", by: "cio" } };
   expect(calls).toEqual([
     { find: email },
@@ -77,14 +82,36 @@ it("finds the test profile, stops it, and says that it saw the stop", async () =
     { stop: "number-A" },
     number,
   ]);
-  expect(lines).toEqual(["marketing_relay reads=works stop=seen"]);
+  expect(lines).toEqual(["marketing_relay reads=works stop=seen topics=none"]);
+  expect(pause).toHaveBeenCalledExactlyOnceWith(5_000);
 });
 
 it("only says that a stop was accepted once the profile is off anyway", async () => {
   person.unsubscribed = true;
-  expect((await execute()).result).toBe("accepted");
+  expect((await execute()).result).toBe("stop=accepted");
   expect(stops()).toEqual([{ stop: "number-A" }]);
   expect(lines).toEqual(["marketing_relay reads=works stop=accepted"]);
+});
+
+it.each([
+  ['{"topics":{"topic_5":false,"topic_6":true}}', "seen"],
+  ['{"topics":{"topic_5":"false"}}', "seen"],
+  ['{"topics":{"topic_5":true}}', "none"],
+  ['{"channels":{"email":true}}', "none"],
+])("says whether the topic that's off came through: %s", async (choices, topics) => {
+  person.attributes.cio_subscription_preferences = choices;
+  expect((await execute()).result).toBe("stop=seen topics=" + topics);
+});
+
+it("doesn't claim a stop that somebody else made in between", async () => {
+  let reads = 0;
+  instead = (call) => {
+    if (byNumber(call)) reads++;
+    // Subscribed when the check began, and no longer right before its stop.
+    if (reads === 2) person.unsubscribed = true;
+    return undefined;
+  };
+  expect((await execute()).result).toBe("stop=accepted");
 });
 
 const hits = (...numbers: string[]) =>
@@ -187,10 +214,10 @@ it("passes on the relay's alarm about the day, and still takes the answer", asyn
     answer.headers.set("x-customer-io-relay-day", "1");
     return answer;
   };
-  expect((await execute()).result).toBe("seen");
+  expect((await execute()).result).toBe("stop=seen topics=none");
   expect(lines).toEqual([
     "marketing_relay count=1 alert=marketing-relay-day-mostly-used",
-    "marketing_relay reads=works stop=seen",
+    "marketing_relay reads=works stop=seen topics=none",
   ]);
 });
 
@@ -199,17 +226,22 @@ it("never passes on an error it doesn't know", () => {
   expect(alarmAfter(undefined)).toEqual(alarm("at=unknown reason=unknown"));
 });
 
-it.each(["nonsense", `${email},contact-A`, `${email},contact-A,number-A,more`, "a,b,c"])(
-  "asks nobody with a setting it can't read (%s)",
-  async (value) => {
-    vi.stubEnv(SETTING, value);
-    expect(alarmAfter((await execute()).error)).toEqual(alarm("at=setting reason=malformed"));
-    expect(calls).toEqual([]);
-  },
-);
+it.each([
+  "nonsense",
+  `${email},contact-A`,
+  `${email},contact-A,number-A,more`,
+  "a,b,c",
+  // Somebody's own address.
+  "test@example.invalid,contact-A,number-A",
+  "relay-check@example.invalid,contact-A,number-A",
+])("asks nobody with a setting it can't read (%s)", async (value) => {
+  vi.stubEnv(SETTING, value);
+  expect(alarmAfter((await execute()).error)).toEqual(alarm("at=setting reason=malformed"));
+  expect(calls).toEqual([]);
+});
 
 it("is off without its setting", () => {
-  expect(relayCheckEnabled()).toBe(true);
+  expect(testProfileNamed()).toBe(true);
   vi.stubEnv(SETTING, undefined);
-  expect(relayCheckEnabled()).toBe(false);
+  expect(testProfileNamed()).toBe(false);
 });

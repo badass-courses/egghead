@@ -228,57 +228,80 @@ The log says why there was no answer, as `marketing_relay failed=` and one word:
 
 - **`token`:** the site couldn't read its deployment identity. Check that it's
   switched on for this project.
-- **`unreachable`:** the relay didn't answer in eight seconds.
+- **`unreachable`:** the relay didn't answer in eight seconds, or its name, its
+  certificate or a redirect got in the way.
 - **`refused`:** the relay didn't accept the site's identity or the call.
 - **`limit`:** the relay has answered as many calls as it allows.
 - **`unavailable`:** the relay has no key, or Customer.io refused, didn't answer
   or said something the relay doesn't know.
 - **`unmarked`:** something else answered at the relay's address.
 - **`unexpected`, `unreadable`:** the answer has Customer.io's mark, but not its
-  form.
+  form, or it broke off.
+
+Cloudflare has pages of its own with the same status as `refused`, `limit` and
+`unavailable`. If the relay's log and limits look fine, check Cloudflare.
 
 `marketing-relay-day-mostly-used` means that the relay has answered most of the
-calls it allows in a day. Find out what uses them up. After
+calls it allows in a day. It comes again while the calls go on. Find out what
+uses them up. After
 `marketing-relay-day-limit`, the hourly recovery passes open refusals on the next
 day. It can't help a report that names only an address, or a preference check that
 gave up with `marketing-report-preference`: find those with the full comparison.
 
 `EGGHEAD_MARKETING_RELAY_CHECK` names a test profile of ours: its address, its
-contact and its profile number, with commas between them. Never name a real
-person: the check unsubscribes this profile. While the setting is there,
-`marketing-relay-check` runs at 8:20 every morning, Los Angeles time. It finds the
-profile by its address and both numbers, asks for a made-up number that nobody
-has, then stops the profile and reads it back. It stops nobody unless all three
-identities agree.
+contact and its profile number, with commas between them. Delivery needs it, too:
+before an empty search settles a signed-in reader's stop, a search has to find
+this profile. Otherwise the stop stays open as `marketing-delivery-unconfirmed`.
+
+The check unsubscribes the profile, so it must never be a real person's. The
+site accepts only an address with `+relay-check@` in it.
+
+While the setting is there, `marketing-relay-check` runs at 8:20 every morning,
+Los Angeles time. It finds the profile by its address and both numbers, asks for
+a made-up number that nobody has, then stops the profile and reads it back. It
+stops nobody unless all three identities agree.
 
 - **`marketing_relay reads=works stop=accepted`:** the usual line. The profile was
-  unsubscribed already, so this proves the reads and that a stop is accepted, but
-  not that it takes effect.
-- **`marketing_relay reads=works stop=seen`:** the profile was subscribed, and the
-  stop took effect.
+  unsubscribed right before the stop, so this proves the reads and that a stop is
+  accepted, but not that it takes effect.
+- **`marketing_relay reads=works stop=seen topics=seen`:** the profile was
+  subscribed with a topic off, and the stop took effect. Everything we read and
+  write came through. With `topics=none`, no topic that's off came through.
 - **`marketing-relay-check`:** `at` names the part that failed. `reason` is a word
   from the list above or one of these:
   - `not-found`, `found`, `unclear`: switch the receiver and delivery off until
     the check works, and check the key. `unclear` can also mean that the profile
     came back without its unsubscribe flag.
-  - `not-stopped`: Customer.io accepted the stop, but the profile is still
-    subscribed. Switch the receiver and delivery off.
-  - `malformed`: the setting isn't an address and two numbers.
+  - `not-stopped`: Customer.io accepted the stop, but five seconds later the
+    profile was still subscribed. Switch the receiver and delivery off.
+  - `malformed`: the setting isn't a test address and two numbers.
 
 Before the receiver or delivery first goes on, and around every change of the key:
 
 1. Switch the receiver and delivery off.
-2. Change the key.
-3. Subscribe the test profile again, by hand in Customer.io.
-4. Run `marketing-relay-check` by hand in Inngest. The log must say `stop=seen`.
+2. Change the key, and delete the old one.
+3. By hand in Customer.io, subscribe the test profile again and turn one topic
+   off, for example Announcements (5). A stop wipes the topics, so this is needed
+   every time.
+4. Start a new run of `marketing-relay-check` in Inngest. Never resume or rerun an
+   old one: it can hold answers from the old key. The log must say
+   `stop=seen topics=seen`. If it says `stop=accepted`, a first try had already
+   stopped the profile. Go back to step 3.
 5. Switch both on again.
 
-After `not-found`, `found` or `unclear`, also look at every row logged as
-`marketing_delivery missing_member_profile=1` since the last `reads=works`.
+After `not-found`, `found` or `unclear`, repair what was settled since the last
+line with `reads=works`. First get the check to work. Then:
+
+- **Stops:** send the event `egghead/marketing.deliver` in Inngest with
+  `{ "refusalId": "<row>" }` for every row logged as
+  `marketing_delivery missing_member_profile=1`. The job reads the profile again
+  and stops it if need be, no matter how old the row is or whether it's settled.
+- **Preference reports:** run the full comparison. One that found no profile saved
+  nothing and only raised `marketing-report-identity`.
 
 To take the relay away, first switch off the receiver and delivery here, as
-described below. Then remove the check's setting, or it raises its alarm every
-morning. Then take the relay away.
+described below. Remove the check's setting last, or it raises its alarm every
+morning.
 
 ## Mail links
 
@@ -382,7 +405,8 @@ open page events again, even after delivery. Save a fresh event if none
 of the member’s open page events covers the current address. A release
 ends only the old address row. Never search by that address after release.
 When the signed-in member's unchanged address still has no profile at
-thirty minutes, record completion and log the outcome. Review a missing
+thirty minutes and a search still finds our test profile, record completion and
+log the outcome. Review a missing
 link contact, a vanished profile or an empty search after a move.
 
 Every five minutes check pending starts from the last six hours. Also

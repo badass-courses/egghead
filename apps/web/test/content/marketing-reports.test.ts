@@ -3,7 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { POST } from "../../src/app/api/marketing/cio/route";
 import { marketingPreferenceCheck } from "../../src/inngest/marketing-preferences";
 import { checkPreference } from "../../src/marketing/report-preferences";
-import { CUSTOMER_IO_RELAY } from "../../src/coursebuilder/customer-io";
+import { CUSTOMER_IO_RELAY, readPreference } from "../../src/coursebuilder/customer-io";
 import { parseReport } from "../../src/marketing/report";
 import { marked, relayCall, relayFailures, relaySettings } from "./marketing-relay";
 
@@ -332,7 +332,9 @@ it.each([false, true])(
 it("reports conflicting identities once if both reads still allow mail", async () => {
   await POST(signed(unsubscribe));
   api.fetch.mockImplementation(async () =>
-    Response.json({ customer: { id: "other", cio_id: profile, attributes: {} } }),
+    Response.json({
+      customer: { id: "other", cio_id: profile, unsubscribed: false, attributes: {} },
+    }),
   );
   expect(await runJob(vi.fn())).toBe("unchanged");
   expect(api.fetch).toHaveBeenCalledTimes(2);
@@ -624,6 +626,7 @@ it("ignores computed topic defaults", async () => {
       customer: {
         id: contact,
         identifiers: data.identifiers,
+        unsubscribed: false,
         attributes: {
           _cio_subscription_preferences_computed: JSON.stringify({
             topics: { topic_5: false, topic_6: false },
@@ -688,7 +691,11 @@ it("alerts on a split decision and keeps checking the pending restart", async ()
   api.fetch
     .mockResolvedValueOnce(
       Response.json({
-        customer: { id: contact, identifiers: { cio_id: "other" }, attributes: {} },
+        customer: {
+          id: contact,
+          identifiers: { cio_id: "other" },
+          attributes: { unsubscribed: false },
+        },
       }),
     )
     .mockResolvedValueOnce(attributes(off));
@@ -706,6 +713,7 @@ it("counts a partial topic once when another profile needs a restart check", asy
       customer: {
         id: contact,
         identifiers: { cio_id: "other" },
+        unsubscribed: false,
         attributes: { cio_subscription_preferences: { topics: { topic_5: false } } },
       },
     });
@@ -743,6 +751,25 @@ it("checks the reported profile even when the contact returns a different enable
   expect(api.alarm).toHaveBeenCalledWith(
     expect.stringContaining("marketing-report-conflict event=test-notice"),
   );
+});
+
+it.each([
+  ["no unsubscribe flag", { attributes: { cio_subscription_preferences: JSON.stringify(off) } }],
+  [
+    "choices nobody can read",
+    { unsubscribed: false, attributes: { cio_subscription_preferences: "{private" } },
+  ],
+])("never takes a profile with %s for one that still allows mail", async (_name, customer) => {
+  api.fetch.mockImplementation(async () =>
+    Response.json({ customer: { id: contact, ...customer } }),
+  );
+  await POST(signed(preferences));
+  const payload = api.send.mock.calls[0]?.[0].data.payload;
+  await expect(
+    readPreference(parseReport(Buffer.from(JSON.stringify(preferences)))),
+  ).rejects.toThrow(/^(Missing unsubscribe flag|Unreadable choices)$/);
+  await expect(checkPreference(payload)).rejects.toThrow(/^Preference check failed$/);
+  expect(api.save).not.toHaveBeenCalled();
 });
 
 it("keeps a different contact found through the address alongside the reported IDs", async () => {
@@ -796,7 +823,9 @@ it.each(["", null, {}, { topics: {}, channels: {} }, "{}"])(
 );
 it("a disagreement without a refusal alerts without writing", async () => {
   api.fetch.mockImplementation(async () =>
-    Response.json({ customer: { id: "other", cio_id: profile, attributes: {} } }),
+    Response.json({
+      customer: { id: "other", cio_id: profile, unsubscribed: false, attributes: {} },
+    }),
   );
   await POST(signed(preferences));
   expect(await runJob(vi.fn())).toBe("unchanged");

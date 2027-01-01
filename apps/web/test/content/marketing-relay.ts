@@ -5,8 +5,14 @@ import { CUSTOMER_IO_RELAY } from "../../src/coursebuilder/customer-io";
 const part = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
 const identity = [part({ alg: "RS256" }), part({ exp: 4102444800 }), "synthetic"].join(".");
 
+/** Our test profile, which a working search has to find. */
+export const ownProfile = { email: "test+relay-check@example.invalid", cio: "number-T" };
+
 /** What a test needs so that the site can sign in to the relay. */
-export const relaySettings = { VERCEL_OIDC_TOKEN: identity };
+export const relaySettings = {
+  VERCEL_OIDC_TOKEN: identity,
+  EGGHEAD_MARKETING_RELAY_CHECK: ownProfile.email + ",contact-T," + ownProfile.cio,
+};
 
 /** An answer that the relay passes on from Customer.io. */
 export function marked(response: Response) {
