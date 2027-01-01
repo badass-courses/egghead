@@ -2946,7 +2946,7 @@ void test("CLI grant receipt liveness enforces strict backup time, emptiness and
       );
     }),
   ));
-/** Tells `seen` about every statement a run sends, before it is sent. Only the scan names an index to use. */
+/** Tells `seen` about every statement a run sends, before it is sent. Nothing before the scan names an index to use. */
 const connectSeeing =
   (seen: (sql: string) => Promise<void> | void): typeof connect =>
   async (raw, mode) => {
@@ -3052,7 +3052,7 @@ void test("CLI refuses when the backup proof's hour is too short for the deletio
       1,
     );
   }));
-void test("CLI refuses a backup that gets too old during the run, before the journal and before each person", async () =>
+void test("CLI refuses a backup that gets too old during the run, before the journal and before a person's transaction", async () =>
   sequence(["preflight", "transaction"] as const, async (when) =>
     fixture(async (f) => {
       await f.dry();
