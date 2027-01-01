@@ -13,6 +13,8 @@ import { sendNativeSignupWelcome, welcomeSignInUrl } from "../../src/signup/nati
 import Pricing from "../../src/app/pricing/page";
 import { startNativeSignup, startSubscriptionCheckout } from "../../src/app/pricing/actions";
 import SignupCheckout from "../../src/app/signup/checkout/page";
+import { reviewSignupLink } from "../../src/app/signup/checkout/review-action";
+import { linkCodeIn } from "../../src/signup/link-code";
 import { continueNativeSignupCheckout } from "../../src/app/signup/checkout/actions";
 import Thanks from "../../src/app/thanks/subscription/page";
 import GuestThanks from "../../src/app/signup/thanks/page";
@@ -802,11 +804,21 @@ it("uses a neutral guest start, reviewed email link and locked guest inbox", asy
   f.route.mockResolvedValue({ kind: "cb_new" });
   const mail = await planSignupStartEmail(input, deps);
   if (mail?.kind !== "continue_checkout") throw new Error("Missing checkout link");
-  const query = Object.fromEntries(new URL(mail.url).searchParams);
-  expect(query).toEqual({ t: "synthetic", checkout: "team", quantity: "5", plan: "annual" });
-  expect(await render(<SignupCheckout searchParams={Promise.resolve(query)} />)).toContain(
-    "$710.00 every year",
-  );
+  const { searchParams, hash } = new URL(mail.url);
+  const query = Object.fromEntries(searchParams);
+  expect(query).toEqual({ checkout: "team", quantity: "5", plan: "annual" });
+  expect(linkCodeIn(hash)).toBe("synthetic");
+  // What the browser asks for with the code, and a link sent before with the code in `?t=`.
+  const before = { t: "synthetic", ...query };
+  const pages = [
+    await render(<>{await reviewSignupLink("synthetic", query)}</>),
+    await render(<SignupCheckout searchParams={Promise.resolve(before)} />),
+  ];
+  for (const html of pages) {
+    expect(html).toContain("$710.00 every year");
+    expect(html).toContain('name="t" value="synthetic"');
+  }
+  await expect(reviewSignupLink(null, query)).rejects.toThrow("&error=expired");
   expect(f.inbox).not.toHaveBeenCalled();
   f.inbox.mockResolvedValue(input.emailNormalized);
   f.reserve.mockResolvedValue({ kind: "create", attempt: attempt(true) });

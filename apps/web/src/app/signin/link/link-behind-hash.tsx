@@ -1,44 +1,34 @@
 "use client";
 
-import { type ReactNode, useSyncExternalStore } from "react";
+import type { ReactNode } from "react";
+import { linkCodeIn, parseSignInLinkSecret } from "../../../signup/link-code";
 import { sealedAddressIn } from "../../../signup/sealed-address";
-import { PendingAction } from "../../loading-states";
+import { CheckingLink, useLinkHash } from "../../link-hash";
 import { SignInButton } from "./sign-in-button";
 
 type Props = {
   readonly next: string;
   /** What to show when there is no link in the address. */
   readonly over: ReactNode;
+  /** Whether a link that brings an old account back works. */
+  readonly oldAccounts: boolean;
 };
 
-/** `hash` is null until the script runs, so the server renders that too, and it stays when
- * the script never runs. */
-export function LinkFrom({ hash, next, over }: Props & { readonly hash: string | null }) {
-  if (hash === null)
-    return (
-      <>
-        <PendingAction label="Checking your sign-in link" />
-        <p className="text-muted-foreground">
-          If this page stays like this, turn on JavaScript in your browser and open the link from
-          your email again.
-        </p>
-      </>
-    );
-  const sealed = sealedAddressIn(hash);
+/** `hash` is null until the script runs. */
+export function LinkFrom({
+  hash,
+  next,
+  over,
+  oldAccounts,
+}: Props & { readonly hash: string | null }) {
+  if (hash === null) return <CheckingLink label="Checking your sign-in link" />;
+  const secret = parseSignInLinkSecret(linkCodeIn(hash));
+  if (secret) return <SignInButton name="t" next={next} value={secret} />;
+  const sealed = oldAccounts ? sealedAddressIn(hash) : null;
   return sealed ? <SignInButton name="a" next={next} value={sealed} /> : over;
 }
 
-function subscribe(changed: () => void) {
-  window.addEventListener("hashchange", changed);
-  return () => window.removeEventListener("hashchange", changed);
-}
-
-/** The button for a link whose code is behind the `#`. Only the browser knows that part. */
+/** The button for a link whose code is behind the `#`. */
 export function LinkBehindHash(props: Props) {
-  const hash = useSyncExternalStore<string | null>(
-    subscribe,
-    () => window.location.hash,
-    () => null,
-  );
-  return <LinkFrom {...props} hash={hash} />;
+  return <LinkFrom {...props} hash={useLinkHash()} />;
 }

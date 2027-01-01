@@ -32,6 +32,7 @@ import {
   teamInvitePath,
   type BoundTeamInvite,
 } from "./team-invite-link";
+import { withLinkCode } from "../signup/link-code";
 
 // Every alarm line ends in `alert=<code>`, so one log monitor covers them all.
 // Value-free: no address, token or cause. The reason is a fixed route code.
@@ -82,9 +83,8 @@ const NOTES: Record<Exclude<RailsRouteReason, "suppressed">, TeamInviteNoteKind>
 /** Where an existing account's sign-in link lands: back on its invite. */
 function signInUrl(origin: string, secret: string, inviteToken: string) {
   const url = new URL("/signin/link", origin);
-  url.searchParams.set("t", secret);
   url.searchParams.set("next", teamInvitePath(inviteToken));
-  return url.href;
+  return withLinkCode(url.href, secret);
 }
 
 /**

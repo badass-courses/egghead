@@ -37,7 +37,7 @@ const privateAuthHeaders = [
       ],
     }),
   ),
-  // The invitee join link carries its single-use secret in ?t=.
+  // An invitee's join link sent before has its single-use secret in ?t=.
   {
     source: "/team/invite/:token/join",
     headers: [

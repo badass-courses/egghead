@@ -4,6 +4,7 @@ import { LinkFrom } from "../../src/app/signin/link/link-behind-hash";
 import SignInLinkPage from "../../src/app/signin/link/page";
 import { continueNativeSignupCheckout } from "../../src/app/signup/checkout/actions";
 import SignupCheckoutPage from "../../src/app/signup/checkout/page";
+import { reviewSignupLink } from "../../src/app/signup/checkout/review-action";
 import { signInLinkNext } from "../../src/signup/signin-link";
 import {
   decideCheckoutReservation,
@@ -1069,6 +1070,10 @@ it("the pricing page gives the email form the lesson they came from", async () =
   });
 });
 
+/** What the browser shows for a link with this code behind the `#`. */
+const reviewed = async (code: string | null, query: Record<string, string>) =>
+  renderToStaticMarkup(<>{await reviewSignupLink(code, query)}</>);
+
 it("the page behind the emailed link keeps the lesson, and so does every way back from it", async () => {
   apex();
   vi.stubEnv("EGGHEAD_NATIVE_SIGNUP_ENABLED", "1");
@@ -1079,7 +1084,22 @@ it("the page behind the emailed link keeps the lesson, and so does every way bac
   const field = `name="returnTo" value="${lesson}"`;
   expect(await open({ t: "synthetic", returnTo: lesson })).toContain(field);
   expect(await open({ returnTo: lesson, expired: "1" })).toContain(back);
-  expect(await open({ returnTo: lesson })).toContain(back);
+  // Without a code in the address the browser looks behind the `#`, and asks us what it's for.
+  const waiting = await open({ returnTo: lesson });
+  expect(waiting).toContain("turn on JavaScript in your browser");
+  expect(waiting).not.toMatch(/<button|<form/);
+  const sent = await open({ t: "synthetic", returnTo: lesson });
+  const query = { plan: "monthly", returnTo: lesson };
+  const asked = await reviewed("synthetic", query);
+  expect(asked).toContain(field);
+  expect(asked).toContain('name="t" value="synthetic"');
+  expect(asked.match(/<input[^>]*>/g)).toEqual(sent.match(/<input[^>]*>/g));
+  expect(await reviewed(null, query)).toContain(back);
+  expect(await reviewed("", query)).toContain(back);
+  // Nothing is sold while the library is free, here as on the page.
+  vi.stubEnv("EGGHEAD_FREE_MODE", "1");
+  await expect(reviewed("synthetic", query)).rejects.toThrow(new Error("redirect:/courses"));
+  vi.stubEnv("EGGHEAD_FREE_MODE", undefined);
   const plain = await open({ t: "synthetic", returnTo: [lesson, lesson] });
   expect(plain).toContain("Continue to payment");
   expect(plain).not.toContain("returnTo");
@@ -1167,11 +1187,7 @@ it("the sign-in link page has the same button for a link that brings an old acco
     markup(<SignInLinkPage searchParams={Promise.resolve(query)} />);
   const usual = await linkPage({ t: code, next: "/lessons/intro" });
   expect(usual).toContain(`name="t" value="${code}"`);
-  // Off, a page without a code is over, whatever is behind the `#`.
   const over = "This link has expired or was already used.";
-  expect(await linkPage({ next: "/lessons/intro" })).toContain(over);
-  vi.stubEnv("EGGHEAD_OLD_ACCOUNTS_BACK", "1");
-  expect(await linkPage({ t: code, next: "/lessons/intro" })).toBe(usual);
   // The server never sees that part, so it says what to do if no script runs, and offers no
   // button that would do nothing.
   const waiting = await linkPage({ next: "/lessons/intro" });
@@ -1179,10 +1195,18 @@ it("the sign-in link page has the same button for a link that brings an old acco
   expect(waiting).not.toMatch(/<button|<form/);
   expect(waiting).not.toContain(over);
   // Then the browser puts it into the same form.
-  const from = (hash: string) =>
-    renderToStaticMarkup(<LinkFrom hash={hash} next="/lessons/intro" over={over} />);
-  const button = from(`#a=${sealed}`);
-  expect(usual).toContain(button.replace(`name="a" value="${sealed}"`, `name="t" value="${code}"`));
+  const from = (hash: string, oldAccounts = true) =>
+    renderToStaticMarkup(
+      <LinkFrom hash={hash} next="/lessons/intro" oldAccounts={oldAccounts} over={over} />,
+    );
+  const button = from(`#t=${code}`);
+  expect(usual).toContain(button);
+  expect(from(`#t=${code}`, false)).toBe(button);
+  expect(from(`#a=${sealed}`)).toBe(
+    button.replace(`name="t" value="${code}"`, `name="a" value="${sealed}"`),
+  );
+  // Off, a link of that kind is over.
+  expect(from(`#a=${sealed}`, false)).toBe(over);
   for (const hash of [
     "",
     "#",
@@ -1190,7 +1214,10 @@ it("the sign-in link page has the same button for a link that brings an old acco
     "#a=me@example.test",
     '#a="><script>',
     `#a=${"a".repeat(2001)}`,
-    `#t=${code}`,
+    "#t=",
+    `#t=${code}a`,
+    `#t=${"a".repeat(42)}%22`,
+    `#next=${code}`,
   ])
     expect(from(hash)).toBe(over);
 });
@@ -1209,7 +1236,12 @@ it.each(invalidReturns)(
     );
     expect(guest).toContain("Continue to payment");
     expect(guest).not.toMatch(/callbackUrl|name="next"|returnTo/);
-    const spent = await markup(<SignupCheckoutPage searchParams={Promise.resolve(query)} />);
+    const asked = await reviewed("synthetic", query);
+    expect(asked).toContain("Continue to payment");
+    expect(asked).not.toMatch(/callbackUrl|name="next"|returnTo/);
+    const spent = await markup(
+      <SignupCheckoutPage searchParams={Promise.resolve({ expired: "1", ...query })} />,
+    );
     expect(spent).toContain("Back to pricing");
     expect(spent).not.toContain("returnTo");
     mocks.user.mockResolvedValue({

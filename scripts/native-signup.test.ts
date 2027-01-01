@@ -19,6 +19,7 @@ import {
 import { hasHeldPayment } from "../apps/web/src/signup/native-signup-runtime";
 import { checkoutSupportReference } from "../apps/web/src/subscriptions/alerts";
 import { NATIVE_SIGNUP_INTENT_STATES } from "../apps/web/src/db/native-signup-intents";
+import { linkCodeIn } from "../apps/web/src/signup/link-code";
 import { signupEmail } from "../apps/web/src/signup/signup-emails";
 import { isAsciiEmail, storedEmailIs } from "../apps/web/src/signup/stored-email";
 import {
@@ -913,10 +914,12 @@ void test("links carry a token only: never the email, its HMAC or a Rails id", a
   }
   const checkout = new URL(urls[0] ?? "");
   assert.equal(checkout.pathname, "/signup/checkout");
-  assert.equal(checkout.searchParams.get("t"), LINK);
+  assert.equal(linkCodeIn(checkout.hash), LINK);
+  // Nothing a browser sends has the code.
+  for (const url of urls) assert.equal(/[?&]t=/.test(url ?? ""), false);
   const signIn = new URL(urls[2] ?? "");
   assert.equal(signIn.pathname, "/signin/link");
-  assert.equal(signIn.searchParams.get("t"), "s".repeat(43));
+  assert.equal(linkCodeIn(signIn.hash), "s".repeat(43));
   // The sign-in callback returns to the pricing page, never off-site.
   assert.equal(
     signIn.searchParams.get("next"),
@@ -952,7 +955,7 @@ for (const [selection, query] of [
     });
     const guest = await planSignupStartEmail(input, fakeDeps({ kind: "cb_new" }).deps);
     assert.ok(guest?.kind === "continue_checkout");
-    assert.equal(guest.url, `${ORIGIN}/signup/checkout?t=${LINK}&plan=annual&${query}`);
+    assert.equal(guest.url, `${ORIGIN}/signup/checkout?plan=annual&${query}#t=${LINK}`);
   });
 }
 
@@ -967,7 +970,6 @@ void test("both emailed links keep the lesson beside the offer, and a team's has
   const link = async (route: SignupRoute, extra: object = {}) => {
     const mail = await planSignupStartEmail({ ...input, ...extra }, fakeDeps(route).deps);
     const { searchParams } = new URL(urlOf(mail) ?? "");
-    searchParams.delete("t");
     return Object.fromEntries(searchParams);
   };
   assert.deepEqual(await link({ kind: "cb_new" }), {
