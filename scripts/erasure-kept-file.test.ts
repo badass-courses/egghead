@@ -365,7 +365,9 @@ void test("an open deletion keeps its last evidence as it was, and wins over a n
     resolvedRailsUserId: null,
     ownRailsUserId: "201",
     railsUserCount: 2,
-    newerRailsAccounts: [{ railsUserId: "301", createdAt: "2026-08-02T00:00:00.000Z" }],
+    newerRailsAccounts: [
+      { railsUserId: "301", createdAt: "2026-08-02T00:00:00.000Z", neverUsed: true },
+    ],
   });
   const newer = person("301", "deleted@example.invalid");
   const live = {

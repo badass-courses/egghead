@@ -29,12 +29,13 @@ export type OlderPurchase = { at: string; kind: PaymentKind; from: "new-site" | 
 
 /**
  * People the rule below can be about, so whose open disputes are read. The rules
- * for a missing date, a newer Rails account and a CourseBuilder-native request
- * have their own answer to payments and stay as they are.
+ * for a missing date and a CourseBuilder-native request have their own answer to
+ * payments and stay as they are. So does the one for a newer Rails account, if
+ * anybody ever used that: then they came back, and may still count on what they paid.
  */
 export const canHaveEarlierPayment = (rails: RailsFacts | undefined): boolean =>
   date(rails?.erasureAt) !== null &&
-  rails?.newerRailsAccounts === undefined &&
+  (rails?.newerRailsAccounts ?? []).every((account) => account.neverUsed === true) &&
   rails?.authoritySource !== NATIVE_REQUEST_AUTHORITY;
 
 const ENDED = new Set<unknown>(["canceled", "incomplete_expired"]);
