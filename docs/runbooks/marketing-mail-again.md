@@ -2,20 +2,22 @@
 
 Somebody asks for our newsletters and offers again. What we can do depends on why they stopped:
 
-- **They unsubscribed.** Support can turn the mail back on, for one person at a time.
+- **They unsubscribed.** Support can start the steps to turn the mail back on, one person at a time. Promise nothing until all readbacks agree.
 - **Their address went on the block list when their account was deleted.** **No tool can turn that mail back on today.** Support takes the request and keeps it. Until there is a tool, the person gets no marketing mail.
 
 This is only about marketing mail. Sign-in links, receipts and renewal notices have their own rules: see [who may get what after a lift](./returned-payer-lift.md#permission-boundaries).
 
 ## Which case is it?
 
-Support asks the operator, who looks up the address and changes nothing. First of all comes [somebody who asked never to be contacted](#someone-who-asked-never-to-be-contacted).
+**First, the operator checks the block list for `support_do_not_contact` and Support checks its own notes.** If either says so, stop and follow [Someone who asked never to be contacted](#someone-who-asked-never-to-be-contacted). That goes for every row of the table.
+
+Then Support asks the operator, who looks up the address and every account, contact and profile linked to it, and changes nothing.
 
 | The operator finds                                   | What it means                                 | What to do                                                                                                                                                                           |
 | ---------------------------------------------------- | --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | The address on the block list, even if it was lifted | The address is blocked for marketing mail.    | Follow the rest of this page.                                                                                                                                                        |
 | No block, but an open refusal of our mail            | An ordinary unsubscribe.                      | Follow "Resuming mail through Support" in [the site's marketing README](../../apps/web/src/marketing/README.md#resuming-mail-through-support). The rest of this page isn't for them. |
-| Neither                                              | Nothing on our own lists holds the mail back. | Support looks for the reason, also at the mail provider. The rest of this page isn't for them.                                                                                       |
+| Neither                                              | Nothing on our own lists holds the mail back. | Support looks for the reason, also at the mail provider. Change nothing there. If it shows a stop, ask the owner of this list. The rest of this page isn't for them.                 |
 
 **Never ask the person to open an "Unsubscribe" link to find out.** Opening one can unsubscribe them by itself, and the page doesn't say which case it is.
 
@@ -63,7 +65,7 @@ For a blocked address, each of these looks like a shortcut and does harm:
 
 ## What the tool has to do
 
-`pnpm marketing:resume` isn't this tool. It's for an ordinary unsubscribe and refuses a blocked address with `BLOCKED`, a lifted one too. Don't work around that.
+`pnpm marketing:resume` isn't this tool. It's for an ordinary unsubscribe. It never accepts a blocked address, even a lifted one; it normally stops with `BLOCKED`. Don't work around that.
 
 Write the tool when the owner asks for it, and have it reviewed like the lift. A new column needs its own approval.
 
