@@ -443,6 +443,7 @@ change DNS, grant team seats or replace imported subscription grants.
    API 2024-06-20. Include only `checkout.session.completed`,
    `customer.subscription.updated`, `customer.subscription.deleted`,
    `customer.deleted` and all events in [billing-signals.ts](billing-signals.ts).
+   Leave out `invoice.upcoming`: it has no event ID, so the route answers 400.
    Store its unique secret as `SUBSCRIPTION_STRIPE_WEBHOOK_SECRET`. Without
    the secret the route returns 503. With it, a bad signature returns 400.
    Keep the generic commerce route and `/api/stripe/subscription-grants`
@@ -657,6 +658,26 @@ Roll back the other way round: web first, then builder. With `returnTo` on
 lesson has expired. Someone whose answer got lost asks for their page again, and an older
 builder can't repeat a request with a lesson in it, so they wouldn't get to it. The same
 goes for an order with a coupon or regional price in its cancel address, for as long.
+
+### The minutes after a plan's date
+
+A plan's stored date is the end of the period Stripe last told us about. Stripe's
+message about the next period comes shortly after that moment. In between, the access
+read would refuse a member whose plan has just renewed. So for a plan whose date passed
+less than 15 minutes ago, [renewal-bridge.ts](../access/renewal-bridge.ts) asks Stripe
+about that one plan, with `SUBSCRIPTION_STRIPE_READ_KEY`.
+
+- Access stays open only if the plan is `active`, isn't paused, has no cancellation
+  scheduled, and the stored date is where one of Stripe's periods meets the next. A date
+  set by hand on a running plan therefore still counts.
+- It only reads. The stored date changes when the message arrives.
+- No answer within a second is a no. An answer is kept for 20 seconds.
+- Nobody else leads to a question: not a visitor, a member with access, a gift, or
+  access given by hand.
+- `receipt=renewal-bridge` says what the answer was, without naming the plan.
+  `warning=renewal-bridge-unread` means that Stripe or the database didn't answer.
+  `alert=renewal-bridge-unread` means that the key is missing or Stripe refused it.
+- To switch it off, set `EGGHEAD_RENEWAL_BRIDGE=off` on egghead-web and redeploy.
 
 ## Native signup for signed-out buyers (default off)
 
