@@ -31,6 +31,10 @@ const LIVE = {
   PROGRESS_WRITER_DATABASE_URL: login("progress"),
 };
 
+/** Each finished at the same moment, just now if nobody says. */
+const finished = (ids: readonly string[], finishedAt = new Date()) =>
+  ids.map((resourceId) => ({ resourceId, finishedAt }));
+
 /** A fresh copy of the code: the pool is kept for the life of the module. */
 async function load(env: Record<string, string | undefined> = {}) {
   for (const [name, value] of Object.entries({ ...LIVE, ...env })) vi.stubEnv(name, value);
@@ -51,13 +55,14 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllEnvs());
 
 describe("the statements", () => {
-  it("are these six, on the progress table only", async () => {
+  it("are these seven, on the progress table only", async () => {
     const { PROGRESS_READS, PROGRESS_WRITES } = await load();
     const all = { ...PROGRESS_READS, ...PROGRESS_WRITES };
     expect(Object.keys(all)).toEqual([
       "row",
       "countCompleted",
       "complete",
+      "completeAt",
       "completeIfNew",
       "uncomplete",
       "review",
@@ -69,7 +74,7 @@ describe("the statements", () => {
     // A changed statement needs a reviewer's eye, so it fails here first.
     const text = Object.values(all).map((sql) => sql.replaceAll(/\s+/g, " ").trim());
     expect(createHash("sha256").update(text.join("\n")).digest("hex")).toBe(
-      "14d469f51961e6b593cd6c791dabba8fcd5399a67a54f9c121cd28535eb122d4",
+      "7c68deb7c4f3a343f7ba9c7f812c48e579e0a5770decf2f74c7cff59bec2a81f",
     );
   });
 });
@@ -156,7 +161,7 @@ describe("the login", () => {
 const deadlock = Object.assign(new Error("Deadlock found"), { errno: 1213 });
 describe("a failed save", () => {
   const save = { userId: "u", resourceId: "lesson", source: "test" };
-  const lessons = { userId: "u", resourceIds: ["b", "a", "c"], source: "test" };
+  const lessons = { userId: "u", resources: finished(["b", "a", "c"]), source: "test" };
 
   /** A pool whose steps answer as told, by step and by how often it was sent. */
   function database(answer: (step: string, nth: number) => unknown) {
@@ -365,18 +370,18 @@ describe.skipIf(!testDatabaseUrl)("on real MySQL, with a login limited to these 
     const again = await code.completeResourceForUser({ userId: "me", resourceId: "a", source });
     expect(again.state.completedAt).toBe(first.state.completedAt);
 
-    const finished = await code.syncCourseProgressForUser(course);
-    expect(finished).toMatchObject({ completed: true, reviewSubmitted: false });
+    const done = await code.syncCourseProgressForUser(course);
+    expect(done).toMatchObject({ completed: true, reviewSubmitted: false });
     expect(await code.saveCourseReviewForUser(review)).toMatchObject({ status: "saved" });
     expect(await code.syncCourseProgressForUser(course)).toEqual({
-      ...finished,
+      ...done,
       reviewSubmitted: true,
     });
 
     // Lessons saved unasked finish a course the same way, and keep its review.
     await code.completeCourseIfFinished(course);
     expect(await code.syncCourseProgressForUser(course)).toEqual({
-      ...finished,
+      ...done,
       reviewSubmitted: true,
     });
 
@@ -412,9 +417,9 @@ describe.skipIf(!testDatabaseUrl)("on real MySQL, with a login limited to these 
 
   it("keeps none of several lessons when one of them fails", async () => {
     const code = await load();
-    const resourceIds = ["a", "x".repeat(192)];
+    const resources = finished(["a", "x".repeat(192)]);
     await expect(
-      code.completeNewResourcesForUser({ userId: "me", resourceIds, source: "claim" }),
+      code.completeNewResourcesForUser({ userId: "me", resources, source: "claim" }),
     ).rejects.toThrow("Data too long");
     expect(await stored()).toEqual([]);
   });
@@ -425,7 +430,7 @@ describe.skipIf(!testDatabaseUrl)("on real MySQL, with a login limited to these 
     const watch = (resourceId: string) =>
       code.completeNewResourcesForUser({
         userId: "me",
-        resourceIds: [resourceId],
+        resources: finished([resourceId]),
         source: "claim",
       });
     await watch("a");
@@ -435,12 +440,12 @@ describe.skipIf(!testDatabaseUrl)("on real MySQL, with a login limited to these 
 
     await watch("b");
     await code.completeCourseIfFinished(course);
-    const finished = await stored();
-    expect(finished[2]).toMatchObject({ resourceId: "course", completedAt: expect.any(Date) });
+    const done = await stored();
+    expect(done[2]).toMatchObject({ resourceId: "course", completedAt: expect.any(Date) });
 
     // The course has gained a lesson they haven't watched.
     await code.completeCourseIfFinished({ ...course, lessonIds: ["a", "b", "new"] });
-    expect(await stored()).toEqual(finished);
+    expect(await stored()).toEqual(done);
 
     // Old enough, and with a source of its own, that any change to the row would show.
     await admin.query(
@@ -485,7 +490,8 @@ describe.skipIf(!testDatabaseUrl)("on real MySQL, with a login limited to these 
     };
     const before = await everything();
 
-    const claim = { userId: "me", resourceIds: ["watched", "undone", "z-new"], source: "claim" };
+    const resources = finished(["watched", "undone", "z-new"]);
+    const claim = { userId: "me", resources, source: "claim" };
     await code.completeNewResourcesForUser(claim);
     const after = await everything();
     expect(after.slice(0, 2)).toEqual(before);
@@ -495,6 +501,44 @@ describe.skipIf(!testDatabaseUrl)("on real MySQL, with a login limited to these 
     // Again changes nothing at all.
     await code.completeNewResourcesForUser(claim);
     expect(await everything()).toEqual(after);
+  });
+
+  it("keeps when each lesson was finished, and dates the course by the last one", async () => {
+    const code = await load();
+    const day = 86_400_000;
+    const now = Date.now();
+    const [older, newer] = [new Date(now - 3 * day + 7), new Date(now - 2 * day + 123)];
+    const course = { userId: "me", courseId: "course", lessonIds: ["a", "b"] };
+    const resources = [
+      ...finished(["b"], older),
+      ...finished(["a"], newer),
+      ...finished(["ahead"], new Date(now + day)),
+    ];
+    await code.completeNewResourcesForUser({ userId: "me", resources, source: "claim" });
+    // The course was finished once and then wasn't, and has a review.
+    await admin.query(
+      `INSERT INTO egghead_ResourceProgress (userId, resourceId, fields, updatedAt)
+        VALUES ('me', 'course', '{"review":{"rating":6}}', '2020-01-01')`,
+    );
+    await code.completeCourseIfFinished(course);
+
+    const [rows] = await admin.query<RowDataPacket[]>(
+      "SELECT resourceId, completedAt, updatedAt, fields FROM egghead_ResourceProgress ORDER BY resourceId",
+    );
+    const at = Object.fromEntries(rows.map((row) => [row["resourceId"], row["completedAt"]]));
+    expect(at).toMatchObject({ a: newer, b: older, course: newer });
+    // A time the database hasn't reached is the time of saving.
+    expect(at["ahead"]).toEqual(rows.find((row) => row["resourceId"] === "ahead")?.["updatedAt"]);
+    for (const row of rows) expect(row["updatedAt"].getTime()).toBeGreaterThanOrEqual(now - 1_000);
+    expect(rows[3]?.["fields"]).toMatchObject({
+      source: "all_lessons_completed",
+      review: { rating: 6 },
+    });
+
+    // The member's own click still counts from now.
+    await admin.query("DELETE FROM egghead_ResourceProgress WHERE resourceId = 'course'");
+    const clicked = await code.syncCourseProgressForUser(course);
+    expect(Date.parse(clicked.completedAt ?? "")).toBeGreaterThanOrEqual(now - 1_000);
   });
 
   it("runs again when MySQL ends one of two saves that wait on each other", async () => {
@@ -514,7 +558,7 @@ describe.skipIf(!testDatabaseUrl)("on real MySQL, with a login limited to these 
       const rows = Array.from({ length: 20 }, (_, index) => ["other", `row-${index}`]);
       await Promise.all([...rows, ["me", "b"]].map((row) => other.execute(insert, row)));
 
-      const lessons = { userId: "me", resourceIds: ["a", "b", "c"], source: "both" };
+      const lessons = { userId: "me", resources: finished(["a", "b", "c"]), source: "both" };
       const tries = vi.spyOn(limited, "getConnection");
       const saved = code.completeNewResourcesForUser(lessons);
       await vi.waitFor(async () => {
@@ -541,7 +585,7 @@ describe.skipIf(!testDatabaseUrl)("on real MySQL, with a login limited to these 
   it("gives up on a save that is stuck, keeps none of it and stays usable", async () => {
     const code = await load();
     const other = await limited.getConnection();
-    const lessons = { userId: "me", resourceIds: ["a", "b"], source: "both" };
+    const lessons = { userId: "me", resources: finished(["a", "b"]), source: "both" };
     try {
       await other.beginTransaction();
       await other.execute(

@@ -19,7 +19,8 @@ export const PROGRESS_READS = {
   `,
   // `(?)` becomes one placeholder for each lesson.
   countCompleted: `
-    SELECT COUNT(DISTINCT resourceId) AS completedCount
+    SELECT COUNT(DISTINCT resourceId) AS completedCount,
+      CAST(MAX(completedAt) AS CHAR) AS latestCompletedAt
     FROM egghead_ResourceProgress
     WHERE userId = ?
       AND completedAt IS NOT NULL
@@ -37,11 +38,23 @@ export const PROGRESS_WRITES = {
       fields = JSON_MERGE_PATCH(COALESCE(fields, JSON_OBJECT()), VALUES(fields)),
       updatedAt = CURRENT_TIMESTAMP(3)
   `,
+  // The same with a time of its own: `latestCompletedAt`, just as `countCompleted` gave it.
+  completeAt: `
+    INSERT INTO egghead_ResourceProgress
+      (userId, resourceId, completedAt, fields, createdAt, updatedAt)
+    VALUES (?, ?, ?, CAST(? AS JSON), CURRENT_TIMESTAMP(3), CURRENT_TIMESTAMP(3))
+    ON DUPLICATE KEY UPDATE
+      completedAt = COALESCE(completedAt, VALUES(completedAt)),
+      fields = JSON_MERGE_PATCH(COALESCE(fields, JSON_OBJECT()), VALUES(fields)),
+      updatedAt = CURRENT_TIMESTAMP(3)
+  `,
+  // Takes the time in milliseconds since 1970, and never one the database hasn't reached yet.
   // Leaves a row that is already there exactly as it is.
   completeIfNew: `
     INSERT INTO egghead_ResourceProgress
       (userId, resourceId, completedAt, fields, createdAt, updatedAt)
-    VALUES (?, ?, CURRENT_TIMESTAMP(3), CAST(? AS JSON), CURRENT_TIMESTAMP(3), CURRENT_TIMESTAMP(3))
+    VALUES (?, ?, LEAST(FROM_UNIXTIME(CAST(? AS DECIMAL(13, 0)) / 1000), CURRENT_TIMESTAMP(3)),
+      CAST(? AS JSON), CURRENT_TIMESTAMP(3), CURRENT_TIMESTAMP(3))
     ON DUPLICATE KEY UPDATE completedAt = completedAt
   `,
   uncomplete: `

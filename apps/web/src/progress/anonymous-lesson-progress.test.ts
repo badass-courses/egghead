@@ -1,6 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const COOKIE = "egghead-anonymous-completions-v1";
+type Saved = {
+  userId: string;
+  resources: ReadonlyArray<{ resourceId: string; finishedAt: Date }>;
+  source: string;
+};
 const state = vi.hoisted(() => ({
   cookie: undefined as string | undefined,
   user: undefined as { id: string } | undefined,
@@ -9,7 +14,7 @@ const state = vi.hoisted(() => ({
   lessons: new Map<string, string | null>(),
   lessonLookup: async () => {},
   lookups: new Array<string>(),
-  saved: new Array<{ userId: string; resourceIds: readonly string[]; source: string }>(),
+  saved: new Array<Saved>(),
   save: async () => {},
   courses: new Array<object>(),
   finishCourse: async () => {},
@@ -79,7 +84,17 @@ import {
 } from "./anonymous-lesson-progress";
 import { saveLessonsWatchedSignedOut, setLessonCompletion } from "./lesson-progress-action";
 
+const NOW = Date.parse("2026-12-31T10:00:00.123Z");
+const DAY = 86_400_000;
+const savedIds = () =>
+  state.saved.map(({ resources }) => resources.map(({ resourceId }) => resourceId));
+const savedTimes = () =>
+  state.saved.flatMap(({ resources }) =>
+    resources.map(({ resourceId, finishedAt }) => [resourceId, finishedAt.getTime() - NOW]),
+  );
+
 beforeEach(() => {
+  vi.useFakeTimers({ now: NOW, toFake: ["Date"] });
   state.cookie = JSON.stringify(["one", "two"]);
   state.user = { id: "member" };
   state.answerLost = false;
@@ -91,7 +106,10 @@ beforeEach(() => {
   state.lessonLookup = async () => {};
   live();
 });
-afterEach(() => vi.unstubAllEnvs());
+afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.useRealTimers();
+});
 /** How the live site runs: production, with sign-in for existing members only. */
 const live = () => {
   vi.stubEnv("EGGHEAD_RUNTIME", "production");
@@ -120,7 +138,16 @@ describe("lessons watched signed out", () => {
     expect(await pending()).toBe(true);
     expect(await saveLessonsWatchedSignedOut()).toEqual({ callAgain: false });
     const claim = { userId: "member", source: "anonymous_cookie_claim" };
-    expect(state.saved).toEqual([{ ...claim, resourceIds: ["one", "two"] }]);
+    const finishedAt = new Date(NOW);
+    expect(state.saved).toEqual([
+      {
+        ...claim,
+        resources: [
+          { resourceId: "one", finishedAt },
+          { resourceId: "two", finishedAt },
+        ],
+      },
+    ]);
     expect(state.evicted).toEqual(["lesson-progress:member"]);
     expect(state.cookie).toBeUndefined();
     expect(await pending()).toBe(false);
@@ -170,7 +197,7 @@ describe("lessons watched signed out", () => {
     expect([state.saved, state.logs.length]).toEqual([[], 1]);
     state.lessonLookup = async () => {};
     await openLesson();
-    expect(state.saved).toMatchObject([{ userId: "member", resourceIds: ["one", "two"] }]);
+    expect([savedTo(), savedIds()]).toEqual([["member"], [["one", "two"]]]);
   });
 
   it("finish the courses they belong to, each once", async () => {
@@ -237,9 +264,7 @@ describe("lessons watched signed out", () => {
     state.user = { id: "member" };
     expect(await pending()).toBe(true);
     await openLesson();
-    expect(state.saved).toMatchObject([
-      { userId: "member", resourceIds: ["one", "two", "three", "four"] },
-    ]);
+    expect([savedTo(), savedIds()]).toEqual([["member"], [["one", "two", "three", "four"]]]);
     expect(state.cookie).toBeUndefined();
   });
 
@@ -274,8 +299,74 @@ describe("lessons watched signed out", () => {
     state.cookie = cookie;
     await openLesson();
     expect(state.lookups).toEqual(lookups);
-    expect(state.saved.flatMap(({ resourceIds }) => resourceIds)).toEqual(saved);
+    expect(savedIds().flat()).toEqual(saved);
     expect(state.logs).toEqual([]);
+  });
+});
+
+describe("when a lesson was finished signed out", () => {
+  it("is kept until it is saved, however often the cookie is written", async () => {
+    state.cookie = undefined;
+    state.user = undefined;
+    vi.setSystemTime(NOW - 3 * DAY);
+    await recordAnonymousLessonCompletion("one");
+    vi.setSystemTime(NOW - 2 * DAY);
+    await recordAnonymousLessonCompletion("two");
+    // Watching it again changes nothing.
+    await recordAnonymousLessonCompletion("one");
+    expect(await readAnonymousCompletedLessonIds()).toEqual(["one", "two"]);
+
+    vi.setSystemTime(NOW);
+    state.user = { id: "member" };
+    await saveLessonsWatchedSignedOut();
+    // Another one finished signed out between the two calls.
+    await recordAnonymousLessonCompletion("three");
+    await saveLessonsWatchedSignedOut();
+    expect(savedTimes()).toEqual([
+      ["one", -3 * DAY],
+      ["two", -2 * DAY],
+      ["three", 0],
+    ]);
+  });
+
+  it("can be read by code that only knows ids, so a way back loses no lesson", async () => {
+    state.cookie = undefined;
+    await recordAnonymousLessonCompletion("one");
+    await recordAnonymousLessonCompletion("two");
+    expect(JSON.parse(state.cookie ?? "")).toEqual(["one", NOW, "two", NOW]);
+    await saveLessonsWatchedSignedOut();
+    expect(JSON.parse(state.cookie ?? "")).toEqual({
+      member: "member",
+      lessonIds: ["one", NOW, "two", NOW],
+    });
+  });
+
+  it.each([
+    ["in the future", `["one",${NOW + DAY}]`, 0],
+    ["just within the 15 days", `["one",${NOW - 15 * DAY + 1}]`, -15 * DAY + 1],
+    ["older than the 15 days", `["one",${NOW - 40 * DAY}]`, -15 * DAY],
+    ["before 1970", `["one",-5]`, -15 * DAY],
+    ["too big to be a number", `["one",1e999]`, 0],
+    ["missing, as in an older cookie", `["one"]`, 0],
+    ["missing, with a member", `{"member":"member","lessonIds":["one"]}`, 0],
+    ["not a number", `["one",null]`, 0],
+    ["a list", `["one",[${NOW - DAY}]]`, 0],
+    ["given twice, so the first counts", `["one",${NOW - DAY},"one",${NOW - 2 * DAY}]`, -DAY],
+  ])("counts within reason when it is %s", async (_what, cookie, expected) => {
+    state.cookie = cookie;
+    await openLesson();
+    expect(savedTimes()).toEqual([["one", expected]]);
+  });
+
+  it("belongs to the id before it, and the limit counts lessons only", async () => {
+    state.cookie = JSON.stringify([5, "one", "two", NOW - DAY, 7, "three", NOW, "four", 1, "five"]);
+    await openLesson();
+    expect(savedTimes()).toEqual([
+      ["one", 0],
+      ["two", -DAY],
+      ["three", 0],
+      ["four", -15 * DAY],
+    ]);
   });
 });
 
@@ -303,9 +394,8 @@ describe("sign-in away from a lesson", () => {
     expect(await readAnonymousCompletedLessonIds()).toEqual(ids);
     state.save = async () => {};
     expect((await claim()).status).toBe(204);
-    expect(state.saved).toEqual([
-      { userId: "member", resourceIds: ids, source: "anonymous_cookie_claim" },
-    ]);
+    expect(state.saved).toMatchObject([{ userId: "member", source: "anonymous_cookie_claim" }]);
+    expect(savedIds()).toEqual([ids]);
     expect(state.cookie).toBeUndefined();
     expect((await GET()).headers.has("X-Egghead-Claim-Lessons")).toBe(false);
   });

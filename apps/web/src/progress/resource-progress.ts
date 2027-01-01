@@ -202,18 +202,21 @@ export async function completeResourceForUser(input: {
 
 /** Complete only the resources this member has no row for. Finished or taken
  * back, what they already have is newer or their own choice, so it stays.
+ * `finishedAt` is when each was finished. `updatedAt` stays the time of saving.
  */
 export async function completeNewResourcesForUser(input: {
   userId: string;
-  resourceIds: readonly string[];
+  resources: ReadonlyArray<{ resourceId: string; finishedAt: Date }>;
   source: string;
 }) {
   // In one order, so two saves of the same lessons rarely wait on each other.
-  const resourceIds = [...new Set(input.resourceIds)].toSorted();
+  const resources = input.resources.toSorted((a, b) => (a.resourceId < b.resourceId ? -1 : 1));
   const fields = JSON.stringify({ source: input.source, localOnly: true });
   return progressTransaction(async ({ write }) => {
     await Promise.all(
-      resourceIds.map((resourceId) => write("completeIfNew", [input.userId, resourceId, fields])),
+      resources.map(({ resourceId, finishedAt }) =>
+        write("completeIfNew", [input.userId, resourceId, String(finishedAt.getTime()), fields]),
+      ),
     );
   });
 }
