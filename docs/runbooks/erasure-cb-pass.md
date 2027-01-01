@@ -29,12 +29,17 @@ What protects a person whose rows change while the pass works on them:
 - `too_soon`: 15 minutes hadn't passed yet. Run it again later.
 - `not_read`, `scan_incomplete`: something couldn't be read. Run it again.
 - `rows_left`: something is left that a new sign-in doesn't explain. See `remaining` in the `rediscovery` event. Stop and page Piston.
-- `refusal_left`: a refusal of marketing mail that can be from before the delete is still on the list. It names them only by a mail number or by the list's own hash of the address. See `left` in the `refusals_after_delete` event. Delete nothing by hand, and page Piston: **it can also be a new one.** Only a click on our own unsubscribe page, more than 15 minutes after the delete, is known to be new. With `deleteTimeKnown` false, not even that one is. The run ends with `MARKETING_REFUSAL_LEFT_AFTER_DELETE`, unless something else stops it first.
+- `refusal_left`: a refusal of marketing mail that can be from before the delete is still on the list. It names them only by a mail number or by the list's own hash of the address. See `left` in the `refusals_after_delete` event. Delete nothing by hand, and page Piston: **it can also be a new one.** Only a click on our own unsubscribe page, more than 15 minutes after the delete, is known to be new. With `deleteTimeKnown` false, not even that one is. An entry with `known` false can be **somebody else's**: the deletion didn't know its number, another refusal led to it. Find out whose it is before anything happens to it. The run ends with `MARKETING_REFUSAL_LEFT_AFTER_DELETE`, unless something else stops it first.
 - `not_deleted`: nothing was committed for them. They need a new dry run. With `too_soon` next to it, their COMMIT got no answer and could still arrive. Run the scan again later.
 
 **`later` in the `refusals_after_delete` event is not a fault.** The unsubscribe link in an old mail goes on working. Somebody who uses it more than 15 minutes after the delete says no again. That refusal stays, and the person still counts as done.
 
-**A report from Customer.io can come days later.** Customer.io can send one again for seven days if it failed here. So while its reports are on, run the same scan once more, right before the readback plan is destroyed.
+**A refusal from before the delete can still be saved a week later.** Customer.io can send a report again for seven days if it failed here, and our delivery to Customer.io retries for seven days too. So while the reports or the delivery are on:
+
+1. **Scan a second time,** seven days and a few hours after the apply. Earlier doesn't count.
+2. Keep the readback plan and [the private file with their mail numbers](#link-both-mail-numbers-before-the-dry-run) until then, also if that is a few hours past the apply's `destroyAfter`. The backup still goes by that date.
+3. Run the queries for their numbers again on the same day. The scan can't know a number that was never linked.
+4. `READBACK_SOURCE_OR_SCHEMA_CHANGED` means that a table has changed since the apply, so **the second scan didn't happen**. Run the queries, keep the plan and page Piston.
 
 If there is no `people_done` event, nobody is shown to be done. If the run stopped and there is no saved plan (`readback_plan_failed` on the terminal), stop and page Piston.
 
@@ -933,10 +938,10 @@ Do this for **every** person before the dry run, while their account here and th
 3. **What the list has.** Contact numbers are stored in lower case.
 
    ```sql
-   SELECT id, eventKey, kind, identifier, refusedAt, endedAt FROM egghead_MarketingOptOut
+   SELECT id, eventKey, kind, identifier, source, refusedAt, endedAt FROM egghead_MarketingOptOut
     WHERE (kind = 'contact' AND identifier IN (<contact numbers>))
        OR (kind = 'cio' AND identifier IN (<profile numbers>));
-   SELECT cioId, refusalId FROM egghead_MarketingSavedChoice WHERE cioId IN (<profile numbers>);
+   SELECT cioId, refusalId, readAt FROM egghead_MarketingSavedChoice WHERE cioId IN (<profile numbers>);
    ```
 
    Rows of one unsubscribe usually share an `eventKey`. If Customer.io has no profile any more, a contact's row can still lead to the profile number that way, and the other way round:
@@ -955,7 +960,7 @@ Do this for **every** person before the dry run, while their account here and th
 
    `--refused-at` is the `refusedAt` of that number's row, or of the other number's row if it has none. `LINK_CONFLICT`: the number is already linked to somebody else, so stop and page Piston. **A wrong link can't be taken back.** A link also counts as an unsubscribe: if the person isn't deleted after all, they get no marketing mail.
 
-5. **Keep both numbers** in a private file until after the apply. The account is gone then, so nobody can look them up here any more. At least 15 minutes after the apply, run the first two queries again. Right: no rows. The later scan looks for them too, but only for the numbers the deletion knew: the contact number on the account, and every number whose rows it deleted. It can't know a profile number that was never linked. If there is a row that the scan doesn't list under `later`, change nothing and page Piston: it can also be an unsubscribe from after the deletion. Delete the file once every row that is left is one that the scan lists under `later`.
+5. **Keep both numbers** in a private file until after the apply. The account is gone then, so nobody can look them up here any more. At least 15 minutes after the apply, run the first two queries again. Right: no rows. The later scan looks for them too, but only for the numbers the deletion knew: the contact number on the account, and every number whose rows it deleted. It can't know a profile number that was never linked. If there is a row that the scan doesn't list under `later`, change nothing and page Piston: it can also be an unsubscribe from after the deletion. The scan names a row by its kind, `source` and time, and a saved choice by its `readAt`. Delete the file once every row that is left is one that the scan lists under `later`, but not before the second scan if [there has to be one](#the-writers-stay-on).
 
 ## Retained unprefixed writer tables
 
@@ -1205,7 +1210,7 @@ There is no old-receipt replay or automatic resume. Users committed before a fai
 
 ### Readback-only continuation, never deletion replay
 
-Every apply that got as far as `apply_started` saves a SHA-pinned `<out>.readback-sealed` plan (mode 0600), whether it ended clean, pending or stopped. It contains, encrypted, the deleted rows and the expected held snapshots. Retain it with the original receipt and journal until the later scan is done, and while Customer.io's reports are on, until the second one. Then destroy it with the backup, no later than `destroyAfter`: it is a copy of what was erased.
+Every apply that got as far as `apply_started` saves a SHA-pinned `<out>.readback-sealed` plan (mode 0600), whether it ended clean, pending or stopped. It contains, encrypted, the deleted rows and the expected held snapshots. Retain it with the original receipt and journal until the later scan is done. Then destroy it with the backup, no later than `destroyAfter`: it is a copy of what was erased. Only while Customer.io's reports or our delivery are on does it stay until the second scan, and it goes right after that.
 
 With a fresh read-only source proof, rerun **only checks**, not the old apply:
 

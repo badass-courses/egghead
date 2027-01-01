@@ -22,10 +22,17 @@ const kinds = ["address", "contact", "cio"] as const;
 type Names = Record<(typeof kinds)[number], ReadonlySet<string>>;
 
 /** What is left, without a number, a hash or a row's id. */
-type Left = { kind: string; source: string | null; at: string };
+type Left = {
+  kind: string;
+  source: string | null;
+  at: string;
+  /** False: the deletion didn't know this number. Another refusal led to it, so it can be
+   * somebody else's. */
+  known: boolean;
+};
 
 const shown = (rows: readonly Left[]): Left[] =>
-  rows.map(({ kind, source, at }) => ({ kind, source, at }));
+  rows.map(({ kind, source, at, known }) => ({ kind, source, at, known }));
 const text = (value: unknown) => (typeof value === "string" && value ? [value] : []);
 const unique = (rows: readonly Row[], column: string) => [
   ...new Map(rows.map((row) => [JSON.stringify(row[column]), row])).values(),
@@ -108,10 +115,20 @@ export async function refusalsLeft(input: {
     const events = await read(LIST, "eventKey", values(about, "eventKey"));
     const all = unique([...about, ...events], "id");
     const owners = marketingProfileOwners(all);
+    // Somebody who said no without signing in has no row with their account. Their contact
+    // number is still on it. The deleted person's own numbers stay theirs.
+    const accounts = await read(
+      "egghead_User",
+      "legacyContactId",
+      [...known.contact].filter((id) => !names.contact.has(id)),
+    );
+    const living = new Set(values(accounts, "legacyContactId").map((id) => id.toLowerCase()));
     // The pass leaves another member's number alone, so it isn't left over.
     const anothers = (row: Row) => {
       const who = owners.of(row);
-      return who !== undefined && !who.has(person.id);
+      return who !== undefined
+        ? !who.has(person.id)
+        : row["kind"] === "contact" && text(row["identifier"]).some((id) => living.has(id));
     };
     const named = all.filter(
       (row) =>
@@ -160,40 +177,40 @@ export async function refusalsLeft(input: {
       "eventKey",
     ),
   );
-  const clickedIds = new Set(
-    values(
-      stops.filter((row) => text(row["eventKey"]).some((event) => clicked.has(event))),
-      "id",
-    ),
-  );
-  const found = [
-    ...stops.map((row) => ({
-      clicked: text(row["id"]).some((id) => clickedIds.has(id)),
-      kind: z.string().parse(row["kind"]),
-      source: z.string().parse(row["source"]),
-      at: z.string().parse(row["refusedAt"]),
-    })),
-    ...choices.map((row) => ({
-      clicked: text(row["refusalId"]).some((id) => clickedIds.has(id)),
-      kind: "saved-choice",
-      source: null,
-      at: z.string().parse(row["readAt"]),
-    })),
-  ].toSorted((a, b) => a.at.localeCompare(b.at) || a.kind.localeCompare(b.kind));
   // The link in an old mail goes on working. Somebody who uses it after they were deleted
   // says no again, and that stays.
   const deletedAt = date(input.committedAt);
-  const isLater = (row: (typeof found)[number]) => {
-    const said = date(row.at);
+  const isLater = (row: Row) => {
+    const said = date(row["refusedAt"]);
     return (
-      row.clicked &&
+      text(row["eventKey"]).some((event) => clicked.has(event)) &&
       deletedAt !== null &&
       said !== null &&
       said > deletedAt + input.requestsEndAfterMs
     );
   };
+  // A choice has the time it was read, also for an old refusal. It goes with its refusal.
+  const laterIds = new Set(values(stops.filter(isLater), "id"));
+  const found = [
+    ...stops.map((row) => ({
+      isLater: isLater(row),
+      known: kinds.some(
+        (kind) => row["kind"] === kind && text(row["identifier"]).some((id) => names[kind].has(id)),
+      ),
+      kind: z.string().parse(row["kind"]),
+      source: z.string().parse(row["source"]),
+      at: z.string().parse(row["refusedAt"]),
+    })),
+    ...choices.map((row) => ({
+      isLater: text(row["refusalId"]).some((id) => laterIds.has(id)),
+      known: text(row["cioId"]).some((id) => names.cio.has(id)),
+      kind: "saved-choice",
+      source: null,
+      at: z.string().parse(row["readAt"]),
+    })),
+  ].toSorted((a, b) => a.at.localeCompare(b.at) || a.kind.localeCompare(b.kind));
   return {
-    left: shown(found.filter((row) => !isLater(row))),
-    later: shown(found.filter(isLater)),
+    left: shown(found.filter((row) => !row.isLater)),
+    later: shown(found.filter((row) => row.isLater)),
   };
 }
