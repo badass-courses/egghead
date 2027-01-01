@@ -218,6 +218,7 @@ function needsSecondCheck({ member, rows }: Snapshot, { contacts, profiles }: Re
 }
 
 function instructions(input: Request, { rows, preferences }: Snapshot) {
+  const supportStop = rows.some((r) => r.source === "support" && !r.endedAt);
   const profiles = input.profiles.map((cioId) => {
     const pref = preferences.find((p) => p.cioId === cioId);
     const events = new Set(
@@ -232,7 +233,7 @@ function instructions(input: Request, { rows, preferences }: Snapshot) {
       return {
         cioId,
         unsubscribed: false,
-        choices: "leave as they are",
+        choices: supportStop ? "ask the person" : "leave as they are",
         ...(refusalIds.length ? { refusalIds } : {}),
       };
     }
@@ -321,7 +322,7 @@ async function run(args: string[]) {
         // Readback reconstructs the approved before-image from exactly this request's changes.
         const rows = verify ? state.rows.map((r) => (own(r) ? { ...r, ...clear } : r)) : state.rows;
         const digest = eventDigest(
-          "support-plan-v3",
+          "support-plan-v4",
           target,
           key,
           undo ? "undo" : "resume",

@@ -365,21 +365,28 @@ TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx scripts/marketing-pag
 ## Recording a stop through Support
 
 Use this for a direct request to stop mail and whenever a wrong change
-cannot be undone. Verify the current mailbox and its owner in Front.
+cannot be undone. Verify the sender in Front for a direct request.
+Before every manual stop, including an undo, save the profile's current
+topic choices in a separate private operator file.
 
 1. Stop each verified profile at Customer.io by hand and read it back.
    If there is no profile, go straight to the import. The delivery job
    skips Support imports. If the provider refuses the stop, alert the list
    owner to hold the next mailing and still record the local stop.
 2. In every case, use the [private import steps](#private-files-and-commands)
-   with `marketing:import`. Set `source` to `support`, `refusedAt` to the UTC
-   time the person wrote to stop mail and `eventId` to the Front conversation
-   ID plus that timestamp. Use the verified `email` and any confirmed IDs.
-   An address alone is enough. If correcting a previously ended Support
-   event, give the correction a distinct, stable event ID. Replaying the
-   original cannot reopen it. Review the dry run and approve its exact
-   plan before applying.
-3. Repeat the dry run. Check that the event is present and open
+   with `marketing:import` and `source` set to `support`. Review the dry run
+   and approve its exact plan before applying.
+   - For a direct request, use the time the person wrote in UTC for
+     `refusedAt` and the conversation ID plus that time for `eventId`.
+     Include any verified IDs. An address alone is enough.
+   - For an operator mistake, use the UTC correction time for `refusedAt`.
+     Give each affected person a separate correction reference and include
+     every contact and profile whose refusal was ended by mistake.
+     Each line takes one `contactId` and one `cioId` at most. Give each
+     line its own stable `eventId` under that reference.
+   - Put the affected person's verified `email` on every line when known.
+     Otherwise use the affected ID alone. Never substitute another sender's address.
+3. Repeat the dry run. Check that every event is present and open
    (`reasons.existing`, never `reasons.ended`). Check `people.open` in the
    comparison. Resolve any missing or held entry with the list owner.
 
@@ -407,13 +414,15 @@ object with these fields.
   Set `verified` to true only after these checks.
 
 Run each step separately. Keep the same file and operator login throughout.
-Review both counts before approval.
+Before approval, check the person's refusal row IDs for any past
+`alert=marketing-delivery-choices` and review both counts.
 
 - `byHand` counts each listed contact or profile without a recorded link to
   this mailbox or account, even if it has no row here. For any positive
   count, have a second person compare all the IDs and the mailbox at Customer.io.
-- `ask` counts profiles with choices saved for an earlier stop. If positive,
-  get the person's current choices **before applying**. Never reuse old choices.
+- `ask` counts profiles with choices from an earlier stop and profiles
+  without saved choices when ending a Support stop. If the count is positive
+  or an alert matched, get the person's choices **before applying**.
 
 Obtain approval for that exact plan before applying. A single open refusal
 at or after the request stops the entire operation. The 30-day limit applies
@@ -431,10 +440,8 @@ Require the approved count to match `changed`. Readback checks the original
 plan against the saved result. Inspect each profile privately at the provider.
 Verify the same owner and no newer choice before any provider edit.
 
-- Many profiles have no saved choices. Leave their current choices alone. If the file
-  includes `refusalIds`, first check for `alert=marketing-delivery-choices`
-  with each row ID. A match means the earlier choices were lost. Ask the
-  person before changing anything.
+- For `leave as they are`, preserve current choices. Recheck any `refusalIds`
+  for the alert above. If choices were lost, ask the person before proceeding.
 - For `ask the person`, clear the listed `unsubscribed` flag and use only
   the choices confirmed before applying.
 - For an imported refusal, check the email channel and individual topics.
@@ -451,6 +458,12 @@ for 30 days for undo, then remove it.
 
 ### If it stops
 
+- If either readback fails after a Customer.io change, immediately set
+  `unsubscribed: true` there again and verify it before investigating.
+  The delivery job marks a profile only once.
+- If an account appeared between apply and readback (`MEMBER_REQUIRED` or
+  `IDENTITY_CONFLICT`), [record a Support stop](#recording-a-stop-through-support)
+  and ask for a fresh request.
 - A block, including a lifted one or a do-not-contact request, an address
   change, a missing account or uncertain ownership requires human review.
   For `DELIVERY_PENDING` check outstanding stops before planning again.

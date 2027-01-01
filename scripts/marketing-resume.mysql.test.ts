@@ -338,6 +338,26 @@ void test("readback requires every planned row to have ended", async () => {
   assert.notEqual((await verify(digest)).exit, 0);
 });
 
+void test("an open Support stop requires fresh choices for every listed profile without saved choices", async () => {
+  await input({ profiles: [profile, "second", "third"] });
+  await db.insert(stops).values({
+    id: "manual",
+    eventKey: "manual",
+    kind: "address",
+    identifier: address,
+    source: "support",
+    refusedAt,
+  });
+  assert.equal((await run()).ask, 2);
+  assert.deepEqual(await throughReadback(), {
+    profiles: [
+      { cioId: profile, unsubscribed: false, choices },
+      { cioId: "second", unsubscribed: false, choices: "ask the person" },
+      { cioId: "third", unsubscribed: false, choices: "ask the person" },
+    ],
+  });
+});
+
 void test("a later request never reuses a previous cycle's choices", async () => {
   await pool.query(
     "UPDATE egghead_MarketingOptOut SET endedAt=refusedAt,endReason='support',endingKey='earlier' WHERE eventKey='page'",
