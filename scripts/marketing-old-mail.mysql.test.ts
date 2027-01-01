@@ -8,8 +8,12 @@ import { GET as getMail, POST as postMail } from "../apps/web/src/app/api/old-ma
 import { GET as addressFormPage } from "../apps/web/src/app/unsubscribe/route";
 import { sequence } from "./erasure-cb-sequence";
 import assert from "node:assert/strict";
+import { createHmac } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { after, beforeEach, test } from "node:test";
+import https from "node:https";
+import { syncBuiltinESMExports } from "node:module";
+import { PassThrough } from "node:stream";
+import { after, beforeEach, mock, test } from "node:test";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { drizzle } from "drizzle-orm/mysql2";
 import { sql } from "drizzle-orm";
@@ -24,6 +28,8 @@ import {
   getMarketingListDatabase,
 } from "../apps/web/src/marketing/list-database";
 import { markerRow } from "../apps/web/src/marketing/marker";
+import { forwardStop } from "../apps/web/src/coursebuilder/customer-io";
+import { POST as receive } from "../apps/web/src/app/api/marketing/cio/route";
 import { unsubscribePage } from "../apps/web/src/marketing/page-routes";
 import { oldMail, addressPage } from "../apps/web/src/old-mail/handler";
 import { expiresAt } from "../apps/web/src/old-mail/identity";
@@ -47,6 +53,19 @@ const pool = mysql.createPool(testUrl);
 await useSiteLogins(pool, testUrl);
 // The fixture and operator commands keep their own connection.
 const db = drizzle(pool);
+// Also intercept the named import used by the real forwarder.
+type Reply = (response: PassThrough) => void;
+const outbound = mock.method(
+  https,
+  "request",
+  (_options: https.RequestOptions, _reply: Reply): PassThrough => assert.fail("Unexpected request"),
+);
+syncBuiltinESMExports();
+after(() => {
+  outbound.mock.restore();
+  syncBuiltinESMExports();
+  assert.equal(outbound.mock.callCount(), 0);
+});
 after(closeMarketingListDatabase);
 after(closeEggheadDatabase);
 after(() => pool.end());
@@ -54,6 +73,7 @@ const key = "synthetic-marketing",
   blockKey = "synthetic-block",
   origin = "https://email.egghead.io";
 const originKey = "fixture-".repeat(5);
+const signingKey = "synthetic-signing";
 const email = "person@example.invalid",
   contact = "co_123456789abcd";
 const block = await suppressionHmac(email, blockKey),
@@ -112,7 +132,9 @@ await pool.execute("INSERT INTO egghead_LegacyIdentityIndexLock VALUES(1,?,1)", 
 ]);
 beforeEach(async () => {
   Object.assign(process.env, {
+    CUSTOMERIO_WEBHOOK_SIGNING_KEY: signingKey,
     EGGHEAD_OLD_MAIL_FORWARD: "false",
+    EGGHEAD_MARKETING_DELIVERY: "false",
     EGGHEAD_MARKETING_CIO_REPORTS: "false",
     EGGHEAD_OLD_MAIL_PREVIOUS_ORIGIN_KEY: "",
     EGGHEAD_OLD_MAIL_LINKS: "true",
@@ -736,6 +758,41 @@ void test("only mail buttons and their retry can follow a redirect to the addres
     /form-action 'self';/,
   );
 });
+// Simulate the provider reporting its recipient to the actual receiver.
+async function reportStop(recipient: string, addressOnly = false) {
+  const timestamp = Math.floor(Date.now() / 1000);
+  const body = JSON.stringify({
+    event_id: "received",
+    metric: "unsubscribed",
+    timestamp,
+    data: addressOnly ? { recipient } : { recipient, customer_id: contact },
+  });
+  const signature = createHmac("sha256", signingKey)
+    .update("v0:" + timestamp + ":" + body)
+    .digest("hex");
+  const post = () =>
+    receive(
+      new Request("https://egghead.io/api/marketing/cio", {
+        method: "POST",
+        body,
+        headers: {
+          "content-type": "application/json",
+          "x-cio-timestamp": String(timestamp),
+          "x-cio-signature": signature,
+        },
+      }),
+    );
+  assert.equal((await post()).status, 200);
+  const saved = await rows();
+  assert.deepEqual(
+    saved.map((r) => r.identifier),
+    [await suppressionHmac(recipient, key), ...(addressOnly ? [] : [contact])],
+  );
+  assert.ok(saved.every((r) => r.source === "customerio-webhook" && !r.endedAt));
+  assert.equal((await post()).status, 200);
+  assert.deepEqual(await rows(), saved);
+}
+
 for (const [forward, reports, unknownStatus, movedStatus] of [
   [false, true, 404, 503],
   [true, false, 404, 503],
@@ -750,6 +807,7 @@ for (const [forward, reports, unknownStatus, movedStatus] of [
         await release();
       }
       const count = t.mock.method(console, "info", () => {});
+      const errors = t.mock.method(console, "error", () => {});
       const accepted = t.mock.fn(async () => true);
       const response = await oldMail(request(path, one), { ...service, forward: accepted });
       assert.equal(response.status, moved ? movedStatus : unknownStatus);
@@ -761,9 +819,82 @@ for (const [forward, reports, unknownStatus, movedStatus] of [
         moved ? [] : [["old_mail_unmatched count=1 month=2026-02"]],
       );
       assert.deepEqual(await rows(), []);
+      assert.deepEqual(
+        errors.mock.calls.map((c) => c.arguments),
+        [
+          ...(forward && !reports ? [["old_mail_failed count=1 alert=old-mail-reports"]] : []),
+          ...(moved && movedStatus === 503
+            ? [["old_mail_failed count=1 alert=old-mail-moved"]]
+            : []),
+        ],
+      );
+      if (forward && reports) await reportStop(moved ? "current@example.invalid" : email);
     });
 }
+void test("a moved delivery can return through an address-only report", async (t) => {
+  await insert(null);
+  await release();
+  process.env["EGGHEAD_OLD_MAIL_FORWARD"] = "true";
+  process.env["EGGHEAD_MARKETING_CIO_REPORTS"] = "true";
+  assert.equal(outbound.mock.callCount(), 0);
+  t.after(() => outbound.mock.resetCalls());
+  outbound.mock.mockImplementationOnce((options: https.RequestOptions, reply: Reply) => {
+    assert.equal(options.hostname, "track.customer.io");
+    assert.equal(options.method, "POST");
+    assert.equal(options.path, path);
+    const sent = new PassThrough();
+    sent.once("finish", () => {
+      const response = Object.assign(new PassThrough(), { statusCode: 200, complete: true });
+      reply(response);
+      response.end();
+    });
+    return sent;
+  });
+  const response = await postMail(request(path, one));
+  assert.equal(response.status, 200);
+  assert.equal(outbound.mock.callCount(), 1);
+  assert.deepEqual(await rows(), []);
+  await reportStop("current@example.invalid", true);
+  assert.deepEqual(
+    (await rows()).map((r) => r.kind),
+    ["address"],
+  );
+});
+void test("the real forwarder refuses when reports stop", () => {
+  process.env["EGGHEAD_OLD_MAIL_FORWARD"] = "true";
+  assert.throws(
+    () =>
+      forwardStop(id, {
+        kind: "one-click",
+        body: new TextEncoder().encode(one),
+        type: "application/x-www-form-urlencoded",
+      }),
+    /unavailable/,
+  );
+  assert.equal(outbound.mock.callCount(), 0);
+});
+for (const match of ["known", "unknown", "moved"]) {
+  void test("expiry between the two forwarding checks for a " + match + " delivery", async (t) => {
+    if (match === "known") await insert();
+    if (match === "moved") {
+      await insert(null);
+      await release();
+    }
+    process.env["EGGHEAD_OLD_MAIL_FORWARD"] = "true";
+    process.env["EGGHEAD_MARKETING_CIO_REPORTS"] = "true";
+    const late = t.mock.fn((...input: Parameters<typeof forwardStop>) => {
+      t.mock.method(Date, "now", () => expiresAt);
+      return forwardStop(...input);
+    });
+    const response = await oldMail(request(path, one), { ...service, forward: late });
+    assert.equal(late.mock.callCount(), 1);
+    assert.equal(outbound.mock.callCount(), 0);
+    assert.equal(response.status, match === "known" ? 200 : 503);
+    assert.equal((await rows()).length, match === "known" ? 2 : 0);
+  });
+}
 void test("with reports off, known one-click and button stops save locally without forwarding", async (t) => {
+  const alerts = t.mock.method(console, "error", () => {});
   await member();
   await insert();
   process.env["EGGHEAD_OLD_MAIL_FORWARD"] = "true";
@@ -777,6 +908,10 @@ void test("with reports off, known one-click and button stops save locally witho
     );
     assert.equal(accepted.mock.callCount(), 0);
   });
+  assert.deepEqual(
+    alerts.mock.calls.map((c) => c.arguments),
+    Array(2).fill(["old_mail_failed count=1 alert=old-mail-reports"]),
+  );
 });
 void test("a moved address without a contact sends browsers to the form and retries a failed forward", async () => {
   await insert(null);
