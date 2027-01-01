@@ -19,6 +19,7 @@ import { z } from "zod";
 import { LOGIN_ONLY_RESPONSE_FLOOR_MS } from "../../src/coursebuilder/login-only-response-floor";
 import { mapInOrder } from "../../src/subscriptions/grants/in-order";
 import type { ConsumedSignupLink } from "../../src/server/login-only-token";
+import { linkCodeIn } from "../../src/signup/link-code";
 import { sealedAddressIn } from "../../src/signup/sealed-address";
 import { parseRailsUserId } from "../../src/signup/legacy-identity-index";
 import type { SignupRoute } from "../../src/signup/signup-route";
@@ -3344,7 +3345,7 @@ it("native sign-in: with AUTH_URL set, the link and its click both use it, not t
   vi.stubEnv("NEXT_PUBLIC_APP_URL", SIGNIN_SITE);
   const link = await welcomeLink();
   expect(link.origin).toBe(BASE);
-  const params = { secret: link.searchParams.get("t") ?? "", next: "/" };
+  const params = { secret: linkCodeIn(link.hash) ?? "", next: "/" };
   // The site URL's origin is not the configured one: refused before anything.
   const wrong = await clickSignInLink({ ...params, origin: SIGNIN_SITE });
   expect(wrong.status).toBe(403);
@@ -3361,7 +3362,7 @@ it("native sign-in: with no Auth.js URL, the emailed link signs in through the p
   vi.stubEnv("NEXTAUTH_URL", undefined);
   const link = await welcomeLink();
   expect(link.origin).toBe(SIGNIN_SITE);
-  const params = { secret: link.searchParams.get("t") ?? "", next: "/" };
+  const params = { secret: linkCodeIn(link.hash) ?? "", next: "/" };
   // A request on another host with its own origin is refused before
   // anything is read: no request-derived trust.
   const internal = await clickSignInLink({ ...params, origin: BASE, requestBase: BASE });
@@ -3403,13 +3404,13 @@ it.each([false, true])(
     expect(mail[0]?.to).toBe(MEMBER);
     const link = new URL(/https:\S+/.exec(mail[0]?.text ?? "")?.[0] ?? "");
     expect(link.pathname).toBe("/signin/link");
-    expect([...link.searchParams.keys()].toSorted()).toEqual(["next", "t"]);
+    expect([...link.searchParams.keys()]).toEqual(["next"]);
     expect(link.href).not.toContain(encodeURIComponent(MEMBER));
     expect(link.href).not.toContain(MEMBER);
     expect(fixture.tokens.size).toBe(1);
     expect(fixture.sessions.size).toBe(0);
     const params = {
-      secret: link.searchParams.get("t") ?? "",
+      secret: linkCodeIn(link.hash) ?? "",
       next: link.searchParams.get("next") ?? "",
     };
     expect(params.next).toBe(team ? "/team" : "/");
@@ -3471,7 +3472,7 @@ it("native signup welcome: a link issued and redeemed while signup is paused sig
   expect(fixture.tokens.size).toBe(1);
   const link = new URL(/https:\S+/.exec(mail[0] ?? "")?.[0] ?? "");
   const click = await clickSignInLink({
-    secret: link.searchParams.get("t") ?? "",
+    secret: linkCodeIn(link.hash) ?? "",
     next: link.searchParams.get("next") ?? "",
   });
   expect(click.headers.get("location")).toBe(`${BASE}/`);
@@ -4582,7 +4583,7 @@ it("team invite: a first-time invitee asks, clicks once and is signed in on the 
   const link = new URL(letter.url);
   expect(link.origin).toBe(BASE);
   expect(link.pathname).toBe(`/team/invite/${encodeURIComponent(token)}/join`);
-  expect([...link.searchParams.keys()]).toEqual(["t"]);
+  expect(link.search).toBe("");
   // The stored row names neither the address nor the secret.
   const [row] = joinRows();
   expect(joinRows()).toHaveLength(1);
@@ -4590,9 +4591,9 @@ it("team invite: a first-time invitee asks, clicks once and is signed in on the 
   expect(sendMarks()).toHaveLength(1);
   expect(sendMarks().join()).not.toContain(UNKNOWN);
   expect(JSON.stringify(row)).not.toContain(UNKNOWN);
-  expect(JSON.stringify(row)).not.toContain(link.searchParams.get("t") ?? LINK_MATERIAL);
+  expect(JSON.stringify(row)).not.toContain(linkCodeIn(link.hash) ?? LINK_MATERIAL);
   const claim = creatingClaim();
-  const click = await clickJoin({ t: link.searchParams.get("t") ?? "", invite: token }, claim);
+  const click = await clickJoin({ t: linkCodeIn(link.hash) ?? "", invite: token }, claim);
   expect(click.status).toBe(302);
   expect(click.headers.get("location")).toBe(`${BASE}/profile?team=joined`);
   expect(claim.mock.calls).toEqual([[{ subscriptionId: TEAM, email: UNKNOWN }]]);
@@ -4602,7 +4603,7 @@ it("team invite: a first-time invitee asks, clicks once and is signed in on the 
   expect(joinRows()).toHaveLength(0);
   expect(fixture.sessions.size).toBe(1);
   fixture.cookies.clear();
-  const replay = await clickJoin({ t: link.searchParams.get("t") ?? "", invite: token }, claim);
+  const replay = await clickJoin({ t: linkCodeIn(link.hash) ?? "", invite: token }, claim);
   expect(replay.headers.get("location")).toBe(`${BASE}/login?error=Verification`);
   expect(claim).toHaveBeenCalledOnce();
   expect(fixture.sessions.size).toBe(1);
@@ -4613,7 +4614,7 @@ it("team invite: the join button's first request, sent up to three times, spends
   openInvites();
   const token = await inviteToken(UNKNOWN);
   const { mail } = await requestInvite(token, UNKNOWN);
-  const t = new URL(mail[0]?.url ?? "").searchParams.get("t") ?? "";
+  const t = linkCodeIn(new URL(mail[0]?.url ?? "").hash) ?? "";
   const { admitLoginOnlyRequest } =
     await import("../../src/coursebuilder/login-only-response-floor");
   const rows = [...fixture.tokens.keys()];
@@ -4743,7 +4744,7 @@ it("team invite: with AUTH_URL set, the link and the join check both use it, not
   const { mail } = await requestInvite(token, UNKNOWN, {}, await inviteOrigin());
   const link = new URL(mail[0]?.url ?? "");
   expect(link.origin).toBe(BASE);
-  const secret = link.searchParams.get("t") ?? "";
+  const secret = linkCodeIn(link.hash) ?? "";
   const claim = creatingClaim();
   // The site URL's origin is not the configured one: refused before anything.
   const wrong = await clickJoin({ t: secret, invite: token }, claim, SITE);

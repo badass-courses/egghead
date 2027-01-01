@@ -1,5 +1,6 @@
 import { timingSafeEqual } from "node:crypto";
 import { mailPagesEnabled } from "../marketing/page-enabled";
+import { reportsEnabled } from "../marketing/report";
 import { getEggheadRuntime, isReadOnlyBeta } from "../runtime";
 import { canForwardStop, type forwardStop } from "../coursebuilder/customer-io";
 import { submission, type OneClick } from "./forms";
@@ -58,6 +59,8 @@ async function forward(
   result: Exclude<DeliveryResult, "blocked">,
 ): Promise<200 | 404 | 503> {
   if (!canForwardStop(segment)) {
+    if (process.env["EGGHEAD_OLD_MAIL_FORWARD"] === "true" && !reportsEnabled())
+      console.error("old_mail_failed count=1 alert=old-mail-reports");
     if (result === "matched") return 200;
     if (result === "unknown") return 404;
     console.error("old_mail_failed count=1 alert=old-mail-moved");

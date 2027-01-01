@@ -68,8 +68,9 @@ and profile IDs, so an old export would bring them back.
 Once the erasure's sealed plan and its private number file are destroyed, nobody
 can find those lines any more. From then on, never load or compare an export
 that was made before the latest deletion. Make a new one.
-Sources are `rails-opt-out`, `rails-setting`, `customerio`, `customerio-channel`
-and `kit`. A topic choice carries `topicOnly: true`. A later subscription
+Sources are `rails-opt-out`, `rails-setting`, `customerio`, `customerio-channel`,
+`kit` and [`support`](#recording-a-stop-through-support). A topic choice carries
+`topicOnly: true`. A later subscription
 needs both `laterYesId` and a strictly later UTC `laterYesAt`. Neither choice
 ends any existing refusal. Only the legacy member ID identifies an account.
 Check mismatched profiles before export. Use separate event IDs for separate
@@ -118,11 +119,15 @@ keeps that person in `people.unexplained` even when another line matches.
 `heldLines` counts the individual lines that need an address history review.
 
 - For an existing member, check the member's own ID. It needs an open
-  refusal or a recorded subscription click later than the refusal. A
+  refusal or a later subscription by click or through Support. A
   mailbox alone cannot protect the member after a move.
 - Without a member, check every address, contact and profile on the line.
-  Each needs its own open refusal or later click. The deletion block list
+  Each needs its own open refusal or later subscription. The deletion block list
   also covers the address, even if the block has been lifted.
+- Count a later request through Support in `people.support`. A tie still
+  counts as a refusal. An end without a request key proves nothing. Expect
+  zero in a fresh export after both lists agree. Review each remaining
+  case as unfinished.
 - The source records a topic choice only or a verified later subscription.
 - `gone` means the line names only a legacy member ID with no matching
   account. Each comparison looks up the ID again. An unusable address or
@@ -214,6 +219,115 @@ The database operator checks it before any of these switches goes on:
    can't write shows up as `marketing-save`, `marketing-report-retry` or
    `marketing-delivery-worker`.
 
+## The relay to Customer.io
+
+This site holds no key for Customer.io. A relay of ours holds it. Its address
+stands in [customer-io.ts](../coursebuilder/customer-io.ts), so no setting can
+send the site's identity anywhere else. The site signs in with its deployment
+identity, so there is no password to set. The relay finds a person by address,
+reads one person and marks one person as unsubscribed. It can do nothing else.
+Only [old one-click links](../old-mail/README.md) go to Customer.io without it,
+and those need no key.
+
+An answer counts only if the relay marks it as Customer.io's own. Everything
+else is a failure, a 404 too: a relay that's gone must never read as "nobody has
+this profile". After a failure the refusal stays open and the jobs try again. An
+unanswered stop ends in `marketing-delivery-unconfirmed`, and the hourly
+recovery keeps trying for seven days.
+
+The log says why there was no answer, as `marketing_relay failed=` and one word:
+
+- **`token`:** the site couldn't read its deployment identity. Check that it's
+  switched on for this project.
+- **`unreachable`:** the relay didn't answer in eight seconds, or its name, its
+  certificate or a redirect got in the way.
+- **`refused`:** the relay didn't accept the site's identity or the call.
+- **`limit`:** the relay has answered as many calls as it allows.
+- **`unavailable`:** the relay has no key, or Customer.io refused, didn't answer
+  or said something the relay doesn't know.
+- **`unmarked`:** something else answered at the relay's address.
+- **`unexpected`, `unreadable`:** the answer has Customer.io's mark, but not its
+  form, or it broke off.
+
+Cloudflare has pages of its own with the same status as `refused`, `limit` and
+`unavailable`. If the relay's log and limits look fine, check Cloudflare.
+
+`marketing-relay-day-mostly-used` means that the relay has answered most of the
+calls it allows in a day. It comes again while the calls go on. Find out what
+uses them up. After
+`marketing-relay-day-limit`, the hourly recovery passes open refusals on the next
+day. It can't help a report that names only an address, or a preference check that
+gave up with `marketing-report-preference`: find those with the full comparison.
+
+`EGGHEAD_MARKETING_RELAY_CHECK` names a test profile of ours: its address, its
+contact and its profile number, with commas between them. Delivery needs it, too:
+before an empty search settles a signed-in reader's stop, a search has to find
+this profile. Otherwise the stop stays open as `marketing-delivery-unconfirmed`.
+
+The check unsubscribes the profile, so it must never be a real person's. The
+site accepts only an address with `+relay-check@` in it.
+
+While the setting is there, `marketing-relay-check` runs at 8:20 every morning,
+Los Angeles time. It finds the profile by its address and both numbers, asks for
+a made-up number that nobody has, then stops the profile and reads it back. It
+stops nobody unless all three identities agree.
+
+- **`marketing_relay reads=works stop=accepted`:** the usual line. The profile was
+  unsubscribed right before the stop, so this proves the reads and that a stop is
+  accepted, but not that it takes effect.
+- **`marketing_relay reads=works stop=seen topics=seen`:** the profile was
+  subscribed with a topic off, and the stop took effect. Everything we read and
+  write came through. With `topics=none`, no topic that's off came through.
+- **`marketing-relay-check`:** `at` names the part that failed. `reason` is a word
+  from the list above or one of these:
+  - `not-found`, `found`, `unclear`: switch the receiver and delivery off until
+    the check works, and check the key. `unclear` can also mean that the profile
+    came back without its unsubscribe flag.
+  - `not-stopped`: Customer.io accepted the stop, but five seconds later the
+    profile was still subscribed. Switch the receiver and delivery off.
+  - `malformed`: the setting isn't a test address and two numbers.
+
+Before the receiver or delivery first goes on, and around every change of the key,
+both stay off until a real stop is proven: `stop=seen topics=seen`. The relay's own
+README has the steps, under "Prove a real stop" and "Change the key". Follow only
+those, so that there's one order.
+
+### Send stops again
+
+After every failed check, repair what was settled or missed in the meantime:
+
+1. As soon as the check fails, switch off what the list above says. Then write down
+   the time of the last `reads=works` before the first failure, and every row logged
+   since then as `marketing_delivery missing_member_profile=1`.
+2. Get the check to work. If the receiver and delivery are off, prove a real stop,
+   then switch both on. While delivery is off, nobody takes the events of the next
+   step, and they don't come back.
+3. In Inngest, send `egghead/marketing.deliver` with `{ "refusalId": "<row>" }` for
+   every row you wrote down, and for every row that [open-stops.sql](open-stops.sql)
+   lists. Recovery gives up on those after seven days. Use no other search: every
+   imported refusal looks open, too. Send at most three a minute and about 250 a
+   day, repeats included, so that normal unsubscribes still get through. Once
+   `marketing-relay-day-mostly-used` comes, send nothing more that day.
+4. Each run has to end in `delivered` or `ended`. `ended` means that the refusal no
+   longer applies, but its row stays on the list, so go on after it. If runs end in
+   anything else, pause and find out why. Then send those rows again.
+
+   In every case, then run the full comparison. It finds what no row can: preference
+   reports that found nobody or gave up, and reports with only an address
+   (`missing-address`).
+
+5. Run the list again from the start every day, until eight days after delivery
+   works again: open rows can still turn seven days old. In the end only rows that
+   ended in `ended` may be on it. Then run the full comparison
+   again.
+
+### Take the relay away
+
+Follow "Take it away" in the relay's README. It starts with
+the replacement, switches the receiver and delivery off as described below, and
+deletes the key at Customer.io as well as the relay. Remove the check's setting
+last, or it raises its alarm every morning.
+
 ## Mail links
 
 Leave `EGGHEAD_MARKETING_PAGES` unset. By default `/unsubscribed` and
@@ -266,6 +380,149 @@ from memory after a choice.
 TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx scripts/marketing-pages.browser.ts
 ```
 
+## Recording a stop through Support
+
+Use this for a direct request to stop mail and whenever a wrong change
+cannot be undone. Verify the sender in Front for a direct request.
+Before every manual stop, including an undo, save the profile's current
+topic choices in a separate private operator file.
+
+1. Stop each verified profile at Customer.io by hand and read it back.
+   If there is no profile, go straight to the import. The delivery job
+   skips Support imports. If the provider refuses the stop, alert the list
+   owner to hold the next mailing and still record the local stop.
+2. In every case, use the [private import steps](#private-files-and-commands)
+   with `marketing:import` and `source` set to `support`. Review the dry run
+   and approve its exact plan before applying.
+   - For a direct request, use the time the person wrote in UTC for
+     `refusedAt` and the conversation ID plus that time for `eventId`.
+     Include any verified IDs. An address alone is enough.
+   - For an operator mistake, use the UTC correction time for `refusedAt`.
+     Give each affected person a separate correction reference and include
+     every contact and profile whose refusal was ended by mistake.
+     Each line takes one `contactId` and one `cioId` at most. Give each
+     line its own stable `eventId` under that reference.
+   - Put the affected person's verified `email` on every line when known.
+     Otherwise use the affected ID alone. Never substitute another sender's address.
+3. Repeat the dry run. Check that every event is present and open
+   (`reasons.existing`, never `reasons.ended`). Check `people.open` in the
+   comparison. Resolve any missing or held entry with the list owner.
+
+## Resuming mail through Support
+
+### Before you start
+
+Use the [private operator setup](#private-files-and-commands) and the delivery
+schema through migration 0003. Leave confirmation off. Arrange for the provider
+operator to be present. This command only changes our list.
+
+Check the original request in Front. The person must have written from the
+mailbox they want to use. Check its current owner and look up all contacts and
+profiles with the list owner. Stop on any doubt. Save a single private JSON
+object with these fields.
+
+- If the mailbox has a site account, supply its `userId`. Otherwise use
+  `contactId` for an original contact refusal, or omit both IDs when the
+  list has an original refusal for this exact mailbox. Never supply both.
+- Set `email` to the sender, `front` to the conversation ID beginning with
+  `cnv_` and `requestedAt` to the time they asked in UTC ending in `Z`.
+  Use the last 30 days. Never substitute the time of processing.
+- Supply `contacts` and `profiles` as arrays of the verified IDs. Include
+  the named contact. An empty array means a verified empty search.
+  Set `verified` to true only after these checks.
+
+Run each step separately. Keep the same file and operator login throughout.
+Before approval, check the person's refusal row IDs for any past
+`alert=marketing-delivery-choices` and review both counts.
+
+- `byHand` counts each listed contact or profile without a recorded link to
+  this mailbox or account, even if it has no row here. For any positive
+  count, have a second person compare all the IDs and the mailbox at Customer.io.
+- `ask` counts every listed profile when ending a Support stop. Otherwise it
+  counts profiles with choices from an earlier stop. If the count is positive
+  or an alert matched, get the person's choices **before applying**.
+
+Obtain approval for that exact plan before applying. A single open refusal
+at or after the request stops the entire operation. The 30-day limit applies
+only to preview and apply. Readback and undo can still use the original file.
+
+```sh
+pnpm --silent marketing:resume --file "$request"
+# After approval
+pnpm --silent marketing:resume --file "$request" --apply --plan "$plan"
+# Read back immediately into a new private file
+pnpm --silent marketing:resume --file "$request" --read-back --plan "$plan" --output "$instructions"
+```
+
+Require the approved count to match `changed`. Readback checks the original
+plan against the saved result. Inspect each profile privately at the provider.
+Verify the same owner and no newer choice before any provider edit.
+
+- For `leave as they are`, preserve current choices. Recheck any `refusalIds`
+  for the alert above. If choices were lost, ask the person before proceeding.
+- For `ask the person`, clear the listed `unsubscribed` flag and use only
+  the choices confirmed before applying.
+- For an imported refusal, check the email channel and individual topics.
+  The global flag alone may leave the request unfinished. Enable only
+  what the person explicitly requested. Ask if anything is unclear.
+
+With approval, immediately clear the listed `unsubscribed` flags and
+restore only verified choices. Leave unlisted fields alone.
+Never create, unblock or rename a profile. Read back the provider values and
+repeat the local readback with a fresh output path. Support can confirm success
+only after both agree. Remove provider instructions after both checks, within
+seven days at the latest. Keep the original private request file unchanged
+for 30 days for undo, then remove it.
+
+### If it stops
+
+- If either readback fails after a Customer.io change, immediately set
+  `unsubscribed: true` there again and verify it before investigating.
+  Save the current topic choices first. If you can't, stop the profile
+  anyway. After this stop, ask the person for their choices, even where
+  the file says `leave as they are`. After a successful undo, or if you
+  give up after a failed readback, also
+  [record a Support stop](#recording-a-stop-through-support). Then the
+  next request asks for the choices by itself.
+  The delivery job marks a profile only once.
+- If an account appeared between apply and readback (`MEMBER_REQUIRED` or
+  `IDENTITY_CONFLICT`), [record a Support stop](#recording-a-stop-through-support)
+  and ask for a fresh request.
+- A block, including a lifted one or a do-not-contact request, an address
+  change, a missing account or uncertain ownership requires human review.
+  For `DELIVERY_PENDING` check outstanding stops before planning again.
+- For `PLAN_CHANGED` or an incomplete readback, stop and check both lists.
+  `NEWER_REFUSAL` blocks even the preview. A report of the old provider
+  mark can close the list again between the two steps. Honor the new stop.
+  The person must confirm once more. Never reuse the earlier request.
+- For `CHOICES_UNKNOWN`, check both lists. If the choices were read after
+  the request, ask for fresh confirmation. Damaged or mismatched choices
+  need manual review. Never infer a topic choice. On an interrupted apply,
+  read back with the approved plan before considering another write.
+- For a wrong change, restore and verify the provider stop by hand before
+  undo if there is a profile.
+  Save the current topic choices first. If you can't, stop the profile
+  anyway. Don't contact them about this. Only if they ask for mail again
+  later, get their choices before applying.
+  Review the local undo plan and get separate approval.
+  After a successful undo, or if you give up after a failed readback, also
+  [record a Support stop](#recording-a-stop-through-support). Then the
+  next request asks for the choices by itself.
+  A new account, an address change or a stop in progress can prevent undo.
+  If undo refuses or the original file is gone, immediately
+  [record a fresh stop through Support](#recording-a-stop-through-support).
+
+```sh
+pnpm --silent marketing:resume --file "$request" --undo
+# After separate approval
+pnpm --silent marketing:resume --file "$request" --undo --apply --plan "$undo_plan"
+pnpm --silent marketing:resume --file "$request" --undo
+```
+
+Undo reopens only entries ended by this exact request, keeping the original
+refusal times and saved preferences. Check the count and require
+`NOTHING_TO_CHANGE` on the last preview. Verify the provider stop too.
+
 ## Delivering stops
 
 Leave `EGGHEAD_MARKETING_DELIVERY` unset. It controls only the stop.
@@ -279,8 +536,7 @@ Before activation, verify the [delivery schema](migrations/0002-marketing-delive
 and [completion timestamp](migrations/0003-marketing-delivered.sql). Run fresh
 erasure dry runs with tools that cover saved choices for both site and
 old-site-only accounts. Check the marker, both list keys,
-[the site's login for the list](#the-sites-login-for-the-list), the read-only `CUSTOMERIO_APP_API_KEY` and the separate
-`CUSTOMERIO_TRACK_SITE_ID` and `CUSTOMERIO_TRACK_API_KEY`. Verify monitoring
+[the site's login for the list](#the-sites-login-for-the-list), and [the relay to Customer.io](#the-relay-to-customerio). Verify monitoring
 and the nightly comparison. Test with approved profiles only.
 
 Have the firewall rate limit in place when delivery starts. Cover only
@@ -306,8 +562,8 @@ The writer checks the current choice and ownership under lock on each side
 of the update. It preserves the first explicit topic and channel choices
 before a mark and never repoints them. A page press requires a global
 stop. A provider report can also confirm an existing channel or topic
-stop without an update. Only the provider number goes in the Track
-path. The update sets only `unsubscribed` and `_update` to true. Read back the
+stop without an update. Only the provider number goes to the relay, which sets
+`unsubscribed` and `_update` to true and nothing else. Read back the
 same profile, contact, address and stop. Retry unresolved stops at one, five
 and thirty minutes. Never create, unblock or rename a profile.
 
@@ -317,7 +573,8 @@ open page events again, even after delivery. Save a fresh event if none
 of the member’s open page events covers the current address. A release
 ends only the old address row. Never search by that address after release.
 When the signed-in member's unchanged address still has no profile at
-thirty minutes, record completion and log the outcome. Review a missing
+thirty minutes and a search still finds our test profile, record completion and
+log the outcome. Review a missing
 link contact, a vanished profile or an empty search after a move.
 
 Every five minutes check pending starts from the last six hours. Also
@@ -374,7 +631,8 @@ new choices. An earlier start requires a separate review path for those
 recipientless reports. This receiver has no such path yet.
 
 Use a separate reporting webhook with its own
-`CUSTOMERIO_WEBHOOK_SIGNING_KEY` and a read-only `CUSTOMERIO_APP_API_KEY`.
+`CUSTOMERIO_WEBHOOK_SIGNING_KEY`. Preference checks also need
+[the relay to Customer.io](#the-relay-to-customerio).
 Set `EGGHEAD_MARKETING_CIO_REPORTS=true`, verify that Inngest registered
 `marketing-preference-check`, then direct the second webhook here. Keep the
 old webhook running. Use a plain URL without query parameters. Verify the

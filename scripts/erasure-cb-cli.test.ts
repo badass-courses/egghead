@@ -7643,6 +7643,23 @@ async function addMarketingList(f: Awaited<ReturnType<typeof setup>>) {
   await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
 }
 
+void test("marketing erasure removes a Support stop recorded only against the account's address", async () =>
+  fixture(async (f) => {
+    await marketingTarget(f);
+    const address = await suppressionHmac("erase@example.invalid", "synthetic-marketing");
+    await f.db.execute(
+      "INSERT INTO egghead_MarketingOptOut (id,eventKey,kind,identifier,source,refusedAt) VALUES ('one','event','address',?,'support',NOW())",
+      [address],
+    );
+    await f.dry();
+    const apply = await f.applyArgs();
+    assert.equal(await runCli(apply.argv, f.env, { http: emptyHttp, emit: f.emit }), 0);
+    assert.deepEqual(await queryRows(f.db, "SELECT id FROM egghead_User WHERE id='target'"), []);
+    assert.deepEqual(await queryRows(f.db, "SELECT kind FROM egghead_MarketingOptOut"), [
+      { kind: "key" },
+    ]);
+  }));
+
 void test("marketing erasure needs an exact block, keeps a lost address as a hash and leaves another member’s copy alone", async () =>
   fixture(async (f) => {
     await marketingTarget(f);
@@ -7843,25 +7860,32 @@ void test("marketing erasure holds a shared event whose profile owner is unknown
     );
   }));
 
-void test("marketing erasure detaches an original mailbox and its confirmation", async () =>
-  fixture(async (f) => {
-    await marketingTarget(f);
-    const lost = await suppressionHmac("unknown@example.invalid", "synthetic-marketing");
-    await f.db.execute(
-      `INSERT INTO egghead_MarketingOptOut (id,eventKey,kind,identifier,source,refusedAt,endedAt,endingKey,endReason,originalId) VALUES
-      ('one','event','address',?,'test',NOW(),NOW(),'click','click',NULL),
-      ('two','event','user','target','test',NOW(),NOW(),'click','click','one')`,
-      [lost],
-    );
-    await f.dry();
-    const apply = await f.applyArgs();
-    assert.equal(await runCli(apply.argv, f.env, { http: emptyHttp, emit: f.emit }), 0);
-    const [row] = await queryRows(f.db, "SELECT * FROM egghead_MarketingOptOut WHERE kind<>'key'");
-    assert.equal(row?.["identifier"], lost);
-    assert.notEqual(row?.["eventKey"], "event");
-    assert.equal(row?.["endingKey"], null);
-    assert.ok(row?.["endedAt"]);
-  }));
+for (const reason of ["click", "support"])
+  void test(
+    "marketing erasure detaches an original mailbox and its confirmation by " + reason,
+    async () =>
+      fixture(async (f) => {
+        await marketingTarget(f);
+        const lost = await suppressionHmac("unknown@example.invalid", "synthetic-marketing");
+        await f.db.execute(
+          `INSERT INTO egghead_MarketingOptOut (id,eventKey,kind,identifier,source,refusedAt,endedAt,endingKey,endReason,originalId) VALUES
+      ('one','event','address',?,'test',NOW(),NOW(),'confirmed',?,NULL),
+      ('two','event','user','target','test',NOW(),NOW(),'confirmed',?,'one')`,
+          [lost, reason, reason],
+        );
+        await f.dry();
+        const apply = await f.applyArgs();
+        assert.equal(await runCli(apply.argv, f.env, { http: emptyHttp, emit: f.emit }), 0);
+        const [row] = await queryRows(
+          f.db,
+          "SELECT * FROM egghead_MarketingOptOut WHERE kind<>'key'",
+        );
+        assert.equal(row?.["identifier"], lost);
+        assert.notEqual(row?.["eventKey"], "event");
+        assert.equal(row?.["endingKey"], null);
+        assert.ok(row?.["endedAt"]);
+      }),
+  );
 
 void test("marketing erasure rolls back if a refusal arrives after the locked read", async () =>
   fixture(async (f) => {

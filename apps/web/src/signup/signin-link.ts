@@ -34,8 +34,6 @@ export const blockedPeopleBack = () =>
 /** A sign-in link is good for one click within this window. */
 export const SIGNIN_LINK_TTL_MS = 24 * 60 * 60 * 1000;
 
-const SECRET = /^[A-Za-z0-9_-]{43}$/;
-
 /** Value-free: never carries a user id, email, token or driver cause. */
 export class SignInLinkError extends Error {
   constructor(readonly code: "invalid_input" | "store_failed") {
@@ -54,10 +52,6 @@ export function signInLinkIdentifier(secret: string) {
 /** Only an app-relative path survives; Auth.js's redirect callback checks it too. */
 export function signInLinkNext(value: unknown) {
   return typeof value === "string" && !/\s/.test(value) ? safeCallbackPath(value) : "/";
-}
-
-export function parseSignInLinkSecret(value: unknown): string | null {
-  return typeof value === "string" && SECRET.test(value) ? value : null;
 }
 
 /**

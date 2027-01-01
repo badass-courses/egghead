@@ -10,6 +10,7 @@ import { issueSignInLink, signInLinksAvailable } from "./signin-link";
 import { runtimeSignInOrigin } from "./signin-origin";
 import { signupEmail } from "./signup-emails";
 import type { OutboundEmail } from "../coursebuilder/email-delivery";
+import { withLinkCode } from "./link-code";
 
 /** Fixed lines: never an address, user id, token or cause. */
 export const SIGNUP_WELCOME_SKIPPED = "[signup] Native signup welcome skipped";
@@ -50,9 +51,8 @@ export function paidReturn(session: unknown): string | undefined {
  * they came from, or home. No email in the URL. */
 export function welcomeSignInUrl(origin: string, secret: string, team = false, returnTo?: string) {
   const url = new URL("/signin/link", origin);
-  url.searchParams.set("t", secret);
   url.searchParams.set("next", team ? "/team" : (contentReturnPath(returnTo) ?? "/"));
-  return url.href;
+  return withLinkCode(url.href, secret);
 }
 
 /**

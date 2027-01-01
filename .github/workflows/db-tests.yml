@@ -143,6 +143,7 @@ jobs:
           TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test scripts/marketing-reports.mysql.test.ts
           TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test scripts/marketing-delivery.mysql.test.ts
           TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test scripts/marketing-old-mail.mysql.test.ts
+          TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx --test scripts/marketing-resume.mysql.test.ts
           pnpm --filter @egghead/web exec vitest run test/marketing-list-login.mysql.test.ts
       - name: Operator email changes (native MySQL)
         env:

@@ -64,7 +64,7 @@ void test("welcome: one email with a token-only sign-in link, issued after the a
   assert.equal(email?.to, EMAIL);
   assert.equal(email?.subject, "Welcome to egghead");
   const url = welcomeSignInUrl("https://egghead.example", SECRET);
-  assert.equal(url, `https://egghead.example/signin/link?t=${SECRET}&next=%2F`);
+  assert.equal(url, `https://egghead.example/signin/link?next=%2F#t=${SECRET}`);
   assert.ok(email?.text.includes(url));
   assert.ok(!url.includes("member") && !url.includes("%40"));
 });
@@ -74,7 +74,7 @@ void test("welcome: the link leads to the lesson, but a team's to its roster and
   assert.equal(await sendNativeSignupWelcome("user-1", deps, false, "/lessons/first"), "sent");
   assert.ok(
     sent[0]?.text.includes(
-      `https://egghead.example/signin/link?t=${SECRET}&next=%2Flessons%2Ffirst`,
+      `https://egghead.example/signin/link?next=%2Flessons%2Ffirst#t=${SECRET}`,
     ),
   );
   const next = (team: boolean, returnTo?: string) =>

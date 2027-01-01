@@ -2,6 +2,13 @@ import assert from "node:assert/strict";
 import { liftColumns, suppressionTable } from "./marketing-lift-fixture";
 import { useSiteLogins } from "./marketing-logins";
 import { runDeliveryJob } from "../apps/web/test/content/marketing-delivery-job";
+import {
+  marked,
+  ownProfile,
+  relayCall,
+  relayFailures,
+  relaySettings,
+} from "../apps/web/test/content/marketing-relay";
 import { readFileSync } from "node:fs";
 import { after, beforeEach, test } from "node:test";
 import { drizzle } from "drizzle-orm/mysql2";
@@ -71,9 +78,7 @@ beforeEach(async (t) => {
     EGGHEAD_MARKETING_DELIVERY: "true",
     EGGHEAD_MARKETING_HMAC_KEY: key,
     EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: block,
-    CUSTOMERIO_APP_API_KEY: "synthetic-reader",
-    CUSTOMERIO_TRACK_SITE_ID: "site",
-    CUSTOMERIO_TRACK_API_KEY: "synthetic-writer",
+    ...relaySettings,
   });
   jobs.length = 0;
   if (!("mock" in t)) throw new Error("Test required");
@@ -146,26 +151,20 @@ function provider(t: import("node:test").TestContext, people = [profile()]) {
   const behavior = {
     ignore: false,
     gone: false,
+    failure: undefined as undefined | (() => Response),
+    failsAt: (_call: ReturnType<typeof relayCall>): boolean => true,
     onRead: async (_id: string) => {},
     onWrite: async (_id: string) => {},
+    /** Whom a search for our test profile finds. */
+    own: [ownProfile.cio],
   };
   t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
-    const target = new URL(url);
-    assert.equal(init.redirect, "error");
-    assert.ok(init.signal);
-    if (init.method === "PUT") {
-      const id = target.pathname.split("/").at(-1)?.slice(4) ?? "";
+    const call = relayCall(url, init);
+    if (behavior.failure && behavior.failsAt(call)) return behavior.failure();
+    if (call.stop !== undefined) {
+      const id = call.stop;
       writes.push(id);
       const person = people.find((p) => p.identifiers.cio_id === id);
-      assert.ok(typeof init.body === "string");
-      const body = JSON.parse(init.body);
-      if ("id" in body || "email" in body) people.length = 0;
-      assert.deepEqual(body, { unsubscribed: true, _update: true });
-      assert.equal(url, "https://track.customer.io/api/v1/customers/cio_" + id);
-      assert.equal(
-        new Headers(init.headers).get("authorization"),
-        "Basic " + Buffer.from("site:synthetic-writer").toString("base64"),
-      );
       assert.ok(person);
       await behavior.onWrite(id);
       if (!behavior.ignore) {
@@ -173,22 +172,24 @@ function provider(t: import("node:test").TestContext, people = [profile()]) {
         person.attributes.cio_subscription_preferences = "";
       }
       if (behavior.gone) people.splice(people.indexOf(person), 1);
-      return new Response(null, { status: 200 });
+      return marked(Response.json({}));
     }
-    assert.equal(target.origin, "https://api.customer.io");
-    assert.equal(new Headers(init.headers).get("authorization"), "Bearer synthetic-reader");
-    reads.push(url);
-    if (target.searchParams.has("email"))
-      return Response.json({
-        results: people
-          .filter((p) => p.identifiers.email === target.searchParams.get("email"))
-          .map((p) => p.identifiers),
-      });
-    const lookup = target.pathname.split("/").at(-2) ?? "";
-    await behavior.onRead(lookup);
-    const field = target.searchParams.get("id_type") === "cio_id" ? "cio_id" : "id";
-    const customer = people.find((p) => p.identifiers[field] === lookup);
-    return customer ? Response.json({ customer }) : new Response(null, { status: 404 });
+    reads.push(JSON.stringify(call));
+    if (call.find === ownProfile.email)
+      return marked(Response.json({ results: behavior.own.map((cio_id) => ({ cio_id })) }));
+    if (call.find !== undefined)
+      return marked(
+        Response.json({
+          results: people
+            .filter((p) => p.identifiers.email === call.find)
+            .map((p) => ({ cio_id: p.identifiers.cio_id })),
+        }),
+      );
+    const { id, by } = call.person;
+    await behavior.onRead(id);
+    const field = by === "cio" ? "cio_id" : "id";
+    const customer = people.find((p) => p.identifiers[field] === id);
+    return marked(customer ? Response.json({ customer }) : Response.json({}, { status: 404 }));
   });
   return { writes, reads, people, behavior };
 }
@@ -201,10 +202,7 @@ void test("a silent 200 needs another attempt and a verified stop keeps the orig
   const [row] = await rows();
   assert.ok(row);
   assert.equal(await deliverRefusal(db, { refusalId: row.id }), "unconfirmed");
-  assert.equal(
-    reads.at(-1),
-    "https://api.customer.io/v1/customers/profile-A/attributes?id_type=cio_id",
-  );
+  assert.equal(reads.at(-1), JSON.stringify({ person: { id: "profile-A", by: "cio" } }));
   behavior.ignore = false;
   assert.equal(await deliverRefusal(db, { refusalId: row.id }), "delivered");
   assert.equal(people[0]?.attributes.cio_subscription_preferences, "");
@@ -237,11 +235,11 @@ const sendReport = async (data: unknown, age = 0) => {
   return saveReport(db, report);
 };
 
-void test("off and read-only hosts need neither keys for the provider nor a choices table", async (t) => {
+void test("off and read-only hosts need neither the relay nor a choices table", async (t) => {
   const { reads } = provider(t);
   const work = await visit();
   delete process.env["EGGHEAD_MARKETING_DELIVERY"];
-  delete process.env["CUSTOMERIO_APP_API_KEY"];
+  delete process.env["VERCEL_OIDC_TOKEN"];
   await pool.query("RENAME TABLE egghead_MarketingSavedChoice TO paused");
   try {
     await unsubscribe(db, contact, null);
@@ -450,7 +448,7 @@ void test("a later release supersedes only the old mailbox", async (t) => {
   assert.equal(job().lookup, undefined);
   assert.equal(await deliverRefusal(db, job()), "missing-contact");
   assert.deepEqual(writes, []);
-  assert.ok(reads.every((url) => !url.includes("?email=")));
+  assert.ok(reads.every((call) => !call.includes("find")));
 });
 
 void test("a release during contact lookup stops the fallback search", async (t) => {
@@ -460,7 +458,7 @@ void test("a release during contact lookup stops the fallback search", async (t)
   const work = job();
   assert.equal(await deliverRefusal(db, work), "changed");
   assert.equal(await deliverRefusal(db, work), "missing-contact");
-  assert.ok(reads.every((url) => !url.includes("?email=")));
+  assert.ok(reads.every((call) => !call.includes("find")));
   assert.deepEqual(writes, []);
 });
 
@@ -492,7 +490,7 @@ void test("an accepted report never searches the released address on retry or re
   assert.equal(await deliverRefusal(db, queued), "missing-contact");
   assert.equal(await deliverRefusal(db, { refusalId: old.id }), "missing-contact");
   assert.deepEqual((await recoveryPage(db, Date.now(), true)).ids, [active.id]);
-  assert.ok(reads.every((url) => !url.includes("?email=")));
+  assert.ok(reads.every((call) => !call.includes("find")));
   assert.deepEqual(writes, []);
   jobs.length = 0;
   assert.equal(await sendReport({ recipient: email, customer_id: contact }, 60), "replay");
@@ -507,7 +505,7 @@ void test("a released report can mark the exact contact without adding the old m
   assert.ok(old);
   assert.equal(await deliverRefusal(db, { refusalId: old.id }), "delivered");
   assert.deepEqual(writes, ["profile-A"]);
-  assert.ok(reads.every((url) => !url.includes("?email=")));
+  assert.ok(reads.every((call) => !call.includes("find")));
   const remaining = await rows();
   assert.deepEqual(
     remaining
@@ -645,7 +643,7 @@ void test("a contact alone still checks for a deleted address at delivery", asyn
   assert.ok(row);
   assert.deepEqual(jobs, [{ name: "egghead/marketing.deliver", data: { refusalId: row.id } }]);
   assert.equal(await deliverRefusal(db, job()), "blocked");
-  assert.ok(reads.every((url) => !url.includes("?email=")));
+  assert.ok(reads.every((call) => !call.includes("find")));
   assert.deepEqual(writes, []);
 });
 
@@ -782,7 +780,7 @@ void test("releasing the old address leaves the pending member stop on the new o
   assert.equal(await deliverRefusal(db, { refusalId: member.id }), "delivered");
   assert.deepEqual(writes, ["current"]);
   assert.ok(await delivered(member.id));
-  assert.ok(reads.every((url) => new URL(url).searchParams.get("email") !== email));
+  assert.ok(!reads.includes(JSON.stringify({ find: email })));
   assert.ok((await rows()).find((r) => r.kind === "address")?.endedAt);
 });
 
@@ -1411,6 +1409,117 @@ void test("automatic recovery ends after seven days, without ending the refusal"
   assert.equal((await rows())[0]?.endedAt, null);
 });
 
+const openStops = migration("marketing/open-stops.sql");
+const isComment = (line = "") => line.startsWith("  -- ") && !line.startsWith("  -- AND");
+/** Does what a comment of the query says, by its own words: it gets the line above
+ * the comment and the one below it, and the comment itself. */
+function follow(
+  words: string[],
+  edit: (above: string, below: string, comment: string) => [string, string],
+) {
+  const all = openStops.split("\n");
+  const end = all.findIndex((line) => line.includes(words.at(-1) ?? "missing"));
+  let start = end;
+  while (isComment(all[start - 1])) start--;
+  const comment = all
+    .slice(start, end + 1)
+    .map((line) => line.trim().slice(3))
+    .join(" ");
+  for (const word of words) assert.ok(comment.includes(word), word);
+  const [above, below] = edit(all[start - 1] ?? "", all[end + 1] ?? "", comment);
+  return [...all.slice(0, start - 1), above, below, ...all.slice(end + 2)].join("\n");
+}
+const openAnyAge = follow(["take out this line:"], (above) => [above, ""]);
+const settledSince = (time: string) =>
+  follow(["take out the line above", "replace the next line with: "], (_above, _below, comment) => [
+    "",
+    (comment.split("replace the next line with: ")[1] ?? "").replace("time in UTC", time),
+  ]);
+const openAfter = (last: { id: string; refusedAt: string }) =>
+  follow(
+    ["take away the two dashes before the next line", "fill in both of its values:"],
+    (above, below) => [
+      above,
+      below
+        .replace("-- ", "")
+        .replace("last refusedAt", last.refusedAt)
+        .replace("last id", last.id),
+    ],
+  );
+
+void test("the list of old open stops picks what the hourly recovery picks", async () => {
+  const now = Date.now();
+  const refusals = [
+    // A click by somebody signed in has an event for the contact and one for the account.
+    ["a-contact", "click", "contact", "mail-page"],
+    ["b-account", "click-account", "user", "mail-page"],
+    ["c-found", "click", "cio", "customerio-link"],
+    ["c-address", "click", "address", "mail-page"],
+    ["d-copied", "click", "address", "mail-page", { originalId: "a-contact" }],
+    // The first row of a report stands for the others, but not a copied or a found one.
+    ["d-copied-report", "report", "user", "customerio-webhook", { originalId: "e-report" }],
+    ["d-found", "report", "cio", "customerio-link"],
+    ["e-report", "report", "address", "customerio-webhook"],
+    ["f-report", "report", "contact", "customerio-webhook"],
+    ["g-report", "report", "cio", "customerio-webhook"],
+    // Without its first row, the next one does.
+    ["h-released", "report-2", "address", "customerio-webhook", { endedAt: new Date(now) }],
+    ["i-remains", "report-2", "cio", "customerio-webhook"],
+    ["j-address-only", "report-3", "address", "customerio-webhook"],
+    ["j-copied", "report-3", "contact", "customerio-webhook", { originalId: "j-address-only" }],
+    ["k-delivered", "click-2", "contact", "mail-page"],
+    ["l-ended", "click-3", "contact", "mail-page", { endedAt: new Date(now) }],
+    ["m-conflict", "conflict", "contact", "customerio-conflict"],
+    ["n-imported", "import", "address", "kit"],
+    ["o-imported", "import-2", "contact", "customerio"],
+    ["p-imported", "import-3", "user", "rails-opt-out"],
+  ] as const;
+  await db.insert(stops).values(
+    refusals.map(([id, eventKey, kind, source, more], index) =>
+      // Older by a minute each, so that the order isn't the order of the ids.
+      Object.assign(
+        { id, eventKey, kind, source, identifier: id },
+        { refusedAt: new Date(now - index * 60_000) },
+        more,
+      ),
+    ),
+  );
+  await pool.query("UPDATE egghead_MarketingOptOut SET deliveredAt=NOW(3) WHERE id='k-delivered'");
+  const found = z.array(z.object({ id: z.string(), refusedAt: z.string(), who: z.string() }));
+  const list = async (query = openStops) => found.parse((await pool.query(query))[0]);
+  const idsOf = async (query?: string) => (await list(query)).map((row) => row.id);
+  const { ids } = await recoveryPage(db, now, true);
+  assert.deepEqual(ids, ["i-remains", "e-report", "b-account", "a-contact"]);
+  assert.deepEqual(await list(), []);
+  // Each of the changes that its comments name.
+  assert.deepEqual(
+    (await list(openAnyAge)).map((row) => [row.id, row.who]),
+    [
+      ["i-remains", "cio i-remains"],
+      ["e-report", "cio d-found, cio g-report, contact f-report"],
+      ["b-account", "user b-account"],
+      ["a-contact", "cio c-found, contact a-contact"],
+    ],
+  );
+  assert.deepEqual(await idsOf(settledSince("2026-12-01 00:00")), ["k-delivered"]);
+  assert.deepEqual(await idsOf(settledSince("2126-12-01 00:00")), []);
+
+  await pool.query(
+    "UPDATE egghead_MarketingOptOut SET refusedAt=refusedAt - INTERVAL 8 DAY WHERE kind<>'key'",
+  );
+  // Neither source existed before December 2026, so the list starts there.
+  const click = { kind: "contact", source: "mail-page", identifier: contact } as const;
+  await db.insert(stops).values([
+    { ...click, id: "q-before", eventKey: "q", refusedAt: new Date("2026-11-30T23:59:59.999Z") },
+    { ...click, id: "r-first", eventKey: "r", refusedAt: new Date("2026-12-01T00:00:00Z") },
+  ]);
+  assert.deepEqual((await recoveryPage(db, now, true)).ids, []);
+  assert.deepEqual(await idsOf(), ["r-first", ...ids]);
+  const last = (await list())[2];
+  assert.equal(last?.id, "e-report");
+  assert.deepEqual(await idsOf(openAfter(last)), ["b-account", "a-contact"]);
+});
+
 void test("every press rechecks all open page work even after delivery", async (t) => {
   const { people, writes } = provider(t);
   await unsubscribe(db, contact, "member");
@@ -1463,14 +1572,15 @@ for (const failure of ["profile-A", "profile-B"]) {
       };
       assert.equal(await deliverRefusal(db, work), "delivered");
       assert.ok(await delivered(work.refusalId));
-      const [marked] = await pool.query(
+      const [completed] = await pool.query(
         "SELECT id FROM egghead_MarketingOptOut WHERE deliveredAt IS NOT NULL",
       );
-      assert.deepEqual(marked, [{ id: work.refusalId }]);
+      assert.deepEqual(completed, [{ id: work.refusalId }]);
     },
   );
 }
 
+const search = (address: string) => JSON.stringify({ find: address });
 void test("only an empty member lookup at thirty minutes completes without an alert", async (t) => {
   const { reads, writes } = provider(t, []);
   await unsubscribe(db, contact, "member");
@@ -1485,7 +1595,11 @@ void test("only an empty member lookup at thirty minutes completes without an al
   });
   assert.deepEqual(first, [null]);
   assert.equal(run.result, "delivered");
-  assert.equal(reads.length, 4);
+  // Before it settles, a search has to find our test profile.
+  assert.deepEqual(reads, [
+    ...Array.from({ length: 4 }, () => search(email)),
+    search(ownProfile.email),
+  ]);
   assert.ok(await delivered(member.id));
   assert.equal(log.mock.callCount(), 0);
   assert.deepEqual(
@@ -1501,6 +1615,132 @@ void test("only an empty member lookup at thirty minutes completes without an al
   );
   assert.deepEqual(writes, []);
 });
+
+type Provider = ReturnType<typeof provider>["behavior"];
+const searches: Record<string, (behavior: Provider) => void> = {
+  "a key for another workspace": (behavior) => (behavior.own = []),
+  "another profile at our test address": (behavior) => (behavior.own = ["number-B"]),
+  "two profiles at our test address": (behavior) => (behavior.own = [ownProfile.cio, "number-B"]),
+  "no test profile named": () => delete process.env["EGGHEAD_MARKETING_RELAY_CHECK"],
+  "somebody's own address as the test profile": () =>
+    Object.assign(process.env, { EGGHEAD_MARKETING_RELAY_CHECK: email + ",contact-T,number-T" }),
+  "no answer about our test profile": (behavior) =>
+    Object.assign(behavior, {
+      failure: () => Response.json({ error: "unavailable" }, { status: 502 }),
+      failsAt: (call: ReturnType<typeof relayCall>) => call.find === ownProfile.email,
+    }),
+};
+for (const [name, change] of Object.entries(searches))
+  void test("an empty search settles nothing with " + name, async (t) => {
+    const { behavior, people, writes } = provider(t, []);
+    const log = t.mock.method(console, "error", () => {});
+    t.mock.method(console, "warn", () => {});
+    change(behavior);
+    await unsubscribe(db, contact, "member");
+    const member = (await rows()).find((r) => r.kind === "user");
+    assert.ok(member);
+    const run = await runDeliveryJob({ refusalId: member.id }, async () => {});
+    assert.equal(run.result, "unconfirmed");
+    assert.equal(await delivered(member.id), null);
+    assert.deepEqual(
+      log.mock.calls.map((c) => c.arguments),
+      [["marketing_delivery count=1 alert=marketing-delivery-unconfirmed row=" + member.id]],
+    );
+    assert.ok((await recoveryPage(db, Date.now(), true)).ids.includes(member.id));
+    // Once the search works again, the stop goes through by itself.
+    people.push(profile());
+    assert.equal(await deliverRefusal(db, { refusalId: member.id }), "delivered");
+    assert.deepEqual(writes, ["profile-A"]);
+  });
+
+// What the README says about one that was closed by mistake: its event once more.
+void test("a stop that was closed by mistake goes through when its event is sent again", async (t) => {
+  const person = profile();
+  const { people, writes } = provider(t, []);
+  t.mock.method(console, "info", () => {});
+  await unsubscribe(db, contact, "member");
+  const member = (await rows()).find((r) => r.kind === "user");
+  assert.ok(member);
+  await runDeliveryJob({ refusalId: member.id }, async () => {});
+  assert.ok(await delivered(member.id));
+  // Eight days later recovery no longer looks at it, closed or not.
+  await pool.query(
+    "UPDATE egghead_MarketingOptOut SET refusedAt=refusedAt - INTERVAL 8 DAY WHERE kind<>'key'",
+  );
+  assert.deepEqual((await recoveryPage(db, Date.now(), true)).ids, []);
+  people.push(person);
+  const again = await runDeliveryJob({ refusalId: member.id }, async () => {});
+  assert.equal(again.result, "delivered");
+  assert.deepEqual(writes, ["profile-A"]);
+});
+
+void test("a stop that settled on a wrong answer goes through when its event is sent again", async (t) => {
+  const person = { ...profile(), unsubscribed: true };
+  const { writes } = provider(t, [person]);
+  const work = await visit();
+  assert.equal((await runDeliveryJob(work, async () => {})).result, "delivered");
+  assert.ok(await delivered(work.refusalId));
+  assert.deepEqual(writes, []);
+  await pool.query(
+    "UPDATE egghead_MarketingOptOut SET refusedAt=refusedAt - INTERVAL 8 DAY WHERE kind<>'key'",
+  );
+  // In truth nobody had stopped this profile.
+  person.unsubscribed = false;
+  assert.equal((await runDeliveryJob(work, async () => {})).result, "delivered");
+  assert.deepEqual(writes, ["profile-A"]);
+});
+
+type Step = (call: ReturnType<typeof relayCall>) => boolean;
+const steps: Record<string, Step> = {
+  "the contact": (call) => call.person?.by === "contact",
+  "the profile": (call) => call.person?.by === "cio",
+  "the stop": (call) => call.stop !== undefined,
+};
+for (const [failure, answer] of Object.entries(relayFailures))
+  for (const [step, failsAt] of Object.entries(steps)) {
+    // For a person a marked 404 is an answer: nobody has that number.
+    if (failure.startsWith("a marked") && step !== "the stop") continue;
+    void test("no answer for " + step + " keeps the stop open, relay " + failure, async (t) => {
+      const { behavior, writes } = provider(t);
+      const log = t.mock.method(console, "error", () => {});
+      t.mock.method(console, "warn", () => {});
+      const work = await visit();
+      Object.assign(behavior, { failure: answer, failsAt });
+      const run = await runDeliveryJob(work, async () => {});
+      assert.equal(run.result, "unconfirmed");
+      assert.equal(await delivered(work.refusalId), null);
+      assert.deepEqual(writes, []);
+      const lines = log.mock.calls.map((c) => String(c.arguments[0]));
+      assert.equal(
+        lines.at(-1),
+        "marketing_delivery count=1 alert=marketing-delivery-unconfirmed row=" + work.refusalId,
+      );
+      assert.equal(
+        lines.filter((line) => line.endsWith("alert=marketing-relay-day-limit")).length,
+        failure === "over the day" ? 4 : 0,
+      );
+      assert.deepEqual((await recoveryPage(db, Date.now(), true)).ids, [work.refusalId]);
+      behavior.failure = undefined;
+      assert.equal(await deliverRefusal(db, work), "delivered");
+      assert.deepEqual(writes, ["profile-A"]);
+      assert.ok(await delivered(work.refusalId));
+    });
+  }
+
+for (const [failure, answer] of Object.entries(relayFailures))
+  void test("a member isn't settled as missing by a relay " + failure, async (t) => {
+    const { behavior } = provider(t, []);
+    const log = t.mock.method(console, "error", () => {});
+    t.mock.method(console, "warn", () => {});
+    await unsubscribe(db, contact, "member");
+    const member = (await rows()).find((r) => r.kind === "user");
+    assert.ok(member);
+    behavior.failure = answer;
+    const run = await runDeliveryJob({ refusalId: member.id }, async () => {});
+    assert.equal(run.result, "unconfirmed");
+    assert.equal(await delivered(member.id), null);
+    assert.ok(log.mock.callCount() > 0);
+  });
 
 void test("a disappeared profile on a member event still needs review", async (t) => {
   const { behavior } = provider(t);

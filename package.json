@@ -46,6 +46,7 @@
     "marketing:old-mail": "tsx --tsconfig apps/web/tsconfig.json scripts/marketing-old-mail.ts",
     "marketing:compare": "tsx --tsconfig apps/web/tsconfig.json scripts/marketing-cli.ts compare",
     "marketing:link": "tsx --tsconfig apps/web/tsconfig.json scripts/marketing-cli.ts link",
+    "marketing:resume": "tsx --tsconfig apps/web/tsconfig.json scripts/marketing-resume.ts",
     "marketing:contact": "tsx --tsconfig apps/web/tsconfig.json scripts/marketing-cli.ts contact",
     "erasure:cb": "tsx --tsconfig apps/web/tsconfig.json scripts/erasure-cb-pass.ts",
     "erasure:native-request": "tsx --tsconfig apps/web/tsconfig.json scripts/erasure-cb-native-request.ts",

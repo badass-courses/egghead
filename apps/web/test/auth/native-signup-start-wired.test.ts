@@ -315,7 +315,7 @@ it("a new email that the button sends keeps the lesson, with and without a lost 
       "Error: redirect:/pricing/check-email",
     );
     await drainAfter();
-    return Object.fromEntries([...mailed()].filter(([name]) => name !== "t"));
+    return Object.fromEntries(mailed());
   };
   // They have an account by now.
   fixture.route = { kind: "existing_cb_account" };
@@ -384,7 +384,7 @@ it("an address that is no lesson is dropped, and the email or the purchase goes 
       fixture.route = { kind };
       expect(await submit(start)).toBe("redirect:/pricing/check-email");
       await drainAfter();
-      return Object.fromEntries([...mailed()].filter(([name]) => name !== "t"));
+      return Object.fromEntries(mailed());
     };
     expect(await mail("cb_new")).toEqual({ plan: "annual" });
     expect(await mail("existing_cb_account")).toEqual({ next: `${PRICING}&resume=1` });
@@ -817,7 +817,7 @@ it("stores the validated quote and emails only the public discount selection", a
     }),
   );
   const message = fixture.sent[0]?.text ?? "";
-  expect(message).toMatch(/\/signup\/checkout\?t=[^&\s]+&plan=annual&coupon=SAVE\n/);
+  expect(message).toMatch(/\/signup\/checkout\?plan=annual&coupon=SAVE#t=[^&\s]+\n/);
   for (const secret of [EMAIL, offer.key, SAVE.coupon, "SAVE", "12000"])
     expect(message.replace("&coupon=SAVE", "")).not.toContain(secret);
   data.set("quotedCents", "1");

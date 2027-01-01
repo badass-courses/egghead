@@ -49,7 +49,8 @@ import Invite from "../../src/app/team/invite/[token]/page";
 import Team from "../../src/app/team/page";
 import Login from "../../src/app/login/page";
 import Pricing from "../../src/app/pricing/page";
-import SignupCheckout from "../../src/app/signup/checkout/page";
+import { reviewSignupLink } from "../../src/app/signup/checkout/review-action";
+import { linkCodeIn } from "../../src/signup/link-code";
 import type { OutboundEmail } from "../../src/coursebuilder/email-delivery";
 import {
   resolveSignupRoute,
@@ -642,9 +643,9 @@ it("72h is the last eligible index. One millisecond later no buyer identity or p
   expect(stale.legacyIndex.lookup).not.toHaveBeenCalled();
   expect(issueCheckoutLink).not.toHaveBeenCalled();
   const fresh = await deliveredLink(readers(cutoff));
-  expect(fresh.href).toBe(apex + "/signup/checkout?t=fixture&plan=annual");
+  expect(fresh.href).toBe(apex + "/signup/checkout?plan=annual#t=fixture");
   const html = await render(
-    SignupCheckout({ searchParams: Promise.resolve(Object.fromEntries(fresh.searchParams)) }),
+    await reviewSignupLink(linkCodeIn(fresh.hash), Object.fromEntries(fresh.searchParams)),
   );
   expect(checkoutForm(html).get("quotedCents")).toBe("15000");
   expect(issueCheckoutLink).toHaveBeenCalledOnce();

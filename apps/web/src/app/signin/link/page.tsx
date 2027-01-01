@@ -2,11 +2,8 @@ import { PendingAction } from "../../loading-states";
 import Link from "next/link";
 import { Suspense } from "react";
 import { Container } from "@egghead/ui/container";
-import {
-  oldAccountsBack,
-  parseSignInLinkSecret,
-  signInLinkNext,
-} from "../../../signup/signin-link";
+import { parseSignInLinkSecret } from "../../../signup/link-code";
+import { oldAccountsBack, signInLinkNext } from "../../../signup/signin-link";
 import { LinkBehindHash } from "./link-behind-hash";
 import { SignInButton } from "./sign-in-button";
 
@@ -22,6 +19,7 @@ type Props = { searchParams: Promise<Record<string, string | string[] | undefine
  */
 async function SignInLinkAction({ searchParams }: Props) {
   const query = await searchParams;
+  // Only links sent before the code went behind the `#`.
   const secret = parseSignInLinkSecret(query["t"]);
   const next = signInLinkNext(query["next"]);
   if (secret) return <SignInButton name="t" next={next} value={secret} />;
@@ -35,8 +33,7 @@ async function SignInLinkAction({ searchParams }: Props) {
       </Link>
     </>
   );
-  // A link that brings an old account back has its code behind the `#`.
-  return oldAccountsBack() ? <LinkBehindHash next={next} over={over} /> : over;
+  return <LinkBehindHash next={next} oldAccounts={oldAccountsBack()} over={over} />;
 }
 
 /**

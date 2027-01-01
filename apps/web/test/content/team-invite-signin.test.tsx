@@ -3,7 +3,7 @@
 // what gets mailed (or not) is decided off the request path, tested in the
 // login-only canary suite.
 import * as React from "react";
-import { renderToReadableStream } from "react-dom/server";
+import { renderToReadableStream, renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 
 const deps = vi.hoisted(() => ({
@@ -55,6 +55,7 @@ const { default: TeamInvitePage } = await import("../../src/app/team/invite/[tok
 const { createTeamInviteToken } = await import("../../src/subscriptions/team-invite-token");
 const { emailScopedInvite } = await import("../../src/subscriptions/team-invite-link");
 const joinPage = await import("../../src/app/team/invite/[token]/join/page");
+const { JoinFrom } = await import("../../src/app/team/invite/[token]/join/join-behind-hash");
 
 const EMAIL = "invitee@example.test";
 const scoped = createTeamInviteToken("subscription-team", EMAIL);
@@ -268,7 +269,20 @@ it("the join page keeps ?t= out of the Referer and offers no button once invitee
   expect(on.errors).toEqual([]);
   expect(on.html).toContain("Join your team");
   expect(on.html).toContain(secret);
+  // Links sent now have it behind the `#`, which the server never sees.
+  const waiting = await renderJoin({});
+  expect(waiting.errors).toEqual([]);
+  expect(waiting.html).toContain("turn on JavaScript in your browser");
+  expect(waiting.html).not.toContain("<form");
+  const from = (hash: string) =>
+    renderToStaticMarkup(<JoinFrom hash={hash} invite={scoped} over="over" />);
+  expect(on.html).toContain(from(`#t=${secret}`));
+  for (const hash of ["", "#", "#t=", `#t=${secret}A`, `#a=${secret}`])
+    expect(from(hash)).toBe("over");
   deps.available = false;
+  const gone = await renderJoin({});
+  expect(gone.html).toContain("expired or was already used");
+  expect(gone.html).not.toContain("turn on JavaScript");
   const off = await renderJoin({ t: secret });
   expect(off.errors).toEqual([]);
   expect(off.html).toContain("expired or was already used");
