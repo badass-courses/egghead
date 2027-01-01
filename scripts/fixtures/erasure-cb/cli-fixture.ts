@@ -129,6 +129,8 @@ export const fixtureEmails = [
   "b@example.invalid",
   "c@example.invalid",
 ];
+/** What an apply reads to see that live has moved on since the backup. */
+export const WITNESS_EVENT = "evt_witness";
 export async function setup() {
   const db = await mysql.createConnection({
     ...(socketPath ? { socketPath } : { host: base.hostname, port: Number(base.port || 3306) }),
@@ -162,6 +164,10 @@ export async function setup() {
   await db.execute(
     "INSERT INTO egghead_Purchase (id,userId,productId,totalAmount,createdAt) VALUES ('money','target','fixture-product',42,'2020-01-02 00:00:00')",
   );
+  await db.execute(
+    "INSERT INTO GrantEventReceipt(stripeEventId,observedAt,receipt) VALUES (?,?,JSON_OBJECT())",
+    [WITNESS_EVENT, Date.now() - 1000],
+  );
   const dir = await mkdtemp(path.join(process.env["TMPDIR"] ?? tmpdir(), "cb-erasure-cli-"));
   const url = new URL(base);
   url.pathname = `/${database}`;
@@ -169,7 +175,7 @@ export async function setup() {
   const now = Date.now();
   const sourceProof = {
     verifiedBy: "Lockjaw",
-    livenessTable: "egghead_User",
+    livenessTable: "GrantEventReceipt",
     branch: "main",
     credentialId: "fixture-reader",
     credentialBinding: keyed(raw, key),

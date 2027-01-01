@@ -225,7 +225,7 @@ export async function world(f: Fixture) {
   };
   /** The opt-out list, with these on it: id, event, kind, and whose or where. */
   const optOuts = async (
-    entries: readonly (readonly [string, string, "user" | "address", string])[],
+    entries: readonly (readonly [string, string, "user" | "address" | "contact" | "cio", string])[],
   ) => {
     Object.assign(env, {
       EGGHEAD_MARKETING_OPT_OUT: "true",
@@ -245,7 +245,7 @@ export async function world(f: Fixture) {
     await sequence([...entries], async ([id, event, kind, of]) => {
       await db.execute(
         "INSERT INTO egghead_MarketingOptOut (id,eventKey,kind,identifier,source,refusedAt) VALUES (?,?,?,?,'test','2020-01-01')",
-        [id, event, kind, kind === "user" ? of : await suppressionHmac(of, MARKETING_KEY)],
+        [id, event, kind, kind === "address" ? await suppressionHmac(of, MARKETING_KEY) : of],
       );
     });
   };

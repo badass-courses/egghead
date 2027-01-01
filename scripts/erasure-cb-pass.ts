@@ -116,6 +116,7 @@ import {
   railsEvidenceSchema,
   checkSource,
   checkBackup,
+  backupWitnesses,
   livenessColumns,
   livenessTimestamp,
   type SourceProof,
@@ -507,11 +508,7 @@ async function readBackupProof(
   const table = sourceProof.livenessTable;
   const column = identifier(livenessColumns[table]);
   // This is an aggregate liveness probe, not a client-side full-table snapshot.
-  const [row] = await queryRows(
-    db,
-    `SELECT MAX(${column}) AS newest FROM ${identifier(table)}${table === "egghead_User" ? " WHERE id <> ?" : ""}`,
-    table === "egghead_User" ? [TOMBSTONE] : [],
-  );
+  const [row] = await queryRows(db, `SELECT MAX(${column}) AS newest FROM ${identifier(table)}`);
   const newest = livenessTimestamp(table, row?.["newest"]);
   if (newest === null) refuse("PRODUCTION_LIVENESS_UNKNOWN");
   checkBackup(backup, sourceProof, Date.now(), newest);
@@ -584,7 +581,8 @@ export type CliDependencies = {
       | "commit-check"
       | "held-readback"
       | "deleted-readback"
-      | "index-readback",
+      | "index-readback"
+      | "refusals-readback",
     id: string,
     db: Db,
   ) => Promise<void>;
@@ -686,6 +684,8 @@ export async function runCli(
   );
   const sourceProof = sourceProofSchema.parse(JSON.parse(sourceBytes));
   checkSource(sourceProof, raw, key, args.apply || recordKey, now);
+  if (args.apply && !backupWitnesses.has(sourceProof.livenessTable))
+    refuse("LIVENESS_TABLE_NOT_ALLOWED");
   const source = sourceFingerprint(raw, key, sourceProof.branch);
   const pinnedBytes = args.apply
     ? await pinnedFile(args.receipt, args["receipt-sha"], "RECEIPT_SHA_MISMATCH")

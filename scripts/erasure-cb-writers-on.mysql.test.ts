@@ -22,7 +22,7 @@ import { openPlan, sealPlan, type CliDependencies } from "./erasure-cb-pass";
 import { discover } from "./erasure-cb-reads";
 import { sequence } from "./erasure-cb-sequence";
 import { inventory, queryRows, type connect, type Db } from "./erasure-cb-store";
-import { emit, fixture, http, key, runCli } from "./fixtures/erasure-cb/cli-fixture";
+import { emit, fixture, http, key, runCli, WITNESS_EVENT } from "./fixtures/erasure-cb/cli-fixture";
 import { fixtureConnect } from "./fixtures/erasure-cb/connection";
 import {
   RENEWED,
@@ -70,6 +70,9 @@ const peopleDone = (rows: Journal) => {
     notDone: Object.fromEntries(event.notDone.map((person) => [person.subject, person.why])),
   };
 };
+/** How many people aren't done, per reason. */
+const reasonCounts = (rows: Journal) =>
+  rows.find((row) => row.event === "people_done")?.["notDoneWhy"];
 /** The held people it noticed a change on, so it did compare them. */
 const compared = (rows: Journal) =>
   rows.filter((row) => row.event === "held_data_changed").map((row) => row.subject);
@@ -393,7 +396,13 @@ void test("a grant event that lands before the pass locks the person holds them"
     );
     await assertOnlyTargetHeld(f);
     assert.equal(await holdOf(f, "target"), "PER_USER_DELETE_DRIFT");
-    assert.equal(await count(f, "SELECT COUNT(*) AS n FROM GrantEventReceipt"), 1);
+    assert.equal(
+      await count(
+        f,
+        `SELECT COUNT(*) AS n FROM GrantEventReceipt WHERE stripeEventId <> '${WITNESS_EVENT}'`,
+      ),
+      1,
+    );
   }));
 
 void test("a grant event for someone already erased changes nothing and is acknowledged", async () =>
@@ -835,6 +844,8 @@ void test("nobody is done while requests from before the delete can still be und
       done: [],
       notDone: { [subject("target")]: ["too_soon"], [subject("second")]: ["too_soon"] },
     });
+    assert.deepEqual(reasonCounts(early.rows), { too_soon: 2 });
+    assert.deepEqual(reasonCounts((await readbackLater(f)).rows), {});
     assert.deepEqual(peopleDone((await readbackLater(f)).rows), {
       done: [subject("target"), subject("second")].toSorted(),
       notDone: {},

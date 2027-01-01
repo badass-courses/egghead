@@ -62,6 +62,12 @@ key must match the identity index. None of the commands changes a switch.
 Supply one JSON object per line with a stable `eventId`, `source`, UTC
 `refusedAt` ending in Z, and at least one of `railsUserId` (positive decimal),
 `email`, `contactId` or `cioId`. Use strings for contact and profile IDs.
+Take out every line of a person who was deleted here, before loading and before
+comparing. The import leaves out a blocked address but still writes the contact
+and profile IDs, so an old export would bring them back.
+Once the erasure's sealed plan and its private number file are destroyed, nobody
+can find those lines any more. From then on, never load or compare an export
+that was made before the latest deletion. Make a new one.
 Sources are `rails-opt-out`, `rails-setting`, `customerio`, `customerio-channel`,
 `kit` and [`support`](#recording-a-stop-through-support). A topic choice carries
 `topicOnly: true`. A later subscription

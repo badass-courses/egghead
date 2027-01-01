@@ -22,6 +22,7 @@ import {
   legacyIndexRemaining,
 } from "./erasure-cb-legacy-index-db";
 import { assertNativeSignupErased } from "./erasure-cb-native-signup";
+import { SAME_KEY_AGAIN, refusalsLeft } from "./erasure-cb-late-refusals";
 const row = z.record(z.string(), scalar),
   snapshot = z.record(z.string(), z.array(row)),
   change = z.object({ table: z.string(), key: row, before: row, set: row.nullable() });
@@ -111,7 +112,7 @@ export async function finishReadback(input: {
   readBudget: number;
   laterScanMs?: number;
   beforeRead?: (
-    phase: "held-readback" | "deleted-readback" | "index-readback",
+    phase: "held-readback" | "deleted-readback" | "index-readback" | "refusals-readback",
     id: string,
     db: Db,
   ) => Promise<void>;
@@ -207,8 +208,9 @@ export async function finishReadback(input: {
         ).length
       )
         refuse("FINAL_USER_READBACK_FAILED");
-      await sequence(changeBatches(candidate.changes), (batch) =>
-        verifyBatch(input.getDb(), columns, batch, deadlineAt),
+      await sequence(
+        changeBatches(candidate.changes.filter(({ table }) => !SAME_KEY_AGAIN.has(table))),
+        (batch) => verifyBatch(input.getDb(), columns, batch, deadlineAt),
       );
       await assertNativeSignupErased(input.getDb(), columns, candidate, deadlineAt);
     } catch (error) {
@@ -276,6 +278,49 @@ export async function finishReadback(input: {
   );
   await journal({ event: "rediscovery", ...findings });
 
+  // What the scan can't see: a refusal that names them by a number or a hash only.
+  const refused = new Set<string>();
+  const doubtful = new Set<string>();
+  let addressNotSearched = 0;
+  await sequence(plan.deleted, async (person) => {
+    try {
+      await input.beforeRead?.("refusals-readback", person.id, input.getDb());
+      const committedAt = committed.get(subjectOf(person)) ?? null;
+      const { left, later, links, disputed, addressSearched } = await refusalsLeft({
+        db: input.getDb(),
+        columns,
+        key,
+        marketingKey: input.marketingKey,
+        person,
+        committedAt,
+        requestsEndAfterMs: input.laterScanMs ?? LATER_SCAN_MS,
+        deadlineAt: performance.now() + input.readBudget,
+      });
+      const linked = links.length > 0;
+      if (left.length || linked) refused.add(person.id);
+      // No fault, so the run doesn't stop for it. The person isn't done all the same.
+      if (disputed.length) doubtful.add(person.id);
+      if (!addressSearched) addressNotSearched++;
+      if (left.length || later.length || linked || disputed.length || !addressSearched)
+        await journal({
+          event: "refusals_after_delete",
+          prefix: person.hmac.slice(0, 16),
+          subject: subjectOf(person),
+          // Without it nothing can be shown to be newer, so a new one is under `left` too.
+          deleteTimeKnown: committedAt !== null,
+          left,
+          later,
+          links,
+          disputed,
+          addressSearched,
+        });
+    } catch (error) {
+      if (!isReadBudgetError(error)) throw error;
+      pending.add(person.id);
+      await input.reconnect();
+    }
+  });
+
   // The answer for each person, so nobody has to put it together from the rest.
   // Before the held people are compared: a difference there stops the scan.
   const people = plan.deleted.map((person) => {
@@ -285,25 +330,38 @@ export async function finishReadback(input: {
       ...(findings.scanBlockers ? ["scan_incomplete"] : []),
       ...(pending.has(person.id) ? ["not_read"] : []),
       ...(onlyNewSignIn(findings.remaining, prefix) ? [] : ["rows_left"]),
+      ...(refused.has(person.id) ? ["refusal_left"] : []),
+      ...(doubtful.has(person.id) ? ["refusal_disputed"] : []),
     ];
     return { prefix, subject: subjectOf(person), why };
   });
+  const notDone = [
+    ...people.filter(({ why }) => why.length),
+    ...notDeleted.map((subject) => ({
+      subject,
+      // Their COMMIT could still be under way.
+      why: [
+        ...(tooSoon && unanswered && subject === subjectOf(unanswered) ? ["too_soon"] : []),
+        "not_deleted",
+      ],
+    })),
+  ];
+  const reasons = notDone.flatMap(({ why }) => why);
   await journal({
     event: "people_done",
+    /** How many people have each reason. Whether the next run may start depends on these. */
+    notDoneWhy: Object.fromEntries(
+      [...new Set(reasons)].map((reason) => [
+        reason,
+        reasons.filter((other) => other === reason).length,
+      ]),
+    ),
+    /** For so many, done or not, nobody looked for the list's own hash of their address. */
+    addressNotSearched,
     done: people
       .filter(({ why }) => !why.length)
       .map(({ prefix, subject }) => ({ prefix, subject })),
-    notDone: [
-      ...people.filter(({ why }) => why.length),
-      ...notDeleted.map((subject) => ({
-        subject,
-        // Their COMMIT could still be under way.
-        why: [
-          ...(tooSoon && unanswered && subject === subjectOf(unanswered) ? ["too_soon"] : []),
-          "not_deleted",
-        ],
-      })),
-    ],
+    notDone,
   });
 
   const pendingCodes = new Map<string, string>();
@@ -381,6 +439,7 @@ export async function finishReadback(input: {
   // Only now: what the scan found is about erased people, and the held ones
   // had to be compared either way.
   if (findings.unresolved) refuse("FINAL_SUPPRESSION_REDISCOVERY_FAILED");
+  if (refused.size) refuse("MARKETING_REFUSAL_LEFT_AFTER_DELETE");
   if (pending.size || remainingDeleteUsers) {
     await journal({
       event: "readback_incomplete",

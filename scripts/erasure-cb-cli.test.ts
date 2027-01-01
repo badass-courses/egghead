@@ -2886,18 +2886,6 @@ void test("native CLI end to end: pinned backup, transaction, money readback and
     assert.ok(JSON.stringify(lines).includes("fixture-writer"));
     assert.equal(JSON.stringify(lines).includes("erase@example"), false);
   }));
-/** The backup's witness is a receipt then, which outlives the person, as on live. Without this
- * it's the newest member, and in this fixture the only one is the person being deleted. */
-async function receiptAsWitness(f: Parameters<Parameters<typeof fixture>[0]>[0]) {
-  await f.db.execute(
-    "INSERT INTO GrantEventReceipt(stripeEventId,observedAt,receipt) VALUES ('evt_witness',?,JSON_OBJECT())",
-    [Date.now() - 1000],
-  );
-  f.sourceProof.livenessTable = "GrantEventReceipt";
-  const reader = JSON.stringify(f.sourceProof);
-  await writeFile(f.sourcePath, reader);
-  f.args[f.args.indexOf("--source-sha") + 1] = sha(reader);
-}
 void test("CLI grant receipt liveness enforces strict backup time, emptiness and both unit errors", async () =>
   sequence(["newer", "older", "equal", "empty", "seconds", "multiplied"] as const, async (kind) =>
     fixture(async (f) => {
@@ -2911,15 +2899,12 @@ void test("CLI grant receipt liveness enforces strict backup time, emptiness and
         multiplied: backupAt * 1000,
       };
       const stamp = stamps[kind];
+      await f.db.execute("DELETE FROM GrantEventReceipt");
       if (stamp !== null)
         await f.db.execute(
           "INSERT INTO GrantEventReceipt(stripeEventId,observedAt,receipt) VALUES ('evt_fixture_liveness',?,JSON_OBJECT())",
           [stamp],
         );
-      f.sourceProof.livenessTable = "GrantEventReceipt";
-      const reader = JSON.stringify(f.sourceProof);
-      await writeFile(f.sourcePath, reader);
-      f.args[f.args.indexOf("--source-sha") + 1] = sha(reader);
       await f.dry();
       const apply = await f.applyArgs();
       const backup = JSON.stringify({
@@ -2982,7 +2967,6 @@ const readsWitness = (sql: string) => sql.startsWith("SELECT MAX(");
 const scans = (sql: string) => sql.includes(" FORCE INDEX ");
 void test("CLI reads the backup's witness before the scan, so a row from during the scan changes nothing", async () =>
   fixture(async (f) => {
-    await receiptAsWitness(f);
     await f.dry();
     const apply = await f.applyArgs();
     const order: ("witness" | "scan")[] = [];
@@ -3006,6 +2990,15 @@ void test("CLI reads the backup's witness before the scan, so a row from during 
       (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='target'"))[0]?.["n"],
       0,
     );
+  }));
+void test("CLI dry run takes a reader proof that names no witness", async () =>
+  fixture(async (f) => {
+    const { livenessTable: _none, ...reader } = f.sourceProof;
+    const bytes = JSON.stringify(reader);
+    await writeFile(f.sourcePath, bytes);
+    f.args[f.args.indexOf("--source-sha") + 1] = sha(bytes);
+    await f.dry();
+    assert.equal((await receiptData(f.out)).expectedDeleteCount, 1);
   }));
 void test("CLI refuses a wrong backup proof before the scan and before Stripe", async () =>
   fixture(async (f) => {
@@ -3104,6 +3097,30 @@ void test("CLI refuses a backup that gets too old during the run, before the jou
       );
     }),
   ));
+void test("CLI apply takes the provider events as the backup's witness too, and leaves them", async () =>
+  fixture(async (f) => {
+    await f.db.query("DELETE FROM GrantEventReceipt");
+    await f.db.execute(
+      "INSERT INTO egghead_MerchantEvents (id,merchantAccountId,identifier,payload,createdAt) VALUES ('event','account','evt_fixture','{}',UTC_TIMESTAMP(3))",
+    );
+    const count = async (table: string) =>
+      (await queryRows(f.db, `SELECT COUNT(*) n FROM ${table}`))[0]?.["n"];
+    const users = Number(await count("egghead_User"));
+    await f.dry();
+    const apply = await f.applyArgs();
+    const writer = JSON.stringify({
+      ...f.sourceProof,
+      credentialId: "fixture-writer",
+      role: "readwriter",
+      livenessTable: "egghead_MerchantEvents",
+    });
+    await writeFile(apply.writerPath, writer);
+    const argv = [...apply.argv];
+    argv[argv.indexOf("--source-sha") + 1] = sha(writer);
+    assert.equal(await runCli(argv, f.env, { http: emptyHttp, emit: f.emit }), 0);
+    assert.equal(await count("egghead_User"), users - 1);
+    assert.equal(await count("egghead_MerchantEvents"), 1);
+  }));
 void test("CLI gates operator, receipt expiry/future, source/schema and backup identity/liveness", async () =>
   fixture(async (f) => {
     await f.dry();
@@ -3135,12 +3152,27 @@ void test("CLI gates operator, receipt expiry/future, source/schema and backup i
       },
     );
     await writeFile(f.out, original);
+    // Before it connects, so also for a run with slow people, which skips the second check.
+    const otherReceipt = [...apply.argv];
+    otherReceipt[otherReceipt.indexOf("--receipt-sha") + 1] = sha("another receipt");
+    await assert.rejects(
+      runCli(otherReceipt, f.env, {
+        http: f.http,
+        emit: f.emit,
+        connect: () => assert.fail("connected before the receipt was checked"),
+      }),
+      (error: unknown) => errorCode(error) === "RECEIPT_SHA_MISMATCH",
+    );
     await sequence(
       [
         [{ credentialBinding: sha("wrong-credential") }, "CREDENTIAL_BINDING_MISMATCH"],
         [{ verifiedAt: "2020-01-01T00:00:00.000Z" }, "SOURCE_ATTESTATION_EXPIRED"],
         [{ expiresAt: "2020-01-01T00:00:00.000Z" }, "SOURCE_ATTESTATION_EXPIRED"],
         [{ role: "reader" }, "WRITER_ROLE_REQUIRED"],
+        // Their time has no index. The last one is also what a proof that names none gets.
+        [{ livenessTable: "egghead_User" }, "LIVENESS_TABLE_NOT_ALLOWED"],
+        [{ livenessTable: "egghead_ResourceProgress" }, "LIVENESS_TABLE_NOT_ALLOWED"],
+        [{ livenessTable: undefined }, "LIVENESS_TABLE_NOT_ALLOWED"],
       ] as const,
       async ([change, code]) => {
         const bytes = JSON.stringify({
@@ -7007,7 +7039,6 @@ for (const userId of [undefined, "target"])
       });
       await writeFile(native.file, bytes);
       f.args[f.args.indexOf("--native-requests-sha") + 1] = nativeRequestSha(bytes);
-      await receiptAsWitness(f);
       await f.dry();
       const apply = await f.applyArgs();
       let stopped = false;

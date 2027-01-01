@@ -2,20 +2,25 @@
 // reviewed direct request, new people at a released address, and addresses that
 // more than one old account has. The real pass on MySQL, with made-up people.
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { test } from "node:test";
 import { z } from "zod";
 import { markerRow } from "../apps/web/src/marketing/marker";
+import { contactHash } from "../apps/web/src/old-mail/identity";
+import { deliveryRow } from "../apps/web/src/old-mail/lookup";
 import {
   mysqlSignupRouteReaders,
   resolvePaidSignupRoute,
 } from "../apps/web/src/signup/signup-route";
+import { refusalsLeft } from "./erasure-cb-late-refusals";
 import { openPlan, sealPlan, type CliDependencies } from "./erasure-cb-pass";
-import { errorCode } from "./erasure-cb-evidence";
+import { errorCode, refuse } from "./erasure-cb-evidence";
 import { sha, TOMBSTONE } from "./erasure-cb-model";
-import { queryRows } from "./erasure-cb-store";
+import { schemaSql } from "./erasure-cb-reads";
+import { inventory, queryRows } from "./erasure-cb-store";
 import { sequence } from "./erasure-cb-sequence";
+import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { emptyHttp, key, runCli } from "./fixtures/erasure-cb/cli-fixture";
 import {
   BYSTANDER,
@@ -1618,4 +1623,991 @@ void test("a row that lands between the plan and the delete holds the person", (
     );
     assert.deepEqual(await queryRows(w.db, "SELECT id FROM egghead_User"), [{ id: "old" }]);
     assert.deepEqual(await queryRows(w.db, "SELECT * FROM egghead_LegacyIdentityErasure"), []);
+  }));
+
+const refusal = (kind: string, at: string, source = "test") => ({ kind, source, at, known: true });
+const saved = (at: string) => ({ kind: "saved-choice", source: null, at, known: true });
+/** Another refusal led there, so it can be somebody else's. */
+const led = <T extends { known: boolean }>(row: T) => Object.assign({}, row, { known: false });
+const noLinks = { theirs: 0, unsure: 0 };
+const coded = z.array(z.looseObject({ row: z.string().regex(/^[a-f0-9]{16}$/) }));
+/** The rows without the codes that find them again. */
+const withoutCodes = (rows: unknown): unknown[] =>
+  coded.parse(rows).map(({ row: _code, ...rest }) => rest);
+/** How many shortcuts are theirs, and for how many nobody is sure. */
+const linkCounts = (rows: unknown) => {
+  const whose = coded.parse(rows).map((row) => row["whose"]);
+  const count = (which: string) => whose.filter((one) => one === which).length;
+  const counts = { theirs: count("theirs"), unsure: count("unsure") };
+  assert.equal(counts.theirs + counts.unsure, whose.length);
+  return counts;
+};
+const nothingLeft = { left: [], later: [], links: noLinks, disputed: [], addressSearched: true };
+const clean = { ...nothingLeft, code: 0, done: 1, why: [] };
+/** Nobody can say whose these are. The run goes on, the person isn't done. */
+const inDoubt = (...disputed: unknown[]) => ({
+  ...clean,
+  done: 0,
+  why: [["refusal_disputed"]],
+  disputed,
+});
+/** One of those rows, and who else has its number. */
+const doubt = (
+  kind: string,
+  claimedBy: "member" | "account" | null,
+  at: string | null,
+  source: string | null = "test",
+) => ({ kind, source, at, claimedBy });
+const doubtfulLink = (claimedBy: "member" | "account") => doubt("shortcut", claimedBy, null, null);
+const notDone = (
+  left: unknown[],
+  later: unknown[] = [],
+  links = noLinks,
+  disputed: unknown[] = [],
+) => ({
+  ...nothingLeft,
+  code: "MARKETING_REFUSAL_LEFT_AFTER_DELETE",
+  done: 0,
+  why: [["refusal_left", ...(disputed.length ? ["refusal_disputed"] : [])]],
+  left,
+  later,
+  links,
+  disputed,
+});
+
+const deletedRow = (table: string, row: Record<string, string | number | null>) => ({
+  table,
+  key: {},
+  before: row,
+  set: null,
+});
+
+/** A shortcut from an old mail: which mail, to which number, sent to which address. */
+const mailTo = async (mail: number, contact: string | null, to: string) =>
+  deliveryRow(
+    Buffer.alloc(24, mail).toString("base64url"),
+    contact,
+    await suppressionHmac(to, key),
+    await suppressionHmac(to, MARKETING_KEY),
+    true,
+  );
+
+// The scan reads every text column for the account id and the address. These rows have neither.
+void test("the later scan finds a refusal that names them only by a number, and lets a new one stand", (t) =>
+  inWorld(async (w, f) => {
+    const previous = process.env;
+    t.after(() => {
+      process.env = previous;
+    });
+    process.env = {
+      ...previous,
+      EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY: key,
+      EGGHEAD_MARKETING_HMAC_KEY: MARKETING_KEY,
+    };
+    await w.person("old", HERE, "101");
+    await w.person("other", "other@example.invalid", "102");
+    await w.db.execute(
+      "UPDATE egghead_User SET fields = JSON_SET(fields, '$.legacyContactId', 'CO_Old0000000000') WHERE id = 'old'",
+    );
+    await w.listed(HERE, "101");
+    await w.listed("other@example.invalid", "102");
+    await w.optOuts([
+      ["r-user", "e1", "user", "old"],
+      ["r-contact", "e1", "contact", "co_old0000000000"],
+      ["r-profile", "e1", "cio", "profile-old"],
+      ["r-other", "e2", "user", "other"],
+      ["r-shared", "e2", "contact", "co_shared"],
+    ]);
+    const migrations = await Promise.all(
+      [
+        "marketing/migrations/0002-marketing-delivery.sql",
+        "old-mail/migrations/0001-old-mail.sql",
+      ].map((file) => readFile(new URL(`../apps/web/src/${file}`, import.meta.url), "utf8")),
+    );
+    await sequence(
+      migrations
+        .join("\n")
+        .replace(/^--.*$/gm, "")
+        .split(";")
+        .map((statement) => statement.trim())
+        .filter(Boolean),
+      async (statement) => {
+        await w.db.query(statement);
+      },
+    );
+    const choice = (profile: string, refusalId: string, at: string) =>
+      w.db.execute(
+        "INSERT INTO egghead_MarketingSavedChoice (cioId,choices,readAt,refusalId) VALUES (?,'{}',?,?)",
+        [profile, at, refusalId],
+      );
+    await choice("profile-old", "r-profile", "2020-01-01 00:00:00");
+    const shortcut = async (...mail: Parameters<typeof mailTo>) =>
+      w.db.query("INSERT INTO egghead_MarketingDeliveryLink SET ?", [await mailTo(...mail)]);
+    await shortcut(1, "co_old0000000000", HERE);
+    await shortcut(2, "co_other00000000", "other@example.invalid");
+    // A number that only the mail to their address knew, and a mail with it to an older one.
+    await shortcut(8, "co_mailonly00000", HERE);
+    await shortcut(9, "co_mailonly00000", "older@example.invalid");
+    // The same once more, with a number that nobody can open again.
+    await shortcut(10, "co_unreadable000", HERE);
+    await shortcut(11, "co_unreadable000", "older@example.invalid");
+    const unreadable = () =>
+      w.db.execute(
+        "UPDATE egghead_MarketingDeliveryLink SET sealedContact = REPEAT('A', 68) WHERE contactHash = ?",
+        [contactHash(MARKETING_KEY, "co_unreadable000")],
+      );
+    await unreadable();
+    await writeFile(f.schemaPath, await schemaSql(w.db, await inventory(w.db)));
+    await w.seal();
+    const requests = [await w.request(HERE, { oldMember: true })];
+    await w.given({ requests }, [[HERE, railsAccount("101")]]);
+    await erased(w, requests);
+    const remaining = async () =>
+      (
+        await queryRows(
+          w.db,
+          "SELECT id FROM egghead_MarketingOptOut WHERE kind <> 'key' ORDER BY id",
+        )
+      ).map((row) => row["id"]);
+    assert.deepEqual(await remaining(), ["r-other", "r-shared"]);
+
+    const shortcuts = async () =>
+      (await queryRows(w.db, "SELECT COUNT(*) n FROM egghead_MarketingDeliveryLink"))[0]?.["n"];
+    assert.equal(await shortcuts(), 1);
+
+    const pending = path.join(f.dir, `apply-${w.runs()}.jsonl.readback-sealed`);
+    const timeless = path.join(f.dir, "timeless.readback-sealed");
+    let scans = 0;
+    /** The codes of all rows in the last scan's answer. */
+    let codes: string[] = [];
+    const scan = async (
+      deps: Partial<CliDependencies> = {},
+      plan = pending,
+      wait: Pick<CliDependencies, "laterScanMs"> = { laterScanMs: 0 },
+    ) => {
+      scans++;
+      const out = path.join(f.dir, `later-${scans}.jsonl`);
+      const code = await runCli(
+        [
+          "--readback-only",
+          plan,
+          "--readback-sha",
+          sha(await readFile(plan, "utf8")),
+          "--source-proof",
+          f.sourcePath,
+          "--source-sha",
+          sha(await readFile(f.sourcePath, "utf8")),
+          "--out",
+          out,
+        ],
+        w.env,
+        { http: emptyHttp, emit: f.emit, ...wait, ...deps },
+      ).catch(errorCode);
+      const written = await readFile(out, "utf8");
+      const events = written
+        .trim()
+        .split("\n")
+        .map((line) => z.looseObject({ event: z.string() }).parse(JSON.parse(line)));
+      const done = z
+        .object({
+          done: z.array(z.unknown()),
+          notDone: z.array(z.object({ why: z.array(z.string()) })),
+          notDoneWhy: z.record(z.string(), z.number()),
+          addressNotSearched: z.number(),
+        })
+        .parse(events.find(({ event }) => event === "people_done"));
+      // One person here, so each of their reasons counts once.
+      assert.deepEqual(
+        done.notDoneWhy,
+        Object.fromEntries(done.notDone.flatMap(({ why }) => why).map((reason) => [reason, 1])),
+      );
+      const found = events.find(({ event }) => event === "refusals_after_delete");
+      assert.equal(done.addressNotSearched, found?.["addressSearched"] === false ? 1 : 0);
+      if (found) assert.equal(found["deleteTimeKnown"], plan !== timeless);
+      // Nobody's number, hash or row id.
+      assert.doesNotMatch(written, /co_|profile-|late-|"e\d"|@/i);
+      assert.doesNotMatch(JSON.stringify(found ?? null), /co_|profile-|late-|"e\d"|@|[a-f0-9]{64}/);
+      codes = ["left", "later", "links", "disputed"].flatMap((part) =>
+        coded.parse(found?.[part] ?? []).map(({ row }) => row),
+      );
+      return {
+        code,
+        done: done.done.length,
+        why: done.notDone.map(({ why }) => why),
+        left: withoutCodes(found?.["left"] ?? []),
+        later: withoutCodes(found?.["later"] ?? []),
+        links: linkCounts(found?.["links"] ?? []),
+        disputed: withoutCodes(found?.["disputed"] ?? []),
+        addressSearched: found?.["addressSearched"] ?? true,
+      };
+    };
+    const late = (
+      id: string,
+      event: string,
+      kind: string,
+      identifier: string,
+      at: string,
+      source = "test",
+    ) =>
+      w.db.execute(
+        "INSERT INTO egghead_MarketingOptOut (id,eventKey,kind,identifier,source,refusedAt) VALUES (?,?,?,?,?,?)",
+        [id, event, kind, identifier, source, at],
+      );
+    const clear = async () => {
+      await w.db.execute("DELETE FROM egghead_MarketingOptOut WHERE id LIKE 'late-%'");
+      await w.db.execute("DELETE FROM egghead_MarketingSavedChoice");
+      await w.db.execute(
+        "DELETE FROM egghead_MarketingDeliveryLink WHERE blockHash <> ? OR contactHash IS NULL",
+        [await suppressionHmac("other@example.invalid", key)],
+      );
+    };
+    const codesOf = async (table: string, column: string, where: string) =>
+      (
+        await queryRows(
+          w.db,
+          `SELECT LEFT(SHA2(${column}, 256), 16) AS code FROM ${table} WHERE ${where}`,
+        )
+      ).map((row) => z.string().parse(row["code"]));
+    const sooner = "2026-06-01 09:00:00.000";
+    const before = "2026-06-01 10:00:00.000";
+    const after = "2099-01-01 00:00:00.000";
+    // Another member's refusals are nobody's business here.
+    assert.deepEqual(await scan(), clean);
+
+    // Each way the list can name them. The number on the account counts in any spelling.
+    await sequence(
+      [
+        ["contact", "co_old0000000000"],
+        ["cio", "profile-old"],
+        ["address", await suppressionHmac(HERE, MARKETING_KEY)],
+      ] as const,
+      async ([kind, identifier]) => {
+        await late("late-1", "e9", kind, identifier, before);
+        assert.deepEqual(await scan(), notDone([refusal(kind, before)]));
+        await clear();
+      },
+    );
+
+    // A profile nobody knew is found through the refusal, and so are its saved choices.
+    await late("late-1", "e9", "contact", "co_old0000000000", before);
+    await late("late-2", "e9", "cio", "profile-new", before);
+    await choice("profile-new", "late-9", before);
+    await choice("profile-odd", "late-1", before);
+    assert.deepEqual(
+      await scan(),
+      notDone([
+        led(refusal("cio", before)),
+        refusal("contact", before),
+        led(saved(before)),
+        led(saved(before)),
+      ]),
+    );
+    await clear();
+    await choice("profile-old", "gone", before);
+    assert.deepEqual(await scan(), notDone([saved(before)]));
+    assert.deepEqual(codes, await codesOf("egghead_MarketingSavedChoice", "refusalId", "1 = 1"));
+    await clear();
+
+    // The unknown profile stands in another refusal too. Without the first one nobody could
+    // find it any more, so it's in the same answer. So is the refusal a choice was saved for.
+    await late("late-1", "e9", "contact", "co_old0000000000", before);
+    await late("late-2", "e9", "cio", "profile-new", before);
+    await late("late-3", "e8", "cio", "profile-new", before);
+    await late("late-4", "e7", "contact", "co_new", before);
+    await choice("profile-new", "late-4", before);
+    assert.deepEqual(
+      await scan(),
+      notDone([
+        led(refusal("cio", before)),
+        led(refusal("cio", before)),
+        refusal("contact", before),
+        led(refusal("contact", before)),
+        led(saved(before)),
+      ]),
+    );
+    await clear();
+
+    // An import or a report can put the time it was saved on an old refusal. Only a click
+    // on our own page counts as said later, with what is saved for it.
+    await late("late-1", "e9", "contact", "co_old0000000000", after);
+    await choice("profile-old", "late-1", after);
+    assert.deepEqual(await scan(), notDone([refusal("contact", after), saved(after)]));
+    await clear();
+
+    // An import brings the very shortcut back that was deleted, then one that went to another
+    // address, then one without a number, and last one that only a former refusal leads to.
+    await shortcut(1, "co_old0000000000", HERE);
+    assert.deepEqual(await scan(), notDone([], [], { theirs: 1, unsure: 0 }));
+    const here = await suppressionHmac(HERE, key);
+    assert.deepEqual(
+      codes,
+      await codesOf("egghead_MarketingDeliveryLink", "deliveryHash", `blockHash = '${here}'`),
+    );
+    await clear();
+    await shortcut(3, "co_old0000000000", "elsewhere@example.invalid");
+    await shortcut(4, null, HERE);
+    assert.deepEqual(await scan(), notDone([], [], { theirs: 2, unsure: 0 }));
+    await clear();
+    // The import leaves out the blocked address, but not the mail to the older one.
+    await shortcut(9, "co_mailonly00000", "older@example.invalid");
+    assert.deepEqual(await scan(), notDone([], [], { theirs: 1, unsure: 0 }));
+    await shortcut(11, "co_unreadable000", "older@example.invalid");
+    await unreadable();
+    assert.deepEqual(await scan(), notDone([], [], { theirs: 2, unsure: 0 }));
+    await w.db.execute("DELETE FROM egghead_MarketingDeliveryLink WHERE contactHash = ?", [
+      contactHash(MARKETING_KEY, "co_unreadable000"),
+    ]);
+    // It proves nothing about a refusal: the pass left this one alone as well. But once the
+    // shortcut is gone, nothing else says that it can be theirs.
+    await late("late-1", "e7", "contact", "co_mailonly00000", before);
+    assert.deepEqual(
+      await scan(),
+      notDone([], [], { theirs: 1, unsure: 0 }, [doubt("contact", null, before)]),
+    );
+    await w.db.execute("DELETE FROM egghead_MarketingDeliveryLink WHERE contactHash = ?", [
+      contactHash(MARKETING_KEY, "co_mailonly00000"),
+    ]);
+    assert.deepEqual(await scan(), inDoubt(doubt("contact", null, before)));
+    // What only that refusal leads to is in the same answer: once it's gone, nothing does.
+    await late("late-2", "e7", "cio", "profile-beside", before);
+    await choice("profile-beside", "late-2", before);
+    await late("late-3", "e8", "cio", "profile-beside", sooner);
+    await late("late-4", "e8", "contact", "co_beside", sooner);
+    assert.deepEqual(
+      await scan(),
+      inDoubt(
+        doubt("cio", null, sooner),
+        doubt("contact", null, sooner),
+        doubt("cio", null, before),
+        doubt("contact", null, before),
+        doubt("saved-choice", null, before, null),
+      ),
+    );
+    await w.db.execute(
+      "DELETE FROM egghead_MarketingOptOut WHERE id IN ('late-2','late-3','late-4')",
+    );
+    await w.db.execute("DELETE FROM egghead_MarketingSavedChoice");
+    await shortcut(9, "co_mailonly00000", "older@example.invalid");
+    // Two others claim the number, so it isn't shown to be anybody's. One claim alone doesn't
+    // settle it either: an import can have written that line.
+    await late("late-2", "e7", "user", "q", before);
+    await late("late-3", "e8", "contact", "co_mailonly00000", before);
+    await late("late-4", "e8", "user", "r", before);
+    assert.deepEqual(
+      await scan(),
+      notDone([], [], { theirs: 1, unsure: 0 }, [
+        doubt("contact", "member", before),
+        doubt("contact", "member", before),
+      ]),
+    );
+    await w.db.execute("DELETE FROM egghead_MarketingOptOut WHERE id IN ('late-3', 'late-4')");
+    assert.deepEqual(
+      await scan(),
+      inDoubt(doubt("contact", "member", before), doubtfulLink("member")),
+    );
+    await late("late-3", "e8", "contact", "co_mailonly00000", before, "operator-link");
+    await late("late-4", "e8", "user", "q", before, "operator-link");
+    assert.deepEqual(await scan(), clean);
+    await clear();
+    await late("late-1", "e9", "contact", "co_old0000000000", before);
+    await late("late-2", "e9", "contact", "co_new0000000000", sooner);
+    await shortcut(5, "co_new0000000000", "elsewhere@example.invalid");
+    assert.deepEqual(
+      await scan(),
+      notDone([led(refusal("contact", sooner)), refusal("contact", before)], [], {
+        theirs: 0,
+        unsure: 1,
+      }),
+    );
+    await clear();
+    // A number that another member has is theirs, also in a mail to this person's address. But
+    // that mail is counted, until an operator has linked the number to that member.
+    await w.db.execute(
+      "UPDATE egghead_User SET fields = JSON_SET(fields, '$.legacyContactId', 'CO_Other00000000') WHERE id = 'other'",
+    );
+    await shortcut(6, "co_other00000000", HERE);
+    // The member's own shortcut with that number is listed too.
+    assert.deepEqual(await scan(), inDoubt(doubtfulLink("account"), doubtfulLink("account")));
+    await w.db.execute("UPDATE egghead_User SET fields = '{}' WHERE id = 'other'");
+    assert.deepEqual(await scan(), notDone([], [], { theirs: 1, unsure: 1 }));
+    await late("late-1", "e7", "user", "other", before, "operator-link");
+    await late("late-2", "e7", "contact", "co_other00000000", before, "operator-link");
+    assert.deepEqual(await scan(), clean);
+    await clear();
+
+    // A later line gives this person's numbers to another member. The pass would leave that
+    // member's rows alone, so they are counted, and nothing fails.
+    await late("late-1", "e9", "contact", "co_old0000000000", before);
+    await late("late-2", "e9", "user", "q", before);
+    await late("late-3", "e9", "cio", "profile-old", before);
+    await choice("profile-old", "late-3", before);
+    const three = ["cio", "contact"].map((kind) => doubt(kind, "member", before));
+    const choiceInDoubt = doubt("saved-choice", "member", before, null);
+    assert.deepEqual(await scan(), inDoubt(...three, choiceInDoubt));
+    await late("late-4", "e7", "user", "q", before, "operator-link");
+    await late("late-5", "e7", "contact", "co_old0000000000", before, "operator-link");
+    assert.deepEqual(await scan(), inDoubt(doubt("cio", "member", before), choiceInDoubt));
+    await late("late-6", "e7", "cio", "profile-old", before, "operator-link");
+    assert.deepEqual(await scan(), clean);
+    await clear();
+    // A profile that the deletion didn't know, beside their number in that member's refusal.
+    await late("late-1", "e9", "contact", "co_old0000000000", before);
+    await late("late-2", "e9", "user", "q", before);
+    await late("late-3", "e9", "cio", "profile-beside", before);
+    await choice("profile-beside", "gone", before);
+    await choice("profile-odd", "late-1", sooner);
+    const oddChoice = doubt("saved-choice", null, sooner, null);
+    assert.deepEqual(await scan(), inDoubt(oddChoice, ...three, choiceInDoubt));
+    await late("late-4", "e7", "user", "q", before, "operator-link");
+    await late("late-6", "e7", "cio", "profile-beside", before, "operator-link");
+    assert.deepEqual(await scan(), inDoubt(oddChoice, doubt("contact", "member", before)));
+    await late("late-5", "e7", "contact", "co_old0000000000", before, "operator-link");
+    assert.deepEqual(await scan(), clean);
+    await clear();
+    // The unknown profile stands in another refusal too, and a contact beside it in a shortcut.
+    // Each row's code finds it again.
+    await late("late-1", "e9", "contact", "co_old0000000000", before);
+    await late("late-2", "e9", "user", "q", before);
+    await late("late-3", "e9", "cio", "profile-beside", before);
+    await late("late-4", "e8", "cio", "profile-beside", sooner);
+    await late("late-5", "e8", "contact", "co_second0000000", sooner);
+    await shortcut(12, "co_second0000000", "elsewhere@example.invalid");
+    await choice("profile-odd", "late-1", before);
+    assert.deepEqual(
+      await scan(),
+      inDoubt(
+        doubt("cio", "member", sooner),
+        doubt("contact", null, sooner),
+        ...three,
+        doubt("saved-choice", null, before, null),
+        doubt("shortcut", null, null, null),
+      ),
+    );
+    assert.deepEqual(
+      new Set(codes),
+      new Set([
+        ...(await codesOf("egghead_MarketingOptOut", "id", "id LIKE 'late-%' AND kind <> 'user'")),
+        ...(await codesOf("egghead_MarketingSavedChoice", "refusalId", "cioId = 'profile-odd'")),
+        ...(await codesOf(
+          "egghead_MarketingDeliveryLink",
+          "deliveryHash",
+          `contactHash = '${contactHash(MARKETING_KEY, "co_second0000000")}'`,
+        )),
+      ]),
+    );
+    await clear();
+    // Beside a row that is left over, or under the key of a deleted one, a profile that
+    // another line gives to somebody else.
+    await late("late-3", "e8", "user", "q", sooner);
+    await late("late-4", "e8", "cio", "profile-stray", sooner);
+    await late("late-1", "e1", "cio", "profile-stray", before);
+    const stray = [doubt("cio", "member", sooner), doubt("cio", "member", before)];
+    assert.deepEqual(await scan(), inDoubt(...stray));
+    await w.db.execute("UPDATE egghead_MarketingOptOut SET eventKey = 'e9' WHERE id = 'late-1'");
+    assert.deepEqual(await scan(), clean);
+    await late("late-2", "e9", "contact", "co_old0000000000", before);
+    assert.deepEqual(await scan(), notDone([refusal("contact", before)], [], noLinks, stray));
+    assert.deepEqual(
+      new Set(codes),
+      new Set(await codesOf("egghead_MarketingOptOut", "id", "id IN ('late-1','late-2','late-4')")),
+    );
+    await clear();
+    // The refusal that a choice in doubt was saved for, with another number.
+    await late("late-1", "e9", "cio", "profile-old", before);
+    await late("late-2", "e9", "user", "q", before);
+    await late("late-3", "e8", "contact", "co_reason", sooner);
+    await choice("profile-old", "late-3", before);
+    assert.deepEqual(
+      await scan(),
+      inDoubt(doubt("contact", null, sooner), doubt("cio", "member", before), choiceInDoubt),
+    );
+    await clear();
+    // The same two when the choice or the refusal is left over itself, and only the other one
+    // is somebody else's.
+    // No mail knew this profile, so nothing else leads there.
+    await late("late-1", "e9", "cio", "profile-old", before);
+    await choice("profile-stray", "late-1", before);
+    await late("late-2", "e8", "user", "q", sooner);
+    await late("late-3", "e8", "cio", "profile-stray", sooner);
+    assert.deepEqual(
+      await scan(),
+      notDone([refusal("cio", before)], [], noLinks, [
+        doubt("cio", "member", sooner),
+        choiceInDoubt,
+      ]),
+    );
+    await clear();
+    await choice("profile-old", "late-3", before);
+    await late("late-2", "e8", "user", "q", sooner);
+    await late("late-3", "e8", "contact", "co_reason", sooner);
+    assert.deepEqual(
+      await scan(),
+      notDone([saved(before)], [], noLinks, [doubt("contact", "member", sooner)]),
+    );
+    await clear();
+    // A choice whose profile an operator has linked to somebody else leads nowhere.
+    await late("late-1", "e7", "user", "q", before, "operator-link");
+    await late("late-2", "e7", "cio", "profile-old", before, "operator-link");
+    await late("late-3", "e8", "contact", "co_reason", before);
+    await choice("profile-old", "late-3", before);
+    assert.deepEqual(await scan(), clean);
+    await clear();
+    // It stops at a number on another account: the rest of that one is its own.
+    await w.db.execute(
+      "UPDATE egghead_User SET fields = JSON_SET(fields, '$.legacyContactId', 'CO_Theirs0000000') WHERE id = 'other'",
+    );
+    await late("late-1", "e9", "contact", "co_mailonly00000", sooner);
+    await late("late-2", "e9", "contact", "co_theirs0000000", before);
+    await late("late-3", "e8", "contact", "co_theirs0000000", before);
+    await shortcut(12, "co_theirs0000000", "elsewhere@example.invalid");
+    assert.deepEqual(
+      await scan(),
+      inDoubt(doubt("contact", null, sooner), doubt("contact", "account", before)),
+    );
+    // Unless a mail to this person's address has that number.
+    await shortcut(13, "co_theirs0000000", HERE);
+    assert.deepEqual(
+      await scan(),
+      inDoubt(
+        doubt("contact", null, sooner),
+        doubt("contact", "account", before),
+        doubt("contact", "account", before),
+        doubtfulLink("account"),
+        doubtfulLink("account"),
+      ),
+    );
+    assert.deepEqual(
+      new Set(codes.slice(-2)),
+      new Set(
+        await codesOf(
+          "egghead_MarketingDeliveryLink",
+          "deliveryHash",
+          `contactHash = '${contactHash(MARKETING_KEY, "co_theirs0000000")}'`,
+        ),
+      ),
+    );
+    await w.db.execute("UPDATE egghead_User SET fields = '{}' WHERE id = 'other'");
+    await clear();
+    // What that member says later with the same number is a new no, so nobody has to look.
+    await late("late-1", "e9", "contact", "co_old0000000000", after, "mail-page");
+    await late("late-2", "e9", "user", "q", after, "mail-page");
+    await late("late-3", "e9", "cio", "profile-old", after, "customerio-link");
+    await choice("profile-old", "late-3", after);
+    assert.deepEqual(await scan(), clean);
+    await clear();
+
+    // So is a click with a number that only the mail to this person's address knew.
+    await late("late-1", "e9", "contact", "co_mailonly00000", after, "mail-page");
+    assert.deepEqual(await scan(), clean);
+    await clear();
+    // An old one is in doubt, also when another account has that number now.
+    await w.db.execute(
+      "UPDATE egghead_User SET fields = JSON_SET(fields, '$.legacyContactId', 'CO_MailOnly00000') WHERE id = 'other'",
+    );
+    await late("late-1", "e9", "contact", "co_mailonly00000", before);
+    assert.deepEqual(await scan(), inDoubt(doubt("contact", "account", before)));
+    await w.db.execute("UPDATE egghead_User SET fields = '{}' WHERE id = 'other'");
+    await clear();
+
+    // A report that comes again writes under the key of the deleted refusal, or saves a choice
+    // for it, and names them only by a number that the deletion didn't know.
+    await late("late-1", "e1", "cio", "profile-retry", before);
+    assert.deepEqual(await scan(), notDone([led(refusal("cio", before))]));
+    await clear();
+    await late("late-1", "e1", "address", "0".repeat(64), before);
+    assert.deepEqual(await scan(), notDone([led(refusal("address", before))]));
+    await late("late-2", "e1", "user", "q", before);
+    assert.deepEqual(await scan(), clean);
+    await clear();
+    await choice("profile-retry", "r-profile", before);
+    assert.deepEqual(await scan(), notDone([led(saved(before))]));
+    await late("late-1", "e9", "cio", "profile-retry", before);
+    await late("late-2", "e9", "user", "q", before);
+    assert.deepEqual(await scan(), inDoubt(doubt("cio", "member", before), choiceInDoubt));
+    await clear();
+
+    // The pass keeps the refusal of an address they no longer had: it's for whoever has the
+    // address now. Only a number of theirs beside it is left over.
+    await late("late-1", "e9", "address", await suppressionHmac(FORMER, MARKETING_KEY), before);
+    assert.deepEqual(await scan(), clean);
+    await late("late-2", "e9", "contact", "co_old0000000000", before);
+    assert.deepEqual(await scan(), notDone([refusal("contact", before)]));
+    await clear();
+
+    // What couldn't be read in time isn't shown to be gone.
+    const slow = await scan({
+      beforeRead: async (phase) => {
+        if (phase === "refusals-readback") refuse("TRANSACTION_READ_BUDGET_EXCEEDED");
+      },
+    });
+    assert.deepEqual([slow.done, slow.why], [0, [["not_read"]]]);
+
+    // Said again well after the delete, from an old mail. That one stays, and they are done.
+    await late("late-1", "e9", "contact", "co_old0000000000", after, "mail-page");
+    await choice("profile-old", "late-1", after);
+    assert.deepEqual(await scan(), {
+      ...clean,
+      later: [refusal("contact", after, "mail-page"), saved(after)],
+    });
+    // So do the links in old mails, each in its own way.
+    await sequence(
+      [
+        ["contact", "co_old0000000000", "old-mail-contact"],
+        ["address", await suppressionHmac(HERE, MARKETING_KEY), "old-mail-address"],
+        ["address", await suppressionHmac(HERE, MARKETING_KEY), "old-mail-typed"],
+      ] as const,
+      async ([kind, identifier, source]) => {
+        await late("late-3", "e6", kind, identifier, after, source);
+        const clicks = [refusal(kind, after, source), refusal("contact", after, "mail-page")];
+        const { later, ...rest } = await scan();
+        assert.deepEqual(rest, {
+          code: 0,
+          done: 1,
+          why: [],
+          left: [],
+          links: noLinks,
+          disputed: [],
+          addressSearched: true,
+        });
+        assert.deepEqual(
+          new Set(
+            z
+              .array(z.unknown())
+              .parse(later)
+              .map((row) => JSON.stringify(row)),
+          ),
+          new Set([...clicks, saved(after)].map((row) => JSON.stringify(row))),
+        );
+        await w.db.execute("DELETE FROM egghead_MarketingOptOut WHERE id = 'late-3'");
+      },
+    );
+    // What the delivery adds to that click is as new as the click.
+    await late("late-2", "e9", "cio", "profile-old", after, "customerio-link");
+    assert.deepEqual(await scan(), {
+      ...clean,
+      later: [
+        refusal("cio", after, "customerio-link"),
+        refusal("contact", after, "mail-page"),
+        saved(after),
+      ],
+    });
+    // The same click, when the database couldn't say when it deleted them.
+    const sealed = z
+      .looseObject({ journal: z.array(z.looseObject({})) })
+      .parse(openPlan(await readFile(pending, "utf8"), key));
+    await writeFile(
+      timeless,
+      sealPlan(
+        Object.assign({}, sealed, {
+          journal: sealed.journal.map((event) =>
+            "committedAt" in event ? Object.assign({}, event, { committedAt: null }) : event,
+          ),
+        }),
+        key,
+      ),
+    );
+    assert.deepEqual(
+      await scan({}, timeless),
+      notDone([
+        refusal("cio", after, "customerio-link"),
+        refusal("contact", after, "mail-page"),
+        saved(after),
+      ]),
+    );
+    // One from before is still one too many.
+    await w.db.execute("DELETE FROM egghead_MarketingOptOut WHERE id = 'late-2'");
+    await late("late-2", "e8", "contact", "co_old0000000000", before);
+    assert.deepEqual(
+      await scan(),
+      notDone([refusal("contact", before)], [refusal("contact", after, "mail-page"), saved(after)]),
+    );
+    await clear();
+
+    // A choice has the time the delivery read it, also for an old click. It's as old as that.
+    await late("late-1", "e9", "contact", "co_old0000000000", before, "mail-page");
+    await choice("profile-old", "late-1", after);
+    assert.deepEqual(
+      await scan(),
+      notDone([refusal("contact", before, "mail-page"), saved(after)]),
+    );
+    await clear();
+
+    // An old row under the same key as a new click is still an old one. So is an old choice.
+    await late("late-1", "e9", "contact", "co_old0000000000", after, "mail-page");
+    await late("late-2", "e9", "cio", "profile-old", before, "customerio-link");
+    await choice("profile-old", "late-1", before);
+    assert.deepEqual(
+      await scan(),
+      notDone(
+        [refusal("cio", before, "customerio-link"), saved(before)],
+        [refusal("contact", after, "mail-page")],
+      ),
+    );
+    await clear();
+    // What the delivery adds is only as new as its click, whatever its own time says.
+    await late("late-1", "e9", "cio", "profile-old", after, "customerio-link");
+    assert.deepEqual(await scan(), notDone([refusal("cio", after, "customerio-link")]));
+    await late("late-2", "e9", "contact", "co_old0000000000", before, "mail-page");
+    assert.deepEqual(
+      await scan(),
+      notDone([refusal("contact", before, "mail-page"), refusal("cio", after, "customerio-link")]),
+    );
+    await clear();
+
+    // Without a test's own time, a scan is too soon until 15 minutes after the apply.
+    const changed = async (name: string, change: Record<string, unknown>) => {
+      const file = path.join(f.dir, `${name}.readback-sealed`);
+      await writeFile(file, sealPlan(Object.assign({}, sealed, change), key));
+      return file;
+    };
+    const savedAgo = (minutes: number) =>
+      changed(`saved-${minutes}`, {
+        savedAt: new Date(Date.now() - minutes * 60_000).toISOString(),
+      });
+    assert.deepEqual((await scan({}, await savedAgo(14), {})).why, [["too_soon"]]);
+    assert.deepEqual(await scan({}, await savedAgo(16), {}), clean);
+
+    // No deleted account had the blocked address, so the list's hash of it is unknown.
+    const people = z
+      .array(z.looseObject({ changes: z.array(z.looseObject({ table: z.string() })) }))
+      .parse(sealed["deleted"]);
+    const elsewhere = await changed("elsewhere", {
+      deleted: people.map((person) =>
+        Object.assign({}, person, {
+          changes: person.changes.map((change) =>
+            change.table === "egghead_User"
+              ? Object.assign({}, change, {
+                  before: Object.assign({}, change["before"], {
+                    email: "elsewhere@example.invalid",
+                  }),
+                })
+              : change,
+          ),
+        }),
+      ),
+    });
+    assert.deepEqual(await scan({}, elsewhere), { ...clean, addressSearched: false });
+
+    // The real scan waits for requests from before the delete too, not only the function below.
+    const soon = new Date(Date.now() + 60_000).toISOString().replace("T", " ").replace("Z", "");
+    await late("late-1", "e9", "contact", "co_old0000000000", soon, "mail-page");
+    assert.deepEqual((await scan()).later, [refusal("contact", soon, "mail-page")]);
+    const early = await scan({ laterScanMs: 600_000 });
+    assert.deepEqual(early.why, [["too_soon", "refusal_left"]]);
+    assert.deepEqual(early.left, [refusal("contact", soon, "mail-page")]);
+    await clear();
+
+    // Somebody who said no without signing in. Their number is on their account, and a mixed-up
+    // line of an import leads to their profile. Their contact is in doubt, the profile is
+    // marked as one that can be somebody else's.
+    await w.db.execute(
+      "UPDATE egghead_User SET fields = JSON_SET(fields, '$.legacyContactId', 'CO_Theirs0000000') WHERE id = 'other'",
+    );
+    await late("late-1", "e9", "contact", "co_old0000000000", before);
+    await late("late-2", "e9", "cio", "profile-theirs", before);
+    await late("late-3", "e8", "contact", "co_theirs0000000", before);
+    await late("late-4", "e8", "cio", "profile-theirs", before);
+    assert.deepEqual(
+      await scan(),
+      notDone(
+        [led(refusal("cio", before)), led(refusal("cio", before)), refusal("contact", before)],
+        [],
+        noLinks,
+        [doubt("contact", "account", before)],
+      ),
+    );
+    await clear();
+
+    // The number is another member's now, and an operator has checked that.
+    await w.db.execute(
+      "INSERT INTO egghead_MarketingOptOut (id,eventKey,kind,identifier,source,refusedAt) VALUES ('late-1','e7','user','other','operator-link',?),('late-2','e7','contact','co_old0000000000','operator-link',?)",
+      [before, before],
+    );
+    await late("late-3", "e9", "contact", "co_old0000000000", before);
+    assert.deepEqual(await scan(), clean);
+    // Their profile in the same refusal as this person's number isn't this person's either.
+    await clear();
+    await w.db.execute(
+      "INSERT INTO egghead_MarketingOptOut (id,eventKey,kind,identifier,source,refusedAt) VALUES ('late-1','e7','user','other','operator-link',?),('late-2','e7','cio','profile-theirs','operator-link',?)",
+      [before, before],
+    );
+    await late("late-3", "e9", "contact", "co_old0000000000", before);
+    await late("late-4", "e9", "cio", "profile-theirs", before);
+    await choice("profile-theirs", "late-3", before);
+    assert.deepEqual(await scan(), notDone([refusal("contact", before)]));
+    await clear();
+
+    // Each deleted row alone is enough to know a number. And without the exact time of the
+    // delete, nothing counts as said later.
+    const columns = await inventory(w.db);
+    const hmac = await suppressionHmac(HERE, key);
+    // It stays their number when a new account has it: the row can be from before.
+    await w.db.execute(
+      "UPDATE egghead_User SET fields = JSON_SET(fields, '$.legacyContactId', 'CO_Alone') WHERE id = 'other'",
+    );
+    await late("late-1", "e9", "contact", "co_alone", after, "mail-page");
+    await late("late-2", "e8", "cio", "profile-alone", after, "mail-page");
+    const foundAll = async (
+      changes: ReturnType<typeof deletedRow>[],
+      committedAt: string | null = null,
+      without = "",
+    ) => {
+      const result = await refusalsLeft({
+        db: w.db,
+        columns: columns.filter((column) => column.table !== without),
+        key,
+        marketingKey: MARKETING_KEY,
+        person: { id: "gone", hmac, changes },
+        committedAt,
+        requestsEndAfterMs: 15 * 60000,
+        deadlineAt: performance.now() + 10000,
+      });
+      return {
+        ...result,
+        left: withoutCodes(result.left),
+        later: withoutCodes(result.later),
+        links: linkCounts(result.links),
+        disputed: withoutCodes(result.disputed),
+      };
+    };
+    const found = (
+      table: string,
+      row: Record<string, string | number | null>,
+      committedAt: string | null = null,
+      without = "",
+    ) => foundAll([deletedRow(table, row)], committedAt, without);
+    const nothing = { ...nothingLeft, addressSearched: false };
+    const contact = { ...nothing, left: [refusal("contact", after, "mail-page")] };
+    const profile = { ...nothing, left: [refusal("cio", after, "mail-page")] };
+    assert.deepEqual(
+      await found("egghead_User", { email: null, legacyContactId: "CO_Alone" }),
+      contact,
+    );
+    assert.deepEqual(
+      await found("egghead_MarketingOptOut", { kind: "contact", identifier: "co_alone" }),
+      contact,
+    );
+    assert.deepEqual(
+      await found("egghead_MarketingOptOut", { kind: "cio", identifier: "profile-alone" }),
+      profile,
+    );
+    assert.deepEqual(
+      await found("egghead_MarketingSavedChoice", { cioId: "profile-alone", refusalId: null }),
+      profile,
+    );
+    // The pass deletes an address refusal only for the blocked address, so its hash is known.
+    const blocked = await suppressionHmac(HERE, MARKETING_KEY);
+    await late("late-3", "e7", "address", blocked, before);
+    assert.deepEqual(
+      await found("egghead_MarketingOptOut", { kind: "address", identifier: blocked }),
+      { ...nothingLeft, left: [refusal("address", before)] },
+    );
+    await w.db.execute("DELETE FROM egghead_MarketingOptOut WHERE id = 'late-3'");
+    // A request from before the delete can still be under way for 15 minutes.
+    const linked = { kind: "contact", identifier: "co_alone" };
+    assert.deepEqual(
+      await found("egghead_MarketingOptOut", linked, "2098-12-31 23:45:00.000"),
+      contact,
+    );
+    assert.deepEqual(await found("egghead_MarketingOptOut", linked, "2098-12-31 23:44:59.999"), {
+      ...nothing,
+      later: contact.left,
+    });
+    // A list that isn't there doesn't hide what the other two tables have.
+    await choice("profile-alone", "late-2", before);
+    await shortcut(12, "co_listless00000", "elsewhere@example.invalid");
+    const LIST = "egghead_MarketingOptOut";
+    assert.deepEqual(
+      await found("egghead_MarketingSavedChoice", { cioId: "profile-alone" }, null, LIST),
+      { ...nothing, left: [saved(before)] },
+    );
+    await w.db.execute("UPDATE egghead_User SET fields = '{}' WHERE id = 'other'");
+    assert.deepEqual(
+      await found("egghead_User", { email: null, legacyContactId: "co_listless00000" }, null, LIST),
+      { ...nothing, links: { theirs: 1, unsure: 0 } },
+    );
+    await clear();
+    // At a former address somebody else can be by now, so without a number nobody can say.
+    await shortcut(7, null, FORMER);
+    assert.deepEqual(
+      (
+        await found("egghead_MemberEmailChange", {
+          userId: "gone",
+          oldHmac: await suppressionHmac(FORMER, key),
+        })
+      ).links,
+      { theirs: 0, unsure: 1 },
+    );
+    // So also for a number that only a deleted mail to a former address knew. One to the
+    // blocked address proves it.
+    await shortcut(8, "co_former0000000", "elsewhere@example.invalid");
+    const known = async (to: string) =>
+      (await found("egghead_MarketingDeliveryLink", await mailTo(1, "co_former0000000", to))).links;
+    assert.deepEqual(await known(FORMER), { theirs: 0, unsure: 1 });
+    // It isn't proof, but it leads to a refusal, and to a shortcut that another line claims.
+    await late("late-3", "e7", "contact", "co_former0000000", before);
+    const formerMail = await mailTo(1, "co_former0000000", FORMER);
+    assert.deepEqual(await found("egghead_MarketingDeliveryLink", formerMail), {
+      ...nothing,
+      links: { theirs: 0, unsure: 1 },
+      disputed: [doubt("contact", null, before)],
+    });
+    await late("late-4", "e7", "user", "q", before);
+    assert.deepEqual(await found("egghead_MarketingDeliveryLink", formerMail), {
+      ...nothing,
+      disputed: [doubt("contact", "member", before), doubtfulLink("member")],
+    });
+    await w.db.execute("DELETE FROM egghead_MarketingOptOut WHERE id IN ('late-3', 'late-4')");
+    assert.deepEqual(await known(HERE), { theirs: 1, unsure: 0 });
+    // An import then gives their number to somebody else. The refusal is that member's. The
+    // shortcut stays theirs, and after an operator's link to them, gone with them, the refusal
+    // does too. Until an operator has linked the number to that member.
+    await late("late-5", "e5", "user", "q", before);
+    await late("late-6", "e5", "contact", "co_claimed000000", before);
+    await shortcut(9, "co_claimed000000", "elsewhere@example.invalid");
+    const claimed = { kind: "contact", identifier: "co_claimed000000" };
+    assert.deepEqual(await found("egghead_MarketingOptOut", claimed), {
+      ...nothing,
+      links: { theirs: 1, unsure: 0 },
+      disputed: [doubt("contact", "member", before)],
+    });
+    const checked = { ...claimed, source: "operator-link" };
+    assert.deepEqual(await found("egghead_MarketingOptOut", checked), {
+      ...nothing,
+      left: [refusal("contact", before)],
+      links: { theirs: 1, unsure: 0 },
+    });
+    // What is reported as left isn't counted once more beside a row in doubt.
+    await late("late-9", "e5", "cio", "profile-claimed", before);
+    assert.deepEqual(
+      await foundAll([
+        deletedRow("egghead_MarketingOptOut", checked),
+        deletedRow("egghead_MarketingOptOut", { kind: "cio", identifier: "profile-claimed" }),
+      ]),
+      {
+        ...nothing,
+        left: [refusal("contact", before)],
+        links: { theirs: 1, unsure: 0 },
+        disputed: [doubt("cio", "member", before)],
+      },
+    );
+    await w.db.execute("DELETE FROM egghead_MarketingOptOut WHERE id = 'late-9'");
+    await late("late-7", "e4", "user", "q", before, "operator-link");
+    await late("late-8", "e4", "contact", "co_claimed000000", before, "operator-link");
+    assert.deepEqual(await found("egghead_MarketingOptOut", checked), nothing);
+    assert.deepEqual(await found("egghead_MarketingOptOut", claimed), nothing);
+    // Without the list's key nobody can say that nothing is left.
+    await assert.rejects(
+      refusalsLeft({
+        db: w.db,
+        columns,
+        key,
+        marketingKey: undefined,
+        person: { id: "gone", hmac, changes: [] },
+        committedAt: null,
+        requestsEndAfterMs: 0,
+        deadlineAt: performance.now() + 10000,
+      }),
+      /MARKETING_LIST_UNAVAILABLE/,
+    );
   }));

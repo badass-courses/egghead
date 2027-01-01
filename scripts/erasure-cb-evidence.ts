@@ -190,6 +190,12 @@ export const livenessColumns = {
   egghead_MerchantEvents: "createdAt",
   GrantEventReceipt: "observedAt",
 } satisfies Record<SourceProof["livenessTable"], "updatedAt" | "createdAt" | "observedAt">;
+/** The tables that can show that live has moved on since the backup. Only these two have an
+ * index on their time. The query on any other can take longer than it may. */
+export const backupWitnesses: ReadonlySet<SourceProof["livenessTable"]> = new Set([
+  "GrantEventReceipt",
+  "egghead_MerchantEvents",
+]);
 export function livenessTimestamp(
   table: SourceProof["livenessTable"],
   value: unknown,
