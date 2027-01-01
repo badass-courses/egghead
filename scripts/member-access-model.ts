@@ -30,6 +30,7 @@ export type AccessRefusal =
   | "DATE_UNUSABLE"
   /** A plan from the old site, as Stripe has it now. */
   | "PLAN_STILL_RUNS"
+  | "PAID_FOR_LONGER"
   | "ANOTHER_PLAN_RUNS"
   | "STRIPE_UNCLEAR"
   | "STRIPE_FAILED"
@@ -41,19 +42,21 @@ export type AccessRefusal =
 
 /** A plan's row, by our own names for it: the old site's number, or a hash. Never a Stripe id. */
 export type KeptBy = { readonly source: string; readonly sourceId: string };
+/** What a refusal says besides its code. Nothing personal. */
+type Detail = { readonly keptBy?: KeptBy; readonly paidTo?: string };
 
 export class AccessRefused extends Error {
   readonly code: AccessRefusal;
-  readonly keptBy: KeptBy | null;
-  constructor(code: AccessRefusal, keptBy: KeptBy | null = null) {
+  readonly detail: Detail;
+  constructor(code: AccessRefusal, detail: Detail = {}) {
     super(`member_access_refused: ${code}`);
     this.name = "AccessRefused";
     this.code = code;
-    this.keptBy = keptBy;
+    this.detail = detail;
   }
 }
-export function refuse(code: AccessRefusal, keptBy: KeptBy | null = null): never {
-  throw new AccessRefused(code, keptBy);
+export function refuse(code: AccessRefusal, detail: Detail = {}): never {
+  throw new AccessRefused(code, detail);
 }
 
 // --- The request --------------------------------------------------------------
@@ -173,8 +176,12 @@ export type AccessRow = z.infer<typeof rowSchema>;
 /** The key in a row's `metadata`: the last change by hand, whoever reads it. */
 export const BY_HAND_KEY = "byHand";
 
-const live = (row: AccessRow, now: number) =>
-  !row.state.closed && (row.state.expiresAt === null || Date.parse(row.state.expiresAt) > now);
+const isLive = (state: Pick<RowState, "closed" | "expiresAt">, now: number) =>
+  !state.closed && (state.expiresAt === null || Date.parse(state.expiresAt) > now);
+const live = (row: AccessRow, now: number) => isLive(row.state, now);
+/** Open until now, and its day is over: nobody has anything from it. */
+export const ranOut = ({ createdAt }: Pick<AccessPlan, "createdAt">, change: RowChange) =>
+  change.before !== null && !change.before.closed && !isLive(change.before, Date.parse(createdAt));
 const isLifetimePurchase = (row: AccessRow) =>
   row.sourceType === PURCHASE && row.entitlementType === EVERYTHING_TYPE;
 const isLifetimeRole = (row: AccessRow) =>
@@ -254,9 +261,11 @@ const personSchema = z.strictObject({ userId: id, email: z.string() });
 const endedSchema = z.strictObject({
   status: z.enum(["canceled", "incomplete_expired"]),
   endedAt: z.iso.datetime().nullable(),
+  /** The end of the last period somebody paid for. Null: nobody ever paid. */
+  paidTo: z.iso.datetime().nullable(),
 });
 export type EndedPlan = z.infer<typeof endedSchema>;
-const planSchema = z.strictObject({
+const planShape = z.strictObject({
   format: z.literal(PLAN_FORMAT),
   createdAt: z.iso.datetime(),
   /** Every changed row carries it, so an undo finds out whether somebody changed it since. */
@@ -272,17 +281,24 @@ const planSchema = z.strictObject({
   oldPlan: number.optional(),
   stripe: endedSchema.optional(),
   /** Addresses in clear: this file is private, and someone has to read them. */
-  people: z.array(personSchema).min(1),
+  people: z.array(personSchema),
   /** Somebody has less afterwards. */
   takesAway: z.boolean(),
   /** What `--confirm` has to say then: the team's or plan's number, or this person's hash. */
   confirm: z.string().min(1),
   changes: z.array(changeSchema).min(1),
-  /** An undo opens a team again without these: blocked, banned or gone since. */
+  /** A row of their own stays closed when a team comes back: blocked, banned or gone since. */
   leftOut: z.array(personSchema),
-  /** What else gives this one person access, by its source. It stays as it is. */
+  /** For a plan that comes back: everybody who was on it and gets no access. Its shared row
+   * opens for whoever has a seat, but not for somebody who is blocked or gone. */
+  noAccess: z.array(personSchema).optional(),
+  /** What else gives these people access, by its source. It stays as it is. */
   alsoHas: z.array(z.string()),
+  /** The same for a plan, by person. Whoever isn't here has nothing else. */
+  keeps: z.array(z.strictObject({ userId: id, sources: z.array(z.string()).min(1) })).optional(),
 });
+/** Only a plan can be without people: a shared row, and nobody has a seat any more. */
+const planSchema = planShape.refine((plan) => plan.people.length > 0 || plan.oldPlan !== undefined);
 export type AccessPlan = z.infer<typeof planSchema>;
 export const planText = (plan: AccessPlan) => `${canonicalBridge(plan)}\n`;
 export const planSha256 = (plan: AccessPlan) => bridgeHash(planText(plan));
@@ -311,6 +327,8 @@ export type AccessReceipt = z.infer<typeof accessReceiptSchema>;
 export type Person = z.infer<typeof personSchema> & {
   /** Banned, erased, or with an address nobody can sign in with. */
   readonly unavailable: boolean;
+  /** By the old site. The new one doesn't ask, so a seat still gives them access. */
+  readonly banned: boolean;
   readonly blocked: boolean;
 };
 export type Facts = {
@@ -320,6 +338,15 @@ export type Facts = {
   readonly rows: readonly AccessRow[];
   /** For a plan that is to end: Stripe's word that it's over. */
   readonly ended: EndedPlan | null;
+  /** For a plan: who has a seat through which of its shared rows. */
+  readonly seated: readonly { readonly rowId: string; readonly userId: string }[];
+  /** For a plan: every open row that gives one of its people something. */
+  readonly opened: readonly {
+    readonly rowId: string;
+    readonly userId: string;
+    readonly source: string;
+    readonly expiresAt: string | null;
+  }[];
   /** For one person's seat on a company team: all rows of that team. */
   readonly team: readonly AccessRow[];
   /** What a seat on another team opens for them, by its source. */
@@ -436,7 +463,9 @@ function wanted(request: ChangeRequest, facts: Facts, draft: Draft): RowChange[]
   if (!whole && (PLANS as readonly string[]).includes(request.source)) {
     const { source, sourceId } = request;
     const known = facts.rows.some((row) => row.sourceType === source && row.sourceId === sourceId);
-    return known ? refuse("KEPT_BY_A_PLAN", { source, sourceId }) : refuse("NOTHING_OPEN");
+    return known
+      ? refuse("KEPT_BY_A_PLAN", { keptBy: { source, sourceId } })
+      : refuse("NOTHING_OPEN");
   }
   const rows = whole ? facts.rows : belongTogether(facts.rows, request.source, request.sourceId);
   const open = rows.filter((row) => !row.state.closed);
@@ -462,6 +491,12 @@ function wanted(request: ChangeRequest, facts: Facts, draft: Draft): RowChange[]
   return change(() => ({ expiresAt: ends }));
 }
 const QUARANTINE_TYPE = "egghead_legacy_pro_quarantine";
+const names = (sources: readonly string[]) =>
+  [...new Set(sources)].toSorted((a, b) => a.localeCompare(b));
+
+const listed = (person: Person) => ({ userId: person.userId, email: person.email });
+/** They can't sign in, so a seat gives them nothing. */
+const shutOut = (person: Person) => person.blocked || (person.unavailable && !person.banned);
 
 /** Judge the request on the facts, and say exactly which rows change to what. */
 export function draftPlan(
@@ -529,7 +564,10 @@ export function draftPlan(
       if (userId === null) return true;
       const person = facts.people.find((found) => found.userId === today);
       if (person && !person.blocked && !person.unavailable) return true;
-      leftOut.set(userId, person ?? { userId, email: "", blocked: false, unavailable: true });
+      leftOut.set(
+        userId,
+        person ?? { userId, email: "", blocked: false, banned: false, unavailable: true },
+      );
       return false;
     })
     .map(({ row, before, after }) => ({
@@ -548,6 +586,34 @@ export function draftPlan(
   const now = Date.parse(createdAt);
   const changed = new Set(changes.map((change) => change.row.id));
   const [person] = facts.people;
+  // On a plan, only whose access really changes: by a row of their own or by a seat, and not
+  // by a row whose day is over.
+  const given = changes.filter(({ before, after }) => {
+    const state = receipt ? after : before;
+    return state !== null && isLive(state, now);
+  });
+  const affected = facts.people.filter(
+    ({ userId }) =>
+      oldPlan === null ||
+      given.some(
+        ({ row }) =>
+          facts.rows.some((today) => today.id === row.id && today.userId === userId) ||
+          facts.seated.some((seat) => seat.rowId === row.id && seat.userId === userId),
+      ),
+  );
+  const people =
+    oldPlan === null
+      ? affected.filter(({ userId }) => !leftOut.has(userId))
+      : affected.filter((who) => !receipt || !shutOut(who));
+  const keeps = people.flatMap(({ userId }) => {
+    const sources = facts.opened.filter(
+      (row) =>
+        row.userId === userId &&
+        !changed.has(row.rowId) &&
+        isLive({ closed: false, expiresAt: row.expiresAt }, now),
+    );
+    return sources.length === 0 ? [] : [{ userId, sources: names(sources.map((s) => s.source)) }];
+  });
   return {
     format: PLAN_FORMAT,
     ...draft,
@@ -557,26 +623,28 @@ export function draftPlan(
     companyTeam,
     ...(oldPlan === null ? {} : { oldPlan }),
     ...(oldPlan === null || receipt || !facts.ended ? {} : { stripe: facts.ended }),
-    people: facts.people
-      .filter(({ userId }) => !leftOut.has(userId))
-      .map(({ userId, email: address }) => ({ userId, email: address })),
-    leftOut: [...leftOut.values()].map(({ userId, email: address }) => ({
-      userId,
-      email: address,
-    })),
+    people: people.map(listed),
+    leftOut: [...leftOut.values()].map(listed),
+    ...(oldPlan === null || !receipt
+      ? {}
+      : {
+          noAccess: facts.people
+            .filter((who) => !people.includes(who))
+            .filter((who) => leftOut.has(who.userId) || affected.includes(who))
+            .map(listed),
+        }),
     takesAway: changes.some(less),
     confirm: whole ?? personHash(person?.userId ?? refuse("PERSON_NOT_FOUND")),
     changes,
     alsoHas:
       whole === null
-        ? [
-            ...new Set([
-              ...facts.rows
-                .filter((row) => live(row, now) && !changed.has(row.id))
-                .map((row) => row.sourceType),
-              ...facts.seats.map((seat) => seat.source),
-            ]),
-          ].toSorted((a, b) => a.localeCompare(b))
-        : [],
+        ? names([
+            ...facts.rows
+              .filter((row) => live(row, now) && !changed.has(row.id))
+              .map((row) => row.sourceType),
+            ...facts.seats.map((seat) => seat.source),
+          ])
+        : names(keeps.flatMap(({ sources }) => sources)),
+    ...(oldPlan === null ? {} : { keeps }),
   };
 }

@@ -273,12 +273,13 @@ export const usersBy = (db: Connection, column: "id" | "email", value: string, l
     [value],
   );
 
+export const isBanned = (user: User) =>
+  user.role === "banned" || [true, "true", 1, "1"].some((flag) => flag === user.fields["isBanned"]);
 /** Banned, erased, or with an address nobody can sign in with. */
 export function cannotSignIn(user: User) {
   const canonical = parseBetaAuthEmail(user.email);
   return (
-    user.role === "banned" ||
-    [true, "true", 1, "1"].some((flag) => flag === user.fields["isBanned"]) ||
+    isBanned(user) ||
     isErasureSentinelUser(user) ||
     !canonical.success ||
     canonical.data !== user.email

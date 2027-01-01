@@ -26,6 +26,7 @@ import {
   isOver,
   OLD_PLAN,
   parsePlanText,
+  ranOut,
   PLAN_MAX_AGE_MS,
   planSha256,
   planText,
@@ -49,8 +50,7 @@ import {
   type ChangeDeps,
 } from "./member-email-change";
 import { EmailChangeRefused } from "./member-email-change-model";
-import { liveBilling } from "./member-email-change-read";
-import { cannotSignIn, isBlocked, json, select, usersBy } from "./old-team-member";
+import { cannotSignIn, isBanned, isBlocked, json, select, usersBy } from "./old-team-member";
 import { sameAddress } from "./old-team-member-model";
 
 const HELP =
@@ -70,7 +70,66 @@ const mapped = (db: Connection, plan: string) =>
     [plan],
   );
 
-const failed = () => refuse("STRIPE_FAILED");
+/** Somebody could look at Stripe and see nothing. Anything else may be over in a minute. */
+const failed = (error: unknown) =>
+  refuse(
+    z.object({ code: z.literal("resource_missing") }).safeParse(error).success
+      ? "STRIPE_UNCLEAR"
+      : "STRIPE_FAILED",
+  );
+const isOverAtStripe = (plan: { status: string; ended_at: number | null }) =>
+  plan.status === "incomplete_expired" ||
+  (plan.status === "canceled" &&
+    typeof plan.ended_at === "number" &&
+    plan.ended_at * 1000 <= Date.now());
+
+/** The Stripe customers we know of everybody with a row or a seat on this plan, and of the
+ * team's owner. Somebody may have bought again under another customer than the plan's. */
+async function customersOf(db: Connection, plan: string) {
+  const people = await select(
+    db,
+    z.object({ userId: z.string() }),
+    `SELECT userId FROM egghead_Entitlement
+     WHERE sourceType = ? AND sourceId = ? AND deletedAt IS NULL AND userId IS NOT NULL
+     UNION
+     SELECT m.userId FROM egghead_Entitlement g
+     JOIN egghead_OrganizationMembership m ON m.organizationId = g.organizationId
+     WHERE g.sourceType = ? AND g.sourceId = ? AND g.deletedAt IS NULL
+       AND 'true' IN (JSON_UNQUOTE(JSON_EXTRACT(m.fields, '$.hasAccountMemberRole')),
+         JSON_UNQUOTE(JSON_EXTRACT(m.fields, '$.hasAccountOwnerRole')))`,
+    [OLD_PLAN, plan, OLD_PLAN, plan],
+  );
+  if (people.length === 0) return [];
+  const customers = await select(
+    db,
+    z.object({ id: z.string() }),
+    `SELECT identifier AS id FROM egghead_MerchantCustomer
+     WHERE userId IN (${marks(people)}) ORDER BY identifier`,
+    people.map(({ userId }) => userId),
+  );
+  return customers.map((customer) => customer.id);
+}
+
+/** The end of the last period that was paid for, in seconds. Stripe lists the newest first, so
+ * one page reaches every period that could still run. */
+async function paidUntil(stripe: ChangeDeps["stripe"], plan: string) {
+  const paid = await stripe.invoices
+    .list({ subscription: plan, status: "paid", limit: 100 })
+    .catch(failed);
+  const lines = await mapInOrder(
+    // A trial or a free period is a paid invoice, too, over nothing.
+    paid.data.filter((invoice) => invoice.total > 0),
+    async (invoice) => {
+      const all = invoice.lines.has_more
+        ? await stripe.invoices.listLineItems(invoice.id, { limit: 100 }).catch(failed)
+        : invoice.lines;
+      return all.has_more ? refuse("STRIPE_UNCLEAR") : all.data;
+    },
+  );
+  const ends = lines.flat().map((line) => line.period.end);
+  return ends.length > 0 ? Math.max(...ends) : null;
+}
+
 /** The plan's id at Stripe with its word that the plan is over, or a refusal. Null if the
  * request isn't about that. An undo puts back what was there, whatever Stripe says. */
 async function askStripe(deps: Deps, request: AccessRequest, receipt: AccessReceipt | null) {
@@ -83,16 +142,26 @@ async function askStripe(deps: Deps, request: AccessRequest, receipt: AccessRece
   if (found.id !== plan.id || found.livemode !== deps.live) return refuse("STRIPE_UNCLEAR");
   const { status, ended_at: endedAt } = found;
   if (status !== "canceled" && status !== "incomplete_expired") return refuse("PLAN_STILL_RUNS");
-  if (status === "canceled" && !(typeof endedAt === "number" && endedAt * 1000 <= Date.now()))
-    return refuse("STRIPE_UNCLEAR");
+  if (!isOverAtStripe(found)) return refuse("STRIPE_UNCLEAR");
+  const paid = await paidUntil(stripe, plan.id);
+  const paidTo = paid === null ? null : new Date(paid * 1000).toISOString();
+  if (paid !== null && paid * 1000 > Date.now())
+    return refuse("PAID_FOR_LONGER", { paidTo: new Date(paid * 1000).toISOString().slice(0, 10) });
   // They may have bought again, and the old site never noted which plan their access is for.
+  // So any plan counts, also one we don't recognize.
   const customer = typeof found.customer === "string" ? found.customer : found.customer.id;
-  const running = await liveBilling(stripe, customer).catch(failed);
-  if (running === null) return refuse("STRIPE_UNCLEAR");
-  if (running.length > 0) return refuse("ANOTHER_PLAN_RUNS");
+  const known = await customersOf(deps.db, request.oldPlan);
+  await mapInOrder([...new Set([customer, ...known])], async (one) => {
+    const plans = await stripe.subscriptions
+      .list({ customer: one, status: "all", limit: 100 })
+      .catch(failed);
+    if (!plans.data.every(isOverAtStripe)) refuse("ANOTHER_PLAN_RUNS");
+    if (plans.has_more) refuse("STRIPE_UNCLEAR");
+  });
   const ended: EndedPlan = {
     status,
     endedAt: typeof endedAt === "number" ? new Date(endedAt * 1000).toISOString() : null,
+    paidTo,
   };
   return { id: plan.id, ended };
 }
@@ -157,17 +226,49 @@ const teamRows = async (db: Connection, team: string, lock: boolean) => [
 /** An old plan's own row, and one for everybody with a seat on it. */
 const planRows = (db: Connection, plan: string, lock: boolean) =>
   readRows(db, "sourceType = ? AND sourceId = ?", [OLD_PLAN, plan], lock);
-/** Who has access through the plan's own row, with or without one of theirs. */
-const seatedOn = (db: Connection, plan: string) =>
-  select(
-    db,
-    z.object({ userId: z.string() }),
-    `SELECT DISTINCT m.userId FROM egghead_Entitlement g
-     JOIN egghead_OrganizationMembership m ON m.organizationId = g.organizationId
-     WHERE g.sourceType = ? AND g.sourceId = ?
-       AND JSON_UNQUOTE(JSON_EXTRACT(m.fields, '$.hasAccountMemberRole')) = 'true'`,
-    [OLD_PLAN, plan],
-  );
+const marks = (values: readonly unknown[]) => values.map(() => "?").join(", ");
+/** Who has access through a shared row of a plan, with or without a row of their own. */
+const seatedOn = async (db: Connection, rows: readonly string[]) =>
+  rows.length === 0
+    ? []
+    : select(
+        db,
+        z.object({ rowId: z.string(), userId: z.string() }),
+        `SELECT DISTINCT g.id AS rowId, m.userId AS userId FROM egghead_Entitlement g
+         JOIN egghead_OrganizationMembership m ON m.organizationId = g.organizationId
+         WHERE g.id IN (${marks(rows)})
+           AND JSON_UNQUOTE(JSON_EXTRACT(m.fields, '$.hasAccountMemberRole')) = 'true'
+         ORDER BY rowId, userId`,
+        rows,
+      );
+/** Every open row that gives one of these people something, as the access rule counts them. */
+const openFor = async (db: Connection, people: readonly string[]) =>
+  people.length === 0
+    ? []
+    : select(
+        db,
+        z
+          .object({
+            rowId: z.string(),
+            userId: z.string(),
+            source: z.string(),
+            ends: z.coerce.number().nullable(),
+          })
+          .transform(({ ends, ...row }) => ({
+            ...row,
+            expiresAt: ends === null ? null : new Date(ends).toISOString(),
+          })),
+        `SELECT id AS rowId, userId, sourceType AS source,
+           ROUND(UNIX_TIMESTAMP(expiresAt) * 1000) AS ends
+         FROM egghead_Entitlement WHERE userId IN (${marks(people)}) AND deletedAt IS NULL
+         UNION
+         SELECT g.id, m.userId, g.sourceType, ROUND(UNIX_TIMESTAMP(g.expiresAt) * 1000)
+         FROM egghead_OrganizationMembership m
+         JOIN egghead_Entitlement g ON g.organizationId = m.organizationId
+         WHERE m.userId IN (${marks(people)}) AND g.deletedAt IS NULL
+           AND JSON_UNQUOTE(JSON_EXTRACT(m.fields, '$.hasAccountMemberRole')) = 'true'`,
+        [...people, ...people],
+      );
 
 type Who = { readonly userId: string } | { readonly email: string };
 async function readUser(db: Connection, who: Who, lock: boolean) {
@@ -189,6 +290,7 @@ const personOf = async (
   userId: user.id,
   email: user.email,
   unavailable: cannotSignIn(user),
+  banned: isBanned(user),
   blocked: await isBlocked(db, user.email),
 });
 
@@ -248,7 +350,8 @@ async function readFacts(
     // Everybody whose access changes. An undo is about the rows its change closed.
     const ours = new Set(receipt?.plan.changes.map((one) => one.row.id));
     const theirs = rows.filter((row) => (receipt ? ours.has(row.id) : !row.state.closed));
-    const seated = plan === null ? [] : await seatedOn(db, plan);
+    const shared = theirs.filter((row) => row.userId === null).map((row) => row.id);
+    const seated = plan === null ? [] : await seatedOn(db, shared);
     const ids = [...new Set([...theirs, ...seated].flatMap((row) => row.userId ?? []))];
     // Stripe was asked about the plan that this number meant then.
     if (asked && plan !== null) {
@@ -259,10 +362,13 @@ async function readFacts(
       ids.toSorted((a, b) => a.localeCompare(b)),
       async (userId): Promise<Person> => {
         const [user] = await usersBy(db, "id", userId, false);
-        return user ? personOf(db, user) : { userId, email: "", unavailable: true, blocked: false };
+        return user
+          ? personOf(db, user)
+          : { userId, email: "", unavailable: true, banned: false, blocked: false };
       },
     );
-    return { people, rows, ended, team: [], seats: [], courseExists: false };
+    const opened = plan === null ? [] : await openFor(db, ids);
+    return { people, rows, ended, seated, opened, team: [], seats: [], courseExists: false };
   }
   // An undo goes by the account: the address may have changed since.
   const [before] = receipt?.plan.people ?? [];
@@ -275,6 +381,8 @@ async function readFacts(
     people: [await personOf(db, user)],
     rows,
     ended,
+    seated: [],
+    opened: [],
     team,
     seats: await readSeats(db, user.id),
     courseExists:
@@ -391,12 +499,19 @@ const report = (plan: AccessPlan) => ({
   takesAway: plan.takesAway,
   confirm: plan.confirm,
   people: plan.people.length,
+  // The rows change all the same, and somebody should know that the list is empty.
+  ...(plan.people.length === 0 ? { nobodyListed: true } : {}),
   leftOut: plan.leftOut.length,
-  rows: plan.changes.map(({ row, before, after }) => ({
-    source: row.sourceType,
-    from: before === null ? "none" : before.closed ? "closed" : (before.expiresAt ?? "no end"),
-    to: after.closed ? "closed" : (after.expiresAt ?? "no end"),
-  })),
+  ...(plan.noAccess ? { noAccess: plan.noAccess.length } : {}),
+  rows: plan.changes.map((one) => {
+    const { row, before, after } = one;
+    return {
+      source: row.sourceType,
+      from: before === null ? "none" : before.closed ? "closed" : (before.expiresAt ?? "no end"),
+      to: after.closed ? "closed" : (after.expiresAt ?? "no end"),
+      ...(ranOut(plan, one) ? { ranOut: true } : {}),
+    };
+  }),
   alsoHas: plan.alsoHas,
 });
 
@@ -506,10 +621,8 @@ export async function printMemberAccess(
         : error instanceof EmailChangeRefused
           ? error.codes
           : ["UNEXPECTED_FAILURE"];
-    const keptBy = error instanceof AccessRefused ? error.keptBy : null;
-    console.error(
-      JSON.stringify({ event: "member_access_refused", codes, ...(keptBy ? { keptBy } : {}) }),
-    );
+    const detail = error instanceof AccessRefused ? error.detail : {};
+    console.error(JSON.stringify({ event: "member_access_refused", codes, ...detail }));
     if (codes.includes("INPUT_INVALID")) console.error(HELP);
     return 1;
   }

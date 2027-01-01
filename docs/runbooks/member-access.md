@@ -29,7 +29,8 @@ It changes one person, one company team or one plan per run. There is no list an
 - **`end`** closes the access at once. It closes everything that stands for the same thing: a
   purchase with the rows it got when courses were merged, and a lifetime membership with the
   role that came with it. If it can't tell what belongs together, it stops. For a plan, it
-  closes the access of everybody on it, and only if Stripe says that the plan is over.
+  closes the access of everybody on it, and only if Stripe says that the plan is over and
+  nobody has paid for longer.
 - **`move`** changes the last day.
 - **`give`** opens everything, one course, or a place on a company team.
 
@@ -48,7 +49,7 @@ open again what was closed here, and take away a day that was set here. Its dry 
   history: `EGGHEAD_RUNTIME`, `DATABASE_URL` and `EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY`.
   `EGGHEAD_DB_READ_ONLY` must be unset or empty for an apply.
 - To end a plan, and only then, `STRIPE_SECRET_TOKEN` in the same way. A key that can only
-  read subscriptions is enough. The dry run needs it, and so does the apply.
+  read subscriptions and invoices is enough. The dry run needs it, and so does the apply.
 - A new private folder for each attempt, on durable storage outside the repository. Its
   mode is 0700, and every file in it is 0600:
 
@@ -113,8 +114,14 @@ number for `oldPlan`.
    - **To end a whole team, name the team, not its people one by one.** Once the last one is
      off, the script takes the team for ended, and no single person can be put back.
    - **`oldPlan` ends the plan for everybody on it.** The script asks Stripe, in the dry run
-     and again before it changes anything. It goes on only if Stripe has the plan as
-     `canceled` or `incomplete_expired`, and the customer has no other egghead plan running.
+     and again before it changes anything. It goes on only if all of this is true:
+     - Stripe has the plan as `canceled` or `incomplete_expired`.
+     - The last period that was paid for is over.
+     - No plan of any kind still runs for the plan's customer, or for any other customer that
+       we know belongs to the owner or to somebody on the plan.
+   - **Before you apply an `oldPlan` request, have Support look in Stripe for the addresses**
+     of the owner and of everybody in `people`. They may have bought again under a customer
+     that we don't know of. If a plan runs there, stop.
    - **`paidTo` is the day the team has paid to, by Stripe.** The script adds the usual 30
      days of grace. `lastDay` gets nothing on top.
    - They have access until the end of `lastDay`, in UTC. `"none"` means it never ends.
@@ -133,11 +140,17 @@ number for `oldPlan`.
    wrong person or team.
    - `people` has the address of everybody whose access changes.
    - `changes` has each row before and after. For a purchase, check the course numbers.
-   - For a plan, `stripe` has what Stripe said: the status, and when the plan ended.
+   - For a plan, `stripe` has what Stripe said: the status, when the plan ended, and the end
+     of the last period that was paid for. `people` has whoever loses access, so not an owner
+     without a seat. `keeps` says, by person, what else gives them access.
    - `takesAway` says whether somebody has less afterwards.
-   - `leftOut` has the people an undo leaves without access. See [Undo](#undo).
-   - `alsoHas` says what else gives this person access. When you end something and it isn't
-     empty, they may still have access afterwards. Tell Support.
+   - `leftOut` and `noAccess` are about an undo. See [Undo](#undo).
+   - `alsoHas` says what else gives this person access, or anybody on this plan. When you end
+     something and it isn't empty, they may still have access afterwards. Tell Support. For a
+     company team it isn't looked at, and is always empty.
+   - In the output, `"ranOut": true` marks a row whose last day was over already. It closes
+     too, but nobody loses anything by it. `"nobodyListed": true` means that the plan's row
+     changes and nobody has a seat on it.
 
 4. Apply that exact plan, within 24 hours of the dry run. If `takesAway` is `true`, name the
    person, team or plan again: `confirm` from the dry run, which is the person's hash, or the
@@ -168,8 +181,17 @@ It puts every row back as it was. Access it gave is closed. Somebody who comes b
 company team gets the day the team has by now. It doesn't ask Stripe, so it opens a plan's
 access again although the plan is over.
 
-When a whole team or plan comes back, somebody who was blocked, banned or erased since stays without
-access. The dry run prints how many as `leftOut`, and `plan.json` lists them.
+When a whole team comes back, somebody who was blocked, banned or erased since stays without
+access. Their own row stays closed: the dry run prints how many as `leftOut`, and `plan.json`
+lists them.
+
+**A plan also has one shared row, for whoever has a seat on it. That one always comes back.**
+
+- Somebody who was blocked or erased gets nothing from it, because they can't sign in.
+  `noAccess` lists them.
+- A ban from the old site doesn't count on this one. So somebody banned who still has a seat
+  gets access back, and is in `people`. If that's wrong, take them off the team with
+  [`pnpm old-team:member`](old-team-member.md).
 
 Make a new private folder, keep the old one, and do a dry run:
 
@@ -210,31 +232,32 @@ list.
 
 ## Refusals
 
-| Code                                                                   | What to do                                                                                                                                                                          |
-| ---------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `KEPT_BY_A_PLAN`                                                       | A plan gives this access, and `keptBy` names it. Change or cancel it in Stripe.                                                                                                     |
-| `NOTHING_OPEN`                                                         | Nothing open with this `source` and `sourceId`. Use `look`, and check the address.                                                                                                  |
-| `PLAN_STILL_RUNS`                                                      | Stripe doesn't have this plan as over. Cancel it there, or wait until it has ended.                                                                                                 |
-| `ANOTHER_PLAN_RUNS`                                                    | The same customer has another egghead plan that isn't over. Find out which one their access belongs to.                                                                             |
-| `STRIPE_UNCLEAR`                                                       | We have no Stripe plan for this number, as with gifts and invoices by hand, or Stripe's answer doesn't fit. A person has to look at the plan in Stripe.                             |
-| `STRIPE_FAILED`                                                        | Stripe didn't answer, or the key may not read subscriptions. Run the same command again.                                                                                            |
-| `SEVERAL_PURCHASES`                                                    | They have more than one lifetime purchase, open or named here, and one role for all of them. A person has to decide.                                                                |
-| `RECORDS_DISAGREE`                                                     | The rows don't fit together: one half is closed already, a row names another purchase, or people on one team have different last days. A person has to look, with `look`.           |
-| `MOVE_THE_WHOLE_TEAM`                                                  | Everybody on a company team has the same last day. Name the team, not the person.                                                                                                   |
-| `TEAM_NOT_FOUND`                                                       | No open access from a company team with this number.                                                                                                                                |
-| `COURSE_NOT_FOUND`                                                     | No published course has this number.                                                                                                                                                |
-| `ALREADY_HAS_ACCESS`                                                   | They have this already, for at least as long.                                                                                                                                       |
-| `NOTHING_TO_CHANGE`                                                    | It has this last day already.                                                                                                                                                       |
-| `DATE_UNUSABLE`                                                        | The day is over, or later than January 16, 2038, which the database can't store. To take access away, use `end`.                                                                    |
-| `PERSON_NOT_FOUND`                                                     | No account here has this address. Ask Support for the address they sign in with.                                                                                                    |
-| `PERSON_BLOCKED`                                                       | Their account was deleted at their request, or they asked us never to write. A later last day counts as giving, too. Don't work around it. Support asks a person who may lift that. |
-| `PERSON_UNAVAILABLE`                                                   | Their account is banned or erased, or nobody can sign in with this address.                                                                                                         |
-| `CONFIRMATION_MISSING`                                                 | Somebody would lose access. Read `plan.json` again, then name the person, team or plan with `--confirm`.                                                                            |
-| `TRY_AGAIN`, `COMMIT_UNKNOWN`, `UNEXPECTED_FAILURE`                    | Run the same command again. If it repeats, a person has to look.                                                                                                                    |
-| `PLAN_EXPIRED`                                                         | The dry run is over 24 hours old. Do a new one in a new folder.                                                                                                                     |
-| `PLAN_MISMATCH`                                                        | The files or `--expect-plan` are wrong, or something changed since the dry run. Check the files against `dry-run.txt`, then do a new dry run in a new folder.                       |
-| `CHANGED_SINCE`                                                        | See [Undo](#undo).                                                                                                                                                                  |
-| `APPROVAL_REQUIRED`, `WRONG_DATABASE`, `KEY_MISMATCH`, `INPUT_INVALID` | The command, its files or its credentials are wrong. This run wrote nothing.                                                                                                        |
+| Code                                                                   | What to do                                                                                                                                                                                   |
+| ---------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `KEPT_BY_A_PLAN`                                                       | A plan gives this access, and `keptBy` names it. Change or cancel it in Stripe.                                                                                                              |
+| `NOTHING_OPEN`                                                         | Nothing open with this `source` and `sourceId`. Use `look`, and check the address.                                                                                                           |
+| `PLAN_STILL_RUNS`                                                      | Stripe doesn't have this plan as over. Cancel it there, or wait until it has ended.                                                                                                          |
+| `ANOTHER_PLAN_RUNS`                                                    | A plan still runs for the same customer, or for another customer of the owner or of somebody on the plan. It doesn't have to be ours or for this team. A person has to look at it in Stripe. |
+| `PAID_FOR_LONGER`                                                      | The plan is over, but somebody paid for a period that isn't: `paidTo` says when that one ends. Wait until then. A refund doesn't change this answer.                                         |
+| `STRIPE_UNCLEAR`                                                       | We have no Stripe plan for this number, as with gifts and invoices by hand, or Stripe's answer doesn't fit. A person has to look at the plan in Stripe.                                      |
+| `STRIPE_FAILED`                                                        | Stripe didn't answer, or the key may not read subscriptions. Run the same command again.                                                                                                     |
+| `SEVERAL_PURCHASES`                                                    | They have more than one lifetime purchase, open or named here, and one role for all of them. A person has to decide.                                                                         |
+| `RECORDS_DISAGREE`                                                     | The rows don't fit together: one half is closed already, a row names another purchase, or people on one team have different last days. A person has to look, with `look`.                    |
+| `MOVE_THE_WHOLE_TEAM`                                                  | Everybody on a company team has the same last day. Name the team, not the person.                                                                                                            |
+| `TEAM_NOT_FOUND`                                                       | No open access from a company team with this number.                                                                                                                                         |
+| `COURSE_NOT_FOUND`                                                     | No published course has this number.                                                                                                                                                         |
+| `ALREADY_HAS_ACCESS`                                                   | They have this already, for at least as long.                                                                                                                                                |
+| `NOTHING_TO_CHANGE`                                                    | It has this last day already.                                                                                                                                                                |
+| `DATE_UNUSABLE`                                                        | The day is over, or later than January 16, 2038, which the database can't store. To take access away, use `end`.                                                                             |
+| `PERSON_NOT_FOUND`                                                     | No account here has this address. Ask Support for the address they sign in with.                                                                                                             |
+| `PERSON_BLOCKED`                                                       | Their account was deleted at their request, or they asked us never to write. A later last day counts as giving, too. Don't work around it. Support asks a person who may lift that.          |
+| `PERSON_UNAVAILABLE`                                                   | Their account is banned or erased, or nobody can sign in with this address.                                                                                                                  |
+| `CONFIRMATION_MISSING`                                                 | Somebody would lose access. Read `plan.json` again, then name the person, team or plan with `--confirm`.                                                                                     |
+| `TRY_AGAIN`, `COMMIT_UNKNOWN`, `UNEXPECTED_FAILURE`                    | Run the same command again. If it repeats, a person has to look.                                                                                                                             |
+| `PLAN_EXPIRED`                                                         | The dry run is over 24 hours old. Do a new one in a new folder.                                                                                                                              |
+| `PLAN_MISMATCH`                                                        | The files or `--expect-plan` are wrong, or something changed since the dry run. Check the files against `dry-run.txt`, then do a new dry run in a new folder.                                |
+| `CHANGED_SINCE`                                                        | See [Undo](#undo).                                                                                                                                                                           |
+| `APPROVAL_REQUIRED`, `WRONG_DATABASE`, `KEY_MISMATCH`, `INPUT_INVALID` | The command, its files or its credentials are wrong. This run wrote nothing.                                                                                                                 |
 
 ## Prove it once in production
 
