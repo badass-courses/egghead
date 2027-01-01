@@ -10,7 +10,7 @@ import {
   stripeSubscriptionCheckoutSessionComplete,
 } from "../apps/web/src/inngest/stripe-subscription";
 import { isLockConflict } from "../apps/web/src/subscriptions/store";
-import { emit, fixture, http, runCli } from "./fixtures/erasure-cb/cli-fixture";
+import { emit, fixture, http, runCli, WITNESS_EVENT } from "./fixtures/erasure-cb/cli-fixture";
 import {
   RENEWED,
   ballastTable,
@@ -33,7 +33,10 @@ import {
 const SKIPPED_ERASED_PLAN = { status: "skipped", reason: "incomplete-subscription-row" };
 const grantLedger = async (f: Fixture) => [
   await count(f, "SELECT COUNT(*) AS n FROM GrantEventClaim"),
-  await count(f, "SELECT COUNT(*) AS n FROM GrantEventReceipt"),
+  await count(
+    f,
+    `SELECT COUNT(*) AS n FROM GrantEventReceipt WHERE stripeEventId <> '${WITNESS_EVENT}'`,
+  ),
 ];
 void test("a grant event MySQL stops in a deadlock answers 503, leaves nothing behind, and is redelivered", async () =>
   fixture(async (f) => {
