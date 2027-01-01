@@ -218,7 +218,7 @@ The deleted person can go only when:
 - every row of the account on the new site has its own user id, and no other Rails account has the address.
 - every newer Rails account was created after the **first** logged start, `firstDeletionStartedAt`. One that is older, can't be dated or isn't named holds as `newer_account_unclear`. So does a deletion without a logged start.
 
-**A payment from before the deletion** still holds the person, unless every newer account was never used. The old site makes an account as soon as somebody asks for a sign-in link, also if nobody ever clicks it. Such an account doesn't show that anybody came back. The export says so for each newer account (`neverUsed`). It is only true when Rails has all of this:
+**A payment from before the deletion** still holds the person, unless every newer account was never used. The old site makes an account as soon as somebody asks for a sign-in link, also if nobody ever clicks it. Such an account doesn't show that anybody came back. It was decided on December 31, 2026 that asking for a link without ever clicking it doesn't count as coming back. The export says so for each newer account (`neverUsed`). It is only true when Rails has all of this:
 
 - no sign-in at all: the count is 0, and no sign-in or confirmation has a time
 - the mark `unverified_email`, which the request sets and only the link takes away
