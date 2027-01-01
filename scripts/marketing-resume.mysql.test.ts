@@ -69,6 +69,7 @@ const run = async (...args: string[]) => {
       plan: z.string().optional(),
       code: z.string().optional(),
       changed: z.number().optional(),
+      byHand: z.number().optional(),
     })
     .parse(JSON.parse(logged));
   return { exit, ...result };
@@ -172,14 +173,101 @@ void test("a plan never writes, readback is private, and undo restores the same 
   assert.equal((await run("--undo")).code, "NOTHING_TO_CHANGE");
 });
 
-void test("a verified contact without an account can end a contact stop, with unknown choices held", async () => {
-  await pool.query(
-    "DELETE FROM egghead_User; DELETE FROM egghead_MarketingOptOut WHERE eventKey='page'; DELETE FROM egghead_MarketingSavedChoice",
-  );
-  await input({ contactId: contact, userId: undefined });
+async function throughReadback() {
   const digest = await plan();
-  assert.equal((await apply(digest)).changed, 1);
-  assert.equal((await verify(digest)).code, "CHOICES_UNKNOWN");
+  const output = join(dir, randomUUID());
+  assert.equal((await apply(digest)).exit, 0);
+  const result = await verify(digest, output);
+  assert.equal(result.exit, 0, result.code);
+  const guide: unknown = JSON.parse(await readFile(output, "utf8"));
+  return guide;
+}
+
+for (const account of [true, false]) {
+  for (const source of ["import", "page without choices", "page with choices"]) {
+    void test(source + " through readback, account " + account, async () => {
+      if (!account) {
+        await pool.query(
+          "DELETE FROM egghead_User; DELETE FROM egghead_MarketingOptOut WHERE id IN ('account','mailbox'); UPDATE egghead_MarketingOptOut SET eventKey='separate' WHERE id='profile'; UPDATE egghead_MarketingSavedChoice SET refusalId='contact'",
+        );
+        await input({ userId: undefined, contactId: contact });
+      }
+      if (source === "import")
+        await pool.query(
+          "UPDATE egghead_MarketingOptOut SET source='customerio',deliveredAt=NULL WHERE kind<>'key'",
+        );
+      if (source !== "page with choices")
+        await pool.query("DELETE FROM egghead_MarketingSavedChoice");
+      const before = await rows();
+      const preview = await run();
+      assert.deepEqual(await rows(), before);
+      assert.deepEqual(await throughReadback(), {
+        profiles: [
+          {
+            cioId: profile,
+            unsubscribed: false,
+            choices: source === "page with choices" ? choices : "leave as they are",
+            ...(source === "page without choices"
+              ? { refusalIds: [account ? "account" : "contact"] }
+              : {}),
+          },
+        ],
+      });
+      assert.equal(preview.byHand, account ? 0 : 2);
+      assert.deepEqual(
+        (await rows()).filter((r) => !r.endedAt).map((r) => r.id),
+        ["bystander"],
+      );
+    });
+  }
+}
+
+void test("a verified empty search needs neither contact nor profile", async () => {
+  await pool.query(
+    "UPDATE egghead_User SET legacyContactId=NULL; DELETE FROM egghead_MarketingOptOut WHERE kind IN ('contact','cio'); DELETE FROM egghead_MarketingSavedChoice",
+  );
+  await input({ contacts: [], profiles: [] });
+  assert.equal((await run()).byHand, 0);
+  assert.deepEqual(await throughReadback(), { profiles: [] });
+  assert.ok((await rows()).every((r) => r.endReason === "support"));
+});
+
+void test("an import with only a contact and no local account requires a second check", async () => {
+  await pool.query(
+    "DELETE FROM egghead_User; DELETE FROM egghead_MarketingOptOut WHERE eventKey='page'; DELETE FROM egghead_MarketingSavedChoice; UPDATE egghead_MarketingOptOut SET source='customerio',deliveredAt=NULL WHERE id='contact'",
+  );
+  await input({ userId: undefined, contactId: contact });
+  assert.equal((await run()).byHand, 1);
+  assert.deepEqual(await throughReadback(), {
+    profiles: [{ cioId: profile, unsubscribed: false, choices: "leave as they are" }],
+  });
+});
+
+void test("readback requires every planned row to have ended", async () => {
+  const digest = await plan();
+  assert.equal((await apply(digest)).changed, 4);
+  await pool.query(
+    "UPDATE egghead_MarketingOptOut SET endedAt=NULL,endReason=NULL,endingKey=NULL WHERE id='mailbox'",
+  );
+  assert.notEqual((await verify(digest)).exit, 0);
+});
+
+void test("a later request never reuses a previous cycle's choices", async () => {
+  await pool.query(
+    "UPDATE egghead_MarketingOptOut SET endedAt=refusedAt,endReason='support',endingKey='earlier' WHERE eventKey='page'",
+  );
+  assert.deepEqual(await throughReadback(), {
+    profiles: [{ cioId: profile, choices: "ask the person" }],
+  });
+});
+
+void test("age is checked for a request but never prevents undo", async (t) => {
+  const before = await rows();
+  assert.equal((await apply(await plan())).changed, 4);
+  t.mock.method(Date, "now", () => now + 31 * 86400000);
+  assert.equal((await run()).code, "REQUEST_TIME");
+  assert.equal((await apply(await plan("--undo"), "--undo")).changed, 4);
+  assert.deepEqual(await rows(), before);
 });
 
 for (const delta of [0, 1]) {
@@ -200,11 +288,9 @@ for (const delta of [0, 1]) {
     } finally {
       await other.end();
     }
-    assert.equal((await apply(digest)).code, "PLAN_CHANGED");
+    assert.equal((await apply(digest)).code, "NEWER_REFUSAL");
     assert.ok((await rows()).every((r) => !r.endedAt));
-    const fresh = await plan();
-    assert.equal((await apply(fresh)).changed, 4);
-    assert.equal((await verify(fresh)).code, "NEWER_REFUSAL");
+    assert.equal((await run()).code, "NEWER_REFUSAL");
     assert.equal((await rows()).find((r) => r.id === "new")?.endedAt, null);
   });
 }
@@ -299,15 +385,20 @@ for (const [name, change] of Object.entries({
     assert.deepEqual(await rows(), before);
   });
 
-void test("readback with an unrecognized setting offers no provider changes", async () => {
+void test("unrecognized settings stop preview and apply before any local change", async () => {
+  const digest = await plan();
   await pool.execute("UPDATE egghead_MarketingSavedChoice SET choices=?", [
     JSON.stringify({ ...choices, other: true }),
   ]);
-  const digest = await plan();
-  assert.equal((await apply(digest)).changed, 4);
-  const path = join(dir, randomUUID());
-  assert.equal((await verify(digest, path)).code, "CHOICES_UNKNOWN");
-  await assert.rejects(stat(path), { code: "ENOENT" });
+  assert.equal((await run()).code, "CHOICES_UNKNOWN");
+  assert.notEqual((await apply(digest)).exit, 0);
+  assert.ok((await rows()).every((r) => !r.endedAt));
+});
+
+void test("a preference saved for a different event stops preview", async () => {
+  await pool.query("UPDATE egghead_MarketingSavedChoice SET refusalId='contact'");
+  assert.equal((await run()).code, "CHOICES_UNKNOWN");
+  assert.ok((await rows()).every((r) => !r.endedAt));
 });
 
 void test("a new older refusal, even on another connection, needs a fresh plan", async () => {
@@ -351,10 +442,10 @@ void test("a plan cannot be used with the site's list login or a different datab
 
 void test("a signup copy alone cannot prove the contact belongs to this member", async () => {
   await pool.query(
-    "UPDATE egghead_User SET legacyContactId=NULL; UPDATE egghead_MarketingOptOut SET originalId='contact',eventKey='separate' WHERE id='account'",
+    "UPDATE egghead_User SET legacyContactId=NULL; DELETE FROM egghead_MarketingSavedChoice; UPDATE egghead_MarketingOptOut SET originalId='contact',eventKey='separate' WHERE id='account'",
   );
   await input({ contactId: contact, userId: undefined });
-  assert.equal((await run()).code, "CONTACT_UNPROVEN");
+  assert.equal((await run()).byHand, 1);
 });
 
 void test("reports only need completion on the first original. An undo leaves a later stop alone", async () => {

@@ -118,7 +118,9 @@ keeps that person in `people.unexplained` even when another line matches.
   Each needs its own open refusal or later subscription. The deletion block list
   also covers the address, even if the block has been lifted.
 - Count a later request through Support in `people.support`. A tie still
-  counts as a refusal. An end without a request key proves nothing.
+  counts as a refusal. An end without a request key proves nothing. Expect
+  zero in a fresh export after both lists agree. Review each remaining
+  case as unfinished.
 - The source records a topic choice only or a verified later subscription.
 - `gone` means the line names only a legacy member ID with no matching
   account. Each comparison looks up the ID again. An unusable address or
@@ -284,8 +286,11 @@ object with these fields.
   Set `verified` to true only after these checks.
 
 Run each step separately. Keep the same file and operator login throughout.
-Review the counts and obtain approval for that exact plan before applying.
-Only open refusals strictly older than the request can end.
+Review the counts. `byHand` counts contact and profile rows without a
+recorded link to this mailbox or account. For any positive count, have a
+second person compare the address, contact and profile at Customer.io.
+Obtain approval for that exact plan before applying. A single open refusal
+at or after the request stops the entire operation.
 
 ```sh
 pnpm --silent marketing:resume --file "$request"
@@ -295,30 +300,44 @@ pnpm --silent marketing:resume --file "$request" --apply --plan "$plan"
 pnpm --silent marketing:resume --file "$request" --read-back --plan "$plan" --output "$instructions"
 ```
 
-Require the approved count to match `changed` and `remaining` to be zero.
-Readback checks the original plan against the saved result. Inspect each
-profile privately at the provider. Verify the same owner and no newer choice.
-With approval, immediately set only the listed profiles' `unsubscribed` flag
-to false and restore exactly the recorded choices. Leave unlisted fields alone.
+Require the approved count to match `changed`. Readback checks the original
+plan against the saved result. Inspect each profile privately at the provider.
+Verify the same owner and no newer choice before any provider edit.
+
+- Many profiles have no saved choices. Leave their current choices alone. If the file
+  includes `refusalIds`, first check for `alert=marketing-delivery-choices`
+  with each row ID. A match means the earlier choices were lost. Ask the
+  person before changing anything.
+- A second request can still have choices saved for the first stop.
+  Follow `ask the person` and never restore those old choices.
+- For an imported refusal, check the email channel and individual topics.
+  The global flag alone may leave the request unfinished. Enable only
+  what the person explicitly requested. Ask if anything is unclear.
+
+With approval, immediately clear the listed `unsubscribed` flags and
+restore only verified choices. Leave unlisted fields alone.
 Never create, unblock or rename a profile. Read back the provider values and
 repeat the local readback with a fresh output path. Support can confirm success
-only after both agree. Remove the private files after both checks, within seven
-days at the latest.
+only after both agree. Remove provider instructions after both checks, within
+seven days at the latest. Keep the original private request file unchanged
+for 30 days for undo, then remove it.
 
 ### If it stops
 
 - A block, including a lifted one or a do-not-contact request, an address
   change, a missing account or uncertain ownership requires human review.
   For `DELIVERY_PENDING` check outstanding stops before planning again.
-- For `PLAN_CHANGED`, a nonzero `remaining` or `NEWER_REFUSAL`, stop. A report
-  of the old provider mark can close the list again between the two steps.
-  Check for a fresh refusal with Support. Honor it. If the request still
-  stands, review the new facts and get a fresh plan and approval.
-- `CHOICES_UNKNOWN` leaves provider instructions unwritten. Never infer a
+- For `PLAN_CHANGED` or an incomplete readback, stop and check both lists.
+  `NEWER_REFUSAL` blocks even the preview. A report of the old provider
+  mark can close the list again between the two steps. Honor the new stop.
+  The person must confirm once more. Never reuse the earlier request.
+- `CHOICES_UNKNOWN` means damaged or mismatched choices. Never infer a
   topic choice. Hold sending and check both lists manually. On an interrupted
   apply, read back with the approved plan before considering another write.
-- For a wrong change, pause sends and inspect both lists. Review an undo plan,
-  obtain separate approval and restore the provider stop if needed.
+- For a wrong change, pause sends and inspect both lists. Review the
+  undo plan and get separate approval. Restore and verify the provider
+  stop by hand first. Then apply the local undo. Undo has no request age
+  limit. Once the file is gone after 30 days, record a fresh stop instead.
 
 ```sh
 pnpm --silent marketing:resume --file "$request" --undo

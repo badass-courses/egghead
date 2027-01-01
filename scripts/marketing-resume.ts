@@ -65,7 +65,7 @@ type Request = z.infer<typeof request>;
 type Tx = Pick<MySql2Database, "select" | "update" | "execute">;
 const limit = 500;
 
-async function snapshot(tx: Tx, input: Request, lock: boolean) {
+async function snapshot(tx: Tx, input: Request, lock: boolean, undo: boolean) {
   const { userId, contactId, contacts, profiles } = input;
   const parsed = parseBetaAuthEmail(input.email);
   requireCheck(parsed.success, "INVALID_REQUEST");
@@ -144,18 +144,16 @@ async function snapshot(tx: Tx, input: Request, lock: boolean) {
       rows.every((r) => targets.some((t) => t.kind === r.kind && t.identifier === r.identifier)),
     "IDENTITY_CONFLICT",
   );
-  if (contactId) {
-    const events = rows
-      .filter((r) => !r.originalId && r.kind === "contact" && r.identifier === contactId)
-      .map((r) => r.eventKey);
+  if (contactId)
     requireCheck(
-      events.length &&
-        (!member ||
-          member.contact?.toLowerCase() === contactId ||
-          rows.some((r) => !r.originalId && r.kind === "user" && events.includes(r.eventKey))),
+      rows.some((r) => !r.originalId && r.kind === "contact" && r.identifier === contactId),
       "CONTACT_UNPROVEN",
     );
-  }
+  if (!undo)
+    requireCheck(
+      !rows.some((r) => !r.endedAt && r.refusedAt >= input.requestedAt),
+      "NEWER_REFUSAL",
+    );
   // Page jobs name a user or contact. Report jobs name the first open
   // original, in id order. Extra rows from discovery have no job.
   const reports = new Set<string>();
@@ -191,28 +189,55 @@ async function snapshot(tx: Tx, input: Request, lock: boolean) {
 }
 
 type Snapshot = Awaited<ReturnType<typeof snapshot>>;
-function instructions(input: Request, { rows, preferences }: Snapshot, key: string) {
-  requireCheck(
-    rows.every((r) => r.endedAt),
-    "NEWER_REFUSAL",
+// A copy at signup cannot establish who owned a contact or profile.
+function needsSecondCheck({ member, rows }: Snapshot, selected: Snapshot["rows"]) {
+  const legacy = member?.contact?.toLowerCase();
+  const direct = rows.filter((r) => !r.originalId);
+  const known = new Set(
+    direct
+      .filter(
+        (r) =>
+          r.kind === "address" ||
+          r.kind === "user" ||
+          (r.kind === "contact" && r.identifier === legacy),
+      )
+      .map((r) => r.eventKey),
   );
+  return selected.filter(
+    (r) =>
+      (r.kind === "contact" || r.kind === "cio") &&
+      !direct.some(
+        (link) =>
+          link.kind === r.kind && link.identifier === r.identifier && known.has(link.eventKey),
+      ),
+  ).length;
+}
+
+function instructions(input: Request, { rows, preferences }: Snapshot) {
   const profiles = input.profiles.map((cioId) => {
     const pref = preferences.find((p) => p.cioId === cioId);
-    const original = rows.find(
-      (r) => r.id === pref?.refusalId && !r.originalId && r.endingKey === key,
+    const events = new Set(
+      rows
+        .filter((r) => r.kind === "cio" && r.identifier === cioId && !r.originalId)
+        .map((r) => r.eventKey),
     );
+    if (!pref) {
+      const refusalIds = rows
+        .filter((r) => !r.endedAt && r.deliveredAt && events.has(r.eventKey))
+        .map((r) => r.id);
+      return {
+        cioId,
+        unsubscribed: false,
+        choices: "leave as they are",
+        ...(refusalIds.length ? { refusalIds } : {}),
+      };
+    }
+    const original = rows.find((r) => r.id === pref.refusalId);
     requireCheck(
-      pref &&
-        original &&
+      original &&
+        events.has(original.eventKey) &&
         pref.readAt >= original.refusedAt &&
-        pref.readAt <= input.requestedAt &&
-        rows.some(
-          (r) =>
-            r.eventKey === original.eventKey &&
-            r.kind === "cio" &&
-            r.identifier === cioId &&
-            !r.originalId,
-        ),
+        pref.readAt <= input.requestedAt,
       "CHOICES_UNKNOWN",
     );
     const raw: unknown = typeof pref.choices === "string" ? JSON.parse(pref.choices) : pref.choices;
@@ -224,6 +249,8 @@ function instructions(input: Request, { rows, preferences }: Snapshot, key: stri
           Object.keys(parsed.data.topics ?? {}).length),
       "CHOICES_UNKNOWN",
     );
+    // Delivery saves the first set of choices and never replaces it.
+    if (original.endedAt) return { cioId, choices: "ask the person" };
     return { cioId, unsubscribed: false, choices: parsed.data };
   });
   return { profiles };
@@ -255,7 +282,7 @@ async function run(args: string[]) {
   requireCheck(parsed.success, "INVALID_REQUEST");
   const input = parsed.data;
   const age = Date.now() - input.requestedAt.getTime();
-  requireCheck(age >= 0 && age <= 30 * 86400000, "REQUEST_TIME");
+  requireCheck(age >= 0 && (undo || age <= 30 * 86400000), "REQUEST_TIME");
   const url = process.env["MARKETING_WRITER_DATABASE_URL"];
   requireCheck(url && marketingEnabled(), "CONFIGURATION");
   const target = databaseTarget(url);
@@ -278,7 +305,7 @@ async function run(args: string[]) {
           );
         await assertSuppressionKey(db, blockKey());
         await checkMarker(tx, marketingKey(), apply);
-        const state = await snapshot(tx, input, apply);
+        const state = await snapshot(tx, input, apply, undo);
         const own = (r: Snapshot["rows"][number]) =>
           r.endReason === "support" &&
           r.endingKey === key &&
@@ -290,18 +317,26 @@ async function run(args: string[]) {
         // Readback reconstructs the approved before-image from exactly this request's changes.
         const rows = verify ? state.rows.map((r) => (own(r) ? { ...r, ...clear } : r)) : state.rows;
         const digest = eventDigest(
-          "support-plan",
+          "support-plan-v2",
           target,
           key,
           undo ? "undo" : "resume",
           JSON.stringify({ ...state, rows }),
         );
-        if (verify && state.rows.some((r) => !r.endedAt && r.refusedAt >= input.requestedAt))
-          throw new Refusal("NEWER_REFUSAL");
         requireCheck(plan === undefined || plan === digest, "PLAN_CHANGED");
         requireCheck(selected.length, "NOTHING_TO_CHANGE");
-        if (verify) return { guide: instructions(input, state, key) };
-        if (!undo) requireCheck(!state.rows.some(own), "ALREADY_APPLIED");
+        // Run the same checks before a single row can change and on readback.
+        if (!undo) {
+          const guide = instructions(input, { ...state, rows });
+          if (verify) {
+            requireCheck(
+              state.rows.every((r) => r.endedAt),
+              "READBACK_INCOMPLETE",
+            );
+            return { guide };
+          }
+          requireCheck(!state.rows.some(own), "ALREADY_APPLIED");
+        }
         if (apply) {
           const [write] = await tx
             .update(stops)
@@ -320,8 +355,7 @@ async function run(args: string[]) {
           plan: digest,
           selected: selected.length,
           changed: apply ? selected.length : 0,
-          remaining: state.rows.filter((r) => !r.endedAt && r.refusedAt >= input.requestedAt)
-            .length,
+          byHand: undo ? 0 : needsSecondCheck(state, selected),
         };
       },
       { isolationLevel: "repeatable read" },
