@@ -14,7 +14,7 @@ import { parseArgs } from "node:util";
 import type { Connection } from "mysql2/promise";
 import { z } from "zod";
 import { canonicalBridge } from "../apps/web/src/access/access-bridge-model";
-import { entitlementGrantsAccess } from "../apps/web/src/access/evaluate";
+import { entitlementGrantsAccess, normalizeRequestCountry } from "../apps/web/src/access/evaluate";
 import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
 import { isLockConflict } from "../apps/web/src/subscriptions/store";
 import { readPaidPrivate, writeBridgePrivate } from "./access-bridge-private";
@@ -123,6 +123,8 @@ async function customersOf(db: Connection, plan: string) {
   return customers.map((customer) => customer.id);
 }
 
+/** Far more than any invoice has. It only keeps this from reading on for ever. */
+const MOST_LINES = 10_000;
 /** The end of the last period that was paid for, or null. Refuses if that is still to come.
  * Stripe lists the newest first, so one page reaches every period that could still run. */
 async function paidAndOver(stripe: ChangeDeps["stripe"], plan: string) {
@@ -130,10 +132,12 @@ async function paidAndOver(stripe: ChangeDeps["stripe"], plan: string) {
     .list({ subscription: plan, status: "paid", limit: 100 })
     .catch(failed);
   const lines = await mapInOrder(paid.data, async (invoice) => {
-    const all = invoice.lines.has_more
-      ? await stripe.invoices.listLineItems(invoice.id, { limit: 100 }).catch(failed)
-      : invoice.lines;
-    return all.has_more ? refuse("STRIPE_UNCLEAR") : all.data;
+    if (!invoice.lines.has_more) return invoice.lines.data;
+    const all = await stripe.invoices
+      .listLineItems(invoice.id, { limit: 100 })
+      .autoPagingToArray({ limit: MOST_LINES })
+      .catch(failed);
+    return all.length < MOST_LINES ? all : refuse("STRIPE_UNCLEAR");
   });
   const ends = lines
     .flat()
@@ -268,7 +272,8 @@ async function openFor(db: Connection, people: readonly string[]) {
   const columns = `g.sourceType AS source, g.entitlementType AS type,
     ROUND(UNIX_TIMESTAMP(g.expiresAt) * 1000) AS ends,
     JSON_UNQUOTE(JSON_EXTRACT(g.metadata, '$.sellableId')) AS sellableId,
-    JSON_UNQUOTE(JSON_EXTRACT(g.metadata, '$.sellableType')) AS sellableType`;
+    JSON_UNQUOTE(JSON_EXTRACT(g.metadata, '$.sellableType')) AS sellableType,
+    JSON_UNQUOTE(JSON_EXTRACT(g.metadata, '$.restrictedToCountry')) AS restrictedToCountry`;
   const rows = await select(
     db,
     z.object({
@@ -279,6 +284,7 @@ async function openFor(db: Connection, people: readonly string[]) {
       ends: z.coerce.number().nullable(),
       sellableId: z.string().nullable(),
       sellableType: z.string().nullable(),
+      restrictedToCountry: z.string().nullable(),
     }),
     `SELECT g.id AS rowId, g.userId AS userId, ${columns}
      FROM egghead_Entitlement g WHERE g.userId IN (${marks(people)}) AND g.deletedAt IS NULL
@@ -290,21 +296,21 @@ async function openFor(db: Connection, people: readonly string[]) {
        AND JSON_UNQUOTE(JSON_EXTRACT(m.fields, '$.hasAccountMemberRole')) = 'true'`,
     [...people, ...people],
   );
-  return rows
-    .filter(({ type: entitlementType, sellableId, sellableType }) =>
-      // For a course: does it open at least that one?
+  return rows.flatMap(({ ends, restrictedToCountry, ...row }) => {
+    const { rowId, userId, source, type } = row;
+    // For a course: does it open at least that one, and for whoever asks?
+    const opens = (country: string | null) =>
       entitlementGrantsAccess(
-        { entitlementType, sellableId, sellableType },
-        { legacyRailsPlaylistId: sellableId },
-      ),
-    )
-    .map(({ rowId, userId, source, type, ends }) => ({
-      rowId,
-      userId,
-      source,
-      type,
-      expiresAt: ends === null ? null : new Date(ends).toISOString(),
-    }));
+        { ...row, entitlementType: type, restrictedToCountry: country },
+        { legacyRailsPlaylistId: row.sellableId },
+      );
+    if (!opens(null)) return [];
+    const expiresAt = ends === null ? null : new Date(ends).toISOString();
+    const country = opens(restrictedToCountry)
+      ? null
+      : normalizeRequestCountry(restrictedToCountry);
+    return [{ rowId, userId, source, type, expiresAt, ...(country ? { country } : {}) }];
+  });
 }
 
 type Who = { readonly userId: string } | { readonly email: string };
@@ -330,6 +336,13 @@ const personOf = async (
   noSignIn: hasNoSignIn(user),
   blocked: await isBlocked(db, user.email),
 });
+/** Their account can be gone while a row or a seat is still there. */
+async function personById(db: Connection, userId: string): Promise<Person> {
+  const [user] = await usersBy(db, "id", userId, false);
+  return user
+    ? personOf(db, user)
+    : { userId, email: "", unavailable: true, noSignIn: true, blocked: false };
+}
 
 /** What a seat on another team opens for them. */
 const readSeats = (db: Connection, userId: string) =>
@@ -387,13 +400,10 @@ async function readFacts(
     // Everybody whose access changes. An undo is about the rows its change closed.
     const ours = new Set(receipt?.plan.changes.map((one) => one.row.id));
     const theirs = rows.filter((row) => (receipt ? ours.has(row.id) : !row.state.closed));
-    const seated =
-      plan === null
-        ? []
-        : await seatedOn(
-            db,
-            theirs.map((row) => row.id),
-          );
+    const seated = await seatedOn(
+      db,
+      theirs.map((row) => row.id),
+    );
     const ids = [...new Set([...theirs, ...seated].flatMap((row) => row.userId ?? []))];
     // Stripe was asked about the plan that this number meant then.
     if (asked && plan !== null) {
@@ -402,12 +412,7 @@ async function readFacts(
     }
     const people = await mapInOrder(
       ids.toSorted((a, b) => a.localeCompare(b)),
-      async (userId): Promise<Person> => {
-        const [user] = await usersBy(db, "id", userId, false);
-        return user
-          ? personOf(db, user)
-          : { userId, email: "", unavailable: true, noSignIn: true, blocked: false };
-      },
+      (userId) => personById(db, userId),
     );
     const opened = plan === null ? [] : await openFor(db, ids);
     return { people, rows, ended, seated, opened, team: [], seats: [], courseExists: false };
@@ -423,7 +428,10 @@ async function readFacts(
     people: [await personOf(db, user)],
     rows,
     ended,
-    seated: [],
+    seated: await seatedOn(
+      db,
+      rows.map((row) => row.id),
+    ),
     opened: [],
     team,
     seats: await readSeats(db, user.id),
@@ -614,8 +622,8 @@ export async function runMemberAccess(
         // They often have no seat, and then no plan file names them.
         owners:
           request.action === "look" && "oldPlan" in request
-            ? await mapInOrder(await ownersOf(db, request.oldPlan), async (who) =>
-                personOf(db, await readUser(db, who, false)),
+            ? await mapInOrder(await ownersOf(db, request.oldPlan), ({ userId }) =>
+                personById(db, userId),
               )
             : undefined,
       });

@@ -24,6 +24,7 @@ export type AccessRefusal =
   | "NOTHING_OPEN"
   | "NOTHING_TO_CHANGE"
   | "KEPT_BY_A_PLAN"
+  | "OPENS_FOR_OTHERS"
   | "MOVE_THE_WHOLE_TEAM"
   | "RECORDS_DISAGREE"
   | "SEVERAL_PURCHASES"
@@ -36,6 +37,7 @@ export type AccessRefusal =
   | "STRIPE_FAILED"
   /** Since the change an undo takes back. */
   | "CHANGED_SINCE"
+  | "NOBODY_TO_RESTORE"
   /** The database didn't say whether it committed. The same command finds out. */
   | "COMMIT_UNKNOWN"
   | "TRY_AGAIN";
@@ -269,6 +271,8 @@ const keptSchema = z.strictObject({
   source: z.string(),
   type: z.string(),
   expiresAt: z.iso.datetime().nullable(),
+  /** It opens only there. */
+  country: z.string().optional(),
 });
 const planShape = z.strictObject({
   format: z.literal(PLAN_FORMAT),
@@ -294,8 +298,8 @@ const planShape = z.strictObject({
   changes: z.array(changeSchema).min(1),
   /** A row of their own stays closed when a team comes back: blocked, banned or gone since. */
   leftOut: z.array(personSchema),
-  /** For a plan that comes back: everybody who was on it and gets no access. Its shared row
-   * opens for whoever has a seat, but not for somebody who is blocked or gone. */
+  /** For a plan that comes back: everybody who was on it and gets nothing by that. They are
+   * blocked or gone themselves, or only a row that stays closed would open for them. */
   noAccess: z.array(personSchema).optional(),
   /** What else gives these people access, by its source. It stays as it is. */
   alsoHas: z.array(z.string()),
@@ -345,7 +349,7 @@ export type Facts = {
   readonly rows: readonly AccessRow[];
   /** For a plan that is to end: Stripe's word that it's over. */
   readonly ended: EndedPlan | null;
-  /** For a plan: whom its rows open for by a seat. */
+  /** Whom these rows open for by a seat. */
   readonly seated: readonly { readonly rowId: string; readonly userId: string }[];
   /** For a plan: every open row that gives one of its people something. */
   readonly opened: readonly (z.infer<typeof keptSchema> & {
@@ -506,8 +510,8 @@ const shutOut = (person: Person) => person.blocked || person.noSignIn;
 const kept = (rows: Facts["opened"]) =>
   [
     ...new Map(
-      rows.map(({ source, type, expiresAt }) => {
-        const what = { source, type, expiresAt };
+      rows.map(({ source, type, expiresAt, country }) => {
+        const what = { source, type, expiresAt, ...(country ? { country } : {}) };
         return [canonicalBridge(what), what] as const;
       }),
     ),
@@ -558,6 +562,7 @@ export function draftPlan(
   )
     refuse("CHANGED_SINCE");
   const leftOut = new Map<string, Person>();
+  const stayClosed: RowChange[] = [];
   const changes = (
     receipt
       ? receipt.plan.changes.map(
@@ -573,7 +578,8 @@ export function draftPlan(
         )
       : wanted(request, facts, draft)
   )
-    .filter(({ row, before, after }) => {
+    .filter((change) => {
+      const { row, before, after } = change;
       if (whole === null || !before?.closed || after.closed) return true;
       // Whose it is now. The receipt only knows whose it was.
       const today = facts.rows.find((found) => found.id === row.id)?.userId ?? null;
@@ -585,6 +591,7 @@ export function draftPlan(
         userId,
         person ?? { userId, email: "", blocked: false, unavailable: true, noSignIn: true },
       );
+      stayClosed.push(change);
       return false;
     })
     .map(({ row, before, after }) => ({
@@ -592,7 +599,12 @@ export function draftPlan(
       before,
       after: { ...after, metadata: { ...after.metadata, [BY_HAND_KEY]: note } },
     }));
-  if (changes.length === 0) refuse("PERSON_BLOCKED");
+  if (changes.length === 0) refuse(oldPlan === null ? "PERSON_BLOCKED" : "NOBODY_TO_RESTORE");
+  // The list would name only one person, or only the company's people. An undo puts back what
+  // was there.
+  const opensForOthers = ({ row }: RowChange) =>
+    facts.seated.some((seat) => seat.rowId === row.id && seat.userId !== row.userId);
+  if (oldPlan === null && !receipt && changes.some(opensForOthers)) refuse("OPENS_FOR_OTHERS");
   // A new day for a whole team is for everybody on it, blocked or not. The company pays for
   // them, somebody blocked can't sign in, and one row with another day would stop the team's
   // next renewal.
@@ -605,19 +617,21 @@ export function draftPlan(
   const [person] = facts.people;
   // On a plan, only whose access really changes: by a row of their own or by a seat, and not
   // by a row whose day is over.
-  const given = changes.filter(({ before, after }) => {
-    const state = receipt ? after : before;
-    return state !== null && isLive(state, now);
-  });
-  const affected = facts.people.filter(
-    ({ userId }) =>
-      oldPlan === null ||
+  const whoseAccess = (some: readonly RowChange[]) => {
+    const given = some.filter(({ before, after }) => {
+      const state = receipt ? after : before;
+      return state !== null && isLive(state, now);
+    });
+    return facts.people.filter(({ userId }) =>
       given.some(
         ({ row }) =>
           facts.rows.some((today) => today.id === row.id && today.userId === userId) ||
           facts.seated.some((seat) => seat.rowId === row.id && seat.userId === userId),
       ),
-  );
+    );
+  };
+  const affected = oldPlan === null ? facts.people : whoseAccess(changes);
+  const without = whoseAccess(stayClosed);
   const people =
     oldPlan === null
       ? affected.filter(({ userId }) => !leftOut.has(userId))
@@ -647,7 +661,9 @@ export function draftPlan(
       : {
           noAccess: facts.people
             .filter((who) => !people.includes(who))
-            .filter((who) => leftOut.has(who.userId) || affected.includes(who))
+            .filter(
+              (who) => leftOut.has(who.userId) || affected.includes(who) || without.includes(who),
+            )
             .map(listed),
         }),
     takesAway: changes.some(less),

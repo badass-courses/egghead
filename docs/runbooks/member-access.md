@@ -83,7 +83,8 @@ plan from the old site, `sourceType` is `rails_account_subscription`, and `sourc
 number for `oldPlan`.
 
 With `oldPlan`, `owners` has the address of whoever owns the team. They often have no seat, and
-then `plan.json` doesn't name them. You need it in step 4.
+then `plan.json` doesn't name them. You need it in step 4. If `owners` is empty, or an owner
+has no address there, stop: a person has to find out who owns the team.
 
 ## Make the change
 
@@ -148,7 +149,8 @@ then `plan.json` doesn't name them. You need it in step 4.
    - For a plan, `stripe` has what Stripe said: the status, when the plan ended, and the end
      of the last period that was paid for. `people` has whoever loses access, so not an owner
      without a seat. `keeps` says, by person, what else gives them access: the kind, and until
-     when. One course (`egghead_playlist_access`) is much less than they had.
+     when. One course (`egghead_playlist_access`) is much less than they had, and with `country` it
+     opens only there.
    - `takesAway` says whether somebody has less afterwards.
    - `leftOut` and `noAccess` are about an undo. See [Undo](#undo).
    - `alsoHas` says what else gives this person access, or anybody on this plan. When you end
@@ -196,7 +198,16 @@ When a whole team comes back, somebody who was blocked, banned or erased since s
 access. Their own row stays closed: the dry run prints how many as `leftOut`, and `plan.json`
 lists them.
 
-**A plan also has one shared row, for whoever has a seat on it. That one always comes back.**
+**On a plan, somebody's row can also have opened for the others with a seat.** If it stays
+closed and nothing else of the plan opens for them, they get nothing back, although nobody
+blocked them. `noAccess` lists them, too. Compare it with `leftOut`, and ask Support what the
+others should have. [`give`](#make-the-change) gives them access of their own.
+
+If nothing would come back at all, the undo stops with `NOBODY_TO_RESTORE`. Then `people` in
+the `plan.json` of the change itself has everybody who lost access.
+
+**A plan also has one shared row, for whoever has a seat on it. That one always comes back, if
+the change closed it.**
 
 - Somebody who was blocked or erased, or has an address nobody can sign in with, gets nothing
   from it. `noAccess` lists them.
@@ -246,6 +257,7 @@ list.
 | Code                                                                   | What to do                                                                                                                                                                                   |
 | ---------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `KEPT_BY_A_PLAN`                                                       | A plan gives this access, and `keptBy` names it. Change or cancel it in Stripe.                                                                                                              |
+| `OPENS_FOR_OTHERS`                                                     | This row also opens for others with a seat on the same team, and the list wouldn't name them. Nothing was changed. A person has to look at the rows.                                         |
 | `NOTHING_OPEN`                                                         | Nothing open with this `source` and `sourceId`. Use `look`, and check the address.                                                                                                           |
 | `PLAN_STILL_RUNS`                                                      | Stripe doesn't have this plan as over. Cancel it there, or wait until it has ended.                                                                                                          |
 | `ANOTHER_PLAN_RUNS`                                                    | A plan still runs for the same customer, or for another customer of the owner or of somebody on the plan. It doesn't have to be ours or for this team. A person has to look at it in Stripe. |
@@ -268,6 +280,7 @@ list.
 | `PLAN_EXPIRED`                                                         | The dry run is over 24 hours old. Do a new one in a new folder.                                                                                                                              |
 | `PLAN_MISMATCH`                                                        | The files or `--expect-plan` are wrong, or something changed since the dry run. Check the files against `dry-run.txt`, then do a new dry run in a new folder.                                |
 | `CHANGED_SINCE`                                                        | See [Undo](#undo).                                                                                                                                                                           |
+| `NOBODY_TO_RESTORE`                                                    | Every row that would come back belongs to somebody who is blocked, banned or gone. See [Undo](#undo) for the others on the plan.                                                             |
 | `APPROVAL_REQUIRED`, `WRONG_DATABASE`, `KEY_MISMATCH`, `INPUT_INVALID` | The command, its files or its credentials are wrong. This run wrote nothing.                                                                                                                 |
 
 ## Prove it once in production

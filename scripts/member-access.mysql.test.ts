@@ -1192,8 +1192,8 @@ function stripeWith(plan: Partial<StripePlan> | null, others: Partial<StripePlan
     /** What was paid for the plan itself, and for any other, by its id. */
     invoices: [] as Invoice[],
     paidFor: new Map<string, Invoice[]>(),
-    /** The rest of an invoice with more lines than a list shows. */
-    lines: { lines: [] as Line[], more: false },
+    /** All lines of an invoice with more of them than a list shows. Null: no answer. */
+    lines: [] as Line[] | null,
     more: false,
     asked: 0,
     looked: [] as string[],
@@ -1248,9 +1248,12 @@ function stripeWith(plan: Partial<StripePlan> | null, others: Partial<StripePlan
       }));
       return { has_more: false, data };
     },
-    listLineItems: async (id: string) => {
+    listLineItems: (id: string) => {
       assert.match(id, /^in_\d$/);
-      return { has_more: state.lines.more, data: asStripe(state.lines.lines) };
+      return {
+        autoPagingToArray: async ({ limit }: { limit: number }) =>
+          asStripe(state.lines ?? down()).slice(0, limit),
+      };
     },
   });
   const how: Connect = async ({ stripe: needed, ...options }) => {
@@ -1436,6 +1439,82 @@ void test("somebody banned who can't sign in either isn't said to get access bac
   );
 });
 
+void test("an undo names whoever had access only by a row that stays closed", async () => {
+  const { how } = stripeWith({});
+  const closeShared = (id: string) =>
+    db.query("UPDATE egghead_Entitlement SET deletedAt = '2026-01-01' WHERE id = ?", [id]);
+  // The shared row was closed before. The row of one of them opens for the other one.
+  const team = await oldTeam();
+  await closeShared(team.shared);
+  const third = await person();
+  const alone = await row(third, "rails_account_subscription", team.number, { ends: team.until });
+  const everybody = () => mapInOrder([team.mate, team.late, third], (who) => opens(who));
+  assert.deepEqual(await everybody(), [true, true, true]);
+  const plan = await dryRun(team.end, how);
+  await apply(plan, undefined, how);
+  await block(team.mate.email);
+  const saved = await planOf(await undone(plan));
+  assert.deepEqual(
+    [ids(saved.people), ids(saved.leftOut), ids(saved.noAccess)],
+    [[third.userId], [team.mate.userId], [team.mate.userId, team.late.userId].toSorted()],
+  );
+  assert.deepEqual([await isClosed(team.own), await isClosed(alone)], [true, false]);
+  assert.deepEqual(await everybody(), [false, false, true]);
+
+  // No other row is left: nothing would come back, and it says so.
+  const last = await oldTeam();
+  await closeShared(last.shared);
+  const ended = await dryRun(last.end, how);
+  assert.deepEqual(
+    ids((await planOf(ended)).people),
+    [last.mate.userId, last.late.userId].toSorted(),
+  );
+  await apply(ended, undefined, how);
+  await block(last.mate.email);
+  await undoRefused(ended, "NOBODY_TO_RESTORE");
+  assert.equal(await isClosed(last.own), true);
+});
+
+void test("a row that opens for others, too, isn't ended or moved for one person", async () => {
+  const organizationId = `org-${++sequence}`;
+  const [who, other] = [await person(), await person()];
+  await memberOf(who, organizationId, true);
+  const gift = await row(who, "rails_gift", "88:1", { organizationId, ends: inDays(40) });
+  const one = { email: who.email, source: "rails_gift", sourceId: "88:1" };
+  // Somebody who only owns the team has nothing from it.
+  await memberOf(other, organizationId, false);
+  const plan = await dryRun({ action: "end", ...one });
+  await db.query(
+    "UPDATE egghead_OrganizationMembership SET fields = JSON_SET(fields, '$.hasAccountMemberRole', true) WHERE userId = ?",
+    [other.userId],
+  );
+  assert.equal(await opens(other), true);
+  await refused({ action: "end", ...one }, "OPENS_FOR_OTHERS");
+  await refused({ action: "move", ...one, lastDay: dayIn(9) }, "OPENS_FOR_OTHERS");
+  assert.equal((await apply(plan)).refused, "OPENS_FOR_OTHERS");
+  assert.deepEqual([await isClosed(gift), await opens(other)], [false, true]);
+  // Their other rows are nobody else's.
+  await bought(who, "8801", "10");
+  await done({ action: "end", ...purchase(who, "8801") });
+
+  // The same for a whole company team.
+  const member = await person();
+  const seated = await seat(member, "8800", { ends: inDays(30) });
+  await db.query("UPDATE egghead_Entitlement SET organizationId = ? WHERE id = ?", [
+    organizationId,
+    seated,
+  ]);
+  await refused({ action: "end", companyTeam: "8800" }, "OPENS_FOR_OTHERS");
+
+  // An undo puts back what was there, whoever has a seat by now.
+  await leaves(other);
+  const closing = await dryRun({ action: "end", ...one });
+  assert.equal((await apply(closing))["state"], "done");
+  await memberOf(await person(), organizationId, true);
+  await undone(closing);
+  assert.equal(await isClosed(gift), false);
+});
+
 void test("an undo works when nobody is left to list", async () => {
   // Everybody has left since.
   const gone = await oldTeam();
@@ -1499,6 +1578,11 @@ void test("the list has only people whose access changes, and what each of them 
   await memberOf(team.mate, `org-${elsewhere.number}`, true);
   await bought(team.mate, "7701", "10");
   await row(team.mate, "rails_gift", "77:1", { ends: inDays(-1) });
+  // A course of theirs that opens in one country only.
+  await row(team.mate, "rails_sellable_purchase", "7703", {
+    type: COURSE,
+    metadata: { sellableType: "Playlist", sellableId: "11", restrictedToCountry: "BR" },
+  });
   // None of these opens anything: a team they own and have no seat on, an old role nobody
   // could place, and a purchase without a course.
   await memberOf(team.late, `org-${elsewhere.number}`, false);
@@ -1514,6 +1598,7 @@ void test("the list has only people whose access changes, and what each of them 
   const sources = ["rails_account_subscription", "rails_sellable_purchase"];
   // The other team has a row of its own and one for a seat. That's one thing to keep.
   const keeps = [
+    { source: sources[1], type: COURSE, expiresAt: null, country: "BR" },
     { source: sources[0], type: PRO, expiresAt: elsewhere.until.toISOString() },
     { source: sources[1], type: COURSE, expiresAt: null },
   ];
@@ -1593,11 +1678,16 @@ void test("a plan that was paid for longer doesn't end", async () => {
   assert.equal(saved.stripe?.paidTo, inDays(-30).toISOString());
   // An invoice with more lines than the list shows.
   state.invoices = [{ lines: paid(before), more: true }];
-  state.lines = { lines: paid(before, later), more: false };
-  await refused(team.end, "PAID_FOR_LONGER", how);
-  state.lines = { lines: paid(before), more: true };
+  const many = Array.from({ length: 250 }, () => before);
+  state.lines = paid(...many, later);
+  assert.equal((await refused(team.end, "PAID_FOR_LONGER", how))["paidTo"], day);
+  state.lines = null;
+  await refused(team.end, "STRIPE_FAILED", how);
+  // It doesn't read on for ever.
+  state.lines = paid(...Array.from({ length: 10_000 }, () => before));
   await refused(team.end, "STRIPE_UNCLEAR", how);
-  state.lines = { lines: paid(before), more: false };
+  // Many lines alone stop nothing.
+  state.lines = paid(...many);
   await dryRun(team.end, how);
 
   // Another plan that is over, and was paid for longer: of the same customer, and of the owner.
@@ -1767,4 +1857,11 @@ void test("an old plan can only be looked at or ended, and a look asks nobody", 
   const list = z.object({ people, owners: people }).parse(JSON.parse(await readFile(plan, "utf8")));
   assert.deepEqual(list.owners, [{ userId: team.owner.userId, email: team.owner.email }]);
   assert.equal(ids(list.people)?.includes(team.owner.userId), false);
+  // Their account is gone, and the seat on the team isn't: the list says so, without an address.
+  await db.query("DELETE FROM egghead_User WHERE id = ?", [team.owner.userId]);
+  const again = await files();
+  const path = await save(again.folder, look);
+  assert.equal((await run(["--request", path, "--plan", again.plan])).refused, null);
+  const gone = z.object({ owners: people }).parse(JSON.parse(await readFile(again.plan, "utf8")));
+  assert.deepEqual(gone.owners, [{ userId: team.owner.userId, email: "" }]);
 });
