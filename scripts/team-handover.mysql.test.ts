@@ -294,6 +294,13 @@ const release = (
     }),
   });
 
+const onTeamPage = (team: Team, userId: string) => ({
+  subscriptionId: handoverRowIds(team.stripeSubscriptionId, team.customerId).subscription,
+  ownerId: team.owner,
+  userId,
+});
+const unknown = (people: number) =>
+  `[egghead-subscriptions] warning=team-join-date-unknown {"people":${people}}`;
 const sqlFile = (name: string) => readFileSync(new URL(`sql/${name}.sql`, import.meta.url), "utf8");
 
 /** Poll until the check passes, up to five seconds. */
@@ -1698,7 +1705,7 @@ await test("/team dates a taken-over seat from when the person joined, not from 
           sourceId,
           accountId,
           "active",
-          3,
+          4,
           new Date(PERIOD_END * 1000).toISOString(),
           [member(`${ownerRails}5`, ownerRails, { member: true, owner: true })],
         ),
@@ -1764,31 +1771,81 @@ await test("/team dates a taken-over seat from when the person joined, not from 
     "INSERT INTO egghead_OrganizationMembership (id, organizationId, invitedById, userId, createdAt) VALUES (?, ?, ?, ?, '2026-10-01')",
     [`eh_orgmem_${RUN}_${n}_elsewhere`, `eh_org_${RUN}_${n}_elsewhere`, late, late],
   );
+  const newcomer = `${RUN}-joins-here`;
+  await pool.query("INSERT INTO egghead_User (id, email) VALUES (?, ?)", [
+    newcomer,
+    `${newcomer}@example.test`,
+  ]);
+  /** Everybody's date in this order, and how many of them the log calls unknown. */
   const joined = async () => {
-    const page = await getOwnedTeamSubscription(owner);
-    return [owner, late, undated].map((id) =>
-      page?.members.find(({ userId }) => userId === id)?.joinedAt.toISOString(),
-    );
+    const warnings: string[] = [];
+    const original = console.warn;
+    console.warn = (line: string) => void warnings.push(line);
+    try {
+      const from = new Date().toISOString();
+      const page = await getOwnedTeamSubscription(owner);
+      const dates = [owner, late, undated, newcomer].map((id) => {
+        const at = page?.members.find(({ userId }) => userId === id)?.joinedAt.toISOString();
+        return at !== undefined && at >= from ? "now" : at;
+      });
+      return [...dates, ...warnings];
+    } finally {
+      console.warn = original;
+    }
   };
-  assert.equal((await adopt(team)).status, "adopted");
+  const membershipOf = async (userId: string) => {
+    const [found, ...more] = await rows(
+      "SELECT createdAt FROM egghead_OrganizationMembership WHERE organizationId = ? AND userId = ?",
+      [team.organizationId, userId],
+    );
+    assert.equal(more.length, 0);
+    return z.date().parse(found?.["createdAt"]).toISOString();
+  };
+  assert.equal((await adopt(team, { snapshot: { seats: 4 } })).status, "adopted");
 
   const IMPORTED = new Date(NOW).toISOString();
-  assert.deepEqual(await joined(), [PLAN_DAY, JOINED, IMPORTED]);
+  assert.deepEqual(await joined(), [PLAN_DAY, JOINED, IMPORTED, undefined]);
 
-  // A membership without a date, or with one that can't be: the day the plan was saved here.
+  // Somebody who joins here gets seat and membership in one go.
+  assert.equal((await store.assignSeat(onTeamPage(team, newcomer))).status, "assigned");
+  const joinedHere = await membershipOf(newcomer);
+  assert.ok(joinedHere > IMPORTED);
+  assert.deepEqual(await joined(), [PLAN_DAY, JOINED, IMPORTED, joinedHere]);
+
+  // No date, a date ahead, or no membership at all: today. Also for who came after the move.
+  const setDate = (userId: string, date: Date | null) =>
+    pool.query(
+      "UPDATE egghead_OrganizationMembership SET createdAt = ? WHERE organizationId = ? AND userId = ?",
+      [date, team.organizationId, userId],
+    );
+  await setDate(newcomer, null);
+  await setDate(undated, new Date("2037-01-01"));
+  assert.deepEqual(await joined(), [PLAN_DAY, JOINED, "now", "now", unknown(2)]);
   await pool.query(
-    "UPDATE egghead_OrganizationMembership SET createdAt = IF(userId = ?, NULL, '2037-01-01') WHERE organizationId = ? AND userId IN (?, ?)",
-    [late, team.organizationId, late, undated],
+    "DELETE FROM egghead_OrganizationMembership WHERE organizationId = ? AND userId = ?",
+    [team.organizationId, undated],
   );
-  const [saved] = await rows(
-    "SELECT createdAt FROM egghead_Subscription WHERE organizationId = ?",
-    [team.organizationId],
+  assert.deepEqual(await joined(), [PLAN_DAY, JOINED, "now", "now", unknown(2)]);
+
+  // Two memberships of this team: the later one, and none of them if one has no date.
+  const again = `eh_orgmem_${RUN}_${n}_again`;
+  await pool.query(
+    "INSERT INTO egghead_OrganizationMembership (id, organizationId, invitedById, userId, createdAt) VALUES (?, ?, ?, ?, '2026-09-09')",
+    [again, team.organizationId, late, late],
   );
-  const savedAt = z.date().parse(saved?.["createdAt"]).toISOString();
-  assert.ok(savedAt > JOINED);
-  assert.deepEqual(await joined(), [PLAN_DAY, savedAt, savedAt]);
+  const returned = "2026-09-09T00:00:00.000Z";
+  assert.deepEqual(await joined(), [PLAN_DAY, returned, "now", "now", unknown(2)]);
+  await pool.query("UPDATE egghead_OrganizationMembership SET createdAt = NULL WHERE id = ?", [
+    again,
+  ]);
+  assert.deepEqual(await joined(), [PLAN_DAY, "now", "now", "now", unknown(3)]);
+  await pool.query("DELETE FROM egghead_OrganizationMembership WHERE id = ?", [again]);
 
   // A seat given later than the membership keeps its own day, also on a row without state.
+  await pool.query(
+    "INSERT INTO egghead_OrganizationMembership (id, organizationId, invitedById, userId) VALUES (?, ?, ?, ?)",
+    [`eh_orgmem_${RUN}_${n}_repaired`, team.organizationId, undated, undated],
+  );
   await pool.query(
     "UPDATE egghead_OrganizationMembership SET createdAt = ? WHERE organizationId = ?",
     [new Date(JOINED), team.organizationId],
@@ -1801,7 +1858,7 @@ await test("/team dates a taken-over seat from when the person joined, not from 
     "UPDATE egghead_Subscription SET fields = JSON_REMOVE(fields, '$.membershipState') WHERE organizationId = ?",
     [team.organizationId],
   );
-  assert.deepEqual(await joined(), [JOINED, "2026-08-01T00:00:00.000Z", JOINED]);
+  assert.deepEqual(await joined(), [JOINED, "2026-08-01T00:00:00.000Z", JOINED, JOINED]);
 });
 
 await test("S5 runner: the read-back passes an adoption, /team included, and names each broken fact", async () => {
@@ -2355,11 +2412,6 @@ await test("a team an operator changed here moves over as it is here, reads back
 });
 
 /** As the team page does it, on a team we own. */
-const onTeamPage = (team: Team, userId: string) => ({
-  subscriptionId: handoverRowIds(team.stripeSubscriptionId, team.customerId).subscription,
-  ownerId: team.owner,
-  userId,
-});
 const peopleSince = async (team: Team) => {
   const people = await readPeopleSinceMove(team.stripeSubscriptionId);
   return people && [people.added, people.takenOff];

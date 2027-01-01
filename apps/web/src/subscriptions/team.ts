@@ -15,6 +15,7 @@ import {
   STRIPE_SUBSCRIPTION_SOURCE,
   subscriptionGrantId,
 } from "./access";
+import { reportSubscriptionWarning } from "./alerts";
 import { isTeamSubscription, teamSubscriptionFieldsSchema } from "./team-contracts";
 import {
   LEGACY_GRANT_READ_LIMIT,
@@ -179,17 +180,17 @@ export async function getTeamInviteDetails(
 
 /**
  * A team from the old site came with the plan's first day on every seat, and the day a person
- * joined is only on their membership of the organization. So the later of the two counts. If the
- * membership has no date that can be right, it's the day the plan was saved here: a date shown to
- * the owner may be late, but never before the person joined.
+ * joined is only on their membership of the organization. So the later of the two counts. Without
+ * a membership, or if one of theirs has no date or a date ahead, it's today until somebody
+ * repairs the row: a date shown to the owner may be late, but never before the person joined.
  */
 async function joinDates(
-  plan: { organizationId: string | null; createdAt: Date | null },
+  organizationId: string | null,
   seats: ReadonlyArray<{ userId: string; seatedAt: number }>,
 ): Promise<Map<string, Date>> {
   const userIds = seats.map((seat) => seat.userId);
   const rows =
-    plan.organizationId && userIds.length
+    organizationId && userIds.length
       ? await getEggheadDatabase()
           .select({
             userId: organizationMemberships.userId,
@@ -198,22 +199,25 @@ async function joinDates(
           .from(organizationMemberships)
           .where(
             and(
-              eq(organizationMemberships.organizationId, plan.organizationId),
+              eq(organizationMemberships.organizationId, organizationId),
               inArray(organizationMemberships.userId, userIds),
             ),
           )
       : [];
   const now = Date.now();
-  return new Map(
+  let unknown = 0;
+  const joined = new Map(
     seats.map(({ userId, seatedAt }) => {
-      const known = rows
+      const dates = rows
         .filter((row) => row.userId === userId)
-        .map((row) => row.createdAt?.getTime() ?? Number.NaN)
-        .filter((at) => at > 0 && at <= now);
-      const since = known.length ? known : [plan.createdAt?.getTime() ?? now];
-      return [userId, new Date(Math.max(seatedAt, ...since))];
+        .map((row) => row.createdAt?.getTime() ?? Number.NaN);
+      const known = dates.length > 0 && dates.every((at) => at > 0 && at <= now);
+      if (!known) unknown += 1;
+      return [userId, new Date(known ? Math.max(seatedAt, ...dates) : now)];
     }),
   );
+  if (unknown) reportSubscriptionWarning("team-join-date-unknown", { people: unknown });
+  return joined;
 }
 
 export async function getOwnedTeamSubscription(
@@ -308,12 +312,11 @@ export async function getOwnedTeamSubscription(
               state.data.assignments.map((assignment) => assignment.userId),
             ),
           )
-          .limit(100)
       : []
     : [];
   const usersById = new Map(assignedUsers.map((user) => [user.id, user]));
   const joined = await joinDates(
-    ownedSubscription,
+    ownedSubscription.organizationId,
     state.success
       ? state.data.assignments.map(({ userId: id, assignedAt }) => ({
           userId: id,
