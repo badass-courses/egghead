@@ -2882,6 +2882,18 @@ void test("native CLI end to end: pinned backup, transaction, money readback and
     assert.ok(JSON.stringify(lines).includes("fixture-writer"));
     assert.equal(JSON.stringify(lines).includes("erase@example"), false);
   }));
+/** The backup's witness is a receipt then, which outlives the person, as on live. Without this
+ * it's the newest member, and in this fixture the only one is the person being deleted. */
+async function receiptAsWitness(f: Parameters<Parameters<typeof fixture>[0]>[0]) {
+  await f.db.execute(
+    "INSERT INTO GrantEventReceipt(stripeEventId,observedAt,receipt) VALUES ('evt_witness',?,JSON_OBJECT())",
+    [Date.now() - 1000],
+  );
+  f.sourceProof.livenessTable = "GrantEventReceipt";
+  const reader = JSON.stringify(f.sourceProof);
+  await writeFile(f.sourcePath, reader);
+  f.args[f.args.indexOf("--source-sha") + 1] = sha(reader);
+}
 void test("CLI grant receipt liveness enforces strict backup time, emptiness and both unit errors", async () =>
   sequence(["newer", "older", "equal", "empty", "seconds", "multiplied"] as const, async (kind) =>
     fixture(async (f) => {
@@ -2966,14 +2978,7 @@ const readsWitness = (sql: string) => sql.startsWith("SELECT MAX(");
 const scans = (sql: string) => sql.includes(" FORCE INDEX ");
 void test("CLI reads the backup's witness before the scan, so a row from during the scan changes nothing", async () =>
   fixture(async (f) => {
-    await f.db.execute(
-      "INSERT INTO GrantEventReceipt(stripeEventId,observedAt,receipt) VALUES ('evt_before_scan',?,JSON_OBJECT())",
-      [Date.now() - 1000],
-    );
-    f.sourceProof.livenessTable = "GrantEventReceipt";
-    const reader = JSON.stringify(f.sourceProof);
-    await writeFile(f.sourcePath, reader);
-    f.args[f.args.indexOf("--source-sha") + 1] = sha(reader);
+    await receiptAsWitness(f);
     await f.dry();
     const apply = await f.applyArgs();
     const order: ("witness" | "scan")[] = [];
@@ -6998,6 +7003,7 @@ for (const userId of [undefined, "target"])
       });
       await writeFile(native.file, bytes);
       f.args[f.args.indexOf("--native-requests-sha") + 1] = nativeRequestSha(bytes);
+      await receiptAsWitness(f);
       await f.dry();
       const apply = await f.applyArgs();
       let stopped = false;
