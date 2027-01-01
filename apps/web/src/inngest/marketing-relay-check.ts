@@ -24,9 +24,7 @@ async function check() {
 
 /**
  * Every morning: does the relay still find a profile that we know is there? It reads
- * only, and runs before the receiver and delivery go on too. A key for another
- * workspace would answer every search with an empty list, which looks like a
- * reader without a profile.
+ * only, and has to work before the receiver and delivery go on.
  */
 export const marketingRelayCheck = inngest.createFunction(
   {

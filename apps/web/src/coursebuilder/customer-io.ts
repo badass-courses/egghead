@@ -77,8 +77,8 @@ type RelayCall =
   | { path: "/stop"; body: { cio: string } };
 
 /** Ask Customer.io through the relay, which holds the key. Only an answer that
- * the relay marks came from Customer.io. Without the mark even a 404 is a
- * failure: read as "nobody has this profile", it would lose an unsubscribe. */
+ * the relay marks came from Customer.io. Without the mark every answer is a
+ * failure, a 404 too. */
 async function askRelay({ path, body }: RelayCall) {
   const url = relayUrl(path);
   if (!url) throw new Error("Relay unavailable");

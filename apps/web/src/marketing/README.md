@@ -234,10 +234,8 @@ morning, Los Angeles time, by address and by both numbers. It changes nothing.
 
 - **`marketing_relay check=works`:** all three reads found the profile.
 - **`marketing-relay-check`:** `reason` says what failed. After `no-answer`, look
-  at the relay and its key. After `not-found-by-address`, suspect a key for
-  another workspace: it answers every search with an empty list, and the last
-  attempt for a signed-in reader takes that as "no profile". Switch delivery off
-  until the check works.
+  at the relay and its key. After `not-found-by-address`, switch delivery off
+  until the check works, and check the key.
 
 Before the receiver or delivery goes on, and after every change of the key, run
 the check by hand in Inngest and read `works` in the log.
