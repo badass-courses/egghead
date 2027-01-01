@@ -70,6 +70,7 @@ const run = async (...args: string[]) => {
       code: z.string().optional(),
       changed: z.number().optional(),
       byHand: z.number().optional(),
+      ask: z.number().optional(),
     })
     .parse(JSON.parse(logged));
   return { exit, ...result };
@@ -227,17 +228,102 @@ void test("a verified empty search needs neither contact nor profile", async () 
     "UPDATE egghead_User SET legacyContactId=NULL; DELETE FROM egghead_MarketingOptOut WHERE kind IN ('contact','cio'); DELETE FROM egghead_MarketingSavedChoice",
   );
   await input({ contacts: [], profiles: [] });
-  assert.equal((await run()).byHand, 0);
+  const preview = await run();
+  assert.equal(preview.byHand, 0);
+  assert.equal(preview.ask, 0);
   assert.deepEqual(await throughReadback(), { profiles: [] });
   assert.ok((await rows()).every((r) => r.endReason === "support"));
 });
 
-void test("an import with only a contact and no local account requires a second check", async () => {
+async function addressOnly() {
+  await pool.query(
+    "DELETE FROM egghead_User; DELETE FROM egghead_MarketingSavedChoice; DELETE FROM egghead_MarketingOptOut WHERE id IN ('account','contact','profile'); UPDATE egghead_MarketingOptOut SET source='kit' WHERE id='mailbox'",
+  );
+  await input({ userId: undefined, contacts: [], profiles: [] });
+}
+
+void test("a verified mailbox alone can resume its original address refusal and undo it", async () => {
+  await addressOnly();
+  const before = await rows();
+  assert.equal((await run()).byHand, 0);
+  assert.deepEqual(await throughReadback(), { profiles: [] });
+  assert.deepEqual(
+    (await rows()).filter((r) => r.endedAt).map((r) => r.id),
+    ["mailbox"],
+  );
+  assert.equal((await apply(await plan("--undo"), "--undo")).changed, 1);
+  assert.deepEqual(await rows(), before);
+});
+
+void test("a verified address needs its own original refusal", async () => {
+  await addressOnly();
+  await input({ userId: undefined, email: "other@example.invalid", contacts: [], profiles: [] });
+  assert.equal((await run()).code, "ADDRESS_UNPROVEN");
+  await pool.query("UPDATE egghead_MarketingOptOut SET originalId='copy' WHERE id='mailbox'");
+  await input({ userId: undefined, contacts: [], profiles: [] });
+  assert.equal((await run()).code, "ADDRESS_UNPROVEN");
+});
+
+void test("an account created after the address preview stops apply", async () => {
+  await addressOnly();
+  const digest = await plan();
+  const other = await mysql.createConnection(raw);
+  try {
+    await other.execute("INSERT INTO egghead_User VALUES ('new',?,NULL,NULL,UTC_TIMESTAMP(3))", [
+      email,
+    ]);
+  } finally {
+    await other.end();
+  }
+  assert.notEqual((await apply(digest)).exit, 0);
+  assert.ok((await rows()).every((r) => !r.endedAt));
+});
+
+for (const contactId of [contact, undefined]) {
+  void test(
+    "an existing account requires its ID even with " + (contactId ? "a contact" : "an address"),
+    async () => {
+      await input({ userId: undefined, contactId });
+      assert.equal((await run()).code, "MEMBER_REQUIRED");
+    },
+  );
+}
+
+void test("a listed profile with no local row needs a second check before the provider edit", async () => {
+  await addressOnly();
+  await input({ userId: undefined, contacts: [] });
+  assert.equal((await run()).byHand, 1);
+  assert.deepEqual(await throughReadback(), {
+    profiles: [{ cioId: profile, unsubscribed: false, choices: "leave as they are" }],
+  });
+});
+
+void test("count each unproven contact once, including one with no row, and accept the member's own contact", async () => {
+  await pool.query("DELETE FROM egghead_MarketingOptOut WHERE id='contact'");
+  await input({ contacts: [contact, "co_123456789abce"] });
+  assert.equal((await run()).byHand, 1);
+  await db.insert(stops).values(
+    ["first", "second"].map((eventKey) => ({
+      id: eventKey,
+      eventKey,
+      kind: "contact" as const,
+      identifier: "co_123456789abce",
+      source: "customerio",
+      refusedAt,
+    })),
+  );
+  assert.equal((await run()).byHand, 1);
+  assert.deepEqual(await throughReadback(), {
+    profiles: [{ cioId: profile, unsubscribed: false, choices }],
+  });
+});
+
+void test("a contact without an account and a profile without a row both need a second check", async () => {
   await pool.query(
     "DELETE FROM egghead_User; DELETE FROM egghead_MarketingOptOut WHERE eventKey='page'; DELETE FROM egghead_MarketingSavedChoice; UPDATE egghead_MarketingOptOut SET source='customerio',deliveredAt=NULL WHERE id='contact'",
   );
   await input({ userId: undefined, contactId: contact });
-  assert.equal((await run()).byHand, 1);
+  assert.equal((await run()).byHand, 2);
   assert.deepEqual(await throughReadback(), {
     profiles: [{ cioId: profile, unsubscribed: false, choices: "leave as they are" }],
   });
@@ -256,16 +342,28 @@ void test("a later request never reuses a previous cycle's choices", async () =>
   await pool.query(
     "UPDATE egghead_MarketingOptOut SET endedAt=refusedAt,endReason='support',endingKey='earlier' WHERE eventKey='page'",
   );
+  const before = await rows();
+  assert.equal((await run()).ask, 1);
+  assert.deepEqual(await rows(), before);
   assert.deepEqual(await throughReadback(), {
-    profiles: [{ cioId: profile, choices: "ask the person" }],
+    profiles: [{ cioId: profile, unsubscribed: false, choices: "ask the person" }],
   });
 });
 
-void test("age is checked for a request but never prevents undo", async (t) => {
+void test("choices saved after the request require a fresh confirmation", async () => {
+  await pool.execute("UPDATE egghead_MarketingSavedChoice SET readAt=?", [new Date(now)]);
+  assert.equal((await run()).code, "CHOICES_UNKNOWN");
+  assert.ok((await rows()).every((r) => !r.endedAt));
+});
+
+void test("on day 31 preview and apply refuse but readback and undo still work", async (t) => {
   const before = await rows();
-  assert.equal((await apply(await plan())).changed, 4);
+  const digest = await plan();
+  assert.equal((await apply(digest)).changed, 4);
   t.mock.method(Date, "now", () => now + 31 * 86400000);
   assert.equal((await run()).code, "REQUEST_TIME");
+  assert.equal((await apply(digest)).code, "REQUEST_TIME");
+  assert.equal((await verify(digest)).exit, 0);
   assert.equal((await apply(await plan("--undo"), "--undo")).changed, 4);
   assert.deepEqual(await rows(), before);
 });
@@ -444,7 +542,6 @@ void test("a signup copy alone cannot prove the contact belongs to this member",
   await pool.query(
     "UPDATE egghead_User SET legacyContactId=NULL; DELETE FROM egghead_MarketingSavedChoice; UPDATE egghead_MarketingOptOut SET originalId='contact',eventKey='separate' WHERE id='account'",
   );
-  await input({ contactId: contact, userId: undefined });
   assert.equal((await run()).byHand, 1);
 });
 

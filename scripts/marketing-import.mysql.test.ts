@@ -7,14 +7,17 @@ import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { drizzle } from "drizzle-orm/mysql2";
 import mysql from "mysql2/promise";
 import { z } from "zod";
+import { closeEggheadDatabase } from "../apps/web/src/db/adapter";
 import { assertLocalDockerDatabaseUrl } from "../apps/web/src/db/local-docker";
 import { marketingOptOut } from "../apps/web/src/db/marketing-opt-out";
 import { markerRow } from "../apps/web/src/marketing/marker";
-import { saveMarketingOptOut } from "../apps/web/src/marketing/opt-out";
+import { deliverySources } from "../apps/web/src/marketing/delivery";
+import { maySendMarketing, saveMarketingOptOut } from "../apps/web/src/marketing/opt-out";
 import { suppressionKeyFingerprint } from "../apps/web/src/signup/legacy-identity-hmac";
 import { sequence } from "./erasure-cb-sequence";
 import { privateScratchRoot } from "./private-scratch";
 import { runMarketing } from "./marketing-cli";
+import { useSiteLogins } from "./marketing-logins";
 
 process.env["EGGHEAD_RUNTIME"] = "local";
 const url = z.string().parse(process.env["MARKETING_MYSQL_URL"]);
@@ -24,6 +27,7 @@ await setup.query("CREATE DATABASE marketing_import_test");
 await setup.end();
 const raw = new URL("/marketing_import_test", url).href;
 const pool = mysql.createPool(raw);
+await useSiteLogins(pool, raw);
 const db = drizzle(pool);
 const dir = await mkdtemp(join(await privateScratchRoot(), "marketing-"));
 after(async () => {
@@ -207,6 +211,38 @@ void test("invalid input stops at its line and private plans bind the file, key,
   assert.equal((await compare()).exit, 2);
   assert.equal((await link("first-user", "--apply")).exit, 2);
 });
+
+void test("Support can stop just a mailbox before signup, without a provider profile", async (t) => {
+  await input([{ ...basic, source: "support", eventId: "cnv_private-" + refusedAt }]);
+  const hash = await plan();
+  assert.deepEqual(await rows(), []);
+  assert.equal((await apply(hash)).exit, 0);
+  const stored = (await rows()).filter((r) => r.kind !== "key");
+  assert.equal(stored.length, 1);
+  assert.equal(stored[0]?.kind, "address");
+  assert.equal(stored[0]?.source, "support");
+  assert.equal(stored[0]?.endedAt, null);
+  assert.equal(deliverySources.includes("support"), false);
+  assert.deepEqual((await load()).result["reasons"], { existing: 1 });
+  const comparison = await compare();
+  assert.equal(comparison.exit, 0);
+  assert.deepEqual(
+    z.object({ open: z.number(), support: z.number() }).parse(comparison.result["people"]),
+    { open: 1, support: 0 },
+  );
+
+  // The send check needs an account. Create it after the import, without a copied stop.
+  await pool.execute("INSERT INTO egghead_User (id,email) VALUES ('joined',?)", [basic.email]);
+  process.env["EGGHEAD_MARKETING_LIST_VERIFIED"] = "true";
+  t.after(closeEggheadDatabase);
+  const links = { contactGuids: [], cioIds: [] };
+  assert.equal(
+    await maySendMarketing({ ...links, userId: "first-user", email: member.email }),
+    true,
+  );
+  assert.equal(await maySendMarketing({ ...links, userId: "joined", email: basic.email }), false);
+});
+
 void test("import and comparison use the same mailboxes as a site refusal", async () => {
   const emails = ["R&D@example.invalid ", "Élève@example.invalid"];
   await input(emails.map((email, i) => ({ ...basic, email, eventId: String(i) })));

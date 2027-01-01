@@ -56,7 +56,7 @@ const request = z
   })
   .refine(
     ({ userId, contactId, contacts, profiles }) =>
-      !!userId !== !!contactId &&
+      !(userId && contactId) &&
       (!contactId || contacts.includes(contactId)) &&
       contacts.length === new Set(contacts).size &&
       profiles.length === new Set(profiles).size,
@@ -98,6 +98,7 @@ async function snapshot(tx: Tx, input: Request, lock: boolean, undo: boolean) {
           (!member.contact || contacts.includes(member.contact.toLowerCase())))),
     "IDENTITY_CONFLICT",
   );
+  requireCheck(!member || userId, "MEMBER_REQUIRED");
   const hash = await suppressionHmac(email, blockKey());
   const block = tx
     .select({ id: erasureSuppression.hmac })
@@ -113,9 +114,8 @@ async function snapshot(tx: Tx, input: Request, lock: boolean, undo: boolean) {
     .limit(1);
   requireCheck(!move, "ADDRESS_CHANGED");
 
-  const targets: Parameters<typeof matches>[0] = [
-    { kind: "address", identifier: await suppressionHmac(email, marketingKey()) },
-  ];
+  const address = await suppressionHmac(email, marketingKey());
+  const targets: Parameters<typeof matches>[0] = [{ kind: "address", identifier: address }];
   if (member) targets.push({ kind: "user", identifier: member.id });
   for (const identifier of contacts) targets.push({ kind: "contact", identifier });
   for (const identifier of profiles) targets.push({ kind: "cio", identifier });
@@ -148,6 +148,11 @@ async function snapshot(tx: Tx, input: Request, lock: boolean, undo: boolean) {
     requireCheck(
       rows.some((r) => !r.originalId && r.kind === "contact" && r.identifier === contactId),
       "CONTACT_UNPROVEN",
+    );
+  else if (!userId)
+    requireCheck(
+      rows.some((r) => !r.originalId && r.kind === "address" && r.identifier === address),
+      "ADDRESS_UNPROVEN",
     );
   if (!undo)
     requireCheck(
@@ -190,7 +195,7 @@ async function snapshot(tx: Tx, input: Request, lock: boolean, undo: boolean) {
 
 type Snapshot = Awaited<ReturnType<typeof snapshot>>;
 // A copy at signup cannot establish who owned a contact or profile.
-function needsSecondCheck({ member, rows }: Snapshot, selected: Snapshot["rows"]) {
+function needsSecondCheck({ member, rows }: Snapshot, { contacts, profiles }: Request) {
   const legacy = member?.contact?.toLowerCase();
   const direct = rows.filter((r) => !r.originalId);
   const known = new Set(
@@ -203,14 +208,13 @@ function needsSecondCheck({ member, rows }: Snapshot, selected: Snapshot["rows"]
       )
       .map((r) => r.eventKey),
   );
-  return selected.filter(
-    (r) =>
-      (r.kind === "contact" || r.kind === "cio") &&
-      !direct.some(
-        (link) =>
-          link.kind === r.kind && link.identifier === r.identifier && known.has(link.eventKey),
-      ),
-  ).length;
+  const proven = (kind: "contact" | "cio", id: string) =>
+    direct.some((r) => r.kind === kind && r.identifier === id && known.has(r.eventKey));
+  // The provider instructions include listed profiles even without a local refusal.
+  return (
+    contacts.filter((id) => id !== legacy && !proven("contact", id)).length +
+    profiles.filter((id) => !proven("cio", id)).length
+  );
 }
 
 function instructions(input: Request, { rows, preferences }: Snapshot) {
@@ -250,7 +254,7 @@ function instructions(input: Request, { rows, preferences }: Snapshot) {
       "CHOICES_UNKNOWN",
     );
     // Delivery saves the first set of choices and never replaces it.
-    if (original.endedAt) return { cioId, choices: "ask the person" };
+    if (original.endedAt) return { cioId, unsubscribed: false, choices: "ask the person" };
     return { cioId, unsubscribed: false, choices: parsed.data };
   });
   return { profiles };
@@ -282,7 +286,7 @@ async function run(args: string[]) {
   requireCheck(parsed.success, "INVALID_REQUEST");
   const input = parsed.data;
   const age = Date.now() - input.requestedAt.getTime();
-  requireCheck(age >= 0 && (undo || age <= 30 * 86400000), "REQUEST_TIME");
+  requireCheck(age >= 0 && (undo || verify || age <= 30 * 86400000), "REQUEST_TIME");
   const url = process.env["MARKETING_WRITER_DATABASE_URL"];
   requireCheck(url && marketingEnabled(), "CONFIGURATION");
   const target = databaseTarget(url);
@@ -317,7 +321,7 @@ async function run(args: string[]) {
         // Readback reconstructs the approved before-image from exactly this request's changes.
         const rows = verify ? state.rows.map((r) => (own(r) ? { ...r, ...clear } : r)) : state.rows;
         const digest = eventDigest(
-          "support-plan-v2",
+          "support-plan-v3",
           target,
           key,
           undo ? "undo" : "resume",
@@ -326,6 +330,7 @@ async function run(args: string[]) {
         requireCheck(plan === undefined || plan === digest, "PLAN_CHANGED");
         requireCheck(selected.length, "NOTHING_TO_CHANGE");
         // Run the same checks before a single row can change and on readback.
+        let ask = 0;
         if (!undo) {
           const guide = instructions(input, { ...state, rows });
           if (verify) {
@@ -336,6 +341,7 @@ async function run(args: string[]) {
             return { guide };
           }
           requireCheck(!state.rows.some(own), "ALREADY_APPLIED");
+          ask = guide.profiles.filter((p) => p.choices === "ask the person").length;
         }
         if (apply) {
           const [write] = await tx
@@ -355,7 +361,8 @@ async function run(args: string[]) {
           plan: digest,
           selected: selected.length,
           changed: apply ? selected.length : 0,
-          byHand: undo ? 0 : needsSecondCheck(state, selected),
+          byHand: undo ? 0 : needsSecondCheck(state, input),
+          ask,
         };
       },
       { isolationLevel: "repeatable read" },
