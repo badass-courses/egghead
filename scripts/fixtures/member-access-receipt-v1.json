@@ -1,0 +1,93 @@
+{
+  "format": "egghead-member-access-receipt/v1",
+  "plan": {
+    "action": "end",
+    "alsoHas": [],
+    "changeId": "0198c0de-0000-4000-8000-000000000001",
+    "changes": [
+      {
+        "after": {
+          "closed": true,
+          "expiresAt": "2036-05-14T00:00:00.000Z",
+          "metadata": {
+            "byHand": {
+              "action": "end",
+              "at": "2026-12-31T00:00:00.000Z",
+              "change": "0198c0de-0000-4000-8000-000000000001",
+              "reason": "The team has left",
+              "supportReference": "case-7"
+            }
+          }
+        },
+        "before": {
+          "closed": false,
+          "expiresAt": "2036-05-14T00:00:00.000Z",
+          "metadata": {}
+        },
+        "row": {
+          "entitlementType": "egghead_all_access_subscription",
+          "id": "row-1",
+          "sourceId": "7:1",
+          "sourceType": "rails_managed_subscription",
+          "userId": "person-1"
+        }
+      },
+      {
+        "after": {
+          "closed": true,
+          "expiresAt": "2036-05-14T00:00:00.000Z",
+          "metadata": {
+            "byHand": {
+              "action": "end",
+              "at": "2026-12-31T00:00:00.000Z",
+              "change": "0198c0de-0000-4000-8000-000000000001",
+              "reason": "The team has left",
+              "supportReference": "case-7"
+            }
+          }
+        },
+        "before": {
+          "closed": false,
+          "expiresAt": "2036-05-14T00:00:00.000Z",
+          "metadata": {}
+        },
+        "row": {
+          "entitlementType": "egghead_all_access_subscription",
+          "id": "row-2",
+          "sourceId": "7:2",
+          "sourceType": "rails_managed_subscription",
+          "userId": "person-2"
+        }
+      }
+    ],
+    "companyTeam": "7",
+    "confirm": "7",
+    "createdAt": "2026-12-31T00:00:00.000Z",
+    "format": "egghead-member-access/v1",
+    "leftOut": [],
+    "live": false,
+    "people": [
+      {
+        "email": "person-1@example.invalid",
+        "userId": "person-1"
+      },
+      {
+        "email": "person-2@example.invalid",
+        "userId": "person-2"
+      }
+    ],
+    "requestSha256": "403624e465792aaad689621e051f419ed0a663dcce7e1ef5bc00ce34f1d1352a",
+    "takesAway": true,
+    "target": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "undoes": null
+  },
+  "planSha256": "699af9df63129d62b6140787b2b15d9995a3dcda7f972b4666467b1da417031b",
+  "request": {
+    "action": "end",
+    "companyTeam": "7",
+    "reason": "The team has left",
+    "reviewer": "Synthetic",
+    "supportReference": "case-7",
+    "version": 1
+  }
+}
