@@ -132,10 +132,12 @@ Unexpected formats stop the pass. A changed layout gets the full text scan.
 Time a read-only batch on PlanetScale after loading, before the first deletion
 relies on it. Verify the scan and per-person locks fit their time budgets.
 
-Before moving traffic, verify that a test delivery produces a saved refusal
-through the receiver and that the provider rejects an invented delivery.
-If reports are off while forwarding is configured, investigate
-`old-mail-reports`. Forwarding requires both
+Before moving traffic, use a real test delivery absent from the local
+delivery table. Verify that the report creates a new `customerio-webhook`
+refusal. Check that the provider rejects an invented delivery.
+If forwarding is configured while reports are off, `old-mail-reports`
+alerts only on an unsubscribe. It cannot detect a wrong signing key.
+Silence alone proves nothing. Forwarding requires both
 `EGGHEAD_OLD_MAIL_FORWARD=true` and `EGGHEAD_MARKETING_CIO_REPORTS=true`
 on each request. For a moved address without a contact, the provider
 can accept the stop without a local save. Its report brings that stop
