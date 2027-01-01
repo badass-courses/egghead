@@ -1,4 +1,5 @@
 {
+  "apps/web/src/access/renewal-bridge.ts": "Reads one Stripe subscription. Its escaped identifier is the only part of the address that varies.",
   "apps/web/src/app/q/[[...all]]/search-instructor-filter.tsx": "Same-origin instructor search builds the query string from user input.",
   "apps/web/src/coursebuilder/customer-io.ts": "Read profiles on the fixed Customer.io API host. Stop delivery only by verified profile ID on the fixed Track host, with update-only mode and no redirects.",
   "apps/web/src/coursebuilder/github-callback.ts": "Existing-member GitHub sign-in puts a time limit on its requests; any origin but github.com and api.github.com is refused, and redirects are not followed.",
