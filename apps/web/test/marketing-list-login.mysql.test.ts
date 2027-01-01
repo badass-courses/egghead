@@ -112,10 +112,11 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   await Promise.all(later);
-  vi.restoreAllMocks();
-  vi.unstubAllGlobals();
+  // Counted first: putting the mocks back may also forget the calls.
   const asked = vi.mocked(getEggheadDatabase).mock.calls.length;
   vi.mocked(getEggheadDatabase).mockClear();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   expect(asked).toBe(0);
 });
 
@@ -315,19 +316,40 @@ it.each([
   expect((await save()).status).toBe(200);
 });
 
-it("keeps nothing of a save whose rollback failed", async () => {
-  const list = getMarketingListDatabase();
-  const works = await failing("rollback");
+/** A save that goes straight to the list, and then does `end`. */
+function saveAnd(end: () => void) {
   const { id: _marker, ...row } = markerRow(key);
-  const saving = list.transaction(async (tx) => {
+  return getMarketingListDatabase().transaction(async (tx) => {
     await tx.insert(marketingOptOut).values({ ...row, id: "left", eventKey: "left", kind: "cio" });
-    throw new Error("changed its mind");
+    end();
   });
-  await expect(saving).rejects.toThrow("synthetic refusal");
-  expect(works()).toBe(1);
+}
+
+it("keeps nothing of a save whose rollback failed", async () => {
+  const works = await failing("rollback");
+  try {
+    const saving = saveAnd(() => {
+      throw new Error("changed its mind");
+    });
+    await expect(saving).rejects.toThrow("synthetic refusal");
+  } finally {
+    expect(works()).toBe(1);
+  }
   // On the same connection this would have kept the row.
-  await list.transaction(async () => {});
+  await getMarketingListDatabase().transaction(async () => {});
   expect(await rows()).toEqual([]);
+});
+
+it("rolls back a save whose commit failed, and passes its error on", async () => {
+  const works = await failing("commit");
+  try {
+    // Closing the connection here would hide the error behind the rollback's.
+    await expect(saveAnd(() => {})).rejects.toThrow("synthetic refusal");
+  } finally {
+    expect(works()).toBe(1);
+  }
+  expect(await rows()).toEqual([]);
+  expect((await unsubscribe()).status).toBe(200);
 });
 
 it("says so and answers no 200 when the login can't be used", async () => {
