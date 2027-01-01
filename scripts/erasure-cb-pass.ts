@@ -26,6 +26,7 @@ import {
 } from "./erasure-cb-legacy-index";
 import {
   deletedRailsIds,
+  fenceLegacyIndexWriter,
   legacyIndexAccess,
   legacyIndexMarkersPresent,
   legacyIndexRemaining,
@@ -1064,6 +1065,7 @@ export async function runCli(
           schema,
           payloadScanMs: scannedMs,
           scannedRows: discovery.scannedRows,
+          deliveryLinksCheckedInSql: discovery.deliveryLinksCheckedInSql,
         }) + "\n",
         { mode: 0o600, flag: "wx" },
       );
@@ -1466,6 +1468,7 @@ export async function runCli(
       planningMs: monotonicNow() - planningStart,
       payloadScanMs: scannedMs,
       scannedRows: discovery.scannedRows,
+      deliveryLinksCheckedInSql: discovery.deliveryLinksCheckedInSql,
       // The slowest first. The User and Account tables are there twice: the census reads them too.
       scans: discovery.scans.toSorted((a, b) => b.ms - a.ms).slice(0, 12),
       attestationRemainingMs: Math.max(
@@ -1797,6 +1800,9 @@ export async function runCli(
           const start = monotonicNow();
           await db.beginTransaction();
           state = "open";
+          // Before even the first snapshot read. Wait for any loader or
+          // typed stop and see what it committed, also under repeatable read.
+          await fenceLegacyIndexWriter(db, legacyIndex, start + 10000);
           const match = discovery.matches.get(candidate.id);
           if (!match) refuse("TARGET_MATCH_MISSING");
           // Asked again: a mark or an account can be new since the plan.
