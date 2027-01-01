@@ -280,11 +280,12 @@ export async function finishReadback(input: {
 
   // What the scan can't see: a refusal that names them by a number or a hash only.
   const refused = new Set<string>();
+  const doubtful = new Set<string>();
   await sequence(plan.deleted, async (person) => {
     try {
       await input.beforeRead?.("refusals-readback", person.id, input.getDb());
       const committedAt = committed.get(subjectOf(person)) ?? null;
-      const { left, later, links } = await refusalsLeft({
+      const { left, later, links, disputed, addressSearched } = await refusalsLeft({
         db: input.getDb(),
         columns,
         key,
@@ -296,7 +297,9 @@ export async function finishReadback(input: {
       });
       const linked = links.theirs + links.unsure > 0;
       if (left.length || linked) refused.add(person.id);
-      if (left.length || later.length || linked)
+      // No fault, so the run doesn't stop for it. The person isn't done all the same.
+      if (disputed) doubtful.add(person.id);
+      if (left.length || later.length || linked || disputed || !addressSearched)
         await journal({
           event: "refusals_after_delete",
           prefix: person.hmac.slice(0, 16),
@@ -306,6 +309,8 @@ export async function finishReadback(input: {
           left,
           later,
           links,
+          disputed,
+          addressSearched,
         });
     } catch (error) {
       if (!isReadBudgetError(error)) throw error;
@@ -324,6 +329,7 @@ export async function finishReadback(input: {
       ...(pending.has(person.id) ? ["not_read"] : []),
       ...(onlyNewSignIn(findings.remaining, prefix) ? [] : ["rows_left"]),
       ...(refused.has(person.id) ? ["refusal_left"] : []),
+      ...(doubtful.has(person.id) ? ["refusal_disputed"] : []),
     ];
     return { prefix, subject: subjectOf(person), why };
   });

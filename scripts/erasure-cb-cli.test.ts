@@ -3097,6 +3097,30 @@ void test("CLI refuses a backup that gets too old during the run, before the jou
       );
     }),
   ));
+void test("CLI apply takes the provider events as the backup's witness too, and leaves them", async () =>
+  fixture(async (f) => {
+    await f.db.query("DELETE FROM GrantEventReceipt");
+    await f.db.execute(
+      "INSERT INTO egghead_MerchantEvents (id,merchantAccountId,identifier,payload,createdAt) VALUES ('event','account','evt_fixture','{}',UTC_TIMESTAMP(3))",
+    );
+    const count = async (table: string) =>
+      (await queryRows(f.db, `SELECT COUNT(*) n FROM ${table}`))[0]?.["n"];
+    const users = Number(await count("egghead_User"));
+    await f.dry();
+    const apply = await f.applyArgs();
+    const writer = JSON.stringify({
+      ...f.sourceProof,
+      credentialId: "fixture-writer",
+      role: "readwriter",
+      livenessTable: "egghead_MerchantEvents",
+    });
+    await writeFile(apply.writerPath, writer);
+    const argv = [...apply.argv];
+    argv[argv.indexOf("--source-sha") + 1] = sha(writer);
+    assert.equal(await runCli(argv, f.env, { http: emptyHttp, emit: f.emit }), 0);
+    assert.equal(await count("egghead_User"), users - 1);
+    assert.equal(await count("egghead_MerchantEvents"), 1);
+  }));
 void test("CLI gates operator, receipt expiry/future, source/schema and backup identity/liveness", async () =>
   fixture(async (f) => {
     await f.dry();

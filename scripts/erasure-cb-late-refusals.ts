@@ -38,10 +38,24 @@ type Left = {
 };
 /** How many shortcuts from old mails are left. `unsure` can be somebody else's. */
 type Links = { theirs: number; unsure: number };
+type Found = {
+  left: Left[];
+  later: Left[];
+  links: Links;
+  /** Rows that name them, but not as theirs for sure: a later line names another member, or
+   * only a mail to their address knew the number. The pass leaves these alone, so they are no
+   * fault. Somebody has to find out whose they are, so they are never left out without a word. */
+  disputed: number;
+  /** False: no deleted account had the blocked address, so nobody could look for the list's
+   * own hash of it. */
+  addressSearched: boolean;
+};
 
 const numberOf = (row: Row) => JSON.stringify([row["kind"], row["identifier"]]);
 const shown = (rows: readonly Left[]): Left[] =>
   rows.map(({ kind, source, at, known }) => ({ kind, source, at, known }));
+/** A saved choice as the list would name its profile. */
+const profileOf = (row: Row): Row => ({ kind: "cio", identifier: row["cioId"] ?? null });
 const text = (value: unknown) => (typeof value === "string" && value ? [value] : []);
 const unique = (rows: readonly Row[], column: string) => [
   ...new Map(rows.map((row) => [JSON.stringify(row[column]), row])).values(),
@@ -92,13 +106,15 @@ export async function refusalsLeft(input: {
   /** No request from before the delete is still under way after this long. */
   requestsEndAfterMs: number;
   deadlineAt: number;
-}): Promise<{ left: Left[]; later: Left[]; links: Links }> {
+}): Promise<Found> {
   const { db, columns, marketingKey, person } = input;
   const none = { theirs: 0, unsure: 0 };
-  if (!columns.some((column) => column.table === LIST)) return { left: [], later: [], links: none };
+  const has = (table: string) => columns.some((column) => column.table === table);
+  if (![LIST, CHOICES, linkTable].some(has))
+    return { left: [], later: [], links: none, disputed: 0, addressSearched: true };
   if (!marketingKey) return refuse("MARKETING_LIST_UNAVAILABLE");
   const read = (table: string, column: string, values: readonly string[]) =>
-    values.length
+    values.length && has(table)
       ? queryRows(
           db,
           `SELECT * FROM ${table} WHERE ${column} IN (${values.map(() => "?").join(",")})`,
@@ -122,9 +138,48 @@ export async function refusalsLeft(input: {
   const values = (rows: readonly Row[], column: string) => [
     ...new Set(rows.flatMap((row) => text(row[column]))),
   ];
-  const hasChoices = columns.some((column) => column.table === CHOICES);
-  const choicesOf = (column: string, of: readonly string[]) =>
-    hasChoices ? read(CHOICES, column, of) : Promise.resolve([]);
+  // An operator looked and linked the number to somebody else. Nobody has to look again.
+  const settled = (owners: ReturnType<typeof marketingProfileOwners>, row: Row) => {
+    const who = owners.checked(row);
+    return who !== undefined && !who.has(person.id);
+  };
+  // A report that comes again saves its rows under the key of the deleted ones, and a choice
+  // for the deleted refusal, also for a number that the deletion didn't know.
+  const gone = person.changes.flatMap(({ table, set, before }) =>
+    table === LIST && set === null ? [before] : [],
+  );
+  const goneEvents = values(gone, "eventKey");
+  const goneIds = values(gone, "id");
+
+  // Only these pages write down when somebody really clicked. An import's or a
+  // report's time can be the moment it was saved, for a refusal from before the delete.
+  // The link in an old mail goes on working. Somebody who uses it after they were deleted
+  // says no again, and that stays.
+  const deletedAt = date(input.committedAt);
+  const isAfter = (at: Parameters<typeof date>[0]) => {
+    const said = date(at);
+    return deletedAt !== null && said !== null && said > deletedAt + input.requestsEndAfterMs;
+  };
+  /** The ids of what somebody said later: a click, and what was saved for it. Each row has to
+   * be as new as the click. An old one under the same key is still an old one. */
+  const saidLater = (rows: readonly Row[]): ReadonlySet<string> => {
+    const late = rows.filter((row) => isAfter(row["refusedAt"]));
+    const clicked = new Set(
+      values(
+        late.filter((row) => CLICKED.has(row["source"])),
+        "eventKey",
+      ),
+    );
+    return new Set(
+      values(
+        late.filter((row) => text(row["eventKey"]).some((event) => clicked.has(event))),
+        "id",
+      ),
+    );
+  };
+  // A choice has the time it was read, also for an old refusal. So that alone says nothing.
+  const choiceIsLater = (row: Row, later: ReadonlySet<string>) =>
+    isAfter(row["readAt"]) && text(row["refusalId"]).some((id) => later.has(id));
 
   /** Everything on the list that leads back to these numbers. A refusal can name a number
    * that nobody knew was theirs, and that one can stand in other refusals. So it looks again
@@ -132,11 +187,19 @@ export async function refusalsLeft(input: {
    * that leads there is gone. */
   const connected = async (
     known: Names,
-  ): Promise<{ stops: Row[]; choices: Row[]; contacts: ReadonlySet<string> }> => {
+  ): Promise<{
+    stops: Row[];
+    choices: Row[];
+    contacts: ReadonlySet<string>;
+    later: ReadonlySet<string>;
+    disputed: string[];
+  }> => {
     const about = await read(LIST, "identifier", [
       ...new Set([...known.address, ...known.contact, ...known.cio]),
     ]);
-    const events = await read(LIST, "eventKey", values(about, "eventKey"));
+    const events = await read(LIST, "eventKey", [
+      ...new Set([...values(about, "eventKey"), ...goneEvents]),
+    ]);
     const all = unique([...about, ...events], "id");
     const owners = marketingProfileOwners(all);
     // Somebody who said no without signing in has no row with their account. Their contact
@@ -161,21 +224,34 @@ export async function refusalsLeft(input: {
             row["kind"] === kind && text(row["identifier"]).some((id) => known[kind].has(id)),
         ) && !anothers(row),
     );
-    const theirEvents = new Set(values(named, "eventKey"));
+    const inEvent = (row: Row, of: ReadonlySet<string>) =>
+      text(row["eventKey"]).some((event) => of.has(event));
+    const theirEvents = new Set([...values(named, "eventKey"), ...goneEvents]);
+    // The pass cuts another address loose from their event, unless another member is in it.
+    // So one that is there again came later.
+    const shared = new Set(
+      values(
+        all.filter((row) => row["kind"] === "user" && row["identifier"] !== person.id),
+        "eventKey",
+      ),
+    );
+    const again = new Set(goneEvents.filter((event) => !shared.has(event)));
     const stops = all.filter(
       (row) =>
         named.includes(row) ||
+        (row["kind"] === "address" && inEvent(row, again)) ||
         ((row["kind"] === "contact" || row["kind"] === "cio") &&
-          text(row["eventKey"]).some((event) => theirEvents.has(event)) &&
+          inEvent(row, theirEvents) &&
           !anothers(row)),
     );
-    const choices = unique(
+    const everyChoice = unique(
       [
-        ...(await choicesOf("refusalId", values(stops, "id"))),
-        ...(await choicesOf("cioId", [...known.cio])),
+        ...(await read(CHOICES, "refusalId", [...new Set([...values(stops, "id"), ...goneIds])])),
+        ...(await read(CHOICES, "cioId", [...known.cio])),
       ],
       "cioId",
-    ).filter((row) => !anothers({ kind: "cio", identifier: row["cioId"] ?? null }));
+    );
+    const choices = everyChoice.filter((row) => !anothers(profileOf(row)));
     // The refusal a choice was saved for can name them by yet another number.
     const savedFor = await read(LIST, "id", values(choices, "refusalId"));
     const numbers = (kind: "contact" | "cio") =>
@@ -188,37 +264,69 @@ export async function refusalsLeft(input: {
       contact: new Set([...known.contact, ...numbers("contact")]),
       cio: new Set([...known.cio, ...numbers("cio"), ...values(choices, "cioId")]),
     };
-    return next.contact.size === known.contact.size && next.cio.size === known.cio.size
-      ? { stops, choices, contacts: known.contact }
-      : connected(next);
+    if (next.contact.size !== known.contact.size || next.cio.size !== known.cio.size)
+      return connected(next);
+    const reasons = await read(LIST, "id", values(everyChoice, "refusalId"));
+    const later = saidLater(unique([...all, ...savedFor, ...reasons], "id"));
+    const theirNumber = (row: Row) =>
+      (row["kind"] === "contact" || row["kind"] === "cio") &&
+      text(row["identifier"]).some((id) =>
+        names[row["kind"] === "cio" ? "cio" : "contact"].has(id),
+      );
+    const inDoubt = (row: Row) => anothers(row) && !settled(owners, row);
+    return {
+      stops,
+      choices,
+      contacts: known.contact,
+      later,
+      disputed: [
+        ...values(
+          all.filter((row) => theirNumber(row) && inDoubt(row)),
+          "id",
+        ).filter((id) => !later.has(id)),
+        ...values(
+          everyChoice.filter(
+            (row) =>
+              inDoubt(profileOf(row)) &&
+              !choiceIsLater(row, later) &&
+              (theirNumber(profileOf(row)) ||
+                text(row["refusalId"]).some((id) => goneIds.includes(id))),
+          ),
+          "cioId",
+        ).map((id) => `choice ${id}`),
+      ],
+    };
   };
-  const { stops, choices, contacts } = await connected(names);
+  const { stops, choices, contacts, later, disputed } = await connected(names);
 
   /** A shortcut has no time and no text. Loading an old export again can bring it back. */
-  const linksLeft = async (): Promise<Links> => {
-    if (!columns.some((column) => column.table === linkTable)) return none;
+  const linksLeft = async (): Promise<{ links: Links; disputed: string[] }> => {
     const former = deleted("egghead_MemberEmailChange").flatMap((row) => text(row["oldHmac"]));
     const byAddress = await read(linkTable, "blockHash", [...new Set([person.hmac, ...former])]);
     // A deleted shortcut can be the only thing that knew its number. An import leaves that one
     // out, by its blocked address, but not another with the same number. These numbers stay
     // out of the search for refusals: for the pass too, a shortcut proves nothing about one.
-    const gone = deleted(linkTable);
-    const numbers = [...new Set([...contacts, ...openedContacts([...gone, ...byAddress])])];
+    const goneLinks = deleted(linkTable);
+    // Somebody else can have a former address by now, so only mail to the blocked one proves
+    // a number.
+    const toBlocked = goneLinks.filter((row) => row["blockHash"] === person.hmac);
+    const mailed = openedContacts(toBlocked);
+    const numbers = [...new Set([...contacts, ...openedContacts([...goneLinks, ...byAddress])])];
     const hashOf = (id: string) => contactHash(marketingKey, id);
-    const goneHashes = values(gone, "contactHash");
+    const goneHashes = values(goneLinks, "contactHash");
     const byNumber = await read(linkTable, "contactHash", [
       ...new Set([...numbers.map(hashOf), ...goneHashes, ...values(byAddress, "contactHash")]),
     ]);
     const rows = unique([...byAddress, ...byNumber], "deliveryHash");
-    if (!rows.length) return none;
     // As in the pass: a number that another member has now, or that an operator has linked to
     // one, is that member's. So is its shortcut, whatever address the mail went to.
     const accounts = await read("egghead_User", "legacyContactId", numbers);
     const about = await read(LIST, "identifier", numbers);
-    const owners = marketingProfileOwners([
-      ...about,
-      ...(await read(LIST, "eventKey", values(about, "eventKey"))),
-    ]);
+    const all = unique(
+      [...about, ...(await read(LIST, "eventKey", values(about, "eventKey")))],
+      "id",
+    );
+    const owners = marketingProfileOwners(all);
     // A deleted refusal is enough to keep a shortcut theirs: with it still there, the pass
     // would delete the shortcut, whoever else a later line names.
     const provenTheirs = new Set(
@@ -237,42 +345,37 @@ export async function refusalsLeft(input: {
         })
         .flatMap((row) => text(row["identifier"]).map(hashOf)),
     ]);
-    // Somebody else can have a former address by now, so only mail to the blocked one proves
-    // a number.
-    const toBlocked = gone.filter((row) => row["blockHash"] === person.hmac);
     const own = new Set([...[...names.contact].map(hashOf), ...values(toBlocked, "contactHash")]);
-    const left = rows.filter((row) => !text(row["contactHash"]).some((of) => anothers.has(of)));
-    const theirs = left.filter(
+    const hashIn = (row: Row, of: ReadonlySet<string>) =>
+      text(row["contactHash"]).some((hash) => of.has(hash));
+    const namesThem = (row: Row) => row["blockHash"] === person.hmac || hashIn(row, own);
+    const left = rows.filter((row) => !hashIn(row, anothers));
+    const theirs = left.filter(namesThem).length;
+    const isSettled = (id: string) => settled(owners, { kind: "contact", identifier: id });
+    const settledHashes = new Set(numbers.filter(isSettled).map(hashOf));
+    // For the pass a mail proves nothing about a refusal, so one that only it leads to stays.
+    const said = saidLater(all);
+    const onlyMailed = about.filter(
       (row) =>
-        row["blockHash"] === person.hmac || text(row["contactHash"]).some((of) => own.has(of)),
-    ).length;
-    return { theirs, unsure: left.length - theirs };
-  };
-  // Only these pages write down when somebody really clicked. An import's or a
-  // report's time can be the moment it was saved, for a refusal from before the delete.
-  const clicked = new Set(
-    values(
-      stops.filter((row) => CLICKED.has(row["source"])),
-      "eventKey",
-    ),
-  );
-  // The link in an old mail goes on working. Somebody who uses it after they were deleted
-  // says no again, and that stays.
-  const deletedAt = date(input.committedAt);
-  const isLater = (row: Row) => {
-    const said = date(row["refusedAt"]);
-    return (
-      text(row["eventKey"]).some((event) => clicked.has(event)) &&
-      deletedAt !== null &&
-      said !== null &&
-      said > deletedAt + input.requestsEndAfterMs
+        row["kind"] === "contact" &&
+        text(row["identifier"]).some((id) => mailed.includes(id) && !isSettled(id)),
     );
+    return {
+      links: { theirs, unsure: left.length - theirs },
+      disputed: [
+        ...values(
+          rows.filter(
+            (row) => hashIn(row, anothers) && !hashIn(row, settledHashes) && namesThem(row),
+          ),
+          "deliveryHash",
+        ).map((id) => `link ${id}`),
+        ...values(onlyMailed, "id").filter((id) => !said.has(id)),
+      ],
+    };
   };
-  // A choice has the time it was read, also for an old refusal. It goes with its refusal.
-  const laterIds = new Set(values(stops.filter(isLater), "id"));
   const found = [
     ...stops.map((row) => ({
-      isLater: isLater(row),
+      isLater: text(row["id"]).some((id) => later.has(id)),
       known: kinds.some(
         (kind) => row["kind"] === kind && text(row["identifier"]).some((id) => names[kind].has(id)),
       ),
@@ -281,16 +384,20 @@ export async function refusalsLeft(input: {
       at: z.string().parse(row["refusedAt"]),
     })),
     ...choices.map((row) => ({
-      isLater: text(row["refusalId"]).some((id) => laterIds.has(id)),
+      isLater: choiceIsLater(row, later),
       known: text(row["cioId"]).some((id) => names.cio.has(id)),
       kind: "saved-choice",
       source: null,
       at: z.string().parse(row["readAt"]),
     })),
   ].toSorted((a, b) => a.at.localeCompare(b.at) || a.kind.localeCompare(b.kind));
+  const shortcuts = await linksLeft();
+  const reported = new Set(values(stops, "id"));
   return {
     left: shown(found.filter((row) => !row.isLater)),
     later: shown(found.filter((row) => row.isLater)),
-    links: await linksLeft(),
+    links: shortcuts.links,
+    disputed: new Set([...disputed, ...shortcuts.disputed].filter((id) => !reported.has(id))).size,
+    addressSearched: names.address.size > 0,
   };
 }
