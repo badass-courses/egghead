@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 // Give one person access, end it, or change its last day. Or do that for one company team
-// that pays by hand. Or undo it. Dry run unless `--apply`. Steps and refusals:
-// docs/runbooks/member-access.md.
+// that pays by hand, or end it for everybody on an old plan that is over at Stripe. Or undo it.
+// Dry run unless `--apply`. Steps and refusals: docs/runbooks/member-access.md.
 //
 // For what nothing else keeps up to date: a refunded course, a company team's renewal,
 // somebody Support owes access. It never touches a row that Stripe's messages keep, and it
-// changes one person or one team per run. It writes only our database, in one transaction.
+// changes one person, one team or one plan per run. It writes only our database, in one
+// transaction. Stripe is only read, and only for a plan that is to end.
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -23,6 +24,7 @@ import {
   draftPlan,
   GIVEN,
   isOver,
+  OLD_PLAN,
   parsePlanText,
   PLAN_MAX_AGE_MS,
   planSha256,
@@ -37,18 +39,64 @@ import {
   type AccessRequest,
   type AccessRow,
   type ChangeRequest,
+  type EndedPlan,
   type Facts,
   type Person,
 } from "./member-access-model";
-import { connectWithoutStripe, type ChangeDeps } from "./member-email-change";
+import {
+  connectFromEnvironment,
+  connectWithoutStripe,
+  type ChangeDeps,
+} from "./member-email-change";
 import { EmailChangeRefused } from "./member-email-change-model";
+import { liveBilling } from "./member-email-change-read";
 import { cannotSignIn, isBlocked, json, select, usersBy } from "./old-team-member";
 import { sameAddress } from "./old-team-member-model";
 
 const HELP =
-  "usage: member:access (--request <file> | --undo <receipt>) --plan <file> --database <name> --branch <name> [--apply --expect-plan <sha256> [--confirm <person hash or team number>] --receipt <file>]";
+  "usage: member:access (--request <file> | --undo <receipt>) --plan <file> --database <name> --branch <name> [--apply --expect-plan <sha256> [--confirm <person hash, or team or plan number>] --receipt <file>]";
 export const APPROVAL = "EGGHEAD_MEMBER_ACCESS_APPROVED";
-type Deps = Omit<ChangeDeps, "stripe">;
+/** Stripe is there only when a plan is to end. */
+type Deps = Omit<ChangeDeps, "stripe"> & { readonly stripe?: ChangeDeps["stripe"] };
+
+// --- Stripe -------------------------------------------------------------------
+
+/** One plan at most: the table has each number once. */
+const mapped = (db: Connection, plan: string) =>
+  select(
+    db,
+    z.object({ id: z.string() }),
+    "SELECT stripeSubscriptionId AS id FROM GrantSubscriptionMap WHERE sourceId = ?",
+    [plan],
+  );
+
+const failed = () => refuse("STRIPE_FAILED");
+/** The plan's id at Stripe with its word that the plan is over, or a refusal. Null if the
+ * request isn't about that. An undo puts back what was there, whatever Stripe says. */
+async function askStripe(deps: Deps, request: AccessRequest, receipt: AccessReceipt | null) {
+  if (receipt || request.action !== "end" || !("oldPlan" in request)) return null;
+  const { stripe } = deps;
+  const [plan] = await mapped(deps.db, request.oldPlan);
+  // The old site made up ids for gifts and invoices by hand. Stripe doesn't know those.
+  if (!stripe || !plan || !/^sub_[A-Za-z0-9]+$/.test(plan.id)) return refuse("STRIPE_UNCLEAR");
+  const found = await stripe.subscriptions.retrieve(plan.id).catch(failed);
+  if (found.id !== plan.id || found.livemode !== deps.live) return refuse("STRIPE_UNCLEAR");
+  const { status, ended_at: endedAt } = found;
+  if (status !== "canceled" && status !== "incomplete_expired") return refuse("PLAN_STILL_RUNS");
+  if (status === "canceled" && !(typeof endedAt === "number" && endedAt * 1000 <= Date.now()))
+    return refuse("STRIPE_UNCLEAR");
+  // They may have bought again, and the old site never noted which plan their access is for.
+  const customer = typeof found.customer === "string" ? found.customer : found.customer.id;
+  const running = await liveBilling(stripe, customer).catch(failed);
+  if (running === null) return refuse("STRIPE_UNCLEAR");
+  if (running.length > 0) return refuse("ANOTHER_PLAN_RUNS");
+  const ended: EndedPlan = {
+    status,
+    endedAt: typeof endedAt === "number" ? new Date(endedAt * 1000).toISOString() : null,
+  };
+  return { id: plan.id, ended };
+}
+type Asked = Awaited<ReturnType<typeof askStripe>>;
 
 // --- The database -------------------------------------------------------------
 
@@ -105,6 +153,21 @@ const teamRows = async (db: Connection, team: string, lock: boolean) => [
     lock,
   )),
 ];
+
+/** An old plan's own row, and one for everybody with a seat on it. */
+const planRows = (db: Connection, plan: string, lock: boolean) =>
+  readRows(db, "sourceType = ? AND sourceId = ?", [OLD_PLAN, plan], lock);
+/** Who has access through the plan's own row, with or without one of theirs. */
+const seatedOn = (db: Connection, plan: string) =>
+  select(
+    db,
+    z.object({ userId: z.string() }),
+    `SELECT DISTINCT m.userId FROM egghead_Entitlement g
+     JOIN egghead_OrganizationMembership m ON m.organizationId = g.organizationId
+     WHERE g.sourceType = ? AND g.sourceId = ?
+       AND JSON_UNQUOTE(JSON_EXTRACT(m.fields, '$.hasAccountMemberRole')) = 'true'`,
+    [OLD_PLAN, plan],
+  );
 
 type Who = { readonly userId: string } | { readonly email: string };
 async function readUser(db: Connection, who: Who, lock: boolean) {
@@ -171,15 +234,27 @@ async function readFacts(
   db: Connection,
   request: AccessRequest,
   receipt: AccessReceipt | null,
+  asked: Asked,
   lock: boolean,
 ): Promise<Facts> {
+  const ended = asked?.ended ?? null;
   if (!("email" in request)) {
-    const rows = await teamRows(db, request.companyTeam, lock);
-    if (rows.length === 0) return refuse("TEAM_NOT_FOUND");
+    const plan = "oldPlan" in request ? request.oldPlan : null;
+    const rows =
+      "oldPlan" in request
+        ? await planRows(db, request.oldPlan, lock)
+        : await teamRows(db, request.companyTeam, lock);
+    if (rows.length === 0) return refuse(plan === null ? "TEAM_NOT_FOUND" : "NOTHING_OPEN");
     // Everybody whose access changes. An undo is about the rows its change closed.
     const ours = new Set(receipt?.plan.changes.map((one) => one.row.id));
     const theirs = rows.filter((row) => (receipt ? ours.has(row.id) : !row.state.closed));
-    const ids = [...new Set(theirs.flatMap((row) => row.userId ?? []))];
+    const seated = plan === null ? [] : await seatedOn(db, plan);
+    const ids = [...new Set([...theirs, ...seated].flatMap((row) => row.userId ?? []))];
+    // Stripe was asked about the plan that this number meant then.
+    if (asked && plan !== null) {
+      const [now] = await mapped(db, plan);
+      if (now?.id !== asked.id) return refuse("PLAN_MISMATCH");
+    }
     const people = await mapInOrder(
       ids.toSorted((a, b) => a.localeCompare(b)),
       async (userId): Promise<Person> => {
@@ -187,7 +262,7 @@ async function readFacts(
         return user ? personOf(db, user) : { userId, email: "", unavailable: true, blocked: false };
       },
     );
-    return { people, rows, team: [], seats: [], courseExists: false };
+    return { people, rows, ended, team: [], seats: [], courseExists: false };
   }
   // An undo goes by the account: the address may have changed since.
   const [before] = receipt?.plan.people ?? [];
@@ -199,6 +274,7 @@ async function readFacts(
   return {
     people: [await personOf(db, user)],
     rows,
+    ended,
     team,
     seats: await readSeats(db, user.id),
     courseExists:
@@ -240,10 +316,12 @@ async function change(
   receipt: AccessReceipt | null,
 ) {
   const { db } = deps;
+  // Before the transaction: Stripe can be slow, and a long one gets killed.
+  const asked = await askStripe(deps, request, receipt);
   let written = false;
   await db.beginTransaction();
   try {
-    const facts = await readFacts(db, request, receipt, true);
+    const facts = await readFacts(db, request, receipt, asked, true);
     const { createdAt, changeId } = plan;
     const again = draftPlan(
       { createdAt, changeId, target: deps.target, live: deps.live },
@@ -330,7 +408,13 @@ const load = <T>(path: string, parser: z.ZodType<T>) =>
 
 export async function runMemberAccess(
   argv: string[],
-  connect: (options: { database: string; branch: string; apply: boolean }) => Promise<Deps>,
+  connect: (options: {
+    database: string;
+    branch: string;
+    apply: boolean;
+    /** A plan is to end, so Stripe has to be asked. */
+    stripe: boolean;
+  }) => Promise<Deps>,
 ) {
   const { values } = parseArgs({
     args: argv,
@@ -360,13 +444,17 @@ export async function runMemberAccess(
     database: required(values.database),
     branch: required(values.branch),
     apply: values.apply,
+    stripe: !receipt && request.action === "end" && "oldPlan" in request,
   });
   try {
     if (!plan || request.action === "look") {
       const { db, target, live } = deps;
+      const asked = await askStripe(deps, request, receipt);
       await db.query("SET TRANSACTION READ ONLY");
       await db.beginTransaction();
-      const facts = await readFacts(db, request, receipt, false).finally(() => db.rollback());
+      const facts = await readFacts(db, request, receipt, asked, false).finally(() =>
+        db.rollback(),
+      );
       if (request.action === "look") {
         const { people, rows, seats } = facts;
         await usable(
@@ -428,6 +516,6 @@ export async function printMemberAccess(
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url))
-  process.exitCode = await printMemberAccess(process.argv.slice(2), (options) =>
-    connectWithoutStripe({ ...options, approval: APPROVAL }),
+  process.exitCode = await printMemberAccess(process.argv.slice(2), ({ stripe, ...options }) =>
+    (stripe ? connectFromEnvironment : connectWithoutStripe)({ ...options, approval: APPROVAL }),
   );

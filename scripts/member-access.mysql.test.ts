@@ -6,6 +6,8 @@ import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { after, before as beforeAll, mock, test } from "node:test";
+import { StripePaymentAdapter } from "@coursebuilder/commerce/stripe-provider";
+import { EGGHEAD_STRIPE_CATALOGUE } from "@egghead/core/egghead-catalogue";
 import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import mysql, { type RowDataPacket } from "mysql2/promise";
 import { z } from "zod";
@@ -37,7 +39,7 @@ const KEY = "synthetic-suppression-key-not-a-real-secret";
 process.env["EGGHEAD_RUNTIME"] = "local";
 process.env["DATABASE_URL"] = schemaUrl.href;
 process.env["EGGHEAD_ERASURE_SUPPRESSION_HMAC_KEY"] = KEY;
-// It has no business with Stripe, so it must not ask for a key either.
+// Only the end of a plan has business with Stripe. Nothing else may ask for a key.
 delete process.env["STRIPE_SECRET_TOKEN"];
 
 const admin = await mysql.createConnection({ uri: server.href, timezone: "Z" });
@@ -212,7 +214,10 @@ const save = async (folder: string, content: object) => {
 };
 const target = ["--database", schema, "--branch", "main"];
 type Connect = Parameters<typeof runMemberAccess>[1];
-const connect: Connect = (options) => connectWithoutStripe({ ...options, approval: APPROVAL });
+const connect: Connect = ({ stripe, ...options }) => {
+  assert.equal(stripe, false);
+  return connectWithoutStripe({ ...options, approval: APPROVAL });
+};
 const outcome = z.record(z.string(), z.unknown());
 type Outcome = Record<string, unknown> & { readonly refused: string | null };
 /** Exactly what the command prints and how it exits, and never anything personal in it. */
@@ -231,9 +236,9 @@ async function run(args: string[], how: Connect = connect): Promise<Outcome> {
 }
 type Dry = { files: Files; result: Outcome; sha: string; confirm: string };
 
-async function dry(from: string[], at?: Files): Promise<Dry> {
+async function dry(from: string[], at?: Files, how?: Connect): Promise<Dry> {
   const where = at ?? (await files());
-  const result = await run([...from, "--plan", where.plan]);
+  const result = await run([...from, "--plan", where.plan], how);
   assert.equal(result.refused, null);
   return {
     files: where,
@@ -242,9 +247,9 @@ async function dry(from: string[], at?: Files): Promise<Dry> {
     confirm: z.string().parse(result["confirm"]),
   };
 }
-async function dryRun(request: object) {
+async function dryRun(request: object, how?: Connect) {
   const where = await files();
-  return dry(["--request", await save(where.folder, { ...CASE, ...request })], where);
+  return dry(["--request", await save(where.folder, { ...CASE, ...request })], where, how);
 }
 const applyArgs = (plan: Dry, confirm: string | null = plan.confirm) => [
   "--request",
@@ -287,14 +292,12 @@ async function undone(plan: Dry) {
   assert.deepEqual(answer, { mode: "apply", state: "undone", already: false, refused: null });
   return undo;
 }
-async function refused(request: object, code: string) {
+async function refused(request: object, code: string, how?: Connect) {
   const { folder, plan } = await files();
-  const result = await run([
-    "--request",
-    await save(folder, { ...CASE, ...request }),
-    "--plan",
-    plan,
-  ]);
+  const result = await run(
+    ["--request", await save(folder, { ...CASE, ...request }), "--plan", plan],
+    how,
+  );
   assert.equal(result.refused, code, JSON.stringify(request));
   await assert.rejects(readFile(plan), { code: "ENOENT" });
   return result;
@@ -1157,4 +1160,274 @@ void test("two at once: the second one finds out", async () => {
   assert.equal((await waiting).refused, "PLAN_MISMATCH");
   assert.equal((await apply(closing)).refused, "PLAN_MISMATCH");
   assert.equal(await ends(id), inDays(30).toISOString());
+});
+
+// --- A plan that is over at Stripe ------------------------------------------------
+
+type StripePlan = {
+  id: string;
+  customer: string;
+  livemode: boolean;
+  status: string;
+  ended_at: number | null;
+};
+const HOUR_AGO = Math.floor(Date.now() / 1000) - 3600;
+const down = () => {
+  throw new Error("synthetic outage quoting person-1@example.invalid");
+};
+/** A Stripe that can only be read: one plan, and what else its customer has. */
+function stripeWith(plan: Partial<StripePlan> | null, others: Partial<StripePlan>[] = []) {
+  const state = { plan, others, more: false, asked: 0 };
+  const { stripe } = new StripePaymentAdapter({
+    stripeToken: "sk_test_synthetic",
+    stripeWebhookSecret: "synthetic",
+  });
+  const [product] = EGGHEAD_STRIPE_CATALOGUE.products;
+  const full = (one: Partial<StripePlan>, id: string) => ({
+    id,
+    customer: "cus_synthetic",
+    livemode: false,
+    status: "canceled",
+    ended_at: HOUR_AGO,
+    metadata: {},
+    items: { has_more: false, data: [{ price: { id: "price_x", product }, quantity: 3 }] },
+    ...one,
+  });
+  Object.assign(stripe.subscriptions, {
+    retrieve: async (id: string) => {
+      state.asked += 1;
+      return state.plan ? full(state.plan, id) : down();
+    },
+    list: async ({ customer, status }: { customer: string; status: string }) => {
+      assert.deepEqual([customer, status], ["cus_synthetic", "all"]);
+      const data = [state.plan ?? {}, ...state.others].map((one, n) => full(one, `sub_Listed${n}`));
+      return { has_more: state.more, data };
+    },
+    update: async () => assert.fail("this command never writes to Stripe"),
+    cancel: async () => assert.fail("this command never writes to Stripe"),
+  });
+  const how: Connect = async ({ stripe: needed, ...options }) => {
+    assert.equal(needed, true);
+    return { ...(await connectWithoutStripe({ ...options, approval: APPROVAL })), stripe };
+  };
+  return { how, state };
+}
+
+const mapPlan = (sourceId: string, id: string) =>
+  db.query("INSERT INTO GrantSubscriptionMap (stripeSubscriptionId, sourceId) VALUES (?, ?)", [
+    id,
+    sourceId,
+  ]);
+const memberOf = (who: Person, team: string, seated: boolean) =>
+  db.query(
+    "INSERT INTO egghead_OrganizationMembership (id, organizationId, userId, invitedById, fields) VALUES (?, ?, ?, ?, ?)",
+    [
+      `membership-${++sequence}`,
+      team,
+      who.userId,
+      who.userId,
+      JSON.stringify({ hasAccountMemberRole: seated, hasAccountOwnerRole: !seated }),
+    ],
+  );
+/** A team as the import made it: a row for the team, and one for each seat. */
+async function oldTeam() {
+  const number = String(70_000 + ++sequence);
+  const organizationId = `org-${number}`;
+  const until = inDays(120);
+  const [owner, mate, late] = [await person(), await person(), await person()];
+  await mapPlan(number, `sub_Old${number}`);
+  const source = "rails_account_subscription";
+  const shared = await row(null, source, number, { organizationId, ends: until });
+  const own = await row(mate, source, number, { organizationId, ends: until });
+  await memberOf(owner, organizationId, false);
+  await memberOf(mate, organizationId, true);
+  // On the team by the role alone.
+  await memberOf(late, organizationId, true);
+  return { number, until, owner, mate, late, shared, own, end: { action: "end", oldPlan: number } };
+}
+
+void test("a plan that is over at Stripe ends for everybody on it, and an undo puts it back", async () => {
+  const team = await oldTeam();
+  const other = await oldTeam();
+  // The same number, but a plan bought here.
+  const here = await person();
+  const bystander = await row(here, "stripe_subscription", team.number, { ends: inDays(9) });
+  const { how, state } = stripeWith({});
+  const plan = await dryRun(team.end, how);
+  const line = {
+    source: "rails_account_subscription",
+    from: team.until.toISOString(),
+    to: "closed",
+  };
+  assert.deepEqual(plan.result, {
+    mode: "dry-run",
+    action: "end",
+    undo: false,
+    planSha256: plan.sha,
+    takesAway: true,
+    confirm: team.number,
+    people: 2,
+    leftOut: 0,
+    rows: [line, line],
+    alsoHas: [],
+    refused: null,
+  });
+  const saved = parsePlanText(await readFile(plan.files.plan, "utf8"), plan.sha);
+  assert.deepEqual(
+    saved.people.map(({ email }) => email).toSorted(),
+    [team.mate.email, team.late.email].toSorted(),
+  );
+  assert.deepEqual(
+    [saved.oldPlan, saved.companyTeam, saved.stripe],
+    [team.number, null, { status: "canceled", endedAt: new Date(HOUR_AGO * 1000).toISOString() }],
+  );
+  const access = () => mapInOrder([team.mate, team.late], (who) => opens(who));
+  assert.equal((await apply(plan, null, how)).refused, "CONFIRMATION_MISSING");
+  assert.equal((await apply(plan, other.number, how)).refused, "CONFIRMATION_MISSING");
+  assert.deepEqual(await access(), [true, true]);
+
+  // Stripe is asked again right before the change.
+  const before = state.asked;
+  assert.equal((await apply(plan, undefined, how))["state"], "done");
+  assert.equal(state.asked, before + 1);
+  assert.deepEqual(await access(), [false, false]);
+  assert.deepEqual([await isClosed(team.shared), await isClosed(team.own)], [true, true]);
+  assert.deepEqual([await opens(other.mate), await opens(other.late)], [true, true]);
+  assert.equal(await isClosed(bystander), false);
+  // Already done: it says so, whatever Stripe says by now.
+  state.plan = null;
+  assert.equal((await apply(plan, undefined, how))["already"], true);
+
+  // An undo doesn't ask Stripe: `connect` refuses to be asked for it.
+  const undo = await undone(plan);
+  assert.equal(undo.confirm, team.number);
+  assert.deepEqual(await access(), [true, true]);
+  assert.equal(await ends(team.own), team.until.toISOString());
+  await undoRefused(plan, "CHANGED_SINCE");
+});
+
+void test("an undo leaves out who was blocked since, and stops when somebody joined since", async () => {
+  const team = await oldTeam();
+  const { how } = stripeWith({ status: "incomplete_expired", ended_at: null });
+  const plan = await dryRun(team.end, how);
+  assert.equal((await apply(plan, undefined, how))["state"], "done");
+  const joined = await row(await person(), "rails_account_subscription", team.number, {
+    ends: inDays(9),
+  });
+  await undoRefused(plan, "CHANGED_SINCE");
+  await db.query("DELETE FROM egghead_Entitlement WHERE id = ?", [joined]);
+  await block(team.mate.email);
+  const undo = await undone(plan);
+  assert.equal(undo.result["leftOut"], 1);
+  assert.deepEqual([await isClosed(team.shared), await isClosed(team.own)], [false, true]);
+});
+
+void test("a plan doesn't end unless Stripe says clearly that it's over", async () => {
+  const team = await oldTeam();
+  const inAnHour = Math.floor(Date.now() / 1000) + 3600;
+  const cases: [string, Partial<StripePlan> | null, Partial<StripePlan>[]?][] = [
+    ...["active", "past_due", "unpaid", "trialing", "paused", "incomplete"].map(
+      (status): [string, Partial<StripePlan>] => ["PLAN_STILL_RUNS", { status, ended_at: null }],
+    ),
+    ["STRIPE_UNCLEAR", { ended_at: null }],
+    ["STRIPE_UNCLEAR", { ended_at: inAnHour }],
+    ["STRIPE_UNCLEAR", { livemode: true }],
+    ["STRIPE_UNCLEAR", { id: "sub_Another" }],
+    ["ANOTHER_PLAN_RUNS", {}, [{ status: "active", ended_at: null }]],
+    ["ANOTHER_PLAN_RUNS", {}, [{ status: "past_due", ended_at: null }]],
+    ["STRIPE_FAILED", null],
+  ];
+  await mapInOrder(cases, async ([code, plan, others]) => {
+    await refused(team.end, code, stripeWith(plan, others).how);
+  });
+  const many = stripeWith({});
+  many.state.more = true;
+  await refused(team.end, "STRIPE_UNCLEAR", many.how);
+  // A plan the customer had before, and that is over too, changes nothing.
+  await dryRun(team.end, stripeWith({}, [{ ended_at: HOUR_AGO }]).how);
+  assert.equal(await opens(team.mate), true);
+});
+
+void test("a plan without one real plan at Stripe stops it, and nobody is asked", async () => {
+  const { how, state } = stripeWith({});
+  const cases: [string, string | null][] = [
+    ["61001", null],
+    ["61002", "sub_gift_not_in_stripe_9"],
+    ["61003", "sub_not_in_stripe_9"],
+  ];
+  await mapInOrder(cases, async ([number, id]) => {
+    const who = await person();
+    await row(who, "rails_account_subscription", number, { ends: inDays(9) });
+    if (id) await mapPlan(number, id);
+    await refused({ action: "end", oldPlan: number }, "STRIPE_UNCLEAR", how);
+    assert.equal(await opens(who), true);
+  });
+  assert.equal(state.asked, 0);
+  // It's over, and nobody has anything from it.
+  await mapPlan("61004", "sub_Empty1");
+  await refused({ action: "end", oldPlan: "61004" }, "NOTHING_OPEN", how);
+  const who = await person();
+  await row(who, "rails_account_subscription", "61004", { ends: inDays(-1) });
+  await refused({ action: "end", oldPlan: "61004" }, "NOTHING_OPEN", how);
+});
+
+void test("what changed between the dry run of a plan and its apply stops it", async () => {
+  const team = await oldTeam();
+  const { how, state } = stripeWith({});
+  const plan = await dryRun(team.end, how);
+  const stopped = async (code: string) => {
+    assert.equal((await apply(plan, undefined, how)).refused, code);
+    assert.deepEqual([await isClosed(team.shared), await isClosed(team.own)], [false, false]);
+  };
+  state.plan = { status: "active", ended_at: null };
+  await stopped("PLAN_STILL_RUNS");
+  state.plan = { ended_at: HOUR_AGO - 60 };
+  await stopped("PLAN_MISMATCH");
+  state.plan = {};
+  const added = await row(await person(), "rails_account_subscription", team.number, {
+    ends: inDays(9),
+  });
+  await stopped("PLAN_MISMATCH");
+  await db.query("DELETE FROM egghead_Entitlement WHERE id = ?", [added]);
+  // The number means another plan by the time the rows are locked.
+  const meanwhile =
+    (sql: string): Connect =>
+    async (options) => {
+      const deps = await how(options);
+      const begin = deps.db.beginTransaction.bind(deps.db);
+      deps.db.beginTransaction = async () => {
+        await db.query(sql, [team.number]);
+        await begin();
+      };
+      return deps;
+    };
+  await mapInOrder(
+    [
+      "UPDATE GrantSubscriptionMap SET stripeSubscriptionId = 'sub_Swapped1' WHERE sourceId = ?",
+      "DELETE FROM GrantSubscriptionMap WHERE sourceId = ?",
+    ],
+    async (sql) => {
+      assert.equal((await apply(plan, undefined, meanwhile(sql))).refused, "PLAN_MISMATCH");
+      assert.equal(await isClosed(team.own), false);
+      // As it was before, for the next one.
+      await db.query("DELETE FROM GrantSubscriptionMap WHERE sourceId = ?", [team.number]);
+      await mapPlan(team.number, `sub_Old${team.number}`);
+    },
+  );
+});
+
+void test("an old plan can only be looked at or ended, and a look asks nobody", async () => {
+  const team = await oldTeam();
+  await refused({ action: "move", oldPlan: team.number, lastDay: dayIn(9) }, "INPUT_INVALID");
+  await refused({ action: "give", oldPlan: team.number }, "INPUT_INVALID");
+  // One person's part of a plan that is over stays Stripe's, too.
+  const source = "rails_account_subscription";
+  await refused(
+    { action: "end", email: team.mate.email, source, sourceId: team.number },
+    "KEPT_BY_A_PLAN",
+  );
+  const { folder, plan } = await files();
+  const look = { version: 1, action: "look", oldPlan: team.number };
+  const result = await run(["--request", await save(folder, look), "--plan", plan]);
+  assert.deepEqual(result, { mode: "look", people: 2, rows: 2, seats: 0, refused: null });
 });
