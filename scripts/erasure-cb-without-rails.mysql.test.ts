@@ -1630,6 +1630,10 @@ const saved = (at: string) => ({ kind: "saved-choice", source: null, at, known: 
 /** Another refusal led there, so it can be somebody else's. */
 const led = <T extends { known: boolean }>(row: T) => Object.assign({}, row, { known: false });
 const noLinks = { theirs: 0, unsure: 0 };
+const coded = z.array(z.looseObject({ row: z.string().regex(/^[a-f0-9]{16}$/) }));
+/** The rows without the codes that find them again. */
+const withoutCodes = (rows: unknown): unknown[] =>
+  coded.parse(rows).map(({ row: _code, ...rest }) => rest);
 const nothingLeft = { left: [], later: [], links: noLinks, disputed: [], addressSearched: true };
 const clean = { ...nothingLeft, code: 0, done: 1, why: [] };
 /** Nobody can say whose these are. The run goes on, the person isn't done. */
@@ -1766,6 +1770,8 @@ void test("the later scan finds a refusal that names them only by a number, and 
     const pending = path.join(f.dir, `apply-${w.runs()}.jsonl.readback-sealed`);
     const timeless = path.join(f.dir, "timeless.readback-sealed");
     let scans = 0;
+    /** The codes of all rows in the last scan's answer. */
+    let codes: string[] = [];
     const scan = async (
       deps: Partial<CliDependencies> = {},
       plan = pending,
@@ -1813,14 +1819,17 @@ void test("the later scan finds a refusal that names them only by a number, and 
       // Nobody's number, hash or row id.
       assert.doesNotMatch(written, /co_|profile-|late-|"e\d"|@/i);
       assert.doesNotMatch(JSON.stringify(found ?? null), /co_|profile-|late-|"e\d"|@|[a-f0-9]{64}/);
+      codes = ["left", "later", "disputed"].flatMap((part) =>
+        coded.parse(found?.[part] ?? []).map(({ row }) => row),
+      );
       return {
         code,
         done: done.done.length,
         why: done.notDone.map(({ why }) => why),
-        left: found?.["left"] ?? [],
-        later: found?.["later"] ?? [],
+        left: withoutCodes(found?.["left"] ?? []),
+        later: withoutCodes(found?.["later"] ?? []),
         links: found?.["links"] ?? noLinks,
-        disputed: found?.["disputed"] ?? [],
+        disputed: withoutCodes(found?.["disputed"] ?? []),
         addressSearched: found?.["addressSearched"] ?? true,
       };
     };
@@ -1844,6 +1853,13 @@ void test("the later scan finds a refusal that names them only by a number, and 
         [await suppressionHmac("other@example.invalid", key)],
       );
     };
+    const codesOf = async (table: string, column: string, where: string) =>
+      (
+        await queryRows(
+          w.db,
+          `SELECT LEFT(SHA2(${column}, 256), 16) AS code FROM ${table} WHERE ${where}`,
+        )
+      ).map((row) => z.string().parse(row["code"]));
     const sooner = "2026-06-01 09:00:00.000";
     const before = "2026-06-01 10:00:00.000";
     const after = "2099-01-01 00:00:00.000";
@@ -1881,6 +1897,7 @@ void test("the later scan finds a refusal that names them only by a number, and 
     await clear();
     await choice("profile-old", "gone", before);
     assert.deepEqual(await scan(), notDone([saved(before)]));
+    assert.deepEqual(codes, await codesOf("egghead_MarketingSavedChoice", "refusalId", "1 = 1"));
     await clear();
 
     // The unknown profile stands in another refusal too. Without the first one nobody could
@@ -2033,6 +2050,91 @@ void test("the later scan finds a refusal that names them only by a number, and 
     await late("late-5", "e7", "contact", "co_old0000000000", before, "operator-link");
     assert.deepEqual(await scan(), clean);
     await clear();
+    // The unknown profile stands in another refusal too, and a contact beside it in a shortcut.
+    // Each row's code finds it again.
+    await late("late-1", "e9", "contact", "co_old0000000000", before);
+    await late("late-2", "e9", "user", "q", before);
+    await late("late-3", "e9", "cio", "profile-beside", before);
+    await late("late-4", "e8", "cio", "profile-beside", sooner);
+    await late("late-5", "e8", "contact", "co_second0000000", sooner);
+    await shortcut(12, "co_second0000000", "elsewhere@example.invalid");
+    await choice("profile-odd", "late-1", before);
+    assert.deepEqual(
+      await scan(),
+      inDoubt(
+        doubt("cio", "member", sooner),
+        doubt("contact", null, sooner),
+        ...three,
+        doubt("saved-choice", null, before, null),
+        doubt("shortcut", null, null, null),
+      ),
+    );
+    assert.deepEqual(
+      new Set(codes),
+      new Set([
+        ...(await codesOf("egghead_MarketingOptOut", "id", "id LIKE 'late-%' AND kind <> 'user'")),
+        ...(await codesOf("egghead_MarketingSavedChoice", "refusalId", "cioId = 'profile-odd'")),
+        ...(await codesOf(
+          "egghead_MarketingDeliveryLink",
+          "deliveryHash",
+          `contactHash = '${contactHash(MARKETING_KEY, "co_second0000000")}'`,
+        )),
+      ]),
+    );
+    await clear();
+    // Beside a row that is left over, or under the key of a deleted one, a profile that
+    // another line gives to somebody else.
+    await late("late-3", "e8", "user", "q", sooner);
+    await late("late-4", "e8", "cio", "profile-stray", sooner);
+    await late("late-1", "e1", "cio", "profile-stray", before);
+    const stray = [doubt("cio", "member", sooner), doubt("cio", "member", before)];
+    assert.deepEqual(await scan(), inDoubt(...stray));
+    await w.db.execute("UPDATE egghead_MarketingOptOut SET eventKey = 'e9' WHERE id = 'late-1'");
+    assert.deepEqual(await scan(), clean);
+    await late("late-2", "e9", "contact", "co_old0000000000", before);
+    assert.deepEqual(await scan(), notDone([refusal("contact", before)], [], noLinks, stray));
+    assert.deepEqual(
+      new Set(codes),
+      new Set(await codesOf("egghead_MarketingOptOut", "id", "id IN ('late-1','late-2','late-4')")),
+    );
+    await clear();
+    // The refusal that a choice in doubt was saved for, with another number.
+    await late("late-1", "e9", "cio", "profile-old", before);
+    await late("late-2", "e9", "user", "q", before);
+    await late("late-3", "e8", "contact", "co_reason", sooner);
+    await choice("profile-old", "late-3", before);
+    assert.deepEqual(
+      await scan(),
+      inDoubt(doubt("contact", null, sooner), doubt("cio", "member", before), choiceInDoubt),
+    );
+    await clear();
+    // It stops at a number on another account: the rest of that one is its own.
+    await w.db.execute(
+      "UPDATE egghead_User SET fields = JSON_SET(fields, '$.legacyContactId', 'CO_Theirs0000000') WHERE id = 'other'",
+    );
+    await late("late-1", "e9", "contact", "co_mailonly00000", sooner);
+    await late("late-2", "e9", "contact", "co_theirs0000000", before);
+    await late("late-3", "e8", "contact", "co_theirs0000000", before);
+    await shortcut(12, "co_theirs0000000", "elsewhere@example.invalid");
+    await shortcut(13, "co_theirs0000000", HERE);
+    assert.deepEqual(
+      await scan(),
+      inDoubt(
+        doubt("contact", null, sooner),
+        doubt("contact", "account", before),
+        doubtfulLink("account"),
+      ),
+    );
+    assert.deepEqual(
+      codes.slice(-1),
+      await codesOf(
+        "egghead_MarketingDeliveryLink",
+        "deliveryHash",
+        `blockHash = '${await suppressionHmac(HERE, key)}'`,
+      ),
+    );
+    await w.db.execute("UPDATE egghead_User SET fields = '{}' WHERE id = 'other'");
+    await clear();
     // What that member says later with the same number is a new no, so nobody has to look.
     await late("late-1", "e9", "contact", "co_old0000000000", after, "mail-page");
     await late("late-2", "e9", "user", "q", after, "mail-page");
@@ -2068,7 +2170,7 @@ void test("the later scan finds a refusal that names them only by a number, and 
     assert.deepEqual(await scan(), notDone([led(saved(before))]));
     await late("late-1", "e9", "cio", "profile-retry", before);
     await late("late-2", "e9", "user", "q", before);
-    assert.deepEqual(await scan(), inDoubt(choiceInDoubt));
+    assert.deepEqual(await scan(), inDoubt(doubt("cio", "member", before), choiceInDoubt));
     await clear();
 
     // The pass keeps the refusal of an address they no longer had: it's for whoever has the
@@ -2243,7 +2345,7 @@ void test("the later scan finds a refusal that names them only by a number, and 
     await clear();
 
     // Somebody who said no without signing in. Their number is on their account, and a mixed-up
-    // line of an import leads to their profile. Their contact isn't listed, the profile is
+    // line of an import leads to their profile. Their contact is in doubt, the profile is
     // marked as one that can be somebody else's.
     await w.db.execute(
       "UPDATE egghead_User SET fields = JSON_SET(fields, '$.legacyContactId', 'CO_Theirs0000000') WHERE id = 'other'",
@@ -2254,11 +2356,12 @@ void test("the later scan finds a refusal that names them only by a number, and 
     await late("late-4", "e8", "cio", "profile-theirs", before);
     assert.deepEqual(
       await scan(),
-      notDone([
-        led(refusal("cio", before)),
-        led(refusal("cio", before)),
-        refusal("contact", before),
-      ]),
+      notDone(
+        [led(refusal("cio", before)), led(refusal("cio", before)), refusal("contact", before)],
+        [],
+        noLinks,
+        [doubt("contact", "account", before)],
+      ),
     );
     await clear();
 
@@ -2291,12 +2394,12 @@ void test("the later scan finds a refusal that names them only by a number, and 
     );
     await late("late-1", "e9", "contact", "co_alone", after, "mail-page");
     await late("late-2", "e8", "cio", "profile-alone", after, "mail-page");
-    const foundAll = (
+    const foundAll = async (
       changes: ReturnType<typeof deletedRow>[],
       committedAt: string | null = null,
       without = "",
-    ) =>
-      refusalsLeft({
+    ) => {
+      const result = await refusalsLeft({
         db: w.db,
         columns: columns.filter((column) => column.table !== without),
         key,
@@ -2306,6 +2409,13 @@ void test("the later scan finds a refusal that names them only by a number, and 
         requestsEndAfterMs: 15 * 60000,
         deadlineAt: performance.now() + 10000,
       });
+      return {
+        ...result,
+        left: withoutCodes(result.left),
+        later: withoutCodes(result.later),
+        disputed: withoutCodes(result.disputed),
+      };
+    };
     const found = (
       table: string,
       row: Record<string, string | number | null>,
