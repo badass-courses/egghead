@@ -1,8 +1,7 @@
 import { timingSafeEqual } from "node:crypto";
 import { mailPagesEnabled } from "../marketing/page-enabled";
 import { getEggheadRuntime, isReadOnlyBeta } from "../runtime";
-import type { forwardStop } from "../coursebuilder/customer-io";
-import { expiresAt } from "./identity";
+import { canForwardStop, type forwardStop } from "../coursebuilder/customer-io";
 import { submission, type OneClick } from "./forms";
 import { deliveryId, deliveryMonth, destination } from "./links";
 import { headers, page } from "./pages";
@@ -50,31 +49,28 @@ const buttonStop: OneClick = {
   body: new TextEncoder().encode("List-Unsubscribe=One-Click"),
 };
 
-// Only forward after the transaction commits. A failure after a local
-// save needs reconciliation, while an unsaved request needs another try.
+// Forward after commit. A retry can help after a failed send, but cannot
+// identify an unknown delivery when forwarding is off.
 async function forward(
   service: Services,
   segment: string,
   input: OneClick,
   result: Exclude<DeliveryResult, "blocked">,
-) {
-  if (
-    process.env["EGGHEAD_OLD_MAIL_FORWARD"] !== "true" ||
-    Date.now() >= expiresAt ||
-    !deliveryId(segment)
-  ) {
-    if (result !== "moved") return true;
+): Promise<200 | 404 | 503> {
+  if (!canForwardStop(segment)) {
+    if (result === "matched") return 200;
+    if (result === "unknown") return 404;
     console.error("old_mail_failed count=1 alert=old-mail-moved");
-    return false;
+    return 503;
   }
   try {
-    if (await service.forward(segment, input)) return true;
+    if (await service.forward(segment, input)) return 200;
   } catch {
     // Provider errors can include the URL.
   }
   if (result === "matched") console.error("old_mail_failed count=1 alert=old-mail-saved-forward");
   else console.error("old_mail_failed count=1 alert=old-mail-forward");
-  return result === "matched";
+  return result === "matched" ? 200 : 503;
 }
 
 async function readForm(request: Request) {
@@ -100,7 +96,7 @@ async function submit(request: Request, segment: string, service: Services) {
       if (result === "blocked") return empty(200);
       if (result === "unknown")
         console.info("old_mail_unmatched count=1 month=" + deliveryMonth(id));
-      return empty((await forward(service, segment, input, result)) ? 200 : 503);
+      return empty(await forward(service, segment, input, result));
     } catch {
       console.error("old_mail_failed count=1 alert=old-mail-stop");
       return empty(503);

@@ -1,5 +1,6 @@
 import { request } from "node:https";
 import type { OneClick } from "../old-mail/forms";
+import { expiresAt } from "../old-mail/identity";
 import { deliveryId } from "../old-mail/links";
 import { normalizeSuppressionEmail } from "@egghead/core/erasure-suppression";
 import { z } from "zod";
@@ -288,11 +289,19 @@ export async function markStopped(person: DeliveryProfile) {
   if (response.status !== 200) throw new Error("Update unavailable");
 }
 
-// Only a complete delivery ID can reach the provider's unsubscribe route.
+// Some requests rely on the provider's report to record the stop here.
+export function canForwardStop(segment: string) {
+  return (
+    process.env["EGGHEAD_OLD_MAIL_FORWARD"] === "true" &&
+    reportsEnabled() &&
+    Date.now() < expiresAt &&
+    deliveryId(segment) !== null
+  );
+}
+
 // Do not forward viewer headers or follow redirects.
 export function forwardStop(segment: string, input: OneClick) {
-  if (process.env["EGGHEAD_OLD_MAIL_FORWARD"] !== "true" || !deliveryId(segment))
-    throw new Error("Invalid delivery");
+  if (!canForwardStop(segment)) throw new Error("Forwarding unavailable");
   return new Promise<boolean>((resolve) => {
     const req = request(
       {

@@ -13,7 +13,9 @@ receiver and comparisons working.
    erasure plans. Both erasure tools accept a database without this table.
    Both old-mail routes use `MARKETING_LIST_DATABASE_URL`. Follow the
    [list login checks](../marketing/README.md#the-sites-login-for-the-list)
-   before enabling them. Verify that this login can take shared locks on
+   before enabling them. Those checks cover locks on `egghead_User`,
+   `egghead_ErasureSuppression` and `egghead_MemberEmailChange`.
+   Also verify that this login can take shared locks on
    `egghead_MarketingDeliveryLink` and `egghead_LegacyIdentityIndexLock`.
    The loader and erasure tools keep their own logins.
 2. Prepare one private, headerless UTF-8 TSV per mailing, final newline
@@ -95,8 +97,13 @@ there is an account. Support verifies ownership independently before reviewing
 the source and time of a mistaken typed stop. End only that verified stop
 and its proven copies. Preserve other refusals and erasure blocks.
 
-For a local one-click stop, commit before returning an empty 200. A
-matching current owner can stop both contact and address. For a contact
+An empty 200 for a one-click POST means the site saved the stop, the
+provider accepted it while reports were enabled, or an erasure block
+already covers the recipient. Count an unknown delivery once by month.
+If it cannot be forwarded, return an empty 404. If the provider request
+fails and there is no local save, return 503 so the mail app can retry.
+
+A matching current owner can stop both contact and address. For a contact
 with no member or direct link, keep the address too when the export agrees
 and no move or block rules it out. That lets a later signup inherit
 the stop. If a different person signs up at a reused address without a
@@ -105,7 +112,9 @@ inherit the stop too.
 
 A recorded move away from the address of an unclaimed contact keeps the
 stop on the contact alone. A move into the address counts only if it came
-after the mail. If the delivery time is unreadable, count any arrival.
+after the mail. A move back has its own UTC time and reverses the two
+address hashes, so it counts as an arrival at the original address.
+If the delivery time is unreadable, count any arrival.
 The same contact-only rule applies to conflicting links or a link
 to a missing member. Count these with `old_mail_contact_only`. For a moved
 address without a contact, show the address form in a browser. A mail app
@@ -122,9 +131,9 @@ Unexpected formats stop the pass. A changed layout gets the full text scan.
 Time a read-only batch on PlanetScale after loading, before the first deletion
 relies on it. Verify the scan and per-person locks fit their time budgets.
 
-Enable `EGGHEAD_OLD_MAIL_FORWARD=true` only while
-`EGGHEAD_MARKETING_CIO_REPORTS=true` and after checking the provider response
-with a test delivery. For a moved address without a contact, the provider
+Check the provider response with a test delivery. Forwarding requires both
+`EGGHEAD_OLD_MAIL_FORWARD=true` and `EGGHEAD_MARKETING_CIO_REPORTS=true`
+on each request. For a moved address without a contact, the provider
 can accept the stop without a local save. Its report brings that stop
 back to the site. Mail app requests keep their one-click body.
 The button uses a standard one-click POST. Forward after the local commit,
@@ -135,8 +144,7 @@ or redirects. No provider job is queued.
 A failed forward after a save keeps the receipt and logs
 `old-mail-saved-forward`. Compare **all** open stops, including older rows
 and repeated clicks, before sending. Check the sources `old-mail-contact`,
-`old-mail-address` and `old-mail-typed`. A failed forward without a local
-save returns 503. Investigate each `old_mail_failed` alert and count
+`old-mail-address` and `old-mail-typed`. Investigate each `old_mail_failed` alert and count
 `old_mail_unmatched` by month only.
 
 Exact outside destinations come from the separately reviewed public export.

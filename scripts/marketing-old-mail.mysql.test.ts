@@ -113,6 +113,7 @@ await pool.execute("INSERT INTO egghead_LegacyIdentityIndexLock VALUES(1,?,1)", 
 beforeEach(async () => {
   Object.assign(process.env, {
     EGGHEAD_OLD_MAIL_FORWARD: "false",
+    EGGHEAD_MARKETING_CIO_REPORTS: "false",
     EGGHEAD_OLD_MAIL_PREVIOUS_ORIGIN_KEY: "",
     EGGHEAD_OLD_MAIL_LINKS: "true",
     EGGHEAD_OLD_MAIL_ORIGIN_KEY: originKey,
@@ -269,7 +270,7 @@ void test("wrapped stops always ask. Bare numbers and prefixes cannot stop anyon
   await sequence(["123456", id.slice(0, 12)], async (value) => {
     assert.match(await unsubscribePage(new Request(base + value)).text(), /couldn’t unsubscribe/);
     assert.equal(await location(base + value), direct);
-    assert.equal((await visit("/unsubscribe/" + value, one)).status, 200);
+    assert.equal((await visit("/unsubscribe/" + value, one)).status, 404);
   });
   assert.equal((await rows()).length, 0);
 });
@@ -287,17 +288,13 @@ void test("the GET offers a button without a name, scanners cannot submit it, un
   assert.match(await (await visit(path, "stop=1", origin)).text(), /been unsubscribed/);
   assert.equal((await rows()).length, 2);
 });
-void test("both one-click encodings, escaped padding and retries give the same empty receipt as an unmapped ID", async () => {
+void test("both one-click encodings, escaped padding and retries give an empty receipt after saving", async () => {
   await member();
   await insert();
   const multi = new FormData();
   multi.set("List-Unsubscribe", "One-Click");
   await sequence(
-    [
-      await visit(path.replaceAll("=", "%3D"), multi),
-      await visit(path, one),
-      await visit("/unsubscribe/" + number(3), one),
-    ],
+    [await visit(path.replaceAll("=", "%3D"), multi), await visit(path, one)],
     async (response) => {
       assert.equal(response.status, 200);
       assert.equal(await response.text(), "");
@@ -340,11 +337,12 @@ void test("blocked, lifted and expired shortcuts never save, including from a st
     [block],
   );
   process.env["EGGHEAD_OLD_MAIL_FORWARD"] = "true";
+  process.env["EGGHEAD_MARKETING_CIO_REPORTS"] = "true";
   assert.equal((await visit(path, one)).status, 200);
   assert.equal((await visit(path, "stop=1", origin)).headers.get("location"), direct);
   await pool.query("DELETE FROM egghead_ErasureSuppression");
   t.mock.method(Date, "now", () => expiresAt);
-  assert.equal((await visit(path, one)).status, 200);
+  assert.equal((await visit(path, one)).status, 404);
   assert.equal((await visit(path)).headers.get("location"), direct);
   assert.equal((await rows()).length, 0);
 });
@@ -434,10 +432,11 @@ void test("whole unknown one-click requests preserve the wire body. Failures ret
   await insert();
   const unknown = number(4).replaceAll("=", "%3D");
   const unmatched = "/unsubscribe/" + unknown;
-  assert.equal((await visit(unmatched, one)).status, 200);
+  assert.equal((await visit(unmatched, one)).status, 404);
   assert.equal((await visit(path, one)).status, 200);
   process.env["EGGHEAD_OLD_MAIL_FORWARD"] = "true";
-  assert.equal((await visit("/unsubscribe/12345", one)).status, 200);
+  process.env["EGGHEAD_MARKETING_CIO_REPORTS"] = "true";
+  assert.equal((await visit("/unsubscribe/12345", one)).status, 404);
   assert.equal((await visit(unmatched)).status, 302);
   const multi = new FormData();
   multi.set("List-Unsubscribe", "One-Click");
@@ -638,7 +637,7 @@ void test("a second origin key needs the first, and request headers and errors s
     return req;
   };
   await sequence([originKey, second], async (candidate) => {
-    assert.equal((await oldMail(via(candidate), service)).status, 200);
+    assert.equal((await oldMail(via(candidate), service)).status, 404);
     assert.equal(
       (
         await oldMail(via(candidate), {
@@ -667,6 +666,7 @@ void test("known stops forward only after commit. A failed send keeps the receip
   await member();
   await insert();
   process.env["EGGHEAD_OLD_MAIL_FORWARD"] = "true";
+  process.env["EGGHEAD_MARKETING_CIO_REPORTS"] = "true";
   const log = t.mock.method(console, "error", () => {});
   await sequence([true, false], async (button) => {
     await pool.query("DELETE FROM egghead_MarketingOptOut WHERE kind<>'key'");
@@ -736,32 +736,59 @@ void test("only mail buttons and their retry can follow a redirect to the addres
     /form-action 'self';/,
   );
 });
-void test("a moved address without a contact needs provider acceptance for one-click", async () => {
+for (const [forward, reports, unknownStatus, movedStatus] of [
+  [false, true, 404, 503],
+  [true, false, 404, 503],
+  [true, true, 200, 200],
+] as const) {
+  for (const moved of [false, true])
+    void test(`one-click with ${moved ? "a moved address" : "an unknown ID"}, forwarding ${forward}, reports ${reports}`, async (t) => {
+      process.env["EGGHEAD_OLD_MAIL_FORWARD"] = String(forward);
+      process.env["EGGHEAD_MARKETING_CIO_REPORTS"] = String(reports);
+      if (moved) {
+        await insert(null);
+        await release();
+      }
+      const count = t.mock.method(console, "info", () => {});
+      const accepted = t.mock.fn(async () => true);
+      const response = await oldMail(request(path, one), { ...service, forward: accepted });
+      assert.equal(response.status, moved ? movedStatus : unknownStatus);
+      assert.equal(await response.text(), "");
+      assert.equal(response.headers.has("location"), false);
+      assert.equal(accepted.mock.callCount(), forward && reports ? 1 : 0);
+      assert.deepEqual(
+        count.mock.calls.map((c) => c.arguments),
+        moved ? [] : [["old_mail_unmatched count=1 month=2026-02"]],
+      );
+      assert.deepEqual(await rows(), []);
+    });
+}
+void test("with reports off, known one-click and button stops save locally without forwarding", async (t) => {
+  await member();
+  await insert();
+  process.env["EGGHEAD_OLD_MAIL_FORWARD"] = "true";
+  const accepted = t.mock.fn(async () => true);
+  await sequence([request(path, one), request(path, "stop=1", origin)], async (req) => {
+    await pool.query("DELETE FROM egghead_MarketingOptOut WHERE kind<>'key'");
+    assert.equal((await oldMail(req, { ...service, forward: accepted })).status, 200);
+    assert.deepEqual(
+      (await rows()).map((r) => r.identifier),
+      [address, contact],
+    );
+    assert.equal(accepted.mock.callCount(), 0);
+  });
+});
+void test("a moved address without a contact sends browsers to the form and retries a failed forward", async () => {
   await insert(null);
   await release();
   assert.equal((await visit(path)).headers.get("location"), direct);
   assert.equal((await visit(path, "stop=1", origin)).headers.get("location"), direct);
-  assert.equal((await visit(path, one)).status, 503);
-  assert.equal((await visit("/unsubscribe/" + number(4), one)).status, 200);
   process.env["EGGHEAD_OLD_MAIL_FORWARD"] = "true";
+  process.env["EGGHEAD_MARKETING_CIO_REPORTS"] = "true";
   assert.equal(
     (await oldMail(request(path, one), { ...service, forward: async () => false })).status,
     503,
   );
-  let calls = 0;
-  assert.equal(
-    (
-      await oldMail(request(path, one), {
-        ...service,
-        forward: async () => {
-          calls++;
-          return true;
-        },
-      })
-    ).status,
-    200,
-  );
-  assert.equal(calls, 1);
   assert.equal((await rows()).length, 0);
 });
 const arrival = (user: string, when: string, state = "done") =>
@@ -925,6 +952,7 @@ void test("lifted addresses stay out of the list, a known member can still forwa
   assert.equal((await type("email=" + email)).status, 200);
   assert.deepEqual(await rows(), []);
   process.env["EGGHEAD_OLD_MAIL_FORWARD"] = "true";
+  process.env["EGGHEAD_MARKETING_CIO_REPORTS"] = "true";
   let calls = 0;
   assert.equal(
     (
