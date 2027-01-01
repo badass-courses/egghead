@@ -422,6 +422,120 @@ await test("final cancellation is terminal in MySQL even when a later update arr
   assert.equal(row?.["status"], "canceled");
 });
 
+await test("a verified grace expiry removes only the least recent learners and permits a guarded restore", async () => {
+  const { DAY, graceDeadline } = await import("../apps/web/src/subscriptions/team-grace");
+  const { formerMembers } = await import("../apps/web/src/subscriptions/team-history");
+  const [active, older, never] = [`${RUN}-active`, `${RUN}-older`, `${RUN}-never`] as const;
+  const seeded = await seed({ seats: 4, assigned: ["owner", older, active, never] });
+  const { subscriptionId } = seeded;
+  await pool.query(
+    readFileSync(
+      new URL(
+        "../apps/web/src/subscriptions/migrations/0001-team-seat-history.sql",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  await pool.query(
+    "UPDATE egghead_Subscription SET fields=JSON_SET(fields,'$.teamActivated',CAST('true' AS JSON),'$.teamCheckout',JSON_OBJECT('origin','signed','version',1,'quote',JSON_OBJECT('mode','test'))) WHERE id=?",
+    [subscriptionId],
+  );
+  await pool.query("INSERT INTO egghead_User(id,email) VALUES ?", [
+    [active, older, never].map((id) => [id, id + "@example.invalid"]),
+  ]);
+  await pool.query(
+    "INSERT INTO egghead_ContentResource(id,type,createdById) VALUES (?,'lesson','owner'),(?,'course','owner')",
+    [RUN, RUN + "-course"],
+  );
+  await pool.query(
+    "INSERT INTO egghead_ResourceProgress(userId,resourceId,completedAt) VALUES (?,?,FROM_UNIXTIME(?)),(?,?,FROM_UNIXTIME(?)),(?,?,FROM_UNIXTIME(?))",
+    [
+      active,
+      RUN,
+      (NOW + DAY) / 1000,
+      older,
+      RUN,
+      NOW / 1000,
+      never,
+      RUN + "-course",
+      (NOW + 2 * DAY) / 1000,
+    ],
+  );
+  let now = NOW;
+  const clockStore = createSubscriptionStore(
+    database,
+    () => now,
+    async () => true,
+  );
+  const observe = (seats: number, id: string) =>
+    clockStore.reconcile(
+      billing(seeded, {
+        seats,
+        seatsReported: true,
+        event: { id, createdAt: 100, observedAt: now },
+      }),
+      { owner: "cb", stripeCustomerId: customerFor(seeded.stripeSubscriptionId) },
+    );
+  process.env["EGGHEAD_TEAM_GRACE_ENABLED"] = "1";
+  try {
+    await observe(3, "cut");
+    assert.equal((await storedState(seeded)).grace?.startedAt, NOW);
+    assert.equal((await clockStore.markReminder(subscriptionId, "cut", 0)).status, "recorded");
+    assert.equal((await clockStore.markReminder(subscriptionId, "cut", 0)).status, "stale");
+    now += 6 * DAY;
+    await observe(2, "deeper");
+    assert.equal((await storedState(seeded)).grace?.startedAt, NOW);
+    assert.equal((await clockStore.enforceGrace(subscriptionId, "deeper")).status, "stale");
+    now = graceDeadline(NOW) - 1;
+    assert.equal((await clockStore.enforceGrace(subscriptionId, "deeper")).status, "stale");
+    now++;
+    await observe(2, "verified");
+    assert.equal((await clockStore.enforceGrace(subscriptionId, "deeper")).status, "stale");
+    assert.equal((await clockStore.enforceGrace(subscriptionId, "verified")).status, "prepared");
+    assert.equal((await clockStore.enforceGrace(subscriptionId, "verified")).status, "stale");
+    assert.deepEqual(await activeGrantUsers(seeded), [active, "owner"].toSorted());
+    const former = await formerMembers(subscriptionId, await storedState(seeded));
+    assert.equal(former.length, 2);
+    const member = former.find((m) => m.userId === older);
+    assert.ok(member);
+    assert.equal(member.reason, "expired");
+    const input = {
+      subscriptionId,
+      ownerId: "owner",
+      userId: older,
+      historyId: member.id,
+      revision: "verified",
+    };
+    assert.equal((await clockStore.restoreSeat(input)).status, "full");
+    now++;
+    await observe(3, "increase");
+    assert.equal((await clockStore.restoreSeat(input)).status, "not-found");
+    input.revision = "increase";
+    assert.equal((await clockStore.restoreSeat({ ...input, userId: never })).status, "not-found");
+    assert.equal((await clockStore.restoreSeat(input)).status, "assigned");
+    assert.equal((await formerMembers(subscriptionId, await storedState(seeded))).length, 1);
+    assert.equal((await clockStore.removeSeat(input)).status, "removed");
+    assert.equal((await clockStore.restoreSeat(input)).status, "not-found");
+    const history = await rows(
+      "select reason from egghead_TeamSeatHistory where subscriptionId=? order by id",
+      [subscriptionId],
+    );
+    assert.deepEqual(
+      history.map((r) => r["reason"]),
+      ["expired", "expired", "owner"],
+    );
+    now++;
+    await observe(1, "cut-again");
+    now++;
+    await observe(2, "recovered");
+    assert.equal((await storedState(seeded)).grace, undefined);
+    assert.equal((await clockStore.enforceGrace(subscriptionId, "cut-again")).status, "stale");
+  } finally {
+    delete process.env["EGGHEAD_TEAM_GRACE_ENABLED"];
+  }
+});
+
 await test("a verified Stripe return wins over a delayed observation and a later increase cancels review", async () => {
   const { rosterVersion } = await import("../apps/web/src/subscriptions/roster-version");
   const assigned = ["owner", "a", "b", "c", "d", "e", "f", "g"];

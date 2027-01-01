@@ -1,12 +1,16 @@
+import { seatHistory } from "../db/team-seat-history";
+import { graceTeam, lastLessons } from "./team-history";
+import { gracePhase, isGracePhase, retainedByActivity, trackGrace } from "./team-grace";
 import { rosterVersion } from "./roster-version";
 import { createHash } from "node:crypto";
-import { and, asc, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { z } from "zod";
 
 import { getMembershipDatabase } from "./database";
 import { assertMembershipWritesAllowed, assertTeamWritesAllowed } from "./write-policy";
 import {
   entitlements,
+  users,
   merchantCustomer,
   merchantSubscription,
   organizationMemberships,
@@ -274,7 +278,10 @@ export async function persist(
   stored: StoredSubscription,
   state: SubscriptionState,
   now: number,
+  automatic = false,
 ): Promise<CapacityChange> {
+  const tracked = state.kind === "team" && graceTeam(stored.fields);
+  if (tracked) state = trackGrace(state, now);
   const date = new Date(now);
   // One boundary field for Rails projection and Stripe lifecycle, including
   // suspended/canceled rows. deletedAt denies access when there are no beneficiaries.
@@ -287,6 +294,25 @@ export async function persist(
   const departedUserIds = stored.state.assignments
     .map((assignment) => assignment.userId)
     .filter((userId) => !retainedUserIds.has(userId) && userId !== state.ownerId);
+
+  if (tracked && departedUserIds.length) {
+    await transaction.insert(seatHistory).values(
+      stored.state.assignments
+        .filter((m) => departedUserIds.includes(m.userId))
+        .map((member): typeof seatHistory.$inferInsert => ({
+          subscriptionId,
+          userId: member.userId,
+          joinedAt: member.assignedAt,
+          removedAt: now,
+          removedBy: automatic ? null : state.ownerId,
+          reason: automatic
+            ? "expired"
+            : subscriptionNeedsCapacityReview(stored.state)
+              ? "reduction"
+              : "owner",
+        })),
+    );
+  }
 
   // One membership per user per organization. Lock the rows for everyone this
   // write touches, so a concurrent writer for another subscription in the same
@@ -460,7 +486,7 @@ export function createSubscriptionStore(
     subscriptionId: string,
     run: (
       stored: StoredSubscription,
-      save: (state: SubscriptionState, now: number) => Promise<void>,
+      save: (state: SubscriptionState, now: number, automatic?: boolean) => Promise<void>,
       transaction: Transaction,
     ) => Promise<T>,
   ) {
@@ -483,8 +509,8 @@ export function createSubscriptionStore(
           const stored = await decodeLocked(transaction, locked);
           return run(
             stored,
-            async (state, now) => {
-              change = await persist(transaction, stored, state, now);
+            async (state, now, automatic) => {
+              change = await persist(transaction, stored, state, now, automatic);
             },
             transaction,
           );
@@ -676,6 +702,89 @@ export function createSubscriptionStore(
         if (error instanceof InviteClaimRollback) return { status: error.status } as const;
         throw error;
       }
+    },
+    async restoreSeat(
+      input: z.infer<typeof commandSchema> & { historyId: number; revision: string },
+    ) {
+      assertTeamWritesAllowed();
+      const parsed = commandSchema
+        .extend({ historyId: z.int().positive(), revision: idSchema })
+        .parse(input);
+      return command(parsed.subscriptionId, async (stored, save, tx) => {
+        const now = clock();
+        if (
+          !graceTeam(stored.fields) ||
+          stored.state.ownerId !== parsed.ownerId ||
+          stored.state.revision?.id !== parsed.revision ||
+          !stripeSubscriptionGrantsAccess(stored.row.status)
+        )
+          return { status: "not-found" } as const;
+        const [latest] = await tx
+          .select({ id: seatHistory.id })
+          .from(seatHistory)
+          .where(
+            and(
+              eq(seatHistory.subscriptionId, parsed.subscriptionId),
+              eq(seatHistory.userId, parsed.userId),
+            ),
+          )
+          .orderBy(desc(seatHistory.id))
+          .limit(1)
+          .for("update");
+        if (latest?.id !== parsed.historyId) return { status: "not-found" } as const;
+        const [user] = await tx
+          .select({ id: users.id, email: users.email, emailVerified: users.emailVerified })
+          .from(users)
+          .where(eq(users.id, parsed.userId))
+          .limit(1)
+          .for("update");
+        if (user?.id !== parsed.userId) return { status: "not-found" } as const;
+        const result = assignSubscriptionSeat(stored.state, parsed.ownerId, parsed.userId, now);
+        if (result.status === "assigned") await save(result.state, now);
+        return { status: result.status };
+      });
+    },
+    async enforceGrace(subscriptionId: string, revision: string) {
+      assertTeamWritesAllowed();
+      return command(subscriptionId, async (stored, save) => {
+        const { state } = stored;
+        const now = clock();
+        if (
+          !graceTeam(stored.fields) ||
+          state.revision?.id !== revision ||
+          !stripeSubscriptionGrantsAccess(stored.row.status) ||
+          !isGracePhase("Enforce")(gracePhase(state, now))
+        )
+          return { status: "stale" } as const;
+        const retained = retainedByActivity(state, await lastLessons(state, now));
+        const result = prepareSubscriptionReduction(
+          state,
+          state.ownerId,
+          state.seats,
+          retained,
+          clock(),
+        );
+        if (result.status === "prepared") await save(result.state, clock(), true);
+        return { status: result.status };
+      });
+    },
+    async markReminder(subscriptionId: string, revision: string, day: 0 | 3 | 6) {
+      assertTeamWritesAllowed();
+      return command(subscriptionId, async (stored, save) => {
+        const { state } = stored;
+        const now = clock();
+        const phase = gracePhase(state, now);
+        if (
+          !graceTeam(stored.fields) ||
+          state.revision?.id !== revision ||
+          !state.grace ||
+          !isGracePhase("Remind")(phase) ||
+          phase.day !== day
+        )
+          return { status: "stale" } as const;
+        await save({ ...state, grace: { ...state.grace, notified: day } }, now);
+        return { status: "recorded" } as const;
+      });
     },
     async removeSeat(input: z.infer<typeof commandSchema>) {
       assertTeamWritesAllowed();

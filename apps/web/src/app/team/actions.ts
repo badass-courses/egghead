@@ -15,7 +15,11 @@ import { getEnv } from "../../env";
 import { mysqlSignupRouteReaders } from "../../signup/signup-route";
 import { getMembershipSqlClient } from "../../subscriptions/database";
 import { getSubscriptionStore } from "../../subscriptions/store";
-import { refreshTeamBilling, teamPortal } from "../../subscriptions/team-portal";
+import {
+  verifyTeamRevision,
+  refreshTeamBilling,
+  teamPortal,
+} from "../../subscriptions/team-portal";
 import {
   getOwnedTeamSubscription,
   getTeamInviteDetails,
@@ -271,4 +275,27 @@ export async function manageTeamSubscription(formData: FormData) {
   const url = await teamPortal(team, true);
   if (typeof url !== "string") redirect("/team?error=team-unavailable");
   redirect(url);
+}
+
+export async function restoreTeamMember(form: FormData) {
+  assertTeamWritesAllowed();
+  const owner = await getCurrentUser();
+  if (!owner?.id) redirect("/login?callbackUrl=%2Fteam");
+  const team = await getOwnedTeamSubscription(owner.id);
+  const former = team?.former?.find((member) => String(member.id) === form.get("historyId"));
+  if (!team || team.id !== form.get("subscriptionId") || !former)
+    redirect("/team?error=team-unavailable");
+  const revision = await verifyTeamRevision(team);
+  if (!revision) redirect("/team?error=team-unavailable");
+  const result = await getSubscriptionStore().restoreSeat({
+    ownerId: owner.id,
+    subscriptionId: team.id,
+    userId: former.userId,
+    historyId: former.id,
+    revision,
+  });
+  if (result.status !== "assigned")
+    redirect(result.status === "full" ? "/team?error=team-full" : "/team?error=team-unavailable");
+  refreshTeamPages();
+  redirect("/team?notice=restored");
 }

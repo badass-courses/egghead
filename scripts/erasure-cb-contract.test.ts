@@ -34,6 +34,8 @@ import {
   sha,
   keyed,
   publicReceipt,
+  identityColumn,
+  policyTables,
   buildPlan,
   type Candidate,
   type StripeEvidence,
@@ -144,7 +146,11 @@ void test("all recursive migration and scripts/sql CREATEs have explicit erasure
   // can't hold an @ (apps/web/src/routing/old-address.ts), so no row equals an id or an address.
   // 22: egghead_MarketingSavedChoice. No writer until erasure follows refusalId.
   // 23: egghead_MarketingDeliveryLink, deleted by block hash or contact hash.
-  assert.equal(result.tables, 23);
+  // 24: TeamSeatHistory belongs only in a disposable local test database.
+  // Keep erasure blocked on its userId until both userId and removedBy have a policy.
+  assert.equal(identityColumn("userId"), true);
+  assert.equal(policyTables.has("egghead_TeamSeatHistory"), false);
+  assert.equal(result.tables, 24);
   assert.ok(result.files >= 10);
 });
 /** Every place a source file adds an email change, up to the end of the statement. */

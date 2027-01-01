@@ -20,8 +20,10 @@ import {
   claimTeamSeat,
   inviteTeamMember,
   removeTeamMember,
+  restoreTeamMember,
   manageTeamSubscription,
 } from "./actions";
+import { DAY, formatGraceDeadline } from "../../subscriptions/team-grace";
 import { TeamAccess } from "./team-access";
 import { teamPortal, refreshTeamBilling } from "../../subscriptions/team-portal";
 import { TeamLearning } from "./learning";
@@ -61,9 +63,17 @@ function teamErrorMessage(error: string | undefined) {
 function teamNoticeMessage(notice: string | undefined) {
   if (notice === "access-confirmed") return "Team access updated.";
   if (notice === "seat-claimed") return "Your seat is active. Welcome to the team.";
+  if (notice === "restored") return "Team access restored.";
   if (notice === "seat-removed") return "The seat is available for someone new.";
   if (notice === "invite-sent") return "Invitation sent. The seat is claimed when they accept.";
   return null;
+}
+
+function timeLeft(deadline: number) {
+  const hours = Math.ceil((deadline - Date.now()) / (DAY / 24));
+  if (hours <= 0) return "Review overdue.";
+  if (hours <= 24) return hours === 1 ? "One hour left." : hours + " hours left.";
+  return Math.ceil(hours / 24) + " days left.";
 }
 
 function memberInitial(name: string | null, email: string) {
@@ -237,6 +247,22 @@ async function TeamContent({ searchParams }: { searchParams: Promise<TeamSearchP
             {team.capacityAccessKept ? (
               <>
                 {overCapacityCopy(true).teamBanner}{" "}
+                {team.graceDeadline ? (
+                  <>
+                    <strong>
+                      {timeLeft(team.graceDeadline)} Deadline{" "}
+                      <time dateTime={new Date(team.graceDeadline).toISOString()}>
+                        {formatGraceDeadline(team.graceDeadline)}
+                      </time>
+                      .
+                    </strong>{" "}
+                    At the deadline, we remove {team.usedSeats - team.totalSeats}{" "}
+                    {team.usedSeats - team.totalSeats === 1 ? "member" : "members"} automatically.
+                    Members with no completed lessons since joining go first, followed by those who
+                    completed a lesson least recently. Ties favor longer-standing members.{" "}
+                    {team.ownerHasSeat ? "Your seat is protected." : ""}{" "}
+                  </>
+                ) : null}
                 {learning ? (
                   <Link className="underline" href="/team#seat-reduction">
                     Review seats
@@ -409,6 +435,50 @@ async function TeamContent({ searchParams }: { searchParams: Promise<TeamSearchP
                 ) : null}
               </aside>
             </div>
+            {team.former?.length ? (
+              <section className="rounded-2xl border border-border-strong bg-surface-grad shadow-card">
+                <div className="border-b border-border p-5 sm:p-6">
+                  <h2 className="text-2xl font-black tracking-tight">Former members</h2>
+                  <p className="mt-1 text-sm text-muted-foreground">
+                    {team.availableSeats
+                      ? "Restore a member using one available paid seat. Their learning progress is saved."
+                      : "Free up a paid seat or add seats before restoring a member."}
+                  </p>
+                </div>
+                <ul className="divide-y divide-border">
+                  {team.former.map((member) => (
+                    <li key={member.id} className="flex items-center gap-4 p-4 sm:px-6">
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate font-extrabold">{member.name || member.email}</p>
+                        {member.name ? <p className="truncate text-sm">{member.email}</p> : null}
+                        <p className="text-sm text-muted-foreground">
+                          {
+                            {
+                              owner: "Removed by owner",
+                              reduction: "Seat reduction",
+                              expired: "Grace period expired",
+                            }[member.reason]
+                          }{" "}
+                          · {formatJoinDate(new Date(member.removedAt))}
+                        </p>
+                      </div>
+                      <form action={restoreTeamMember}>
+                        <input type="hidden" name="subscriptionId" value={team.id} />
+                        <input type="hidden" name="historyId" value={member.id} />
+                        <Button
+                          type="submit"
+                          size="sm"
+                          variant="ghost"
+                          disabled={!writesAllowed || failed || !team.availableSeats}
+                        >
+                          Restore
+                        </Button>
+                      </form>
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            ) : null}
           </>
         )}
       </Container>

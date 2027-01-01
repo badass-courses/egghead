@@ -64,6 +64,9 @@ export const subscriptionStateSchema = z.object({
       "Seat assignments must be unique",
     ),
   revision: billingEventSchema.nullable(),
+  grace: z
+    .object({ startedAt: z.int().nonnegative(), notified: z.literal([-1, 0, 3, 6]) })
+    .optional(),
   reduction: z
     .object({
       seats: subscriptionCheckoutQuantitySchema,

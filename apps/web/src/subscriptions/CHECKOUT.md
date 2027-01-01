@@ -2434,3 +2434,45 @@ To stop new sessions, unset `EGGHEAD_TEAM_PORTAL_CONFIGURATION`, restart web,
 and deactivate only the dedicated test configuration in the Stripe sandbox.
 Keep webhook delivery, the worker and roster confirmation running for changes
 already made. Do not roll back to code that executes old advance selections.
+
+#### Seven-day seat review (local Stripe test mode)
+
+Apply [the team seat history migration](./migrations/0001-team-seat-history.sql)
+to the isolated local Docker database before setting
+`EGGHEAD_TEAM_GRACE_ENABLED=1` on web. Restart web and confirm Inngest has
+registered `team-seat-grace`. Use disposable test data only. The erasure
+inventory blocks a database containing this table until both the member and
+removing owner have an erasure policy. This opt-in covers activated, signed test teams
+only. Production, imported teams, guest orders and individual subscriptions
+stay outside this worker. The existing read-only capacity alert is independent.
+
+The first paid over-capacity write starts a seven-day window. The worker
+also picks up an existing over-capacity team by verifying it with Stripe.
+Further cuts and renewals preserve the deadline. Fitting the roster, by
+confirmation or a seat increase, clears it. No window extends paid access.
+The cutoff is 11:59 PM Pacific on the date seven calendar days after the
+first over-capacity observation, using `America/Los_Angeles` for daylight saving.
+Inngest checks every five minutes and at minute 59 for the cutoff. On days 0, 3 and 6 it
+prepares an owner reminder, skipping superseded reminders after downtime.
+Local delivery is suppressed unless both `EGGHEAD_TEAM_GRACE_MAIL=1` and
+`SEND_EMAILS=true` are set with Postmark configured. Keep both off for demos.
+Delivery uses the normal suppression checks. A crash after sending but before
+recording the reminder can repeat that reminder.
+
+On the first successful run at or after the deadline the worker verifies
+Stripe again. Under the subscription lock it checks the same billing revision,
+paid period and capacity. It preserves a seated owner, then keeps the most
+recent lesson completers until the paid seats are filled. Only completions
+since joining the current roster count. No completions rank last. Ties favor
+earlier join dates, then ascending user ID. A failed billing or progress
+read leaves assignments unchanged for retry.
+
+History starts at activation, with no inference from old deleted grants.
+Each departure records the membership interval, reason and removing owner
+(or a null actor for automatic expiry) in the same transaction. Restore checks
+the latest departure, current user, owner and paid capacity. It starts a new
+membership interval without deleting learning progress or prior history.
+
+To pause, unset `EGGHEAD_TEAM_GRACE_ENABLED` and restart web. Keep webhook
+delivery running. Preserve the table for reactivation. Deadlines already
+stored can be overdue on restart. Review outstanding teams before resuming.
