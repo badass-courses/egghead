@@ -305,7 +305,7 @@ it.each([
 ])("still has a connection after `%s` failed five times", async (statement, save) => {
   const works = await failing(statement);
   try {
-    // The pool has four.
+    // The pool has four, as on live.
     const answers = await mapInOrder([1, 2, 3, 4, 5], async () => (await save()).status);
     expect(answers).toEqual([500, 500, 500, 500, 500]);
   } finally {

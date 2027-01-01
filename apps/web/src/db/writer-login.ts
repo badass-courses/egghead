@@ -19,6 +19,14 @@ const LOGINS = [
   "STRIPE_SHADOW_DATABASE_URL",
   "SUBSCRIPTION_WRITER_DATABASE_URL",
 ] as const;
+/** Small, and with an end to the queue. A local pool of its own has the same. */
+export const WRITER_LIMITS = {
+  timezone: "Z",
+  connectionLimit: 4,
+  connectTimeout: 5_000,
+  queueLimit: 50,
+  multipleStatements: false,
+};
 type WriterSetting = "MARKETING_LIST_DATABASE_URL" | "PROGRESS_WRITER_DATABASE_URL";
 
 /** Production only, with the host and database name the site reads, and a login
@@ -45,12 +53,8 @@ function writerOptions(setting: WriterSetting, env: NodeJS.ProcessEnv): mysql.Po
     throw new Error("refused");
   return {
     ...mysqlConnectionOptionsFromUrl(raw),
+    ...WRITER_LIMITS,
     database: "@primary",
-    timezone: "Z",
-    connectionLimit: 4,
-    connectTimeout: 5_000,
-    queueLimit: 50,
-    multipleStatements: false,
   };
 }
 

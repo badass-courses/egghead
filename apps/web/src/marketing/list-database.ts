@@ -8,7 +8,7 @@ import {
   getEggheadMysqlPool,
   mysqlConnectionOptionsFromUrl,
 } from "../db/local-docker";
-import { openWriterPool } from "../db/writer-login";
+import { openWriterPool, WRITER_LIMITS } from "../db/writer-login";
 import { getEggheadRuntime } from "../runtime";
 
 /** The list's own tables, the only ones this login may write. */
@@ -102,7 +102,7 @@ function listPool() {
     );
   else if (raw) {
     assertLocalDockerDatabaseUrl(raw);
-    own = createPool(mysqlConnectionOptionsFromUrl(raw), "marketing-list");
+    own = createPool({ ...mysqlConnectionOptionsFromUrl(raw), ...WRITER_LIMITS }, "marketing-list");
   }
   return own ?? getEggheadMysqlPool();
 }
