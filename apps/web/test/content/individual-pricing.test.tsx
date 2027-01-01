@@ -47,8 +47,11 @@ vi.mock("../../src/subscriptions/discount-catalog", () => ({
 vi.mock("next/headers", () => ({
   headers: mocks.headers,
 }));
+/** Whether the last redirect adds to the browser's history or replaces the page. */
+const redirected = vi.hoisted(() => ({ how: undefined as string | undefined }));
 vi.mock("next/navigation", () => ({
-  redirect: (path: string) => {
+  redirect: (path: string, how?: string) => {
+    redirected.how = how;
     throw new Error("redirect:" + path);
   },
 }));
@@ -1099,6 +1102,7 @@ it("the page behind the emailed link keeps the lesson, and so does every way bac
   // Nothing is sold while the library is free, here as on the page.
   vi.stubEnv("EGGHEAD_FREE_MODE", "1");
   await expect(reviewed("synthetic", query)).rejects.toThrow(new Error("redirect:/courses"));
+  expect(redirected.how).toBe("replace");
   vi.stubEnv("EGGHEAD_FREE_MODE", undefined);
   const plain = await open({ t: "synthetic", returnTo: [lesson, lesson] });
   expect(plain).toContain("Continue to payment");
@@ -1111,6 +1115,10 @@ it("the page behind the emailed link keeps the lesson, and so does every way bac
   await expect(continueNativeSignupCheckout(fields)).rejects.toThrow(
     new Error("redirect:" + pricing),
   );
+  // Looking at the link leaves no page in between that Back would end up on.
+  redirected.how = undefined;
+  await expect(reviewed("synthetic", query)).rejects.toThrow(new Error("redirect:" + pricing));
+  expect(redirected.how).toBe("replace");
   fields.append("returnTo", lesson);
   await expect(continueNativeSignupCheckout(fields)).rejects.toThrow(
     new Error("redirect:" + individualPricing("monthly")),

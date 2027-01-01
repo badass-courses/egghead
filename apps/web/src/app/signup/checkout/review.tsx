@@ -39,6 +39,12 @@ export type SignupLinkQuery = Record<string, string | string[] | undefined>;
 
 const PLAN_LABEL = { monthly: "Monthly", quarterly: "Quarterly", annual: "Yearly" } as const;
 
+/** In place of this page in the browser's history. An action adds to it otherwise, and Back
+ * would only send the person on again. */
+function leaveFor(path: string): never {
+  redirect(path, "replace");
+}
+
 /** What an emailed link offers: the plan, its price and the button, or a way back. It reads the
  * link, the session and the catalogue, and a redirect is the page's or the action's own. */
 export async function signupCheckoutReview(query: SignupLinkQuery, token: string | null) {
@@ -54,15 +60,15 @@ export async function signupCheckoutReview(query: SignupLinkQuery, token: string
       query["seats"] !== undefined ||
       query["interval"] !== undefined
     )
-      redirect(TEAM_PRICING + "&error=invalid-seats");
+      leaveFor(TEAM_PRICING + "&error=invalid-seats");
     const pricing = teamPricing(choice);
     if (
       !teamEntryReady() ||
       !nativeSignupStartAvailable(process.env) ||
       (await getCurrentUser())?.id
     )
-      redirect(pricing);
-    if (!token || query["expired"] !== undefined) redirect(pricing + "&error=expired");
+      leaveFor(pricing);
+    if (!token || query["expired"] !== undefined) leaveFor(pricing + "&error=expired");
     const quote = currentTeamQuote(choice, teamCountry(await headers()));
     const products = await getActiveMembershipProducts();
     if (
@@ -71,7 +77,7 @@ export async function signupCheckoutReview(query: SignupLinkQuery, token: string
         membershipPrices(product).some((price) => proOffer(price) === choice.interval),
       )
     )
-      redirect(pricing + "&error=changed");
+      leaveFor(pricing + "&error=changed");
     const review = reviewTerms(quote);
     return (
       <>
@@ -90,13 +96,13 @@ export async function signupCheckoutReview(query: SignupLinkQuery, token: string
   }
   const plan = individualPlan(query["plan"]);
   const returnTo = contentReturnPath(query["returnTo"]);
-  if (!subscriptionCheckoutReady()) redirect(individualPricing(plan, "start", returnTo));
+  if (!subscriptionCheckoutReady()) leaveFor(individualPricing(plan, "start", returnTo));
   const country = discountCountry(await headers());
   const pricing =
     individualPricing(plan, "start", returnTo) +
     discountQuery(await currentKeptDiscount(query, plan, country));
-  if (!isNativeSignupEnabled(process.env)) redirect(pricing);
-  if ((await getCurrentUser())?.id) redirect(pricing);
+  if (!isNativeSignupEnabled(process.env)) leaveFor(pricing);
+  if ((await getCurrentUser())?.id) leaveFor(pricing);
   if (!token || query["expired"] !== undefined)
     return (
       <>
@@ -133,7 +139,7 @@ export async function signupCheckoutReview(query: SignupLinkQuery, token: string
     : current && plan
       ? resolveDiscount(current.selection, plan, country, catalog)
       : null;
-  if (discounted && !terms) redirect(changed);
+  if (discounted && !terms) leaveFor(changed);
   const offers = (await getActiveMembershipProducts()).flatMap((product) =>
     membershipPrices(product).flatMap((price) => {
       const volume = proOffer(price);
@@ -141,8 +147,8 @@ export async function signupCheckoutReview(query: SignupLinkQuery, token: string
     }),
   );
   const chosen = offers.find((offer) => offer.volume === plan) ?? offers.at(0);
-  if (terms && chosen?.volume !== terms.interval) redirect(changed);
-  if (!chosen) redirect(pricing);
+  if (terms && chosen?.volume !== terms.interval) leaveFor(changed);
+  if (!chosen) leaveFor(pricing);
   const quotedCents = terms?.total ?? proSeatCents(chosen.volume, 1);
   const total = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" }).format(
     quotedCents / 100,

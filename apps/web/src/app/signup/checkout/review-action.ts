@@ -13,6 +13,6 @@ const querySchema = z
 /** The checkout page's review for a link whose code is behind the `#`. Like opening the page,
  * it reads and never uses the link up. */
 export async function reviewSignupLink(code: unknown, query: unknown): Promise<ReactNode> {
-  if (isEggheadFreeMode()) redirect("/courses");
+  if (isEggheadFreeMode()) redirect("/courses", "replace");
   return signupCheckoutReview(querySchema.parse(query), typeof code === "string" ? code : null);
 }
