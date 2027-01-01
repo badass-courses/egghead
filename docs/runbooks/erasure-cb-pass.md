@@ -312,7 +312,9 @@ Relation filters may be unindexed, so their scans are **always unlocked**. They 
 Two kinds of people are deleted by a direct request:
 
 - **People Rails never knew.** They signed up here.
-- **Old members, once Rails deletes nobody any more.** Their request says `"oldMember":true`. **Until Rails is frozen, send an old member through Rails first, as before.** Two are different: [a member who changed their address here](#an-old-member), and [somebody Rails had deleted before their account came here](#deleted-in-rails-before-they-came-here).
+- **Old members who have an account here.** Their request says `"oldMember":true`. **They are deleted here first, and then in Rails on the same day,** for as long as Rails runs. ["An old member"](#an-old-member) has the order. [Somebody Rails had deleted before their account came here](#deleted-in-rails-before-they-came-here) goes this way too.
+
+**Delete somebody in Rails first only if they have no account here.**
 
 A person who only ever had a CourseBuilder account (native signup) has no Rails erasure, so no Axiom event or custody receipt can certify one. A custody receipt's `postErase` flags describe a Rails user, and for this person they would be vacuously true. So these subjects take a separate entry, `scripts/erasure-cb-native-request.ts` (Piston, 2026-12-15). Custody, Axiom and the Rails task are unchanged. The Ruby exporter gained one additive evidence field, `railsUserCount` (Piston, r1): **native requests need Rails evidence from the updated exporter.** Older evidence has no count, so it never qualifies a native request; it still works for everything else.
 
@@ -331,6 +333,8 @@ Each step waits on the one before:
    - `deleted-in-rails`: nobody wrote to us. It is only for [somebody Rails had deleted before their account came here](#deleted-in-rails-before-they-came-here).
 
    **In the first two cases the answer from the account's address has to say that they want the account deleted.** "What is this about?" is an answer, and no yes. **A sign-in proves nothing:** the real member can sign in while somebody else asks. If the person can't answer from that address, don't file the request. Page Piston with the case.
+
+   **Until step 4 has written the block, Support sends the person no sign-in link and doesn't ask them to sign in.** Anything dated after `requestedAt` holds them as `returned`: a sign-in, a finished lesson, and also a sign-in link that was asked for and never opened. A session that is still open doesn't. The way out is a later message of their own. If they write again from the account's address and still want it, `requestedAt` is the time that message arrived. Never change the time without one.
 
    **Copy `requestedAt` from the `Received` header our own mail provider added, normally the top one, and convert it to UTC.** The sender can write the others. Never estimate it, and never use the time it was filed. (Only `deleted-in-rails` does, because nobody wrote to us.) A date alone must be the UTC date, which can be a day off the local one. Too late a time can erase the address's new owner.
 
@@ -443,11 +447,21 @@ Activity or payment after the request still holds, as `returned` or `charged aft
 
 The account says who they are, by its own Rails id. Their request is filed like any other, with `"oldMember":true`. The run then needs Rails evidence that is one whole account's, and that account's id has to be the one on the account here. Several accounts at the address, incomplete evidence or another id holds with `NATIVE_REQUEST_INELIGIBLE`. A running plan holds them as `paid`, and a sign-in on the old site after the request as `returned`.
 
-**If Rails has deleted them already, that deletion decides,** and the direct request holds. Take the ordinary path.
+**The order, for as long as Rails runs:**
+
+1. Delete them here, by all the steps of a direct request, up to a readback that ends with `clean_readback`.
+2. Then delete them in Rails, on the same day. Right before that, check that no account here has their address, or another address that Rails has for them: Rails opts all of those out, and the next load blocks them here. **If one does, don't delete them in Rails.** Put them on the list below.
+3. The next load of the sign-up index leaves them out by their deletion mark, whether Rails is done by then or not.
+
+**Don't turn it around.** Once Rails has deleted them, that deletion decides: the direct request holds with `NATIVE_REQUEST_INELIGIBLE`, and only the ordinary path is left. There, any session that is still open here holds them as `returned`.
+
+Once the block is written, their sessions here stop working and no new link is sent to them. So finish on the same day. A load of the index in between changes nothing. But an apply needs an index that isn't being loaded at that moment, and the next load needs an export taken more than five minutes after it.
+
+**If Rails has deleted them already,** take the ordinary path.
 
 **A member who changed their address here is still under the old one in Rails.** Rails never hears of it. So:
 
-- **Never delete them in Rails once the address they left is [released](member-email-change.md#when-someone-else-needs-the-old-address)**, also if nobody has it yet. Rails would block that address and lock its new owner out. File them with `oldMember`, also before Rails is frozen.
+- **Never delete them in Rails once the address they left is [released](member-email-change.md#when-someone-else-needs-the-old-address)**, also if nobody has it yet. Rails would block that address and lock its new owner out. File them with `oldMember`, and leave out step 2 above.
 - **If Rails deleted one of them anyway,** whoever has the address now holds with `RAILS_ACCOUNT_LEFT_ADDRESS`: they didn't ask for that, and the pass never deletes them for it. But their address is on the block list now. **The way out is theirs:** they ask for a sign-in link on the login page and open it. That proves the address and [takes it off the list](erasure-suppression.md#sign-in-and-re-registration), and the pass doesn't look at them again. Marketing mail stays off. Nobody lifts it for them. The member who left holds with `NATIVE_REQUEST_INELIGIBLE`, and no run deletes them. Page Piston with both.
 - **The same code comes when nothing says whose old account the member who left had:** their account here has no Rails id, or it was deleted by hand. The deleted one may have been theirs, so whoever has the address now holds, unless Rails deleted exactly the account they have here. Their way out is the same. Page Piston as well.
 - **The Rails evidence has to cover every address they had.** Give the [first handoff](#first-handoff-schema-and-hashed-candidates) the request file, with `--native-requests`, `--native-requests-sha` and `--native-preflight`. Its candidates file then lists those addresses too. Without them the run refuses `RAILS_CANDIDATE_SET_MISMATCH`.
@@ -455,7 +469,7 @@ The account says who they are, by its own Rails id. Their request is filed like 
 - **Rails can know both addresses,** the login at one and a contact at the other. Both sets of facts are theirs then, and the ones at the login count. If they don't say the same about a deletion, a plan or a customer, they hold with `NATIVE_REQUEST_INELIGIBLE`. Page Piston with the case.
 - **Rails can have somebody else under the address they have now.** Their own facts are then the ones with their own Rails id. ["A shared address"](#a-shared-address) says what becomes of the other account.
 
-**An old member who is deleted by a direct request stays in Rails.** The pass changes nothing there: their account, with their old address, is in Rails until its database goes. So the desk keeps **a private list of who is still in Rails**: them, and any other account that [went with them](#a-shared-address). For each, write down the Rails id, the case reference and the day of the deletion, never the address, and give the list to Piston. It is what is still to do when the database goes.
+**The pass changes nothing in Rails.** Whoever isn't deleted there by hand as well stays in Rails, with their old address, until its database goes. So the desk keeps **a private list of who is still in Rails**: everybody deleted by a direct request whose deletion in Rails didn't follow, and any other account that [went with them](#a-shared-address). For each, write down the Rails id, the case reference and the day of the deletion, never the address, and give the list to Piston. It is what is still to do when the database goes.
 
 **The list is for us, never for the person.** If they ask what we still have about them, Support answers about their own account only, never about another one on the list.
 

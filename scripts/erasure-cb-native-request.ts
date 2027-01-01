@@ -2,8 +2,8 @@
 //
 // A person who only ever had a CourseBuilder account has no Rails erasure, so
 // no Axiom event or custody receipt can certify one. Neither can one for a member
-// from Rails once Rails deletes nobody any more. The desk reviews their direct
-// request instead. This module owns that reviewed file, the suppression
+// from Rails who is deleted here before Rails deletes them. The desk reviews their
+// direct request instead. This module owns that reviewed file, the suppression
 // rows it adds, and the seam that lets an eligible request stand in for the
 // missing erasure time. It never touches custody, Axiom or the Rails contract.
 //
