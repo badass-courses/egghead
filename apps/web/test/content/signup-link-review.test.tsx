@@ -73,8 +73,7 @@ it("keeps a link's code when a link on the page changes the address", () => {
   // Every page has the footer, and its links are the only ones to a place on the same page.
   const footer = renderToStaticMarkup(<SiteFooter />).match(/(?<=href=")#[^"]*/g);
   expect(footer).toEqual(["#top"]);
-  for (const code of [HASH, "#a=sealed.address"])
-    for (const now of ["#top", "", "#"]) expect(hashToUse(code, now)).toBe(code);
+  for (const code of [HASH, "#a=sealed.address"]) expect(hashToUse(code, "#top")).toBe(code);
   // The server and the first render in the browser know nothing yet.
   expect([null, "", "#top", HASH].map((now) => hashToUse(null, now))).toEqual([
     null,
@@ -88,7 +87,7 @@ const button = (hash: string | null) =>
   renderToStaticMarkup(<LinkFrom hash={hash} next="/" oldAccounts over={<p>expired</p>} />);
 it("never shows one link's button for another link, even a damaged one", () => {
   const code = "A".repeat(43);
-  const damaged = ["#t=", "#t", "#a", "#a=", "#a=not%20one", `#t=${code.slice(1)}`];
+  const damaged = ["", "#", "#t=", "#t", "#a", "#a=", "#a=not%20one", `#t=${code.slice(1)}`];
   // With its `=` encoded or lost, in capitals, or with a second `#`.
   const other = "B".repeat(43);
   damaged.push(`#t%3D${other}`, `#t${other}`, `#T=${other}`, `##t=${other}`, "#T", "#top=", "#Top");

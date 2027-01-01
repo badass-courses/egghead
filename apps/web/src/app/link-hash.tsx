@@ -8,14 +8,12 @@ function subscribe(changed: () => void) {
   return () => window.removeEventListener("hashchange", changed);
 }
 
-/** What the page's own links put there: the footer's goes to the top. */
-const OWN_HASHES = new Set(["", "#", "#top"]);
-
-/** A link on the page itself takes the code out of the address, and the link from the email is
- * as good as before. Anything else is another link and takes its place, however damaged it is:
- * nobody may get the button of a link they didn't open. */
+/** The footer's link goes to the top. That takes the code out of the address, and the link from
+ * the email is as good as before. Anything else is another link and takes its place, however
+ * damaged it is: nobody may get the button of a link they didn't open. Cut off right behind the
+ * `#`, it leaves an empty hash and doesn't load the page again. */
 export const hashToUse = (before: string | null, now: string | null) =>
-  before !== null && now !== null && OWN_HASHES.has(now) ? before : now;
+  before !== null && now === "#top" ? before : now;
 
 /** What stands behind the `#`, which only the browser knows. Null until the script runs, so
  * the server renders that too, and it stays when the script never runs. */
