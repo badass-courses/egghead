@@ -9,6 +9,7 @@ import {
   deliveryProfilesByEmail,
   markStopped,
   reportSources,
+  searchFinds,
   type DeliveryProfile,
 } from "../coursebuilder/customer-io";
 import {
@@ -467,6 +468,7 @@ export async function deliverRefusal(db: Database, request: Delivery, last = fal
     // Only an empty search for the signed-in reader can settle this way.
     // A known profile that disappeared after a write still needs review.
     if (!ids.size && last && email && event.row.kind === "user") {
+      if (!(await searchFinds())) return "unconfirmed";
       const result = await guard(db, event, { person: null, phase: "absent" });
       if (result === "ended") return await ended(db, event.row.id);
       if (result !== "current") return result;

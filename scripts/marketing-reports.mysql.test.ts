@@ -17,6 +17,7 @@ import { parseReport } from "../apps/web/src/marketing/report";
 import { saveReport } from "../apps/web/src/marketing/report-save";
 import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
 import { runPreferenceJob } from "../apps/web/test/content/marketing-preference-job";
+import { marked, relaySettings } from "../apps/web/test/content/marketing-relay";
 import { liftColumns, suppressionTable } from "./marketing-lift-fixture";
 import { useSiteLogins } from "./marketing-logins";
 
@@ -55,7 +56,7 @@ await pool.query("INSERT INTO egghead_User (id,email) VALUES (?,?)", ["member", 
 await pool.query(suppressionTable);
 await pool.query(liftColumns);
 beforeEach(async () => {
-  process.env["CUSTOMERIO_APP_API_KEY"] = "synthetic-reader";
+  Object.assign(process.env, relaySettings);
   process.env["EGGHEAD_MARKETING_CIO_REPORTS"] = "true";
   process.env["EGGHEAD_MARKETING_OPT_OUT"] = "true";
   process.env["EGGHEAD_MARKETING_HMAC_KEY"] = key;
@@ -203,14 +204,16 @@ for (const complete of [false, true]) {
     "global unsubscribe with empty choices when every identity is covered: " + String(complete),
     async (t) => {
       t.mock.method(globalThis, "fetch", async () =>
-        Response.json({
-          customer: {
-            id: contact,
-            cio_id: "provider",
-            unsubscribed: true,
-            attributes: { email, cio_subscription_preferences: {} },
-          },
-        }),
+        marked(
+          Response.json({
+            customer: {
+              id: contact,
+              cio_id: "provider",
+              unsubscribed: true,
+              attributes: { email, cio_subscription_preferences: {} },
+            },
+          }),
+        ),
       );
       await saveReport(db, report(complete ? data : { customer_id: contact }));
       const event = await readPreference(
@@ -250,7 +253,7 @@ void test("the same delayed unsubscribe saves one refusal, even if mail is on ag
   const event = report();
   let stopped = false;
   const read = t.mock.method(globalThis, "fetch", async () =>
-    Response.json({ customer: customer(contact, "provider", email, stopped) }),
+    marked(Response.json({ customer: customer(contact, "provider", email, stopped) })),
   );
   const alarm = t.mock.method(console, "error", () => {});
   const deliver = (off: boolean) => {
@@ -280,7 +283,7 @@ for (const metric of ["unsubscribed", "cio_subscription_preferences_changed"]) {
       const event = report({ ...data, recipient: email }, null, "delayed", metric);
       let stopped = false;
       const read = t.mock.method(globalThis, "fetch", async () =>
-        Response.json({ customer: customer(contact, "provider", email, stopped) }),
+        marked(Response.json({ customer: customer(contact, "provider", email, stopped) })),
       );
       const alarm = t.mock.method(console, "error", () => {});
       const run = () =>
@@ -312,7 +315,7 @@ void test("a fast sender clock cannot overwrite a later restart", async (t) => {
   assert.equal(event.time, null);
   let stopped = true;
   const read = t.mock.method(globalThis, "fetch", async () =>
-    Response.json({ customer: customer(contact, "provider", email, stopped) }),
+    marked(Response.json({ customer: customer(contact, "provider", email, stopped) })),
   );
   const run = await runPreferenceJob(event, async () => {
     stopped = false;
@@ -325,7 +328,7 @@ void test("a fast sender clock cannot overwrite a later restart", async (t) => {
 void test("a click during the profile wait still has to be confirmed", async (t) => {
   let stopped = false;
   t.mock.method(globalThis, "fetch", async () =>
-    Response.json({ customer: customer(contact, "provider", email, stopped) }),
+    marked(Response.json({ customer: customer(contact, "provider", email, stopped) })),
   );
   const run = await runPreferenceJob(report(data, now - 60), async () => {
     await clicked("user", "member");
@@ -347,7 +350,7 @@ async function lookup(
   t.mock.method(globalThis, "fetch", async () => {
     const next = answers.shift();
     assert.ok(next, "unexpected lookup");
-    return Response.json({ customer: next });
+    return marked(Response.json({ customer: next }));
   });
   const read = await readPreference(event);
   assert.equal(read.status, "refused");

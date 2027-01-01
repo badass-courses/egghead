@@ -208,6 +208,103 @@ The database operator checks it before any of these switches goes on:
    can't write shows up as `marketing-save`, `marketing-report-retry` or
    `marketing-delivery-worker`.
 
+## The relay to Customer.io
+
+This site holds no key for Customer.io. A relay of ours holds it. Its address
+stands in [customer-io.ts](../coursebuilder/customer-io.ts), so no setting can
+send the site's identity anywhere else. The site signs in with its deployment
+identity, so there is no password to set. The relay finds a person by address,
+reads one person and marks one person as unsubscribed. It can do nothing else.
+Only [old one-click links](../old-mail/README.md) go to Customer.io without it,
+and those need no key.
+
+An answer counts only if the relay marks it as Customer.io's own. Everything
+else is a failure, a 404 too: a relay that's gone must never read as "nobody has
+this profile". After a failure the refusal stays open and the jobs try again. An
+unanswered stop ends in `marketing-delivery-unconfirmed`, and the hourly
+recovery keeps trying for seven days.
+
+The log says why there was no answer, as `marketing_relay failed=` and one word:
+
+- **`token`:** the site couldn't read its deployment identity. Check that it's
+  switched on for this project.
+- **`unreachable`:** the relay didn't answer in eight seconds, or its name, its
+  certificate or a redirect got in the way.
+- **`refused`:** the relay didn't accept the site's identity or the call.
+- **`limit`:** the relay has answered as many calls as it allows.
+- **`unavailable`:** the relay has no key, or Customer.io refused, didn't answer
+  or said something the relay doesn't know.
+- **`unmarked`:** something else answered at the relay's address.
+- **`unexpected`, `unreadable`:** the answer has Customer.io's mark, but not its
+  form, or it broke off.
+
+Cloudflare has pages of its own with the same status as `refused`, `limit` and
+`unavailable`. If the relay's log and limits look fine, check Cloudflare.
+
+`marketing-relay-day-mostly-used` means that the relay has answered most of the
+calls it allows in a day. It comes again while the calls go on. Find out what
+uses them up. After
+`marketing-relay-day-limit`, the hourly recovery passes open refusals on the next
+day. It can't help a report that names only an address, or a preference check that
+gave up with `marketing-report-preference`: find those with the full comparison.
+
+`EGGHEAD_MARKETING_RELAY_CHECK` names a test profile of ours: its address, its
+contact and its profile number, with commas between them. Delivery needs it, too:
+before an empty search settles a signed-in reader's stop, a search has to find
+this profile. Otherwise the stop stays open as `marketing-delivery-unconfirmed`.
+
+The check unsubscribes the profile, so it must never be a real person's. The
+site accepts only an address with `+relay-check@` in it.
+
+While the setting is there, `marketing-relay-check` runs at 8:20 every morning,
+Los Angeles time. It finds the profile by its address and both numbers, asks for
+a made-up number that nobody has, then stops the profile and reads it back. It
+stops nobody unless all three identities agree.
+
+- **`marketing_relay reads=works stop=accepted`:** the usual line. The profile was
+  unsubscribed right before the stop, so this proves the reads and that a stop is
+  accepted, but not that it takes effect.
+- **`marketing_relay reads=works stop=seen topics=seen`:** the profile was
+  subscribed with a topic off, and the stop took effect. Everything we read and
+  write came through. With `topics=none`, no topic that's off came through.
+- **`marketing-relay-check`:** `at` names the part that failed. `reason` is a word
+  from the list above or one of these:
+  - `not-found`, `found`, `unclear`: switch the receiver and delivery off until
+    the check works, and check the key. `unclear` can also mean that the profile
+    came back without its unsubscribe flag.
+  - `not-stopped`: Customer.io accepted the stop, but five seconds later the
+    profile was still subscribed. Switch the receiver and delivery off.
+  - `malformed`: the setting isn't a test address and two numbers.
+
+Before the receiver or delivery first goes on, and around every change of the key,
+both stay off until a real stop is proven: `stop=seen topics=seen`. The relay's own
+README has the steps, under "Prove a real stop" and "Change the key". Follow only
+those, so that there's one order.
+
+After `not-found`, `found` or `unclear`, repair what was settled since the last
+line with `reads=works`:
+
+1. Get the check to work, with a real stop proven.
+2. Switch both on. While delivery is off, nobody takes the events of the next
+   step, and they don't come back. While the receiver is off, new preference
+   reports don't come in.
+3. Send the event `egghead/marketing.deliver` in Inngest with
+   `{ "refusalId": "<row>" }` for every row logged as
+   `marketing_delivery missing_member_profile=1`. The job reads the profile again
+   and stops it if need be, no matter how old the row is or whether it's settled.
+   Send at most five events a minute and about 400 a day, so that normal
+   unsubscribes still get through.
+4. Check that each of these runs ends in `delivered`. `ended` is fine too: that
+   refusal no longer applies. Send every row again that ended in anything else. If
+   it ends the same way twice, look into it.
+5. Run the full comparison for preference reports. One that found no profile saved
+   nothing and only raised `marketing-report-identity`.
+
+To take the relay away, follow "Take it away" in the relay's README. It starts with
+the replacement, switches the receiver and delivery off as described below, and
+deletes the key at Customer.io as well as the relay. Remove the check's setting
+last, or it raises its alarm every morning.
+
 ## Mail links
 
 Leave `EGGHEAD_MARKETING_PAGES` unset. By default `/unsubscribed` and
@@ -273,8 +370,7 @@ Before activation, verify the [delivery schema](migrations/0002-marketing-delive
 and [completion timestamp](migrations/0003-marketing-delivered.sql). Run fresh
 erasure dry runs with tools that cover saved choices for both site and
 old-site-only accounts. Check the marker, both list keys,
-[the site's login for the list](#the-sites-login-for-the-list), the read-only `CUSTOMERIO_APP_API_KEY` and the separate
-`CUSTOMERIO_TRACK_SITE_ID` and `CUSTOMERIO_TRACK_API_KEY`. Verify monitoring
+[the site's login for the list](#the-sites-login-for-the-list), and [the relay to Customer.io](#the-relay-to-customerio). Verify monitoring
 and the nightly comparison. Test with approved profiles only.
 
 Have the firewall rate limit in place when delivery starts. Cover only
@@ -300,8 +396,8 @@ The writer checks the current choice and ownership under lock on each side
 of the update. It preserves the first explicit topic and channel choices
 before a mark and never repoints them. A page press requires a global
 stop. A provider report can also confirm an existing channel or topic
-stop without an update. Only the provider number goes in the Track
-path. The update sets only `unsubscribed` and `_update` to true. Read back the
+stop without an update. Only the provider number goes to the relay, which sets
+`unsubscribed` and `_update` to true and nothing else. Read back the
 same profile, contact, address and stop. Retry unresolved stops at one, five
 and thirty minutes. Never create, unblock or rename a profile.
 
@@ -311,7 +407,8 @@ open page events again, even after delivery. Save a fresh event if none
 of the member’s open page events covers the current address. A release
 ends only the old address row. Never search by that address after release.
 When the signed-in member's unchanged address still has no profile at
-thirty minutes, record completion and log the outcome. Review a missing
+thirty minutes and a search still finds our test profile, record completion and
+log the outcome. Review a missing
 link contact, a vanished profile or an empty search after a move.
 
 Every five minutes check pending starts from the last six hours. Also
@@ -368,7 +465,8 @@ new choices. An earlier start requires a separate review path for those
 recipientless reports. This receiver has no such path yet.
 
 Use a separate reporting webhook with its own
-`CUSTOMERIO_WEBHOOK_SIGNING_KEY` and a read-only `CUSTOMERIO_APP_API_KEY`.
+`CUSTOMERIO_WEBHOOK_SIGNING_KEY`. Preference checks also need
+[the relay to Customer.io](#the-relay-to-customerio).
 Set `EGGHEAD_MARKETING_CIO_REPORTS=true`, verify that Inngest registered
 `marketing-preference-check`, then direct the second webhook here. Keep the
 old webhook running. Use a plain URL without query parameters. Verify the
