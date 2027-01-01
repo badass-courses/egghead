@@ -4,7 +4,7 @@ import { beforeEach, expect, it, vi } from "vitest";
 import type { MemberBilling } from "../../src/subscriptions/billing";
 import type { PrivateAccountProfile } from "../../src/profile/data";
 import type { OwnedTeamSubscription, TeamMembershipAccess } from "../../src/subscriptions/team";
-import { TEAM_OWNER_SEES } from "../../src/subscriptions/team-owner-sees";
+import { TEAM_OWNER_SEES_SINCE_JOINING } from "../../src/subscriptions/team-owner-sees";
 
 const deps = vi.hoisted(() => ({
   billing: vi.fn<() => Promise<MemberBilling | "unavailable" | null>>(),
@@ -338,7 +338,8 @@ it.each([
 });
 
 it("everybody with a seat reads what the owner can see, and the owner doesn't", async () => {
-  const says = async () => (await render()).replaceAll("&#x27;", "'").includes(TEAM_OWNER_SEES);
+  const says = async () =>
+    (await render()).replaceAll("&#x27;", "'").includes(TEAM_OWNER_SEES_SINCE_JOINING);
   deps.billing.mockResolvedValue(null);
   deps.seat.mockResolvedValue(seat);
   expect(await says()).toBe(true);

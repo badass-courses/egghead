@@ -231,6 +231,16 @@ it.each([
   expect(before(html, button)).toBe(true);
 });
 
+it.each([
+  ["Robin Vale", ">Robin Vale</p>"],
+  [null, ">owner@example.test</a>"],
+])("names the team's owner (%s) as the owner, once", async (ownerName, shown) => {
+  deps.details.mockResolvedValue({ ...openTeam, ownerName });
+  const { html } = await render(scoped);
+  expect(html.split("Team owner")).toHaveLength(2);
+  expect(html).toContain(shown);
+});
+
 it("doesn't tell the owner about themselves", async () => {
   deps.user.mockResolvedValue({ id: "owner", email: "owner@example.test" });
   const { html, errors } = await render(copyLink);

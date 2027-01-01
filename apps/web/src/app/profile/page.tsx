@@ -28,7 +28,7 @@ import { subscriptionCheckoutReady } from "../../subscriptions/configuration";
 import { individualPricing } from "../../subscriptions/individual-pricing";
 import { productionWriterRequested } from "../../subscriptions/production";
 import { getOwnedTeamSubscription, getTeamMembershipForUser } from "../../subscriptions/team";
-import { TEAM_OWNER_SEES } from "../../subscriptions/team-owner-sees";
+import { TEAM_OWNER_SEES_SINCE_JOINING } from "../../subscriptions/team-owner-sees";
 import { cancelMembership, manageMembership, signOutOfEgghead, updateProfileName } from "./actions";
 import {
   CompletionFilterControls,
@@ -328,7 +328,7 @@ async function ProfileContent({ searchParams }: { searchParams: Promise<ProfileS
                       </dd>
                     ) : null}
                     <dd className="mt-3 text-pretty text-sm font-semibold text-muted-foreground">
-                      {TEAM_OWNER_SEES}
+                      {TEAM_OWNER_SEES_SINCE_JOINING}
                     </dd>
                   </div>
                 </dl>
