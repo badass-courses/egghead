@@ -29,17 +29,19 @@ What protects a person whose rows change while the pass works on them:
 - `too_soon`: 15 minutes hadn't passed yet. Run it again later.
 - `not_read`, `scan_incomplete`: something couldn't be read. Run it again.
 - `rows_left`: something is left that a new sign-in doesn't explain. See `remaining` in the `rediscovery` event. Stop and page Piston.
-- `refusal_left`: a refusal of marketing mail that can be from before the delete is still on the list. It names them only by a mail number or by the list's own hash of the address. See `left` in the `refusals_after_delete` event. Delete nothing by hand, and page Piston: **it can also be a new one.** Only a click on our own unsubscribe page, more than 15 minutes after the delete, is known to be new. With `deleteTimeKnown` false, not even that one is. An entry with `known` false can be **somebody else's**: the deletion didn't know its number, another refusal led to it. Find out whose it is before anything happens to it. The run ends with `MARKETING_REFUSAL_LEFT_AFTER_DELETE`, unless something else stops it first.
+- `refusal_left`: a refusal of marketing mail that can be from before the delete is still on the list. It names them only by a mail number or by the list's own hash of the address. See `left` in the `refusals_after_delete` event. Delete nothing by hand, and page Piston: **it can also be a new one.** Only a click on our own unsubscribe page, more than 15 minutes after the delete, is known to be new. With `deleteTimeKnown` false, not even that one is. An entry with `known` false can be **somebody else's**: the deletion didn't know its number, another refusal led to it. Find out whose it is before anything happens to it. Run the scan again after any row was removed or linked: that one has to say done. The run ends with `MARKETING_REFUSAL_LEFT_AFTER_DELETE`, unless something else stops it first.
 - `not_deleted`: nothing was committed for them. They need a new dry run. With `too_soon` next to it, their COMMIT got no answer and could still arrive. Run the scan again later.
 
 **`later` in the `refusals_after_delete` event is not a fault.** The unsubscribe link in an old mail goes on working. Somebody who uses it more than 15 minutes after the delete says no again. That refusal stays, and the person still counts as done.
 
-**A refusal from before the delete can still be saved a week later.** Customer.io can send a report again for seven days if it failed here, and our delivery to Customer.io retries for seven days too. So while the reports or the delivery are on:
+**A refusal from before the delete can still be saved a week later.** Customer.io can send a report again for seven days if it failed here, and our delivery to Customer.io retries for seven days too. So if either was on **at any time** since the apply, or goes on within the next seven days:
 
-1. **Scan a second time,** seven days and a few hours after the apply. Earlier doesn't count.
+1. **Scan a second time,** seven days and a few hours after the apply. Earlier doesn't count. It has to say done for everybody, or Piston has settled the rest.
 2. Keep the readback plan and [the private file with their mail numbers](#link-both-mail-numbers-before-the-dry-run) until then, also if that is a few hours past the apply's `destroyAfter`. The backup still goes by that date.
 3. Run the queries for their numbers again on the same day. The scan can't know a number that was never linked.
 4. `READBACK_SOURCE_OR_SCHEMA_CHANGED` means that a table has changed since the apply, so **the second scan didn't happen**. Run the queries, keep the plan and page Piston.
+
+**An import can bring them back.** An export from Customer.io, Kit or Rails can still have a deleted person's line. The import leaves out a blocked address, but it writes their mail numbers. So take the lines of everybody who was deleted out of every file before it is [loaded or compared](../../apps/web/src/marketing/README.md#private-files-and-commands). If an import ran without that, scan again while the plan is still there, and page Piston.
 
 If there is no `people_done` event, nobody is shown to be done. If the run stopped and there is no saved plan (`readback_plan_failed` on the terminal), stop and page Piston.
 
@@ -1210,7 +1212,7 @@ There is no old-receipt replay or automatic resume. Users committed before a fai
 
 ### Readback-only continuation, never deletion replay
 
-Every apply that got as far as `apply_started` saves a SHA-pinned `<out>.readback-sealed` plan (mode 0600), whether it ended clean, pending or stopped. It contains, encrypted, the deleted rows and the expected held snapshots. Retain it with the original receipt and journal until the later scan is done. Then destroy it with the backup, no later than `destroyAfter`: it is a copy of what was erased. Only while Customer.io's reports or our delivery are on does it stay until the second scan, and it goes right after that.
+Every apply that got as far as `apply_started` saves a SHA-pinned `<out>.readback-sealed` plan (mode 0600), whether it ended clean, pending or stopped. It contains, encrypted, the deleted rows and the expected held snapshots. Retain it with the original receipt and journal until the later scan is done. Then destroy it with the backup, no later than `destroyAfter`: it is a copy of what was erased. If [a second scan](#the-writers-stay-on) is due, it stays until that one says done for everybody, or Piston has settled the rest. Then it goes right away.
 
 With a fresh read-only source proof, rerun **only checks**, not the old apply:
 

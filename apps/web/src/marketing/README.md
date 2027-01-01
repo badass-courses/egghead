@@ -62,6 +62,9 @@ key must match the identity index. None of the commands changes a switch.
 Supply one JSON object per line with a stable `eventId`, `source`, UTC
 `refusedAt` ending in Z, and at least one of `railsUserId` (positive decimal),
 `email`, `contactId` or `cioId`. Use strings for contact and profile IDs.
+Take out every line of a person who was deleted here, before loading and before
+comparing. The import leaves out a blocked address but still writes the contact
+and profile IDs, so an old export would bring them back.
 Sources are `rails-opt-out`, `rails-setting`, `customerio`, `customerio-channel`
 and `kit`. A topic choice carries `topicOnly: true`. A later subscription
 needs both `laterYesId` and a strictly later UTC `laterYesAt`. Neither choice
