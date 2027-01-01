@@ -1,6 +1,8 @@
 import type { RowDataPacket } from "mysql2";
 
 import { createLocalMysqlConnection } from "../db/local-docker";
+import { ACCESS_COLUMNS_SQL, ACCESS_HOLDER_SQL, ACCESS_ROWS_FROM_SQL } from "./entitlement-rows";
+import { readJustEndedPlans, rowsOfRunningPlans, type JustEndedPlan } from "./renewal-bridge";
 
 const BROAD_GRANTING_ENTITLEMENT_TYPES = new Set([
   "egghead_all_access_subscription",
@@ -14,32 +16,14 @@ const PLAYLIST_ENTITLEMENT_TYPE = "egghead_playlist_access";
 const QUARANTINE_ENTITLEMENT_TYPE = "egghead_legacy_pro_quarantine";
 
 export const ACCESS_ENTITLEMENT_ROWS_SQL = `
-  SELECT
-    entitlement.entitlementType,
-    entitlement.sourceType,
-    CASE WHEN JSON_EXTRACT(membership.fields, '$.hasAccountMemberRole') = TRUE
-           AND JSON_EXTRACT(membership.fields, '$.hasAccountOwnerRole') = FALSE
-      THEN 1 ELSE 0 END AS memberOnly,
-    JSON_UNQUOTE(JSON_EXTRACT(entitlement.metadata, '$.status')) AS status,
-    JSON_UNQUOTE(JSON_EXTRACT(entitlement.metadata, '$.sellableId')) AS sellableId,
-    JSON_UNQUOTE(JSON_EXTRACT(entitlement.metadata, '$.sellableType')) AS sellableType,
-    JSON_UNQUOTE(JSON_EXTRACT(entitlement.metadata, '$.restrictedToCountry')) AS restrictedToCountry
-  FROM egghead_Entitlement entitlement
-  LEFT JOIN egghead_OrganizationMembership membership
-    ON membership.organizationId = entitlement.organizationId
-   AND membership.userId = ?
+  SELECT ${ACCESS_COLUMNS_SQL}
+  ${ACCESS_ROWS_FROM_SQL}
   WHERE entitlement.deletedAt IS NULL
     AND (
       entitlement.expiresAt IS NULL
       OR entitlement.expiresAt > CURRENT_TIMESTAMP(3)
     )
-    AND (
-      entitlement.userId = ?
-      OR (
-        membership.userId = ?
-        AND JSON_UNQUOTE(JSON_EXTRACT(membership.fields, '$.hasAccountMemberRole')) = 'true'
-      )
-    )
+    AND ${ACCESS_HOLDER_SQL}
   ORDER BY entitlement.entitlementType ASC, entitlement.sourceType ASC
 `;
 
@@ -68,6 +52,8 @@ export async function readAccessEntitlementsForUser(
   userId: string,
 ): Promise<AccessEntitlementRow[]> {
   const connection = await createLocalMysqlConnection();
+  let open: AccessEntitlementRow[];
+  let justEnded: JustEndedPlan[] = [];
 
   try {
     const [rows] = await connection.execute<AccessEntitlementRow[]>(ACCESS_ENTITLEMENT_ROWS_SQL, [
@@ -76,10 +62,13 @@ export async function readAccessEntitlementsForUser(
       userId,
     ]);
 
-    return rows;
+    open = rows;
+    if (!rows.some((row) => BROAD_GRANTING_ENTITLEMENT_TYPES.has(row.entitlementType)))
+      justEnded = await readJustEndedPlans(connection, userId);
   } finally {
     await connection.end();
   }
+  return justEnded.length ? [...open, ...(await rowsOfRunningPlans(justEnded))] : open;
 }
 
 function sortedStrings(values: Iterable<string>): string[] {
