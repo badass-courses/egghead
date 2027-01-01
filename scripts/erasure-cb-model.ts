@@ -1390,7 +1390,13 @@ export async function buildPlan(input: {
       candidate.holdReason = "custody_unresolved_upper_bound";
       candidate.group = "erasure-time-unknown";
     } else if (!native && !timeUnknown && rail?.newerRailsAccounts) {
-      const reason = newerAccountHold({ user, rails: rail, selected, stripe: stripeState });
+      const reason = newerAccountHold({
+        user,
+        rails: rail,
+        selected,
+        stripe: stripeState,
+        paidOnlyBefore: earlierPayment !== null,
+      });
       if (reason) {
         candidate.holdReason = reason;
         candidate.blockers.push(reason);

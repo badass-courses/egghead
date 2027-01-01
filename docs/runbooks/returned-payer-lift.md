@@ -305,6 +305,8 @@ Only two authority adapters are accepted:
 - Canonical completed Axiom authority v2, validated by the existing completed-episode parser. Each selected HMAC must have one matching completed episode. Re-arm uses its `completedAt`, never query capture time or the earlier deletion start. It finds the subject by the address on the start event. Rails no longer writes one there, so newer deletions need the custodian's receipt.
 - A custodian-issued canonical `egghead-custody-erasure-receipt/v1`: `approvalRef`, `confirmed: true`, the authority's `confirmedAt` and exact `hmacs` array. An optional target fingerprint must match if supplied; the reviewed re-arm plan always binds the target. This is a receipt of a confirmed erasure, not a claim that data deletion already finished. The custodian must issue it from the real authority event. Do not mint one from a ledger capture or the current clock. For a match in the comparison, the authority event is the custodian's own recorded confirmation that this erasure was requested and still stands. `confirmedAt` is the time of that confirmation, which must be after `liftedAt`. Issue it only for the account that matched, never for the earlier deletion the person came back from. The parser is not a cryptographic signature verifier or a live approval lookup; original artifact hash, scope and issuer approval are part of operator custody.
 
+**No receipt yet for a match?** Whoever owns the lifts holds the case, and asks the custodian for it every day until it's there. Until then the address stays lifted, and the daily comparison goes on showing the match.
+
 With the reader capability, pin the authority bytes and generate the private scope plan:
 
 ```sh

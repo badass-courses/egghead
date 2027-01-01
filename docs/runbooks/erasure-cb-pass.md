@@ -150,7 +150,7 @@ A payment holds somebody for a year. If all of it is from before their own delet
 5. **No money is on its way.** No charge is pending or waiting to be captured, no invoice is open or a draft, and no payment is still running. An attempt left behind at a checkout doesn't count: the person would have to start again.
 6. **Stripe's answer is complete,** without a gap, and it shows the charge for every purchase from the last year that wasn't refunded, here and in Rails. If one is missing, we may be looking at another Stripe customer than the one who paid. A gift, or a purchase that cost nothing, has no charge of theirs, so it holds the person as before.
 
-The rule takes away only the payment. A return or anything else that holds the person still does. It doesn't apply to people without a deletion date, to those with a newer Rails account on the address, or to CourseBuilder-native requests. Those keep their own rules.
+The rule takes away only the payment. A return or anything else that holds the person still does. It doesn't apply to people without a deletion date or to CourseBuilder-native requests. Those keep their own rules. With [a newer Rails account on the address](#a-newer-rails-account-with-the-same-address) it applies only if nobody ever used that account.
 
 **The dispute list** is read once in the dry run, and only if somebody has such a payment and nothing else at Stripe already holds them. It is read again just before each of those people is deleted. It ends after 100 pages of 100. If it's longer, fails, or has an open dispute without an owner, it counts as unread. Then nobody is cleared by this rule, and everyone else keeps their group.
 
@@ -174,6 +174,7 @@ The commitment has the exact times, and the id of each earlier charge with the a
 2. None of their payments has an open dispute. Look each one up by its charge id: the pass finds a dispute by customer or address, so it can miss one on a payment as a guest.
 3. None of them has an invoice item that isn't on an invoice yet. A Rails job can put one on an invoice and charge it, and the pass doesn't read them.
 4. Nobody with a CourseBuilder-native request has a pending charge from after that request. The pass doesn't hold them for one.
+5. For everybody with `clearedDespiteEarlierPayment` and `newerRailsAccounts` above 0: the newer account in Rails still has the mark `unverified_email`, no sign-in, no access token or grant, and nothing else of its own. The sign-in count alone doesn't show it: it can stay 0 when somebody comes in through the new front end. If somebody has used it since the evidence was taken, they came back. With a kept file there is nothing to look at any more: its evidence is from after Rails stopped writing.
 
 If one of these isn't so, that person isn't part of the apply. Do the dry run again without them ([pinned subject set](#optional-pinned-subject-set)).
 
@@ -220,7 +221,17 @@ The deleted person can go only when:
 - every row of the account on the new site has its own user id, and no other Rails account has the address.
 - every newer Rails account was created after the **first** logged start, `firstDeletionStartedAt`. One that is older, can't be dated or isn't named holds as `newer_account_unclear`. So does a deletion without a logged start.
 
-`updated_at`, `current_sign_in_at` and the opt-out's own date never stand in for the start of the deletion. Receipts count the newer accounts and never name them.
+**A payment from before the deletion** still holds the person, unless every newer account was never used. The old site makes an account as soon as somebody asks for a sign-in link, also if nobody ever clicks it. Such an account doesn't show that anybody came back. It was decided on December 31, 2026 that asking for a link without ever clicking it doesn't count as coming back. The export says so for each newer account (`neverUsed`). It is only true when Rails has all of this:
+
+- no sign-in at all: the count is 0, and no sign-in or confirmation has a time
+- the mark `unverified_email`, which the request sets and only the link takes away
+- nothing has changed since the account was made: `updated_at` is at most five seconds after `created_at`. They are never quite equal, because Rails writes the row again when it makes the contact and the mark
+- no plan, purchase, gift or payment, also none that ended, and no team. A seat that somebody was taken off leaves no trace
+- no lesson view, progress, session or token
+
+Its contact and its role `user` come with every account, so they don't count. If one of these can't be read, or the evidence is from an older exporter, the account counts as used. The rule takes away only that payment, by [the same six conditions](#paid-before-the-deletion) as for everybody else.
+
+`updated_at`, `current_sign_in_at` and the opt-out's own date never stand in for the start of the deletion. An open browser tab can move `updated_at` minutes past the deletion, and then a newer account would look older than it. Receipts count the newer accounts and never name them.
 
 **An older deleted account on the same address.** Rails makes no new opt-out when a hashed one for the address already exists. So the only opt-out can belong to an account that had the address before and was deleted, too. The log then says whose address it was, and the binding has the source `log`. The older account is left out only if it's scrambled under its own id and its opt-out is hashed. If it's live, gone or anything else, the person holds. Without a newer account, too, the facts have to be those of the account the log names. If the opt-outs lead to another one, the evidence is `partial` without a resolved id, and the person holds.
 

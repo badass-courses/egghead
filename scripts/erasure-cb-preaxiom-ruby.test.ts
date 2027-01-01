@@ -262,7 +262,9 @@ void test("actual Ruby sealed binding facts use own opt-out HMAC after scramble,
     assert.equal(evidence.ownRailsUserId, twin ? "2" : undefined);
     assert.deepEqual(
       evidence.newerRailsAccounts,
-      twin ? [{ railsUserId: "3", createdAt: "2020-01-01T00:00:00.000Z" }] : undefined,
+      twin
+        ? [{ railsUserId: "3", createdAt: "2020-01-01T00:00:00.000Z", neverUsed: false }]
+        : undefined,
     );
     assert.equal(evidence.railsUserCount, twin ? 2 : 1);
     assert.deepEqual(evidence.customerIds, ["cus_account"]);
