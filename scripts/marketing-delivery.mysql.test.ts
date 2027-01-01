@@ -1416,6 +1416,7 @@ void test("the list of old open stops picks what the hourly recovery picks", asy
     ["a-contact", "click", "contact", "mail-page"],
     ["b-account", "click-account", "user", "mail-page"],
     ["c-found", "click", "cio", "customerio-link"],
+    ["c-address", "click", "address", "mail-page"],
     ["d-copied", "click", "address", "mail-page", { originalId: "a-contact" }],
     // The first row of a report stands for the others, but not a copied or a found one.
     ["d-copied-report", "report", "user", "customerio-webhook", { originalId: "e-report" }],
