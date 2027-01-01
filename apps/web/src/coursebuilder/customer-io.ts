@@ -66,7 +66,7 @@ const preferences = z.object({
 
 /** Our relay to Customer.io. Written down here so that no setting can send the
  * site's identity anywhere else. */
-export const CUSTOMER_IO_RELAY = "https://relay.example.invalid";
+export const CUSTOMER_IO_RELAY = "https://egghead-cio-relay.joelhooks.workers.dev";
 
 type RelayCall =
   | { path: "/find"; body: { email: string } }
