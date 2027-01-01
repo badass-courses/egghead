@@ -12,7 +12,7 @@ const api = vi.hoisted(() => ({
   session: vi.fn(),
   database: vi.fn(),
 }));
-vi.mock("../../src/db/adapter", () => ({ getEggheadDatabase: api.database }));
+vi.mock("../../src/marketing/list-database", () => ({ getMarketingListDatabase: api.database }));
 vi.mock("../../src/marketing/page-choices", () => api);
 vi.mock("../../src/coursebuilder/current-user", () => ({ getCurrentUser: api.session }));
 const origin = "https://egghead.io";

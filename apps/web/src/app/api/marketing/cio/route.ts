@@ -1,6 +1,6 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { after } from "next/server";
-import { getEggheadDatabase } from "../../../../db/adapter";
+import { getMarketingListDatabase } from "../../../../marketing/list-database";
 import { inngest } from "../../../../inngest/client";
 import { parseReport, reportAlert, reportsEnabled } from "../../../../marketing/report";
 import { sealPreference } from "../../../../marketing/report-preferences";
@@ -69,7 +69,9 @@ async function receive(request: Request, signal: AbortSignal) {
     });
     if (!result.ids.length) throw new Error("Preference check unavailable");
   } else {
-    const outcome = await saveReport(getEggheadDatabase(), report, signal, { afterCommit: after });
+    const outcome = await saveReport(getMarketingListDatabase(), report, signal, {
+      afterCommit: after,
+    });
     if (outcome === "conflict" || outcome === "blocked") reportAlert(outcome, report);
   }
   return reply(200);
