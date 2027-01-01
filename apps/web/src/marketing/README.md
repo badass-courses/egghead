@@ -62,8 +62,9 @@ key must match the identity index. None of the commands changes a switch.
 Supply one JSON object per line with a stable `eventId`, `source`, UTC
 `refusedAt` ending in Z, and at least one of `railsUserId` (positive decimal),
 `email`, `contactId` or `cioId`. Use strings for contact and profile IDs.
-Sources are `rails-opt-out`, `rails-setting`, `customerio`, `customerio-channel`
-and `kit`. A topic choice carries `topicOnly: true`. A later subscription
+Sources are `rails-opt-out`, `rails-setting`, `customerio`, `customerio-channel`,
+`kit` and [`support`](#recording-a-stop-through-support). A topic choice carries
+`topicOnly: true`. A later subscription
 needs both `laterYesId` and a strictly later UTC `laterYesAt`. Neither choice
 ends any existing refusal. Only the legacy member ID identifies an account.
 Check mismatched profiles before export. Use separate event IDs for separate
@@ -112,11 +113,15 @@ keeps that person in `people.unexplained` even when another line matches.
 `heldLines` counts the individual lines that need an address history review.
 
 - For an existing member, check the member's own ID. It needs an open
-  refusal or a recorded subscription click later than the refusal. A
+  refusal or a later subscription by click or through Support. A
   mailbox alone cannot protect the member after a move.
 - Without a member, check every address, contact and profile on the line.
-  Each needs its own open refusal or later click. The deletion block list
+  Each needs its own open refusal or later subscription. The deletion block list
   also covers the address, even if the block has been lifted.
+- Count a later request through Support in `people.support`. A tie still
+  counts as a refusal. An end without a request key proves nothing. Expect
+  zero in a fresh export after both lists agree. Review each remaining
+  case as unfinished.
 - The source records a topic choice only or a verified later subscription.
 - `gone` means the line names only a legacy member ID with no matching
   account. Each comparison looks up the ID again. An unusable address or
@@ -368,6 +373,149 @@ from memory after a choice.
 ```sh
 TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx scripts/marketing-pages.browser.ts
 ```
+
+## Recording a stop through Support
+
+Use this for a direct request to stop mail and whenever a wrong change
+cannot be undone. Verify the sender in Front for a direct request.
+Before every manual stop, including an undo, save the profile's current
+topic choices in a separate private operator file.
+
+1. Stop each verified profile at Customer.io by hand and read it back.
+   If there is no profile, go straight to the import. The delivery job
+   skips Support imports. If the provider refuses the stop, alert the list
+   owner to hold the next mailing and still record the local stop.
+2. In every case, use the [private import steps](#private-files-and-commands)
+   with `marketing:import` and `source` set to `support`. Review the dry run
+   and approve its exact plan before applying.
+   - For a direct request, use the time the person wrote in UTC for
+     `refusedAt` and the conversation ID plus that time for `eventId`.
+     Include any verified IDs. An address alone is enough.
+   - For an operator mistake, use the UTC correction time for `refusedAt`.
+     Give each affected person a separate correction reference and include
+     every contact and profile whose refusal was ended by mistake.
+     Each line takes one `contactId` and one `cioId` at most. Give each
+     line its own stable `eventId` under that reference.
+   - Put the affected person's verified `email` on every line when known.
+     Otherwise use the affected ID alone. Never substitute another sender's address.
+3. Repeat the dry run. Check that every event is present and open
+   (`reasons.existing`, never `reasons.ended`). Check `people.open` in the
+   comparison. Resolve any missing or held entry with the list owner.
+
+## Resuming mail through Support
+
+### Before you start
+
+Use the [private operator setup](#private-files-and-commands) and the delivery
+schema through migration 0003. Leave confirmation off. Arrange for the provider
+operator to be present. This command only changes our list.
+
+Check the original request in Front. The person must have written from the
+mailbox they want to use. Check its current owner and look up all contacts and
+profiles with the list owner. Stop on any doubt. Save a single private JSON
+object with these fields.
+
+- If the mailbox has a site account, supply its `userId`. Otherwise use
+  `contactId` for an original contact refusal, or omit both IDs when the
+  list has an original refusal for this exact mailbox. Never supply both.
+- Set `email` to the sender, `front` to the conversation ID beginning with
+  `cnv_` and `requestedAt` to the time they asked in UTC ending in `Z`.
+  Use the last 30 days. Never substitute the time of processing.
+- Supply `contacts` and `profiles` as arrays of the verified IDs. Include
+  the named contact. An empty array means a verified empty search.
+  Set `verified` to true only after these checks.
+
+Run each step separately. Keep the same file and operator login throughout.
+Before approval, check the person's refusal row IDs for any past
+`alert=marketing-delivery-choices` and review both counts.
+
+- `byHand` counts each listed contact or profile without a recorded link to
+  this mailbox or account, even if it has no row here. For any positive
+  count, have a second person compare all the IDs and the mailbox at Customer.io.
+- `ask` counts every listed profile when ending a Support stop. Otherwise it
+  counts profiles with choices from an earlier stop. If the count is positive
+  or an alert matched, get the person's choices **before applying**.
+
+Obtain approval for that exact plan before applying. A single open refusal
+at or after the request stops the entire operation. The 30-day limit applies
+only to preview and apply. Readback and undo can still use the original file.
+
+```sh
+pnpm --silent marketing:resume --file "$request"
+# After approval
+pnpm --silent marketing:resume --file "$request" --apply --plan "$plan"
+# Read back immediately into a new private file
+pnpm --silent marketing:resume --file "$request" --read-back --plan "$plan" --output "$instructions"
+```
+
+Require the approved count to match `changed`. Readback checks the original
+plan against the saved result. Inspect each profile privately at the provider.
+Verify the same owner and no newer choice before any provider edit.
+
+- For `leave as they are`, preserve current choices. Recheck any `refusalIds`
+  for the alert above. If choices were lost, ask the person before proceeding.
+- For `ask the person`, clear the listed `unsubscribed` flag and use only
+  the choices confirmed before applying.
+- For an imported refusal, check the email channel and individual topics.
+  The global flag alone may leave the request unfinished. Enable only
+  what the person explicitly requested. Ask if anything is unclear.
+
+With approval, immediately clear the listed `unsubscribed` flags and
+restore only verified choices. Leave unlisted fields alone.
+Never create, unblock or rename a profile. Read back the provider values and
+repeat the local readback with a fresh output path. Support can confirm success
+only after both agree. Remove provider instructions after both checks, within
+seven days at the latest. Keep the original private request file unchanged
+for 30 days for undo, then remove it.
+
+### If it stops
+
+- If either readback fails after a Customer.io change, immediately set
+  `unsubscribed: true` there again and verify it before investigating.
+  Save the current topic choices first. If you can't, stop the profile
+  anyway. After this stop, ask the person for their choices, even where
+  the file says `leave as they are`. After a successful undo, or if you
+  give up after a failed readback, also
+  [record a Support stop](#recording-a-stop-through-support). Then the
+  next request asks for the choices by itself.
+  The delivery job marks a profile only once.
+- If an account appeared between apply and readback (`MEMBER_REQUIRED` or
+  `IDENTITY_CONFLICT`), [record a Support stop](#recording-a-stop-through-support)
+  and ask for a fresh request.
+- A block, including a lifted one or a do-not-contact request, an address
+  change, a missing account or uncertain ownership requires human review.
+  For `DELIVERY_PENDING` check outstanding stops before planning again.
+- For `PLAN_CHANGED` or an incomplete readback, stop and check both lists.
+  `NEWER_REFUSAL` blocks even the preview. A report of the old provider
+  mark can close the list again between the two steps. Honor the new stop.
+  The person must confirm once more. Never reuse the earlier request.
+- For `CHOICES_UNKNOWN`, check both lists. If the choices were read after
+  the request, ask for fresh confirmation. Damaged or mismatched choices
+  need manual review. Never infer a topic choice. On an interrupted apply,
+  read back with the approved plan before considering another write.
+- For a wrong change, restore and verify the provider stop by hand before
+  undo if there is a profile.
+  Save the current topic choices first. If you can't, stop the profile
+  anyway. Don't contact them about this. Only if they ask for mail again
+  later, get their choices before applying.
+  Review the local undo plan and get separate approval.
+  After a successful undo, or if you give up after a failed readback, also
+  [record a Support stop](#recording-a-stop-through-support). Then the
+  next request asks for the choices by itself.
+  A new account, an address change or a stop in progress can prevent undo.
+  If undo refuses or the original file is gone, immediately
+  [record a fresh stop through Support](#recording-a-stop-through-support).
+
+```sh
+pnpm --silent marketing:resume --file "$request" --undo
+# After separate approval
+pnpm --silent marketing:resume --file "$request" --undo --apply --plan "$undo_plan"
+pnpm --silent marketing:resume --file "$request" --undo
+```
+
+Undo reopens only entries ended by this exact request, keeping the original
+refusal times and saved preferences. Check the count and require
+`NOTHING_TO_CHANGE` on the last preview. Verify the provider stop too.
 
 ## Delivering stops
 

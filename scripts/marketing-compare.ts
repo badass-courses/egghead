@@ -101,7 +101,7 @@ export async function compareFile(
   };
   await readBlocks();
   const open = new Set<string>();
-  const click = new Map<string, number>();
+  const ended = new Map<string, { time: number; reason: "laterYes" | "support" }>();
   const differences: object[] = [];
   const known = new Set<string>([
     ...sources,
@@ -135,14 +135,17 @@ export async function compareFile(
       if (!row.ended) {
         if (!known.has(row.source)) differences.push({ row: row.id, reason: "source" });
         open.add(id);
-      } else if (row.reason === "click" && row.ending?.trim())
-        click.set(id, Math.max(click.get(id) ?? 0, row.ended.getTime()));
+      } else if ((row.reason === "click" || row.reason === "support") && row.ending?.trim()) {
+        const time = row.ended.getTime();
+        if (time > (ended.get(id)?.time ?? 0))
+          ended.set(id, { time, reason: row.reason === "support" ? "support" : "laterYes" });
+      }
     }
     if (page.length === size) return readStops(page.at(-1)?.id);
   };
   await readStops();
   if (!total) throw new Error();
-  const groups = ["unexplained", "open", "blocked", "laterYes", "topicOnly", "gone"];
+  const groups = ["unexplained", "open", "blocked", "support", "laterYes", "topicOnly", "gone"];
   const people = new Map<string, number>();
   let heldLines = 0;
   await sequence(lines, async ({ entry, line }) => {
@@ -158,14 +161,16 @@ export async function compareFile(
     });
     const memberId = member && "user:" + member.id;
     const ids = targets.map(identity);
-    const newer = (id: string) => (click.get(id) ?? 0) > entry.refusedAt.getTime();
-    const covered = (id: string) => open.has(id) || newer(id);
+    const newer = (id: string) => {
+      const end = ended.get(id);
+      return end && end.time > entry.refusedAt.getTime() ? end.reason : undefined;
+    };
+    const covered = (id: string) => open.has(id) || !!newer(id);
     const hold = reviewReason(reasons);
     let reason = "unexplained";
     if (!hold) {
       if (memberId) {
-        if (open.has(memberId)) reason = "open";
-        else if (newer(memberId)) reason = "laterYes";
+        reason = open.has(memberId) ? "open" : (newer(memberId) ?? "unexplained");
       } else if (
         entry.railsUserId &&
         entry.email === undefined &&
@@ -177,7 +182,8 @@ export async function compareFile(
         // The writer omits a blocked mailbox but still stores the other identifiers.
         if (reasons.includes("blocked")) reason = "blocked";
         else if (ids.some((id) => open.has(id))) reason = "open";
-        else if (ids.length) reason = "laterYes";
+        else if (ids.length)
+          reason = ids.some((id) => newer(id) === "support") ? "support" : "laterYes";
       }
     }
     reason = choice(entry) ?? reason;

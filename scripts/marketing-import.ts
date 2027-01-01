@@ -23,6 +23,7 @@ export const sources = [
   "rails-setting",
   ...customerIoSources.export,
   "kit",
+  "support",
 ] as const;
 const id = z.string().regex(/^\S(?:.*\S)?$/);
 export const utc = z
