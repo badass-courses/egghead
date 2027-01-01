@@ -199,7 +199,7 @@ export async function readPreference(report: Report) {
 }
 
 // Keep explicit choices, including string flags, without other profile fields.
-const stored = z.object({
+export const storedPreferences = z.object({
   channels: z
     .object({
       email: flag.optional(),
@@ -235,7 +235,9 @@ export async function deliveryProfile(id: string, by: "contact" | "cio") {
   if (!email || (by === "cio" ? cioId : contact) !== id || (contact && !reportId(contact)))
     throw new Error("Unverified profile");
   const raw = attributes.cio_subscription_preferences;
-  const settings = stored.parse(!raw ? {} : typeof raw === "string" ? JSON.parse(raw) : raw);
+  const settings = storedPreferences.parse(
+    !raw ? {} : typeof raw === "string" ? JSON.parse(raw) : raw,
+  );
   const choices =
     Object.keys(settings.channels ?? {}).length || Object.keys(settings.topics ?? {}).length
       ? settings

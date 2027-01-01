@@ -957,6 +957,7 @@ void test("a matched line cannot hide a held line for the same person in the sam
     open: 0,
     blocked: 0,
     laterYes: 0,
+    support: 0,
     topicOnly: 0,
   });
   assert.equal(result.result["heldLines"], 2);

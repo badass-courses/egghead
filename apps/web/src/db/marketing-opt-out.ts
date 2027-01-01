@@ -16,7 +16,7 @@ export const marketingOptOut = mysqlTable(
     refusedAt: datetime("refusedAt", { fsp: 3 }).notNull(),
     originalId: char("originalId", { length: 36 }),
     endedAt: datetime("endedAt", { fsp: 3 }),
-    endReason: varchar("endReason", { length: 16, enum: ["click", "release"] }),
+    endReason: varchar("endReason", { length: 16, enum: ["click", "release", "support"] }),
     endingKey: char("endingKey", { length: 64 }),
   },
   (row) => ({

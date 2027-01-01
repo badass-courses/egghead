@@ -112,11 +112,13 @@ keeps that person in `people.unexplained` even when another line matches.
 `heldLines` counts the individual lines that need an address history review.
 
 - For an existing member, check the member's own ID. It needs an open
-  refusal or a recorded subscription click later than the refusal. A
+  refusal or a later subscription by click or through Support. A
   mailbox alone cannot protect the member after a move.
 - Without a member, check every address, contact and profile on the line.
-  Each needs its own open refusal or later click. The deletion block list
+  Each needs its own open refusal or later subscription. The deletion block list
   also covers the address, even if the block has been lifted.
+- Count a later request through Support in `people.support`. A tie still
+  counts as a refusal. An end without a request key proves nothing.
 - The source records a topic choice only or a verified later subscription.
 - `gone` means the line names only a legacy member ID with no matching
   account. Each comparison looks up the ID again. An unusable address or
@@ -259,6 +261,75 @@ from memory after a choice.
 ```sh
 TSX_TSCONFIG_PATH=apps/web/tsconfig.json node --import tsx scripts/marketing-pages.browser.ts
 ```
+
+## Resuming mail through Support
+
+### Before you start
+
+Use the [private operator setup](#private-files-and-commands) and the delivery
+schema through migration 0003. Leave confirmation off. Arrange for the provider
+operator to be present. This command only changes our list.
+
+Check the original request in Front. The person must have written from the
+mailbox they want to use. Check its current owner and look up all contacts and
+profiles with the list owner. Stop on any doubt. Save a single private JSON
+object with these fields.
+
+- Supply exactly one of `userId` (site account ID) and `contactId` (contact GUID).
+- Set `email` to the sender, `front` to the conversation ID beginning with
+  `cnv_` and `requestedAt` to the time they asked in UTC ending in `Z`.
+  Use the last 30 days. Never substitute the time of processing.
+- Supply `contacts` and `profiles` as arrays of the verified IDs. Include
+  the named contact. An empty array means a verified empty search.
+  Set `verified` to true only after these checks.
+
+Run each step separately. Keep the same file and operator login throughout.
+Review the counts and obtain approval for that exact plan before applying.
+Only open refusals strictly older than the request can end.
+
+```sh
+pnpm --silent marketing:resume --file "$request"
+# After approval
+pnpm --silent marketing:resume --file "$request" --apply --plan "$plan"
+# Read back immediately into a new private file
+pnpm --silent marketing:resume --file "$request" --read-back --plan "$plan" --output "$instructions"
+```
+
+Require the approved count to match `changed` and `remaining` to be zero.
+Readback checks the original plan against the saved result. Inspect each
+profile privately at the provider. Verify the same owner and no newer choice.
+With approval, immediately set only the listed profiles' `unsubscribed` flag
+to false and restore exactly the recorded choices. Leave unlisted fields alone.
+Never create, unblock or rename a profile. Read back the provider values and
+repeat the local readback with a fresh output path. Support can confirm success
+only after both agree. Remove the private files after both checks, within seven
+days at the latest.
+
+### If it stops
+
+- A block, including a lifted one or a do-not-contact request, an address
+  change, a missing account or uncertain ownership requires human review.
+  For `DELIVERY_PENDING` check outstanding stops before planning again.
+- For `PLAN_CHANGED`, a nonzero `remaining` or `NEWER_REFUSAL`, stop. A report
+  of the old provider mark can close the list again between the two steps.
+  Check for a fresh refusal with Support. Honor it. If the request still
+  stands, review the new facts and get a fresh plan and approval.
+- `CHOICES_UNKNOWN` leaves provider instructions unwritten. Never infer a
+  topic choice. Hold sending and check both lists manually. On an interrupted
+  apply, read back with the approved plan before considering another write.
+- For a wrong change, pause sends and inspect both lists. Review an undo plan,
+  obtain separate approval and restore the provider stop if needed.
+
+```sh
+pnpm --silent marketing:resume --file "$request" --undo
+# After separate approval
+pnpm --silent marketing:resume --file "$request" --undo --apply --plan "$undo_plan"
+pnpm --silent marketing:resume --file "$request" --undo
+```
+
+Undo reopens only entries ended by this exact request, keeping the original
+refusal times and saved preferences. Check the count and require
+`NOTHING_TO_CHANGE` on the last preview. Verify the provider stop too.
 
 ## Delivering stops
 
