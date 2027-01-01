@@ -18,6 +18,7 @@ import {
   UnknownMarketingIdentity,
   type ComparisonSnapshot,
 } from "../apps/web/src/marketing/opt-out";
+import { oldMailSources } from "../apps/web/src/old-mail/stops";
 import { source as mailPage } from "../apps/web/src/marketing/page-choices";
 import { paidPrivatePath, writeBridgePrivate } from "./access-bridge-private";
 import { sequence } from "./erasure-cb-sequence";
@@ -107,6 +108,7 @@ export async function compareFile(
     "site",
     "operator-link",
     mailPage,
+    ...Object.values(oldMailSources),
     reportSources.link,
     ...customerIoSources.live,
   ]);

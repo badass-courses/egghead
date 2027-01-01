@@ -26,6 +26,7 @@ import {
 } from "./erasure-cb-legacy-index";
 import {
   deletedRailsIds,
+  fenceLegacyIndexWriter,
   legacyIndexAccess,
   legacyIndexMarkersPresent,
   legacyIndexRemaining,
@@ -117,6 +118,7 @@ import {
   checkBackup,
   livenessColumns,
   livenessTimestamp,
+  type SourceProof,
   temporalEvidence,
   refuse,
   errorCode,
@@ -489,6 +491,31 @@ async function sentinel(
     return "created";
   }
   return "verified";
+}
+/** The backup, and the newest row on live that shows live has moved on since it. */
+async function readBackupProof(
+  db: Db,
+  args: { "backup-proof"?: string | undefined; "backup-sha"?: string | undefined },
+  sourceProof: SourceProof,
+) {
+  const backupBytes = await pinnedFile(
+    args["backup-proof"],
+    args["backup-sha"],
+    "BACKUP_PROOF_PIN_REQUIRED",
+  );
+  const backup = backupSchema.parse(JSON.parse(backupBytes));
+  const table = sourceProof.livenessTable;
+  const column = identifier(livenessColumns[table]);
+  // This is an aggregate liveness probe, not a client-side full-table snapshot.
+  const [row] = await queryRows(
+    db,
+    `SELECT MAX(${column}) AS newest FROM ${identifier(table)}${table === "egghead_User" ? " WHERE id <> ?" : ""}`,
+    table === "egghead_User" ? [TOMBSTONE] : [],
+  );
+  const newest = livenessTimestamp(table, row?.["newest"]);
+  if (newest === null) refuse("PRODUCTION_LIVENESS_UNKNOWN");
+  checkBackup(backup, sourceProof, Date.now(), newest);
+  return { backup, backupBytes, newest };
 }
 /**
  * Reasons to leave one person out and carry on. In each, the transaction was
@@ -895,6 +922,10 @@ export async function runCli(
         ...(deps.beforeRead ? { beforeRead: deps.beforeRead } : {}),
       });
     }
+    // Before the scan, which takes most of the hour. A wrong proof, or a table that
+    // answers too slowly, ends the run here. And what members do during the scan
+    // can't make the newest row look like one from the future.
+    const backedUp = args.apply ? await readBackupProof(db, args, sourceProof) : null;
     // Preflight: each request stands in as an unlifted native tombstone, in
     // memory only. An existing row (lifted or not) means the writer would refuse.
     const provisional = new Set(
@@ -1065,6 +1096,7 @@ export async function runCli(
           schema,
           payloadScanMs: scannedMs,
           scannedRows: discovery.scannedRows,
+          deliveryLinksCheckedInSql: discovery.deliveryLinksCheckedInSql,
         }) + "\n",
         { mode: 0o600, flag: "wx" },
       );
@@ -1467,6 +1499,7 @@ export async function runCli(
       planningMs: monotonicNow() - planningStart,
       payloadScanMs: scannedMs,
       scannedRows: discovery.scannedRows,
+      deliveryLinksCheckedInSql: discovery.deliveryLinksCheckedInSql,
       // The slowest first. The User and Account tables are there twice: the census reads them too.
       scans: discovery.scans.toSorted((a, b) => b.ms - a.ms).slice(0, 12),
       attestationRemainingMs: Math.max(
@@ -1596,26 +1629,8 @@ export async function runCli(
         actualSha: sha(pinnedBytes),
         expectedSha: z.string().parse(args["receipt-sha"]),
       });
-    const backupBytes = await pinnedFile(
-      args["backup-proof"],
-      args["backup-sha"],
-      "BACKUP_PROOF_PIN_REQUIRED",
-    );
-    const backup = backupSchema.parse(JSON.parse(backupBytes));
-    // This is an aggregate liveness probe, not a client-side full-table snapshot.
-    const livenessColumn = livenessColumns[sourceProof.livenessTable];
-    const newest = livenessTimestamp(
-      sourceProof.livenessTable,
-      (
-        await queryRows(
-          db,
-          `SELECT MAX(${identifier(livenessColumn)}) AS newest FROM ${identifier(sourceProof.livenessTable)}${sourceProof.livenessTable === "egghead_User" ? " WHERE id <> ?" : ""}`,
-          sourceProof.livenessTable === "egghead_User" ? [TOMBSTONE] : [],
-        )
-      )[0]?.["newest"],
-    );
-    if (newest === null) refuse("PRODUCTION_LIVENESS_UNKNOWN");
-    checkBackup(backup, sourceProof, now, newest);
+    if (!backedUp) refuse("APPLY_PREREQUISITES_MISSING");
+    const { backup, backupBytes, newest } = backedUp;
     if (
       remainingApplyMs >
       Math.min(availableWindowMs, Date.parse(backup.verifiedAt) + 3600000 - Date.now())
@@ -1798,6 +1813,9 @@ export async function runCli(
           const start = monotonicNow();
           await db.beginTransaction();
           state = "open";
+          // Before even the first snapshot read. Wait for any loader or
+          // typed stop and see what it committed, also under repeatable read.
+          await fenceLegacyIndexWriter(db, legacyIndex, start + 10000);
           const match = discovery.matches.get(candidate.id);
           if (!match) refuse("TARGET_MATCH_MISSING");
           // Asked again: a mark or an account can be new since the plan.

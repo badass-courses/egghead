@@ -1,3 +1,7 @@
+import { deliveryRow } from "../apps/web/src/old-mail/lookup";
+import { oldMailStops, type DeliveryResult } from "../apps/web/src/old-mail/stops";
+import { loadDeliveries } from "./marketing-old-mail";
+import { suppressionKeyFingerprint } from "../apps/web/src/signup/legacy-identity-hmac";
 import { markerRow } from "../apps/web/src/marketing/marker";
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, randomUUID } from "node:crypto";
@@ -2882,6 +2886,18 @@ void test("native CLI end to end: pinned backup, transaction, money readback and
     assert.ok(JSON.stringify(lines).includes("fixture-writer"));
     assert.equal(JSON.stringify(lines).includes("erase@example"), false);
   }));
+/** The backup's witness is a receipt then, which outlives the person, as on live. Without this
+ * it's the newest member, and in this fixture the only one is the person being deleted. */
+async function receiptAsWitness(f: Parameters<Parameters<typeof fixture>[0]>[0]) {
+  await f.db.execute(
+    "INSERT INTO GrantEventReceipt(stripeEventId,observedAt,receipt) VALUES ('evt_witness',?,JSON_OBJECT())",
+    [Date.now() - 1000],
+  );
+  f.sourceProof.livenessTable = "GrantEventReceipt";
+  const reader = JSON.stringify(f.sourceProof);
+  await writeFile(f.sourcePath, reader);
+  f.args[f.args.indexOf("--source-sha") + 1] = sha(reader);
+}
 void test("CLI grant receipt liveness enforces strict backup time, emptiness and both unit errors", async () =>
   sequence(["newer", "older", "equal", "empty", "seconds", "multiplied"] as const, async (kind) =>
     fixture(async (f) => {
@@ -2943,6 +2959,148 @@ void test("CLI grant receipt liveness enforces strict backup time, emptiness and
           kind,
           outcome: kind === "newer" ? "applied" : "refused",
         }),
+      );
+    }),
+  ));
+/** Tells `seen` about every statement a run sends, before it is sent. Nothing before the scan names an index to use. */
+const connectSeeing =
+  (seen: (sql: string) => Promise<void> | void): typeof connect =>
+  async (raw, mode) => {
+    const db = await connect(raw, mode);
+    const original = db.query.bind(db);
+    mock.method(
+      db,
+      "query",
+      async (option: string | mysql.QueryOptions, values?: Parameters<typeof db.query>[1]) => {
+        await seen(typeof option === "string" ? option : option.sql);
+        return original(typeof option === "string" ? { sql: option } : option, values);
+      },
+    );
+    return db;
+  };
+const readsWitness = (sql: string) => sql.startsWith("SELECT MAX(");
+const scans = (sql: string) => sql.includes(" FORCE INDEX ");
+void test("CLI reads the backup's witness before the scan, so a row from during the scan changes nothing", async () =>
+  fixture(async (f) => {
+    await receiptAsWitness(f);
+    await f.dry();
+    const apply = await f.applyArgs();
+    const order: ("witness" | "scan")[] = [];
+    const exit = await runCli(apply.argv, f.env, {
+      http: f.http,
+      emit: f.emit,
+      connect: connectSeeing(async (sql) => {
+        if (readsWitness(sql)) order.push("witness");
+        if (!scans(sql) || order.includes("scan")) return;
+        order.push("scan");
+        // Ten minutes ahead, as in a scan that takes longer than the five allowed.
+        await f.db.execute(
+          "INSERT INTO GrantEventReceipt(stripeEventId,observedAt,receipt) VALUES ('evt_during_scan',?,JSON_OBJECT())",
+          [Date.now() + 600000],
+        );
+      }),
+    });
+    assert.deepEqual(order, ["witness", "scan"]);
+    assert.equal(exit, 0);
+    assert.equal(
+      (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='target'"))[0]?.["n"],
+      0,
+    );
+  }));
+void test("CLI refuses a wrong backup proof before the scan and before Stripe", async () =>
+  fixture(async (f) => {
+    await f.dry();
+    const apply = await f.applyArgs();
+    const refusal = async (change: Record<string, unknown>, code: string, witness: boolean) => {
+      const bytes = JSON.stringify({ ...apply.backup, ...change });
+      await writeFile(apply.backupPath, bytes);
+      const argv = [...apply.argv];
+      argv[argv.indexOf("--backup-sha") + 1] = sha(bytes);
+      const sent: string[] = [];
+      await assert.rejects(
+        runCli(argv, f.env, {
+          http: async (...request) => {
+            sent.push("stripe");
+            return f.http(...request);
+          },
+          emit: f.emit,
+          connect: connectSeeing((sql) => {
+            sent.push(sql);
+          }),
+        }),
+        (error: unknown) => errorCode(error) === code,
+      );
+      assert.equal(sent.some(readsWitness), witness);
+      assert.equal(sent.some(scans), false);
+      assert.equal(sent.includes("stripe"), false);
+    };
+    await refusal({ sourceCredentialId: "wrong" }, "BACKUP_BRANCH_BINDING_MISMATCH", true);
+    await refusal(
+      { createdAt: new Date(Date.now() - 1).toISOString() },
+      "PRODUCTION_LIVENESS_NOT_NEWER_THAN_BACKUP",
+      true,
+    );
+    await refusal({ destroyPolicy: "later" }, "BOUNDARY_DATA_INVALID", false);
+  }));
+void test("CLI refuses when the backup proof's hour is too short for the deletions", async () =>
+  fixture(async (f) => {
+    await f.dry();
+    const apply = await f.applyArgs();
+    const bytes = JSON.stringify({
+      ...apply.backup,
+      verifiedAt: new Date(Date.now() - 3600000 + 20000).toISOString(),
+    });
+    await writeFile(apply.backupPath, bytes);
+    apply.argv[apply.argv.indexOf("--backup-sha") + 1] = sha(bytes);
+    await assert.rejects(
+      runCli(apply.argv, f.env, { http: f.http, emit: f.emit }),
+      (error: unknown) => errorCode(error) === "APPLY_WINDOW_PROJECTION_EXCEEDED",
+    );
+    assert.equal(
+      (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='target'"))[0]?.["n"],
+      1,
+    );
+  }));
+void test("CLI refuses a backup that gets too old during the run, before the journal and before a person's transaction", async () =>
+  sequence(["preflight", "transaction"] as const, async (when) =>
+    fixture(async (f) => {
+      await f.dry();
+      const apply = await f.applyArgs();
+      const bytes = JSON.stringify({
+        ...apply.backup,
+        createdAt: new Date(Date.now() - (23 * 60 + 55) * 60000).toISOString(),
+      });
+      await writeFile(apply.backupPath, bytes);
+      apply.argv[apply.argv.indexOf("--backup-sha") + 1] = sha(bytes);
+      const realNow = Date.now.bind(Date);
+      const restore: (() => void)[] = [];
+      const sixMinutesLater = () => {
+        const clock = mock.method(Date, "now", () => realNow() + 6 * 60000);
+        restore.push(() => clock.mock.restore());
+      };
+      try {
+        await assert.rejects(
+          runCli(apply.argv, f.env, {
+            http: f.http,
+            emit: f.emit,
+            beforeRead: async (phase) => {
+              if (phase === when && !restore.length) sixMinutesLater();
+            },
+            beforeTransaction: async () => {
+              if (when === "transaction") sixMinutesLater();
+            },
+          }),
+          (error: unknown) => errorCode(error) === "BACKUP_TOO_OLD",
+        );
+      } finally {
+        restore.forEach((undo) => undo());
+      }
+      assert.equal(restore.length, 1);
+      const journal = await readFile(path.join(f.dir, "apply.jsonl"), "utf8").catch(() => null);
+      assert.equal(journal !== null, when === "transaction");
+      assert.equal(
+        (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='target'"))[0]?.["n"],
+        1,
       );
     }),
   ));
@@ -6849,6 +7007,7 @@ for (const userId of [undefined, "target"])
       });
       await writeFile(native.file, bytes);
       f.args[f.args.indexOf("--native-requests-sha") + 1] = nativeRequestSha(bytes);
+      await receiptAsWitness(f);
       await f.dry();
       const apply = await f.applyArgs();
       let stopped = false;
@@ -8105,6 +8264,346 @@ const plannedChoices = async (file: string) =>
     .object({ tables: z.record(z.string(), z.object({ delete: z.number() })) })
     .parse(JSON.parse(await readFile(file, "utf8"))).tables["egghead_MarketingSavedChoice"]
     ?.delete ?? 0;
+
+void test("old mail discovery checks every sealed row in SQL and scans any new column normally", async () =>
+  fixture(async (f) => {
+    await f.db.query(await readFile("apps/web/src/old-mail/migrations/0001-old-mail.sql", "utf8"));
+    const scan = async () => discover(f.db, await inventory(f.db), key);
+    const hash = "a".repeat(64);
+    await f.db.execute("INSERT INTO egghead_MarketingDeliveryLink VALUES(?,?,?,?,?,1)", [
+      hash,
+      hash,
+      hash,
+      hash,
+      "erase@example.invalid",
+    ]);
+    await assert.rejects(scan(), { code: "DELIVERY_LINK_FORMAT_INVALID" });
+    await f.db.execute("UPDATE egghead_MarketingDeliveryLink SET sealedContact=?", [
+      "a".repeat(59),
+    ]);
+    assert.equal((await scan()).deliveryLinksCheckedInSql, 1);
+    await f.db.query("ALTER TABLE egghead_MarketingDeliveryLink ADD COLUMN extra VARCHAR(255)");
+    await f.db.query("UPDATE egghead_MarketingDeliveryLink SET extra='erase@example.invalid'");
+    const found = await scan();
+    assert.equal(found.deliveryLinksCheckedInSql, undefined);
+    assert.ok(
+      found.hits.some(
+        (r) =>
+          r.table === "egghead_MarketingDeliveryLink" && r.column === "extra" && r.hmac === f.hmac,
+      ),
+    );
+  }));
+
+void test("old mail shortcuts go by address and proven contact, without claiming another person's refusal", async () =>
+  fixture(async (f) => {
+    await marketingTarget(f);
+    await f.db.query(await readFile("apps/web/src/old-mail/migrations/0001-old-mail.sql", "utf8"));
+    await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
+    const previous = process.env;
+    try {
+      process.env = { ...f.env, EGGHEAD_RUNTIME: "local" };
+      const hash = await suppressionHmac("erase@example.invalid", "synthetic-marketing");
+      const former = await suppressionHmac("former@example.invalid", key);
+      const other = await suppressionHmac("former@example.invalid", "synthetic-marketing");
+      const one = "co_123456789abcd",
+        two = "co_abcdefghijklm",
+        three = "co_mnopqrstuvwxy";
+      const record = async (n: number, contact: string | null, old = false) => {
+        const row = deliveryRow(
+          Buffer.alloc(24, n).toString("base64url"),
+          contact,
+          old ? former : f.hmac,
+          old ? other : hash,
+          true,
+        );
+        await f.db.query("INSERT INTO egghead_MarketingDeliveryLink SET ?", [row]);
+        return row.deliveryHash;
+      };
+      await record(1, null);
+      const unreadable = await record(2, one);
+      await f.db.execute(
+        "UPDATE egghead_MarketingDeliveryLink SET sealedContact=REPEAT('x',59) WHERE deliveryHash=?",
+        [unreadable],
+      );
+      await record(3, one, true);
+      await record(4, two, true);
+      const keep = await record(5, three);
+      const otherMember = "co_zbcdefghijklm";
+      await f.db.execute(
+        "INSERT INTO egghead_User(id,email,fields,createdAt) VALUES('bystander','b@example.invalid',?, '2020-01-01')",
+        [JSON.stringify({ legacyContactId: otherMember })],
+      );
+      const shared = await record(6, otherMember);
+      const unrelated = await record(7, otherMember, true);
+      await seedRefusals(f, [
+        ["unclaimed", "a", "contact", one, "old-mail-contact"],
+        ["mine", "b", "user", "target", "operator-link"],
+        ["second", "b", "contact", two, "operator-link"],
+        ["other", "c", "user", "another", "operator-link"],
+        ["third", "c", "contact", three, "operator-link"],
+      ]);
+      await f.dry();
+      const receipt = z
+        .object({
+          deliveryLinksCheckedInSql: z.number(),
+          scans: z.array(z.object({ table: z.string(), ms: z.number() })).min(1),
+        })
+        .parse(JSON.parse(await readFile(f.out, "utf8")));
+      assert.equal(receipt.deliveryLinksCheckedInSql, 7);
+      assert.ok(!receipt.scans.some((scan) => scan.table === "egghead_MarketingDeliveryLink"));
+      const { argv } = await f.applyArgs();
+      await f.db.execute("UPDATE egghead_User SET name='Changed' WHERE id='bystander'");
+      const bystander = () => queryRows(f.db, "SELECT * FROM egghead_User WHERE id='bystander'");
+      const before = await bystander();
+      assert.equal(before[0]?.["name"], "Changed");
+      assert.equal(await runCli(argv, f.env, { http: emptyHttp, emit: f.emit }), 0);
+      assert.deepEqual(await queryRows(f.db, "SELECT id FROM egghead_User WHERE id='target'"), []);
+      assert.deepEqual(await bystander(), before);
+      assert.deepEqual(
+        await queryRows(
+          f.db,
+          "SELECT deliveryHash FROM egghead_MarketingDeliveryLink ORDER BY deliveryHash",
+        ),
+        [keep, shared, unrelated].toSorted().map((deliveryHash) => ({ deliveryHash })),
+      );
+      assert.deepEqual(
+        await queryRows(
+          f.db,
+          "SELECT id FROM egghead_MarketingOptOut WHERE kind<>'key' ORDER BY id",
+        ),
+        [{ id: "other" }, { id: "third" }, { id: "unclaimed" }],
+      );
+    } finally {
+      process.env = previous;
+    }
+  }));
+
+void test("an old mail stop waiting for deletion cannot restore the removed contact", async () =>
+  fixture(async (f) => {
+    await marketingTarget(f);
+    await f.db.query(liftColumns);
+    await f.db.query(await readFile("apps/web/src/old-mail/migrations/0001-old-mail.sql", "utf8"));
+    await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
+    const previous = process.env;
+    const receiver = await connect(f.raw);
+    let pending: Promise<DeliveryResult> | undefined;
+    try {
+      process.env = { ...f.env, EGGHEAD_RUNTIME: "local" };
+      // A different address, with ownership proved by the operator. The
+      // current mailbox block alone cannot stop this request.
+      const id = Buffer.alloc(24, 4).toString("base64url"),
+        contact = "co_123456789abcd";
+      const row = deliveryRow(id, contact, "a".repeat(64), "b".repeat(64), false);
+      await f.db.query("INSERT INTO egghead_MarketingDeliveryLink SET ?", [row]);
+      await seedRefusals(f, [
+        ["mine", "a", "user", "target", "operator-link"],
+        ["contact", "a", "contact", contact, "operator-link"],
+      ]);
+      await f.dry();
+      const { argv } = await f.applyArgs();
+      const code = await runCli(argv, f.env, {
+        http: emptyHttp,
+        emit: f.emit,
+        beforeMutations: async () => {
+          pending = oldMailStops(() => drizzle(receiver)).delivery(id, true);
+          const deadline = Date.now() + 5000;
+          async function waiting(): Promise<void> {
+            const [trx] = await queryRows(
+              f.db,
+              "SELECT trx_state FROM information_schema.innodb_trx WHERE trx_mysql_thread_id=?",
+              [receiver.threadId],
+            );
+            if (trx?.["trx_state"] === "LOCK WAIT") return;
+            if (Date.now() >= deadline) assert.fail("Expected the delivery to wait for deletion");
+            await new Promise((resolve) => setTimeout(resolve, 100));
+            return waiting();
+          }
+          await Promise.race([waiting(), pending.then(() => assert.fail("Shortcut did not wait"))]);
+        },
+      });
+      assert.equal(code, 0);
+      assert.equal(await pending, "unknown");
+      assert.deepEqual(await queryRows(f.db, "SELECT id FROM egghead_User WHERE id='target'"), []);
+      assert.deepEqual(
+        await queryRows(f.db, "SELECT deliveryHash FROM egghead_MarketingDeliveryLink"),
+        [],
+      );
+      assert.deepEqual(
+        await queryRows(f.db, "SELECT id FROM egghead_MarketingOptOut WHERE kind<>'key'"),
+        [],
+      );
+    } finally {
+      await pending?.catch(() => undefined);
+      process.env = previous;
+      await receiver.end();
+    }
+  }));
+
+async function waitForOldMailLock(db: mysql.Connection, table: string, expected = 1) {
+  const deadline = Date.now() + 5000;
+  async function waiting(): Promise<void> {
+    const [row] = await queryRows(
+      db,
+      "SELECT COUNT(DISTINCT w.REQUESTING_ENGINE_TRANSACTION_ID) AS n FROM performance_schema.data_lock_waits w JOIN performance_schema.data_locks l ON l.ENGINE_LOCK_ID=w.REQUESTING_ENGINE_LOCK_ID WHERE l.OBJECT_SCHEMA=DATABASE() AND l.OBJECT_NAME=?",
+      [table],
+    );
+    if (Number(row?.["n"]) >= expected) return;
+    if (Date.now() >= deadline) assert.fail("Expected a wait on " + table);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    return waiting();
+  }
+  await waiting();
+}
+
+const oldMailNumber = (i: number) => Buffer.alloc(24, i).toString("base64url");
+for (const commit of [false, true])
+  void test(
+    "old mail save holds the shortcut first, then " + (commit ? "commits" : "rolls back"),
+    async () =>
+      fixture(async (f) => {
+        await marketingTarget(f);
+        await f.db.query(liftColumns);
+        await f.db.query(
+          await readFile("apps/web/src/old-mail/migrations/0001-old-mail.sql", "utf8"),
+        );
+        await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
+        const previous = process.env;
+        const receiver = await connect(f.raw);
+        let pending: Promise<void> | undefined;
+        try {
+          process.env = { ...f.env, EGGHEAD_RUNTIME: "local" };
+          const contact = "co_123456789abcd";
+          await seedRefusals(f, [
+            ["mine", "a", "user", "target", "operator-link"],
+            ["second", "a", "contact", contact, "operator-link"],
+          ]);
+          const shortcuts = Array.from({ length: 50 }, (_, i) =>
+            deliveryRow(
+              oldMailNumber(i),
+              contact,
+              i < 25 ? "a".repeat(64) : f.hmac,
+              i < 25 ? "c".repeat(64) : "b".repeat(64),
+              false,
+            ),
+          );
+          await sequence(shortcuts, async (row) => {
+            await f.db.query("INSERT INTO egghead_MarketingDeliveryLink SET ?", [row]);
+          });
+          await f.dry();
+          const { argv } = await f.applyArgs();
+          const code = await runCli(argv, f.env, {
+            http: emptyHttp,
+            emit: f.emit,
+            beforeTransaction: async () => {
+              await receiver.query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
+              await receiver.beginTransaction();
+              const writer = oldMailStops(() => ({
+                transaction: (work) => work(drizzle(receiver)),
+              }));
+              assert.equal(await writer.delivery(oldMailNumber(0), true), "matched");
+              pending = waitForOldMailLock(f.db, "egghead_MarketingDeliveryLink").then(() =>
+                commit ? receiver.commit() : receiver.rollback(),
+              );
+              // Release the locks even if the assertion fails before the pass returns.
+              void pending.catch(() => receiver.rollback());
+            },
+          });
+          await pending;
+          assert.equal(code, commit ? 2 : 0);
+          if (commit)
+            assert.match(
+              await readFile(path.join(f.dir, "apply.jsonl"), "utf8"),
+              /ROWS_CHANGED_BEFORE_COMMIT/,
+            );
+          assert.equal(
+            (await queryRows(f.db, "SELECT id FROM egghead_User WHERE id='target'")).length,
+            commit ? 1 : 0,
+          );
+          assert.equal(
+            (await queryRows(f.db, "SELECT deliveryHash FROM egghead_MarketingDeliveryLink"))
+              .length,
+            commit ? 50 : 0,
+          );
+          assert.equal(
+            (
+              await queryRows(
+                f.db,
+                "SELECT id FROM egghead_MarketingOptOut WHERE source='old-mail-contact'",
+              )
+            ).length,
+            commit ? 1 : 0,
+          );
+        } finally {
+          process.env = previous;
+          await receiver.end();
+        }
+      }),
+  );
+
+void test("old mail imports and typed stops wait for deletion on the same index lock", async () =>
+  fixture(async (f) => {
+    await savedChoicesTarget(f);
+    await applyMigration(f, "0001-legacy-identity-index.sql");
+    Object.assign(f.env, { EGGHEAD_LEGACY_IDENTITY_HMAC_KEY: "a1".repeat(32) });
+    await f.db.execute(
+      "UPDATE egghead_LegacyIdentityIndexLock SET suppressionKeyFingerprint=?, lastErasureAppliedAt=1 WHERE id=1",
+      [await suppressionKeyFingerprint(key)],
+    );
+    await f.db.query(await readFile("apps/web/src/old-mail/migrations/0001-old-mail.sql", "utf8"));
+    await writeFile(f.schemaPath, await schemaSql(f.db, await inventory(f.db)));
+    const previous = process.env;
+    const receiver = await connect(f.raw);
+    const loader = await connect(f.raw);
+    try {
+      process.env = { ...f.env, EGGHEAD_RUNTIME: "local" };
+      await f.dry();
+      const { argv } = await f.applyArgs();
+      const exportTime = Date.now() - 60000;
+      const file =
+        [
+          Buffer.alloc(24, 1).toString("base64url"),
+          "co_123456789abcd",
+          "",
+          "2026-02-01",
+          "newsletter1",
+          "d".repeat(64),
+          "b".repeat(64),
+          "1",
+          "1",
+        ].join("\t") + "\n";
+      const load = () =>
+        loadDeliveries(drizzle(loader), file, "2026-01-01", true, {
+          capturedAt: exportTime,
+          providerCheckStartedAt: exportTime - 1000,
+        });
+      let done: Promise<unknown> | undefined;
+      const code = await runCli(argv, f.env, {
+        http: emptyHttp,
+        emit: f.emit,
+        beforeMutations: async () => {
+          const typed = oldMailStops(() => drizzle(receiver)).address("erase@example.invalid");
+          done = Promise.all([assert.rejects(load()), typed]);
+          void done.catch(() => undefined);
+          await waitForOldMailLock(f.db, "egghead_LegacyIdentityIndexLock", 2);
+        },
+      });
+      await done;
+      assert.equal(code, 0);
+      assert.deepEqual(await queryRows(f.db, "SELECT id FROM egghead_User WHERE id='target'"), []);
+      assert.deepEqual(
+        await queryRows(f.db, "SELECT deliveryHash FROM egghead_MarketingDeliveryLink"),
+        [],
+      );
+      assert.deepEqual(
+        await queryRows(f.db, "SELECT id FROM egghead_MarketingOptOut WHERE kind<>'key'"),
+        [],
+      );
+    } finally {
+      process.env = previous;
+      await receiver.end();
+      await loader.end();
+    }
+  }));
 
 void test("a marketing report waiting for erasure leaves the person and profile erased", async () =>
   fixture(async (f) => {

@@ -1,3 +1,5 @@
+import { checkDeliveryLinks, openedContacts } from "./erasure-cb-delivery-links";
+import { contactHash, linkTable } from "../apps/web/src/old-mail/identity";
 import { markerSql, markerMatches } from "../apps/web/src/marketing/marker";
 import { isImportedOrganization, organizationLinks } from "./erasure-cb-organization";
 import { suppressionHmac, normalizeSuppressionEmail } from "@egghead/core/erasure-suppression";
@@ -45,7 +47,6 @@ import {
   legacyIndexSubject,
   type LegacyIndexAccess,
 } from "./erasure-cb-legacy-index";
-import { fenceLegacyIndexWriter } from "./erasure-cb-legacy-index-db";
 import type { Neighbour } from "./erasure-cb-shared-address";
 import {
   NATIVE_SIGNUP_INTENT_TABLE,
@@ -73,6 +74,7 @@ export type Discovery = {
   blockers: string[];
   userBlockers: Map<string, string[]>;
   scannedRows: number;
+  deliveryLinksCheckedInSql?: number;
   /** What each scan of a whole table cost. */
   scans: { table: string; rows: number; pages: number; ms: number }[];
 };
@@ -330,6 +332,13 @@ export async function discover(
     }
   };
   const scan = async (table: string, census: boolean) => {
+    if (table === linkTable) {
+      const count = await checkDeliveryLinks(db);
+      if (count !== null) {
+        result.deliveryLinksCheckedInSql = count;
+        return;
+      }
+    }
     const select = columns.filter((c) => c.table === table && textType(c)).map((c) => c.column);
     if (!select.length) return;
     if (!primary(columns, table).length) {
@@ -628,7 +637,26 @@ export async function targeted(input: {
     const hashes = await Promise.all(
       addresses.map((address) => suppressionHmac(address, marketingKey)),
     );
-    await read(marketing, "identifier", [id, ...hashes]);
+    const linksPresent = columns.some((c) => c.table === linkTable);
+    const contacts: string[] = [];
+    if (linksPresent) {
+      // Lock shortcuts before refusals. A shared address can lead to an
+      // operator link for another member. Only the operator link proves it.
+      await read("egghead_MemberEmailChange", "userId", [id]);
+      const former = (data["egghead_MemberEmailChange"] ?? []).map((r) => r["oldHmac"] ?? null);
+      await read(linkTable, "blockHash", [match.hmac, ...former]);
+      const legacy = data["egghead_User"]?.[0]?.["legacyContactId"];
+      if (typeof legacy === "string" && legacy) contacts.push(legacy.toLowerCase());
+      const byAddress = data[linkTable] ?? [];
+      contacts.push(...openedContacts(byAddress));
+      // Keep the shortcut of a different member who once shared this address.
+      await read("egghead_User", "legacyContactId", contacts);
+      await read(linkTable, "contactHash", [
+        ...byAddress.map((r) => r["contactHash"] ?? null),
+        ...contacts.map((c) => contactHash(marketingKey, c)),
+      ]);
+    }
+    await read(marketing, "identifier", [id, ...hashes, ...contacts]);
     const found = data[marketing] ?? [];
     const savedChoices = "egghead_MarketingSavedChoice";
     // Expand just the newly discovered rows. Every read uses the same
@@ -685,6 +713,16 @@ export async function targeted(input: {
       return expand(end, round + 1);
     };
     await expand(0, 0);
+    if (linksPresent)
+      await read(
+        linkTable,
+        "contactHash",
+        found.flatMap((row) =>
+          row["kind"] === "contact" && typeof row["identifier"] === "string"
+            ? [contactHash(marketingKey, row["identifier"])]
+            : [],
+        ),
+      );
   }
   // Direct user-owned customer rows precede grants. Financial edge expansion follows later;
   // this is not global mapping-first ordering. A writer taking the same rows in another
@@ -696,10 +734,6 @@ export async function targeted(input: {
       await sequence([...userColumns], (column) => read(table, column, [id]));
     },
   );
-  // Locked reads hold the loader's lock first, so no loader batch lands before
-  // commit; with the index decided absent, the fence proves it is still absent.
-  if (input.legacyIndex && lock)
-    await fenceLegacyIndexWriter(db, input.legacyIndex.access, readDeadline);
   if (input.legacyIndex && input.legacyIndex.access.kind !== "absent") {
     const subject = await legacyIndexSubject(input.legacyIndex.access, {
       user: (data["egghead_User"] ?? []).find((row) => row["id"] === id),
