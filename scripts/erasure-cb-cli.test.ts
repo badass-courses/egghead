@@ -2886,18 +2886,6 @@ void test("native CLI end to end: pinned backup, transaction, money readback and
     assert.ok(JSON.stringify(lines).includes("fixture-writer"));
     assert.equal(JSON.stringify(lines).includes("erase@example"), false);
   }));
-/** The backup's witness is a receipt then, which outlives the person, as on live. Without this
- * it's the newest member, and in this fixture the only one is the person being deleted. */
-async function receiptAsWitness(f: Parameters<Parameters<typeof fixture>[0]>[0]) {
-  await f.db.execute(
-    "INSERT INTO GrantEventReceipt(stripeEventId,observedAt,receipt) VALUES ('evt_witness',?,JSON_OBJECT())",
-    [Date.now() - 1000],
-  );
-  f.sourceProof.livenessTable = "GrantEventReceipt";
-  const reader = JSON.stringify(f.sourceProof);
-  await writeFile(f.sourcePath, reader);
-  f.args[f.args.indexOf("--source-sha") + 1] = sha(reader);
-}
 void test("CLI grant receipt liveness enforces strict backup time, emptiness and both unit errors", async () =>
   sequence(["newer", "older", "equal", "empty", "seconds", "multiplied"] as const, async (kind) =>
     fixture(async (f) => {
@@ -2911,15 +2899,12 @@ void test("CLI grant receipt liveness enforces strict backup time, emptiness and
         multiplied: backupAt * 1000,
       };
       const stamp = stamps[kind];
+      await f.db.execute("DELETE FROM GrantEventReceipt");
       if (stamp !== null)
         await f.db.execute(
           "INSERT INTO GrantEventReceipt(stripeEventId,observedAt,receipt) VALUES ('evt_fixture_liveness',?,JSON_OBJECT())",
           [stamp],
         );
-      f.sourceProof.livenessTable = "GrantEventReceipt";
-      const reader = JSON.stringify(f.sourceProof);
-      await writeFile(f.sourcePath, reader);
-      f.args[f.args.indexOf("--source-sha") + 1] = sha(reader);
       await f.dry();
       const apply = await f.applyArgs();
       const backup = JSON.stringify({
@@ -2982,7 +2967,6 @@ const readsWitness = (sql: string) => sql.startsWith("SELECT MAX(");
 const scans = (sql: string) => sql.includes(" FORCE INDEX ");
 void test("CLI reads the backup's witness before the scan, so a row from during the scan changes nothing", async () =>
   fixture(async (f) => {
-    await receiptAsWitness(f);
     await f.dry();
     const apply = await f.applyArgs();
     const order: ("witness" | "scan")[] = [];
@@ -3135,12 +3119,27 @@ void test("CLI gates operator, receipt expiry/future, source/schema and backup i
       },
     );
     await writeFile(f.out, original);
+    // Before it connects, so also for a run with slow people, which skips the second check.
+    const otherReceipt = [...apply.argv];
+    otherReceipt[otherReceipt.indexOf("--receipt-sha") + 1] = sha("another receipt");
+    await assert.rejects(
+      runCli(otherReceipt, f.env, {
+        http: f.http,
+        emit: f.emit,
+        connect: () => assert.fail("connected before the receipt was checked"),
+      }),
+      (error: unknown) => errorCode(error) === "RECEIPT_SHA_MISMATCH",
+    );
     await sequence(
       [
         [{ credentialBinding: sha("wrong-credential") }, "CREDENTIAL_BINDING_MISMATCH"],
         [{ verifiedAt: "2020-01-01T00:00:00.000Z" }, "SOURCE_ATTESTATION_EXPIRED"],
         [{ expiresAt: "2020-01-01T00:00:00.000Z" }, "SOURCE_ATTESTATION_EXPIRED"],
         [{ role: "reader" }, "WRITER_ROLE_REQUIRED"],
+        // Their time has no index. The last one is also what a proof that names none gets.
+        [{ livenessTable: "egghead_User" }, "LIVENESS_TABLE_NOT_ALLOWED"],
+        [{ livenessTable: "egghead_ResourceProgress" }, "LIVENESS_TABLE_NOT_ALLOWED"],
+        [{ livenessTable: undefined }, "LIVENESS_TABLE_NOT_ALLOWED"],
       ] as const,
       async ([change, code]) => {
         const bytes = JSON.stringify({
@@ -7007,7 +7006,6 @@ for (const userId of [undefined, "target"])
       });
       await writeFile(native.file, bytes);
       f.args[f.args.indexOf("--native-requests-sha") + 1] = nativeRequestSha(bytes);
-      await receiptAsWitness(f);
       await f.dry();
       const apply = await f.applyArgs();
       let stopped = false;
