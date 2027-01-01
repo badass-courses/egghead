@@ -351,14 +351,99 @@ const threeAccounts = (change?: (models: Models) => void): Case => ({
   },
 });
 const at = (time: string) => ({ created_at: time, updated_at: time });
+/** What Rails has of an account that somebody only asked a sign-in link for. */
+const onlyAskedFor = {
+  // Rails writes it again when it makes the contact and the mark.
+  created_at: "2026-04-09T22:55:13.123Z",
+  updated_at: "2026-04-09T22:55:13.171Z",
+  // The mark: a method on the model, not a column.
+  "unverified_email?": true,
+  sign_in_count: 0,
+  current_sign_in_at: null,
+  last_sign_in_at: null,
+  confirmed_at: null,
+  managed_subscription_id: null,
+  discord_id: null,
+  stripe_customer_id: null,
+  provider: "magic",
+  uid: null,
+};
 const setUser = (id: number, row: Record<string, unknown>) => (models: Models) => {
   Object.assign(models["User"]?.find((user) => user["id"] === id) ?? {}, row);
 };
+void test("a newer account was never used only if nobody signed in to it and it has nothing", async () => {
+  const neverUsed = async (change?: (models: Models) => void) => {
+    const evidence = await evidenceFor(
+      threeAccounts((models) => {
+        setUser(3, onlyAskedFor)(models);
+        // What comes with every account, and what others have.
+        models["Contact"]?.push({ id: 8, user_id: 3 });
+        models["LessonView"] = [{ user_id: 1, ...at("2026-12-01T00:00:00Z") }];
+        change?.(models);
+      }),
+    );
+    assert.equal(evidence.newerRailsAccounts?.length, 1);
+    return evidence.newerRailsAccounts[0]?.neverUsed;
+  };
+  assert.equal(await neverUsed(), true);
+  assert.equal(await neverUsed(setUser(3, { updated_at: "2026-04-09T22:55:18.123Z" })), true);
+  const later = "2026-12-01T00:00:00Z";
+  const columns: [string, unknown][] = [
+    ["sign_in_count", 1],
+    ["sign_in_count", null],
+    ["current_sign_in_at", later],
+    ["last_sign_in_at", later],
+    ["confirmed_at", later],
+    ["unverified_email?", false],
+    ["updated_at", "2026-04-09T22:55:18.124Z"],
+    ["updated_at", "2026-04-09T22:55:13.122Z"],
+    ["updated_at", null],
+    ["managed_subscription_id", 5],
+    ["discord_id", "d"],
+    ["stripe_customer_id", "cus_newer"],
+  ];
+  await sequence(columns, async ([column, value]) =>
+    assert.equal(
+      await neverUsed(setUser(3, { [column]: value })),
+      false,
+      `${column} ${String(value)}`,
+    ),
+  );
+  // A column this Rails doesn't have says nothing about anybody.
+  await sequence(
+    Object.keys(onlyAskedFor).filter(
+      (name) => !/^(?:created_at|stripe_customer_id|provider|uid)$/.test(name),
+    ),
+    async (column) => {
+      const without = await neverUsed((models) => {
+        const account = models["User"]?.find((user) => user["id"] === 3);
+        if (account) Reflect.deleteProperty(account, column);
+      });
+      assert.equal(without, false, `without ${column}`);
+    },
+  );
+  const rows: [string, Record<string, unknown>][] = [
+    ["Subscription", { user_id: 3, created_at: later, state: "canceled", cancelled_on: later }],
+    ["AccountUser", { user_id: 3, account_id: 99 }],
+    ["Account", { id: 9, owner_user_id: 3 }],
+    ["SellablePurchase", { user_id: 3, created_at: later, purchase_state: "refunded" }],
+    ["Gift", { user_id: 3, created_at: later }],
+    ["Transaction", { user_id: 3 }],
+    ["LessonView", { user_id: 3, ...at(later) }],
+    ["SeriesProgress", { user_id: 3, ...at(later) }],
+    ["SessionActivation", { user_id: 3, ...at(later) }],
+    ["Doorkeeper::AccessToken", { resource_owner_id: 3, ...at(later) }],
+    ["Doorkeeper::AccessGrant", { resource_owner_id: 3, ...at(later) }],
+  ];
+  await sequence(rows, async ([model, row]) =>
+    assert.equal(await neverUsed((models) => void models[model]?.push(row)), false, model),
+  );
+});
 void test("the log says whose address it was when an older deleted account still has the opt-out", async () => {
   const evidence = await evidenceFor(threeAccounts());
   assert.equal(evidence.ownRailsUserId, "2");
   assert.deepEqual(evidence.newerRailsAccounts, [
-    { railsUserId: "3", createdAt: "2026-04-09T22:55:13.000Z" },
+    { railsUserId: "3", createdAt: "2026-04-09T22:55:13.000Z", neverUsed: false },
   ]);
   assert.deepEqual(
     evidence.preAxiomBindings?.map((row) => [

@@ -33,6 +33,8 @@ const db = await mysql.createConnection({ uri: server.href, timezone: "Z" });
 
 const NOW = Math.floor(Date.UTC(2026, 11, 25) / 1000);
 const DAY = 86_400;
+// Whether access still runs is the database's own clock, not NOW.
+const STILL_RUNNING = new Date(Date.now() + 20 * DAY * 1000);
 const product = EGGHEAD_STRIPE_CATALOGUE.products[0];
 if (!product) throw new Error("catalogue has no product");
 const SOURCE = "rails_account_subscription";
@@ -109,7 +111,7 @@ async function grant(row: {
       row.membershipId ?? null,
       SOURCE,
       row.sourceId,
-      row.expiresAt ?? new Date((NOW + 20 * DAY) * 1000),
+      row.expiresAt ?? STILL_RUNNING,
       row.deleted ? new Date(NOW * 1000) : null,
     ],
   );
