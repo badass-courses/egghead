@@ -24,6 +24,7 @@ import {
 } from "./actions";
 import { TeamAccess } from "./team-access";
 import { teamPortal, refreshTeamBilling } from "../../subscriptions/team-portal";
+import { LearningRecords } from "./learning-records";
 import { TeamLearning } from "./learning";
 import { TeamInviteLink } from "./team-invite-link";
 
@@ -39,6 +40,10 @@ export const metadata: Metadata = {
 type TeamSearchParams = {
   billing?: string | string[];
   error?: string | string[];
+  activity?: string | string[];
+  logPage?: string | string[];
+  member?: string | string[];
+  course?: string | string[];
   view?: string | string[];
   notice?: string | string[];
 };
@@ -147,7 +152,8 @@ async function TeamContent({ searchParams }: { searchParams: Promise<TeamSearchP
   }
 
   const manage = writesAllowed && team.signedTestTeam && (await teamPortal(team, false));
-  const learning = team.learningEnabled && firstParam(resolvedSearchParams.view) === "learning";
+  const view = team.learningEnabled ? firstParam(resolvedSearchParams.view) : undefined;
+  const learning = view === "learning" || view === "insights";
 
   return (
     <main>
@@ -166,7 +172,16 @@ async function TeamContent({ searchParams }: { searchParams: Promise<TeamSearchP
                 >
                   {[
                     { href: "/team", label: "Roster & invites", current: !learning },
-                    { href: "/team?view=learning", label: "Learning", current: learning },
+                    {
+                      href: "/team?view=learning",
+                      label: "Learning",
+                      current: view === "learning",
+                    },
+                    {
+                      href: "/team?view=insights",
+                      label: "Insights",
+                      current: view === "insights",
+                    },
                   ].map((item) => (
                     <Link
                       key={item.href}
@@ -261,7 +276,17 @@ async function TeamContent({ searchParams }: { searchParams: Promise<TeamSearchP
         ) : null}
         {learning ? (
           <Suspense fallback={<output>Loading team activity…</output>}>
-            <TeamLearning team={team} />
+            {view === "insights" ? (
+              <TeamLearning team={team} />
+            ) : (
+              <LearningRecords
+                team={team}
+                activity={firstParam(resolvedSearchParams.activity)}
+                logPage={firstParam(resolvedSearchParams.logPage)}
+                member={firstParam(resolvedSearchParams.member)}
+                course={firstParam(resolvedSearchParams.course)}
+              />
+            )}
           </Suspense>
         ) : (
           <>
@@ -304,7 +329,21 @@ async function TeamContent({ searchParams }: { searchParams: Promise<TeamSearchP
                         </span>
                         <div className="min-w-0 flex-1">
                           <div className="flex flex-wrap items-center gap-2">
-                            <p className="truncate font-extrabold">{member.name || member.email}</p>
+                            {team.learningEnabled ? (
+                              <Link
+                                prefetch={false}
+                                className="truncate font-extrabold underline decoration-border-strong underline-offset-4 hover:decoration-current"
+                                href={
+                                  "/team?view=learning&member=" + encodeURIComponent(member.userId)
+                                }
+                              >
+                                {member.name || member.email}
+                              </Link>
+                            ) : (
+                              <p className="truncate font-extrabold">
+                                {member.name || member.email}
+                              </p>
+                            )}
                             {member.isOwner ? (
                               <span className="rounded-full bg-sage-wash px-2 py-0.5 text-[10px] font-black uppercase tracking-wide text-sage-foreground">
                                 Owner

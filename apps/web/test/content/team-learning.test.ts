@@ -1,3 +1,4 @@
+import { courseRecords } from "../../src/app/team/course-records";
 import { expect, it } from "vitest";
 import { reportingWindow, summarizeActivity } from "../../src/app/team/activity";
 
@@ -72,4 +73,70 @@ it("counts overlap across the two leading topics and reports no individual histo
   expect(report.breadth).toBe(1);
   expect(report.topics.map((topic) => topic.total)).toEqual([2, 2, 1]);
   expect(JSON.stringify(report)).not.toContain("userId");
+});
+
+it("counts distinct current lessons since joining without inferring proof from lesson counts", () => {
+  const event = { userId: "a", courseId: "c", title: "Types", lessonId: "l", ms: start };
+  const currentLesson = {
+    courseId: "c",
+    id: "l",
+    position: 1,
+    fields: { slug: "first", state: "published" },
+  };
+  const result = courseRecords(
+    seats,
+    [
+      event,
+      event,
+      { ...event, lessonId: "removed" },
+      { ...event, lessonId: null, ms: start - 1 },
+      { ...event, userId: "former", lessonId: null },
+    ],
+    [currentLesson, { ...currentLesson, id: "old", fields: { slug: "first", state: "retired" } }],
+  );
+  expect(result.lessonIds).toEqual(["l"]);
+  expect(result.records).toEqual([
+    {
+      userId: "a",
+      courseId: "c",
+      title: "Types",
+      finished: 1,
+      total: 1,
+      latest: start,
+      completed: null,
+    },
+  ]);
+});
+
+it("uses the recorded completion date even when the curriculum has changed", () => {
+  const event = { userId: "a", courseId: "c", title: "Types", lessonId: null, ms: start };
+  expect(courseRecords(seats, [event], []).records).toMatchObject([
+    { completed: start, latest: start, finished: 0, total: 0 },
+  ]);
+});
+
+it("keeps later lessons in recent activity without redating the certificate", () => {
+  const course = { userId: "a", courseId: "c", title: "Types", lessonId: null, ms: start };
+  const later = { ...course, lessonId: "l", ms: current };
+  const curriculum = [{ courseId: "c", id: "l", position: 1, fields: { slug: "new" } }];
+  expect(courseRecords(seats, [later, course], curriculum).records).toMatchObject([
+    { completed: start, latest: current, finished: 1, total: 1 },
+  ]);
+});
+
+it("limits course log exceptions to counted curriculum lessons in scope", () => {
+  const item = {
+    courseId: "c",
+    id: "retired",
+    position: 1,
+    fields: { slug: "retired", state: "retired" },
+  };
+  const events = [
+    { userId: "a", courseId: "c", title: "Types", lessonId: "retired", ms: start },
+    { userId: "a", courseId: "d", title: "Other", lessonId: "other", ms: start },
+  ];
+  const lessons = [item, { ...item, courseId: "d", id: "other" }];
+  expect(courseRecords(seats, events, lessons).lessonIds).toEqual(["retired", "other"]);
+  expect(courseRecords(seats, events, lessons, "c").lessonIds).toEqual(["retired"]);
+  expect(courseRecords(seats, events, lessons, "missing").lessonIds).toEqual([]);
 });
