@@ -462,7 +462,10 @@ for 30 days for undo, then remove it.
   `unsubscribed: true` there again and verify it before investigating.
   Save the current topic choices first. If you can't, stop the profile
   anyway. After this stop, ask the person for their choices, even where
-  the file says `leave as they are`, and in any later request too.
+  the file says `leave as they are`. After a successful undo, or if you
+  give up after a failed readback, also
+  [record a Support stop](#recording-a-stop-through-support). Then the
+  next request asks for the choices by itself.
   The delivery job marks a profile only once.
 - If an account appeared between apply and readback (`MEMBER_REQUIRED` or
   `IDENTITY_CONFLICT`), [record a Support stop](#recording-a-stop-through-support)
@@ -481,9 +484,12 @@ for 30 days for undo, then remove it.
 - For a wrong change, restore and verify the provider stop by hand before
   undo if there is a profile.
   Save the current topic choices first. If you can't, stop the profile
-  anyway. After this stop, ask the person for their choices, even where
-  the file says `leave as they are`, and in any later request too.
+  anyway. Don't contact them about this. Only if they ask for mail again
+  later, get their choices before applying.
   Review the local undo plan and get separate approval.
+  After a successful undo, or if you give up after a failed readback, also
+  [record a Support stop](#recording-a-stop-through-support). Then the
+  next request asks for the choices by itself.
   A new account, an address change or a stop in progress can prevent undo.
   If undo refuses or the original file is gone, immediately
   [record a fresh stop through Support](#recording-a-stop-through-support).
