@@ -99,6 +99,7 @@ export function ReviewBehindHash({ query }: { readonly query: SignupLinkQuery })
     return () => {
       current = false;
       clearTimeout(timer);
+      setLate(null);
     };
   }, [hash, asked, startTransition]);
   return <ReviewFor hash={hash} late={late} review={review} />;

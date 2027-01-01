@@ -1,8 +1,6 @@
 "use client";
 
 import { useState, useSyncExternalStore } from "react";
-import { linkCodeIn } from "../signup/link-code";
-import { sealedAddressIn } from "../signup/sealed-address";
 import { PendingAction } from "./loading-states";
 
 function subscribe(changed: () => void) {
@@ -10,12 +8,17 @@ function subscribe(changed: () => void) {
   return () => window.removeEventListener("hashchange", changed);
 }
 
-const hasCode = (hash: string) => Boolean(linkCodeIn(hash)) || sealedAddressIn(hash) !== null;
+/** An emailed link has one of these behind the `#`, also when its code is cut off. */
+function isEmailed(hash: string) {
+  const parts = new URLSearchParams(hash.replace(/^#/, ""));
+  return parts.has("t") || parts.has("a");
+}
 
 /** A link on the page itself takes the code out of the address, like the footer's `#top`. The
- * link from the email is as good as before, so only another link's code takes its place. */
+ * link from the email is as good as before. Another emailed link always takes its place, even
+ * a damaged one: nobody may get the button of a link they didn't open. */
 export const hashToUse = (before: string | null, now: string | null) =>
-  before !== null && hasCode(before) && now !== null && !hasCode(now) ? before : now;
+  before !== null && isEmailed(before) && now !== null && !isEmailed(now) ? before : now;
 
 /** What stands behind the `#`, which only the browser knows. Null until the script runs, so
  * the server renders that too, and it stays when the script never runs. */

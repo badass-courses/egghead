@@ -2,6 +2,7 @@ import { redirect } from "next/navigation";
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, expect, it, vi } from "vitest";
 import { hashToUse } from "../../src/app/link-hash";
+import { LinkFrom } from "../../src/app/signin/link/link-behind-hash";
 import {
   ReviewBehindHash,
   ReviewFor,
@@ -68,14 +69,27 @@ it("offers to ask again when the answer takes long, and keeps waiting", () => {
 });
 
 it("keeps a link's code when a link on the page changes the address", () => {
-  const others = ["#top", "", "#", "#t=", "#a=", "#a=not%20one"];
+  const others = ["#top", "", "#"];
   for (const code of [HASH, "#a=sealed.address"])
     for (const now of others) expect(hashToUse(code, now)).toBe(code);
-  // Another link's code takes its place, and without one there is nothing to keep.
-  expect(hashToUse(HASH, "#t=another.code")).toBe("#t=another.code");
-  expect(hashToUse(HASH, "#a=sealed.address")).toBe("#a=sealed.address");
+  // Without a code there is nothing to keep.
   for (const before of [null, ...others]) expect(hashToUse(before, "#top")).toBe("#top");
   expect([hashToUse(null, null), hashToUse(null, HASH)]).toEqual([null, HASH]);
+});
+
+const button = (hash: string | null) =>
+  renderToStaticMarkup(<LinkFrom hash={hash} next="/" oldAccounts over={<p>expired</p>} />);
+it("never shows one link's button for another link, even a damaged one", () => {
+  const code = "A".repeat(43);
+  const damaged = ["#t=", "#t", "#a=", "#a=not%20one", `#t=${code.slice(1)}`];
+  for (const before of [`#t=${code}`, "#a=sealed.address"]) {
+    expect(button(hashToUse(before, "#top"))).toContain("<button");
+    for (const now of damaged) expect(button(hashToUse(before, now))).toBe("<p>expired</p>");
+  }
+  for (const now of ["#t=another.code", "#a=another.address"]) {
+    expect(hashToUse(HASH, now)).toBe(now);
+    expect(hashToUse("#a=sealed.address", now)).toBe(now);
+  }
 });
 
 it("gets every code back from its link", () => {
