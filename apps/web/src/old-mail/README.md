@@ -11,6 +11,11 @@ receiver and comparisons working.
    `migrations/0001-old-mail.sql`. Verify the six columns, primary key,
    block and contact indexes, and zero rows before loading. Re-pin any
    erasure plans. Both erasure tools accept a database without this table.
+   Both old-mail routes use `MARKETING_LIST_DATABASE_URL`. Follow the
+   [list login checks](../marketing/README.md#the-sites-login-for-the-list)
+   before enabling them. Verify that this login can take shared locks on
+   `egghead_MarketingDeliveryLink` and `egghead_LegacyIdentityIndexLock`.
+   The loader and erasure tools keep their own logins.
 2. Prepare one private, headerless UTF-8 TSV per mailing, final newline
    included, on Linux tmpfs in an owned 0700 folder with mode 0600. Keep it
    out of Git, logs and backups. In order, the nine fields are full delivery

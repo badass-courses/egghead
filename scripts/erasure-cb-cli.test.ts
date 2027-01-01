@@ -8188,6 +8188,14 @@ void test("old mail shortcuts go by address and proven contact, without claiming
         ["third", "c", "contact", three, "operator-link"],
       ]);
       await f.dry();
+      const receipt = z
+        .object({
+          deliveryLinksCheckedInSql: z.number(),
+          scans: z.array(z.object({ table: z.string(), ms: z.number() })).min(1),
+        })
+        .parse(JSON.parse(await readFile(f.out, "utf8")));
+      assert.equal(receipt.deliveryLinksCheckedInSql, 7);
+      assert.ok(!receipt.scans.some((scan) => scan.table === "egghead_MarketingDeliveryLink"));
       const { argv } = await f.applyArgs();
       await f.db.execute("UPDATE egghead_User SET name='Changed' WHERE id='bystander'");
       const bystander = () => queryRows(f.db, "SELECT * FROM egghead_User WHERE id='bystander'");

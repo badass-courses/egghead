@@ -3,6 +3,8 @@ import { z } from "zod";
 import { suppressionTable, liftColumns } from "./marketing-lift-fixture";
 import { suppressionKeyFingerprint } from "../apps/web/src/signup/legacy-identity-hmac";
 import { EXPORT_CAPTURE_SKEW_MS } from "../apps/web/src/signup/legacy-identity-index";
+import { POST as postAddress } from "../apps/web/src/app/api/old-mail/address/route";
+import { GET as getMail, POST as postMail } from "../apps/web/src/app/api/old-mail/route";
 import { GET as addressFormPage } from "../apps/web/src/app/unsubscribe/route";
 import { sequence } from "./erasure-cb-sequence";
 import assert from "node:assert/strict";
@@ -12,10 +14,15 @@ import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { drizzle } from "drizzle-orm/mysql2";
 import { sql } from "drizzle-orm";
 import mysql from "mysql2/promise";
+import { closeEggheadDatabase, getEggheadDatabase } from "../apps/web/src/db/adapter";
 import { assertLocalDockerDatabaseUrl } from "../apps/web/src/db/local-docker";
 import { marketingOptOut as stops } from "../apps/web/src/db/marketing-opt-out";
 import { deliveryLinks } from "../apps/web/src/db/old-mail";
 import { copyAtSignup } from "../apps/web/src/marketing/copy";
+import {
+  closeMarketingListDatabase,
+  getMarketingListDatabase,
+} from "../apps/web/src/marketing/list-database";
 import { markerRow } from "../apps/web/src/marketing/marker";
 import { unsubscribePage } from "../apps/web/src/marketing/page-routes";
 import { oldMail, addressPage } from "../apps/web/src/old-mail/handler";
@@ -26,6 +33,7 @@ import { deliveryRow } from "../apps/web/src/old-mail/lookup";
 import { oldMailStops } from "../apps/web/src/old-mail/stops";
 import targets from "../apps/web/src/old-mail/targets.json";
 import { loadDeliveries, runOldMail } from "./marketing-old-mail";
+import { useSiteLogins } from "./marketing-logins";
 
 process.env["EGGHEAD_RUNTIME"] = "local";
 const url = process.env["MARKETING_MYSQL_URL"];
@@ -34,8 +42,13 @@ assert.equal(assertLocalDockerDatabaseUrl(url).database, "marketing_test");
 const setup = await mysql.createConnection(url);
 await setup.query("CREATE DATABASE marketing_old_mail_test");
 await setup.end();
-const pool = mysql.createPool(new URL("/marketing_old_mail_test", url).href);
+const testUrl = new URL("/marketing_old_mail_test", url).href;
+const pool = mysql.createPool(testUrl);
+await useSiteLogins(pool, testUrl);
+// The fixture and operator commands keep their own connection.
 const db = drizzle(pool);
+after(closeMarketingListDatabase);
+after(closeEggheadDatabase);
 after(() => pool.end());
 const key = "synthetic-marketing",
   blockKey = "synthetic-block",
@@ -55,7 +68,7 @@ const id = number(1),
   one = "List-Unsubscribe=One-Click";
 const outside = "https://example.org/path?id=2#part";
 const service = {
-  ...oldMailStops(() => db),
+  ...oldMailStops(getMarketingListDatabase),
   forward: async () => assert.fail("Unexpected forwarding"),
   targets: new Set([...targets, targetKey(outside)]),
 };
@@ -130,13 +143,12 @@ const visit = (link: string, body?: string | FormData, source?: string) =>
 const form = "/unsubscribe/address";
 const direct = "https://egghead.io/unsubscribe";
 const type = (body: string, source = "https://egghead.io") =>
-  addressPage(
+  postAddress(
     new Request("https://egghead.io/api/old-mail/address", {
       method: "POST",
       headers: { "content-type": "application/x-www-form-urlencoded", origin: source },
       body,
     }),
-    service,
   );
 const click = (href: string) =>
   "/e/c/" +
@@ -146,6 +158,59 @@ const click = (href: string) =>
   "/" +
   "a".repeat(64);
 const location = async (href: string) => (await visit(click(href))).headers.get("location");
+void test("the site login can read the list but cannot lock it for update or write it", async () => {
+  const site = getEggheadDatabase();
+  assert.equal((await site.select().from(stops)).length, 1);
+  await assert.rejects(site.select().from(stops).for("update").execute(), { errno: 1142 });
+  await assert.rejects(site.insert(stops).values(markerRow(key)).execute(), { errno: 1142 });
+});
+void test("the mail route saves a one-click stop with a read-only site login", async () => {
+  await member();
+  await insert();
+  assert.match(await (await getMail(request(path))).text(), /name="stop"/);
+  assert.deepEqual(await rows(), []);
+  assert.equal((await postMail(request(path, one))).status, 200);
+  assert.deepEqual(
+    (await rows()).map((r) => [r.source, r.identifier]),
+    [
+      ["old-mail-address", address],
+      ["old-mail-contact", contact],
+    ],
+  );
+});
+void test("the address route saves a typed stop with a read-only site login", async () => {
+  assert.equal((await type("email=" + email)).status, 200);
+  assert.deepEqual(
+    (await rows()).map((r) => [r.source, r.identifier]),
+    [["old-mail-typed", address]],
+  );
+});
+void test("a refused list login leaves both routes off or retriable without saving", async (t) => {
+  await insert();
+  await closeMarketingListDatabase();
+  const writer = process.env["MARKETING_LIST_DATABASE_URL"];
+  assert.ok(writer);
+  const log = t.mock.method(console, "error", () => {});
+  try {
+    process.env["MARKETING_LIST_DATABASE_URL"] = "invalid";
+    process.env["EGGHEAD_OLD_MAIL_LINKS"] = "false";
+    assert.equal((await postMail(request(path, one))).status, 404);
+    assert.equal((await type("email=" + email)).status, 404);
+    assert.equal(log.mock.callCount(), 0);
+    process.env["EGGHEAD_OLD_MAIL_LINKS"] = "true";
+    assert.equal((await postMail(request(path, one))).status, 503);
+    assert.equal((await type("email=" + email)).status, 503);
+    assert.equal(
+      log.mock.calls.filter(
+        (call) => call.arguments[0] === "marketing_list_login count=1 alert=marketing-list-login",
+      ).length,
+      2,
+    );
+    assert.deepEqual(await rows(), []);
+  } finally {
+    process.env["MARKETING_LIST_DATABASE_URL"] = writer;
+  }
+});
 void test("the switch and private origin key protect both routes, including the pixel", async () => {
   const bad = request(path, one);
   bad.headers.delete("x-egghead-mail-key");
@@ -412,7 +477,7 @@ void test("whole unknown one-click requests preserve the wire body. Failures ret
 });
 
 void test("the CLI binds the provider check start and rejects a deletion during the check or within the clock margin", async () => {
-  process.env["MARKETING_WRITER_DATABASE_URL"] = new URL("/marketing_old_mail_test", url).href;
+  process.env["MARKETING_WRITER_DATABASE_URL"] = testUrl;
 
   const dir = await mkdtemp("/dev/shm/old-mail-");
   const file = dir + "/test.tsv";
@@ -836,7 +901,7 @@ void test("a deadlock retries the whole local stop and gives up with 503", async
     transaction: async (work, config) => {
       attempts++;
       if (attempts < 3) throw Object.assign(new Error(), { cause: { errno: 1213 } });
-      return db.transaction(work, config);
+      return getMarketingListDatabase().transaction(work, config);
     },
   }));
   assert.equal((await oldMail(request(path, one), { ...service, ...retry })).status, 200);
