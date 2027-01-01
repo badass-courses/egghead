@@ -1409,6 +1409,117 @@ void test("automatic recovery ends after seven days, without ending the refusal"
   assert.equal((await rows())[0]?.endedAt, null);
 });
 
+const openStops = migration("marketing/open-stops.sql");
+const isComment = (line = "") => line.startsWith("  -- ") && !line.startsWith("  -- AND");
+/** Does what a comment of the query says, by its own words: it gets the line above
+ * the comment and the one below it, and the comment itself. */
+function follow(
+  words: string[],
+  edit: (above: string, below: string, comment: string) => [string, string],
+) {
+  const all = openStops.split("\n");
+  const end = all.findIndex((line) => line.includes(words.at(-1) ?? "missing"));
+  let start = end;
+  while (isComment(all[start - 1])) start--;
+  const comment = all
+    .slice(start, end + 1)
+    .map((line) => line.trim().slice(3))
+    .join(" ");
+  for (const word of words) assert.ok(comment.includes(word), word);
+  const [above, below] = edit(all[start - 1] ?? "", all[end + 1] ?? "", comment);
+  return [...all.slice(0, start - 1), above, below, ...all.slice(end + 2)].join("\n");
+}
+const openAnyAge = follow(["take out this line:"], (above) => [above, ""]);
+const settledSince = (time: string) =>
+  follow(["take out the line above", "replace the next line with: "], (_above, _below, comment) => [
+    "",
+    (comment.split("replace the next line with: ")[1] ?? "").replace("time in UTC", time),
+  ]);
+const openAfter = (last: { id: string; refusedAt: string }) =>
+  follow(
+    ["take away the two dashes before the next line", "fill in both of its values:"],
+    (above, below) => [
+      above,
+      below
+        .replace("-- ", "")
+        .replace("last refusedAt", last.refusedAt)
+        .replace("last id", last.id),
+    ],
+  );
+
+void test("the list of old open stops picks what the hourly recovery picks", async () => {
+  const now = Date.now();
+  const refusals = [
+    // A click by somebody signed in has an event for the contact and one for the account.
+    ["a-contact", "click", "contact", "mail-page"],
+    ["b-account", "click-account", "user", "mail-page"],
+    ["c-found", "click", "cio", "customerio-link"],
+    ["c-address", "click", "address", "mail-page"],
+    ["d-copied", "click", "address", "mail-page", { originalId: "a-contact" }],
+    // The first row of a report stands for the others, but not a copied or a found one.
+    ["d-copied-report", "report", "user", "customerio-webhook", { originalId: "e-report" }],
+    ["d-found", "report", "cio", "customerio-link"],
+    ["e-report", "report", "address", "customerio-webhook"],
+    ["f-report", "report", "contact", "customerio-webhook"],
+    ["g-report", "report", "cio", "customerio-webhook"],
+    // Without its first row, the next one does.
+    ["h-released", "report-2", "address", "customerio-webhook", { endedAt: new Date(now) }],
+    ["i-remains", "report-2", "cio", "customerio-webhook"],
+    ["j-address-only", "report-3", "address", "customerio-webhook"],
+    ["j-copied", "report-3", "contact", "customerio-webhook", { originalId: "j-address-only" }],
+    ["k-delivered", "click-2", "contact", "mail-page"],
+    ["l-ended", "click-3", "contact", "mail-page", { endedAt: new Date(now) }],
+    ["m-conflict", "conflict", "contact", "customerio-conflict"],
+    ["n-imported", "import", "address", "kit"],
+    ["o-imported", "import-2", "contact", "customerio"],
+    ["p-imported", "import-3", "user", "rails-opt-out"],
+  ] as const;
+  await db.insert(stops).values(
+    refusals.map(([id, eventKey, kind, source, more], index) =>
+      // Older by a minute each, so that the order isn't the order of the ids.
+      Object.assign(
+        { id, eventKey, kind, source, identifier: id },
+        { refusedAt: new Date(now - index * 60_000) },
+        more,
+      ),
+    ),
+  );
+  await pool.query("UPDATE egghead_MarketingOptOut SET deliveredAt=NOW(3) WHERE id='k-delivered'");
+  const found = z.array(z.object({ id: z.string(), refusedAt: z.string(), who: z.string() }));
+  const list = async (query = openStops) => found.parse((await pool.query(query))[0]);
+  const idsOf = async (query?: string) => (await list(query)).map((row) => row.id);
+  const { ids } = await recoveryPage(db, now, true);
+  assert.deepEqual(ids, ["i-remains", "e-report", "b-account", "a-contact"]);
+  assert.deepEqual(await list(), []);
+  // Each of the changes that its comments name.
+  assert.deepEqual(
+    (await list(openAnyAge)).map((row) => [row.id, row.who]),
+    [
+      ["i-remains", "cio i-remains"],
+      ["e-report", "cio d-found, cio g-report, contact f-report"],
+      ["b-account", "user b-account"],
+      ["a-contact", "cio c-found, contact a-contact"],
+    ],
+  );
+  assert.deepEqual(await idsOf(settledSince("2026-12-01 00:00")), ["k-delivered"]);
+  assert.deepEqual(await idsOf(settledSince("2126-12-01 00:00")), []);
+
+  await pool.query(
+    "UPDATE egghead_MarketingOptOut SET refusedAt=refusedAt - INTERVAL 8 DAY WHERE kind<>'key'",
+  );
+  // Neither source existed before December 2026, so the list starts there.
+  const click = { kind: "contact", source: "mail-page", identifier: contact } as const;
+  await db.insert(stops).values([
+    { ...click, id: "q-before", eventKey: "q", refusedAt: new Date("2026-11-30T23:59:59.999Z") },
+    { ...click, id: "r-first", eventKey: "r", refusedAt: new Date("2026-12-01T00:00:00Z") },
+  ]);
+  assert.deepEqual((await recoveryPage(db, now, true)).ids, []);
+  assert.deepEqual(await idsOf(), ["r-first", ...ids]);
+  const last = (await list())[2];
+  assert.equal(last?.id, "e-report");
+  assert.deepEqual(await idsOf(openAfter(last)), ["b-account", "a-contact"]);
+});
+
 void test("every press rechecks all open page work even after delivery", async (t) => {
   const { people, writes } = provider(t);
   await unsubscribe(db, contact, "member");
