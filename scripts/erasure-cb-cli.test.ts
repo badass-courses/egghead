@@ -2946,6 +2946,70 @@ void test("CLI grant receipt liveness enforces strict backup time, emptiness and
       );
     }),
   ));
+void test("CLI reads the backup's witness before the scan, so a row from during the scan changes nothing", async () =>
+  fixture(async (f) => {
+    await f.db.execute(
+      "INSERT INTO GrantEventReceipt(stripeEventId,observedAt,receipt) VALUES ('evt_before_scan',?,JSON_OBJECT())",
+      [Date.now() - 1000],
+    );
+    f.sourceProof.livenessTable = "GrantEventReceipt";
+    const reader = JSON.stringify(f.sourceProof);
+    await writeFile(f.sourcePath, reader);
+    f.args[f.args.indexOf("--source-sha") + 1] = sha(reader);
+    await f.dry();
+    const apply = await f.applyArgs();
+    let added = 0;
+    const exit = await runCli(apply.argv, f.env, {
+      http: f.http,
+      emit: f.emit,
+      // Ten minutes ahead, as in a scan that takes longer than the five allowed.
+      beforeRead: async (phase) => {
+        if (phase !== "initial" || added++) return;
+        await f.db.execute(
+          "INSERT INTO GrantEventReceipt(stripeEventId,observedAt,receipt) VALUES ('evt_during_scan',?,JSON_OBJECT())",
+          [Date.now() + 600000],
+        );
+      },
+    });
+    assert.ok(added > 0);
+    assert.equal(exit, 0);
+    assert.equal(
+      (await queryRows(f.db, "SELECT COUNT(*) n FROM egghead_User WHERE id='target'"))[0]?.["n"],
+      0,
+    );
+  }));
+void test("CLI refuses a wrong backup proof before it reads anybody", async () =>
+  fixture(async (f) => {
+    await f.dry();
+    const apply = await f.applyArgs();
+    const touched: string[] = [];
+    const refusal = async (change: Record<string, unknown>, code: string) => {
+      const bytes = JSON.stringify({ ...apply.backup, ...change });
+      await writeFile(apply.backupPath, bytes);
+      const argv = [...apply.argv];
+      argv[argv.indexOf("--backup-sha") + 1] = sha(bytes);
+      await assert.rejects(
+        runCli(argv, f.env, {
+          http: async (...request) => {
+            touched.push("stripe");
+            return f.http(...request);
+          },
+          emit: f.emit,
+          beforeRead: async (phase) => {
+            touched.push(phase);
+          },
+        }),
+        (error: unknown) => errorCode(error) === code,
+      );
+    };
+    await refusal({ sourceCredentialId: "wrong" }, "BACKUP_BRANCH_BINDING_MISMATCH");
+    await refusal(
+      { createdAt: new Date(Date.now() - 1).toISOString() },
+      "PRODUCTION_LIVENESS_NOT_NEWER_THAN_BACKUP",
+    );
+    await refusal({ destroyPolicy: "later" }, "BOUNDARY_DATA_INVALID");
+    assert.deepEqual(touched, []);
+  }));
 void test("CLI gates operator, receipt expiry/future, source/schema and backup identity/liveness", async () =>
   fixture(async (f) => {
     await f.dry();
