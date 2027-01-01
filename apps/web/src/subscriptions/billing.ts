@@ -16,7 +16,7 @@ import {
   type ImportedMembership,
 } from "./imported-billing";
 import { FixedMessageError } from "./alerts";
-import { merchantCustomer, merchantSubscription } from "../db/schema";
+import { merchantCustomer, merchantSubscription, subscription } from "../db/schema";
 import { isReadOnlyBeta } from "../runtime";
 import { getBillingSubscriptionForUser } from "./status";
 import { membershipPortal, type PortalFlow } from "./pilot";
@@ -130,8 +130,12 @@ function unreadable(status: string): null {
 }
 
 /** Null when this member has no plan here. Throws when it can't be read. */
-async function getStripeMembershipForUser(userId: string) {
-  const currentSubscription = await getBillingSubscriptionForUser(userId);
+export async function getStripeMembershipForUser(userId: string, teamId?: string) {
+  const currentSubscription = teamId
+    ? await getEggheadDatabase().query.subscription.findFirst({
+        where: eq(subscription.id, teamId),
+      })
+    : await getBillingSubscriptionForUser(userId);
   if (!currentSubscription) return null;
 
   const db = getEggheadDatabase();
@@ -154,7 +158,14 @@ async function getStripeMembershipForUser(userId: string) {
       eq(merchantCustomer.userId, userId),
     ),
   });
-  if (!ownedMerchantCustomer) return unreadable(currentSubscription.status);
+  if (
+    !ownedMerchantCustomer ||
+    (teamId &&
+      (ownedMerchantCustomer.userId !== userId ||
+        currentSubscription.id !== teamId ||
+        ownedMerchantCustomer.id !== storedMerchantSubscription.merchantCustomerId))
+  )
+    return unreadable(currentSubscription.status);
 
   const stripeSubscription = await paymentsAdapter.getSubscription(
     storedMerchantSubscription.identifier,
@@ -166,7 +177,13 @@ async function getStripeMembershipForUser(userId: string) {
     (typeof customer === "string" ? customer : customer.id) !== ownedMerchantCustomer.identifier
   )
     return unreadable(stripeSubscription.status);
-  return { paymentsAdapter, stripeSubscription, fields: currentSubscription.fields };
+  return {
+    paymentsAdapter,
+    stripeSubscription,
+    fields: currentSubscription.fields,
+    organizationId: currentSubscription.organizationId,
+    productId: currentSubscription.productId,
+  };
 }
 
 async function getLatestInvoicePdfUrl(

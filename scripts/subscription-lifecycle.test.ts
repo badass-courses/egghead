@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { rosterVersion } from "../apps/web/src/subscriptions/roster-version";
 import {
   assignSubscriptionSeat,
   capacityChange,
@@ -86,17 +87,32 @@ await test("suspension preserves assignments; removing a member during suspensio
   assert.deepEqual(subscriptionBeneficiaries(current, now), ["b"]);
 });
 
-await test("owner-selected reductions preserve access until billing changes and retain only selected people", () => {
-  let current = state();
-  for (const userId of ["owner", "a", "b"])
-    current = assignSubscriptionSeat(current, "owner", userId, now).state;
-  current = prepareSubscriptionReduction(current, "owner", 2, ["owner", "b"], now).state;
-  assert.deepEqual(subscriptionBeneficiaries(current, now), ["owner", "a", "b"]);
-  current = reconcileBilling(current, snapshot("active", 1, 2)).state;
-  assert.equal(current.kind, "team");
-  assert.deepEqual(subscriptionBeneficiaries(current, now), ["owner", "b"]);
-  current = reconcileBilling(current, snapshot("active", 2, 3)).state;
-  assert.deepEqual(subscriptionBeneficiaries(current, now), ["owner", "b"]);
+await test("billing-only owners confirm the actual capacity, without claiming a seat", () => {
+  const team = teamWith(["a", "b", "c", "d", "e", "f", "g", "h"], 8);
+  const keep = ["a", "b", "c", "d", "e"];
+  assert.equal(
+    prepareSubscriptionReduction(team, "owner", 5, keep, now).status,
+    "invalid-selection",
+  );
+  const over = reconcileBilling(team, snapshot("active", 1, 5)).state;
+  assert.equal(subscriptionInviteState(over, now), "paused");
+  assert.equal(subscriptionBeneficiaries(over, now).length, 8);
+  assert.equal(
+    prepareSubscriptionReduction(over, "owner", 4, keep.slice(0, 4), now).status,
+    "invalid-selection",
+  );
+  const resolved = prepareSubscriptionReduction(over, "owner", 5, keep, now).state;
+  assert.deepEqual(subscriptionBeneficiaries(resolved, now), keep);
+  assert.equal(
+    prepareSubscriptionReduction(resolved, "owner", 5, keep, now).status,
+    "invalid-selection",
+  );
+  const increased = reconcileBilling(over, snapshot("active", 2, 9)).state;
+  assert.equal(subscriptionAvailableSeats(increased, now), 1);
+  assert.equal(
+    prepareSubscriptionReduction(increased, "owner", 5, keep, now).status,
+    "invalid-selection",
+  );
 });
 
 await test("a reduction must retain the owner: empty and owner-less selections are refused", () => {
@@ -173,16 +189,16 @@ await test("over capacity never outlives the paid-through rule", () => {
   );
 });
 
-await test("a saved plan for the new count still wins over keeping everyone", () => {
-  const team = teamWith(["owner", "a", "b"]);
-  const planned = prepareSubscriptionReduction(team, "owner", 2, ["owner", "a"], now).state;
-  const applied = reconcileBilling(planned, snapshot("active", 1, 2)).state;
-  assert.deepEqual(subscriptionBeneficiaries(applied, now), ["owner", "a"]);
-  assert.equal(capacityChange(planned, applied), null);
-  // A plan for another count does not apply; the cut is over capacity and keeps everyone.
-  const other = reconcileBilling(planned, snapshot("active", 1, 1)).state;
-  assert.deepEqual(subscriptionBeneficiaries(other, now), ["owner", "a", "b"]);
-  assert.equal(capacityChange(planned, other), "entered");
+await test("old selections cannot restrict invites or silently remove people", () => {
+  const team = {
+    ...teamWith(["owner", "a", "b"], 4),
+    reduction: { seats: 2, retainedUserIds: ["owner", "a"], savedAt: now, periodEnd: 5000 },
+  };
+  assert.equal(subscriptionAvailableSeats(team, now), 1);
+  const cut = reconcileBilling(team, snapshot("active", 1, 2)).state;
+  assert.equal(cut.reduction, null);
+  assert.equal(capacityChange(team, cut), "entered");
+  assert.deepEqual(subscriptionBeneficiaries(cut, now), ["owner", "a", "b"]);
 });
 
 await test("capacityChange reports entering and leaving over capacity, once each", () => {
@@ -282,7 +298,7 @@ function teamWith(userIds: string[], seats = 3) {
   return current;
 }
 
-await test("a reduction must lower capacity unless it resolves a capacity review", () => {
+await test("only an over-capacity roster can be confirmed", () => {
   const current = teamWith(["owner", "a", "b"]);
   assert.equal(
     prepareSubscriptionReduction(current, "owner", 3, ["owner", "a"], now).status,
@@ -297,57 +313,6 @@ await test("a reduction must lower capacity unless it resolves a capacity review
   const resolved = prepareSubscriptionReduction(reviewed, "owner", 2, ["owner", "a"], now);
   assert.equal(resolved.status, "prepared");
   assert.deepEqual(subscriptionBeneficiaries(resolved.state, now), ["owner", "a"]);
-});
-
-await test("a pending reduction expires at the next renewal that does not apply it", () => {
-  let current = prepareSubscriptionReduction(
-    teamWith(["owner", "a", "b"]),
-    "owner",
-    2,
-    ["owner", "a"],
-    now,
-  ).state;
-  // Same period, other change: the plan keeps waiting.
-  current = reconcileBilling(current, snapshot("past_due", 1, 3)).state;
-  assert.equal(current.reduction?.seats, 2);
-  // The next period arrives at the old quantity: the plan is dropped.
-  current = reconcileBilling(current, {
-    ...snapshot("active", 2, 3),
-    currentPeriodEnd: 9000,
-  }).state;
-  assert.equal(current.reduction, null);
-  // A later quantity match no longer removes anyone.
-  current = reconcileBilling(current, {
-    ...snapshot("active", 3, 2),
-    currentPeriodEnd: 9000,
-  }).state;
-  assert.deepEqual(
-    current.assignments.map((assignment) => assignment.userId),
-    ["owner", "a", "b"],
-  );
-});
-
-await test("members assigned after a plan is saved are kept, within the planned capacity", () => {
-  let current = prepareSubscriptionReduction(
-    teamWith(["owner", "a"], 4),
-    "owner",
-    3,
-    ["owner"],
-    now,
-  ).state;
-  const later = now + 1000;
-  const added = assignSubscriptionSeat(current, "owner", "c", later);
-  assert.equal(added.status, "assigned");
-  current = added.state;
-  current = assignSubscriptionSeat(current, "owner", "d", later).state;
-  // owner + c + d fill the planned three seats, so a fourth is refused.
-  assert.equal(assignSubscriptionSeat(current, "owner", "e", later).status, "full");
-  current = reconcileBilling(current, snapshot("active", 1, 3)).state;
-  assert.deepEqual(
-    current.assignments.map((assignment) => assignment.userId),
-    ["owner", "c", "d"],
-  );
-  assert.equal(current.reduction, null);
 });
 
 await test("invite availability and the seat writer agree in every state", () => {
@@ -366,8 +331,8 @@ await test("invite availability and the seat writer agree in every state", () =>
     const attempt = assignSubscriptionSeat(candidate, "owner", "newcomer", later).status;
     assert.equal(attempt === "assigned", available > 0, JSON.stringify({ available, attempt }));
   }
-  // A pending plan for two seats with the owner retained leaves exactly one.
-  assert.equal(subscriptionAvailableSeats(states[3] ?? state(), later), 1);
+  // Advance selections have no effect on available seats.
+  assert.equal(subscriptionAvailableSeats(states[3] ?? state(), later), 2);
 });
 
 await test("a one-seat purchase whose paid quantity rises becomes a team, and never turns back", () => {
@@ -394,6 +359,27 @@ const legacyGrant = (userId: string, deleted = false, status = "active") => ({
   deletedAt: deleted ? new Date(3000) : null,
   expiresAt: new Date(9_000_000_000),
   metadata: { status },
+});
+
+await test("duplicate legacy grants give the same roster version in either query order", () => {
+  const grants = [
+    legacyGrant("owner"),
+    { ...legacyGrant("a", true), createdAt: new Date(1000) },
+    legacyGrant("a"),
+    legacyGrant("b"),
+    { ...legacyGrant("a"), createdAt: new Date(4000) },
+  ];
+  const row = {
+    fields: { ownerId: "owner", seats: 2 },
+    rowStatus: "active",
+    rowCreatedAt: new Date(1000),
+    merchantOwnerId: null,
+  };
+  const page = adoptLegacySubscriptionState({ ...row, grants });
+  const locked = adoptLegacySubscriptionState({ ...row, grants: grants.toReversed() });
+  assert.equal(rosterVersion(page), rosterVersion(locked));
+  assert.equal(locked.assignments.length, 3);
+  assert.equal(locked.assignments.find((member) => member.userId === "a")?.assignedAt, 2000);
 });
 
 await test("legacy rows: the invite page and the seat writer agree on availability", () => {
@@ -460,22 +446,14 @@ type ReferenceModel = {
   status: SubscriptionSnapshot["status"];
   periodEnd: number;
   assigned: Map<string, number>;
-  plan: { seats: number; retained: Set<string>; savedAt: number; periodEnd: number } | null;
 };
 const referenceGrants = (status: string) =>
   status === "active" || status === "past_due" || status === "trialing";
-/** Retained by a pending plan: the saved list plus anyone assigned after it was saved. */
-const referenceKeeps = (model: ReferenceModel, userId: string) => {
-  const plan = model.plan;
-  const at = model.assigned.get(userId) ?? 0;
-  return plan === null || plan.retained.has(userId) || at > plan.savedAt;
-};
-
-await test("generated histories with plans, reviews, seat changes, renewals and cancellation match a reference model", () => {
+await test("generated histories with reviews, seat changes, renewals and cancellation match a reference model", () => {
   type Model = ReferenceModel;
   const statuses = ["active", "active", "active", "past_due", "unpaid"] as const;
   const grants = referenceGrants;
-  const keeps = referenceKeeps;
+
   let commands = 0;
   for (let seed = 1; seed <= 120; seed++) {
     let random = seed;
@@ -493,7 +471,6 @@ await test("generated histories with plans, reviews, seat changes, renewals and 
       status: "active",
       periodEnd: 10_000,
       assigned: new Map([["owner", 1]]),
-      plan: null,
     };
     for (let step = 1; step <= 60; step++) {
       const at = now + step * 10;
@@ -506,11 +483,7 @@ await test("generated histories with plans, reviews, seat changes, renewals and 
         current = result.state;
         const live = model.status !== "canceled" && grants(model.status);
         const room = model.seats - model.assigned.size;
-        const plannedRoom = model.plan
-          ? model.plan.seats - [...model.assigned.keys()].filter((id) => keeps(model, id)).length
-          : Number.POSITIVE_INFINITY;
-        if (live && !model.assigned.has(userId) && Math.min(room, plannedRoom) > 0)
-          model.assigned.set(userId, at);
+        if (live && !model.assigned.has(userId) && room > 0) model.assigned.set(userId, at);
       } else if (command < 9) {
         // Remove; the owner always keeps their seat.
         current = removeSubscriptionSeat(current, "owner", userId).state;
@@ -524,19 +497,12 @@ await test("generated histories with plans, reviews, seat changes, renewals and 
         ].slice(0, seats);
         const result = prepareSubscriptionReduction(current, "owner", seats, retained, at);
         current = result.state;
-        const review = model.assigned.size > model.seats && seats === model.seats;
+        const review =
+          grants(model.status) && model.assigned.size > model.seats && seats === model.seats;
         if (review) {
           for (const id of model.assigned.keys())
             if (!retained.includes(id)) model.assigned.delete(id);
-          model.plan = null;
-        } else if (seats < model.seats)
-          model.plan = {
-            seats,
-            retained: new Set(retained),
-            savedAt: at,
-            periodEnd: model.periodEnd,
-          };
-        else assert.equal(result.status, "invalid-selection");
+        } else assert.equal(result.status, "invalid-selection");
       } else {
         // A billing observation: maybe a seat change, a renewal into the next period,
         // a status change, or (rarely) final cancellation.
@@ -558,12 +524,6 @@ await test("generated histories with plans, reviews, seat changes, renewals and 
         };
         current = reconcileBilling(current, observed).state;
         if (model.status !== "canceled" || status === "canceled") {
-          const plan = model.plan;
-          if (plan && seats === plan.seats && seats <= model.seats) {
-            for (const id of model.assigned.keys())
-              if (!keeps(model, id)) model.assigned.delete(id);
-            model.plan = null;
-          } else if (plan && periodEnd > plan.periodEnd) model.plan = null;
           model.seats = seats;
           model.status = status;
           model.periodEnd = periodEnd;
@@ -581,7 +541,7 @@ await test("generated histories with plans, reviews, seat changes, renewals and 
         new Set(model.assigned.keys()),
         context,
       );
-      assert.equal(current.reduction === null, model.plan === null, context);
+      assert.equal(current.reduction, null, context);
       assert.equal(current.seats, model.seats, context);
       // The page's availability and the writer always agree.
       const available = subscriptionAvailableSeats(current, at);

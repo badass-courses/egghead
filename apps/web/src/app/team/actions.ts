@@ -15,8 +15,9 @@ import { getEnv } from "../../env";
 import { mysqlSignupRouteReaders } from "../../signup/signup-route";
 import { getMembershipSqlClient } from "../../subscriptions/database";
 import { getSubscriptionStore } from "../../subscriptions/store";
-import { subscriptionCheckoutQuantitySchema } from "../../subscriptions/team-contracts";
+import { refreshTeamBilling, teamPortal } from "../../subscriptions/team-portal";
 import {
+  getOwnedTeamSubscription,
   getTeamInviteDetails,
   grantTeamSubscriptionSeat,
   removeTeamSubscriptionSeat,
@@ -231,20 +232,43 @@ export async function prepareTeamSeatReduction(formData: FormData) {
   const selection = z
     .object({
       subscriptionId: subscriptionIdSchema,
-      seats: subscriptionCheckoutQuantitySchema,
+      version: z.string().length(64),
       retainedUserIds: z.array(userIdSchema).max(100),
     })
     .safeParse({
       subscriptionId: formData.get("subscriptionId"),
-      seats: formData.get("seats"),
+      version: formData.get("version"),
       retainedUserIds: formData.getAll("retainedUserIds"),
     });
   if (!selection.success) redirect("/team?error=invalid-selection");
+  const team = await getOwnedTeamSubscription(user.id);
+  if (
+    !team ||
+    team.id !== selection.data.subscriptionId ||
+    team.version !== selection.data.version ||
+    !team.capacityReviewRequired ||
+    team.members.length !== team.usedSeats
+  )
+    redirect("/team?error=invalid-selection");
+  if (team.signedTestTeam && !(await refreshTeamBilling(team)))
+    redirect("/team?billing=return&error=invalid-selection");
   const result = await getSubscriptionStore().prepareReduction({
+    seats: team.totalSeats,
     ...selection.data,
     ownerId: user.id,
   });
   if (result.status !== "prepared") redirect("/team?error=invalid-selection");
   refreshTeamPages();
-  redirect("/team?notice=reduction-prepared");
+  redirect("/team?notice=access-confirmed");
+}
+
+export async function manageTeamSubscription(formData: FormData) {
+  assertTeamWritesAllowed();
+  const user = await getCurrentUser();
+  if (!user?.id) redirect("/login?callbackUrl=%2Fteam");
+  const team = await getOwnedTeamSubscription(user.id);
+  if (!team || team.id !== formData.get("subscriptionId")) redirect("/team?error=team-unavailable");
+  const url = await teamPortal(team, true);
+  if (typeof url !== "string") redirect("/team?error=team-unavailable");
+  redirect(url);
 }

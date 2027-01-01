@@ -89,7 +89,6 @@ const ownedTeam: OwnedTeamSubscription = {
   availableSeats: 2,
   capacityReviewRequired: false,
   capacityAccessKept: false,
-  reductionSeats: null,
   id: "team_row",
   members: [],
   ownerHasSeat: true,

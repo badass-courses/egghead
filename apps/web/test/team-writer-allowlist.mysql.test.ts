@@ -512,7 +512,7 @@ describe("Constrained membership writer allowlist proof for production team writ
         seats: 2,
         retainedUserIds: [ownerId, m1.id],
       }),
-    ).toEqual({ status: "prepared" });
+    ).toEqual({ status: "invalid-selection" });
 
     // removeSeat (exercises departedUserIds: FOR UPDATE lock, FOR SHARE entitlement check,
     // DELETE lifecycle organization membership, entitlement rebuild, subscription update)
@@ -531,16 +531,15 @@ describe("Constrained membership writer allowlist proof for production team writ
       }),
     ).toEqual({ status: "removed" });
 
-    // With a pending reduction to 2 seats and 2 seats used, availableSeats is 0.
+    // An advance selection cannot reserve seats.
     const roster = await getOwnedTeamSubscription(ownerId);
     expect(roster).toMatchObject({
       id: fulfilled.subscriptionId,
       ownerId,
       ownerHasSeat: true,
       usedSeats: 2,
-      availableSeats: 0,
+      availableSeats: 3,
       totalSeats: 5,
-      reductionSeats: 2,
     });
     expect(roster?.members.map((m) => m.userId).toSorted()).toEqual([m1.id, ownerId].toSorted());
 
