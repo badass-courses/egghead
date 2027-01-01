@@ -2,7 +2,7 @@
 // reviewed direct request, new people at a released address, and addresses that
 // more than one old account has. The real pass on MySQL, with made-up people.
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { test } from "node:test";
 import { z } from "zod";
@@ -14,8 +14,10 @@ import {
 import { openPlan, sealPlan, type CliDependencies } from "./erasure-cb-pass";
 import { errorCode } from "./erasure-cb-evidence";
 import { sha, TOMBSTONE } from "./erasure-cb-model";
-import { queryRows } from "./erasure-cb-store";
+import { schemaSql } from "./erasure-cb-reads";
+import { inventory, queryRows } from "./erasure-cb-store";
 import { sequence } from "./erasure-cb-sequence";
+import { suppressionHmac } from "@egghead/core/erasure-suppression";
 import { emptyHttp, key, runCli } from "./fixtures/erasure-cb/cli-fixture";
 import {
   BYSTANDER,
@@ -1618,4 +1620,187 @@ void test("a row that lands between the plan and the delete holds the person", (
     );
     assert.deepEqual(await queryRows(w.db, "SELECT id FROM egghead_User"), [{ id: "old" }]);
     assert.deepEqual(await queryRows(w.db, "SELECT * FROM egghead_LegacyIdentityErasure"), []);
+  }));
+
+const refusal = (kind: string, at: string, source = "test") => ({ kind, source, at });
+const notDone = (left: unknown[], later: unknown[] = []) => ({
+  code: "MARKETING_REFUSAL_LEFT_AFTER_DELETE",
+  done: 0,
+  why: [["refusal_left"]],
+  left,
+  later,
+});
+
+// The scan reads every text column for the account id and the address. These rows have neither.
+void test("the later scan finds a refusal that names them only by a number, and lets a new one stand", () =>
+  inWorld(async (w, f) => {
+    await w.person("old", HERE, "101");
+    await w.person("other", "other@example.invalid", "102");
+    await w.db.execute(
+      "UPDATE egghead_User SET fields = JSON_SET(fields, '$.legacyContactId', 'CO_Old') WHERE id = 'old'",
+    );
+    await w.listed(HERE, "101");
+    await w.listed("other@example.invalid", "102");
+    await w.optOuts([
+      ["r-user", "e1", "user", "old"],
+      ["r-contact", "e1", "contact", "co_old"],
+      ["r-profile", "e1", "cio", "profile-old"],
+      ["r-other", "e2", "user", "other"],
+      ["r-shared", "e2", "contact", "co_shared"],
+    ]);
+    const more = await readFile(
+      new URL("../apps/web/src/marketing/migrations/0002-marketing-delivery.sql", import.meta.url),
+      "utf8",
+    );
+    await sequence(
+      more
+        .replace(/^--.*$/gm, "")
+        .split(";")
+        .map((statement) => statement.trim())
+        .filter(Boolean),
+      async (statement) => {
+        await w.db.query(statement);
+      },
+    );
+    const choice = (profile: string, refusalId: string, at: string) =>
+      w.db.execute(
+        "INSERT INTO egghead_MarketingSavedChoice (cioId,choices,readAt,refusalId) VALUES (?,'{}',?,?)",
+        [profile, at, refusalId],
+      );
+    await choice("profile-old", "r-profile", "2020-01-01 00:00:00");
+    await writeFile(f.schemaPath, await schemaSql(w.db, await inventory(w.db)));
+    await w.seal();
+    const requests = [await w.request(HERE, { oldMember: true })];
+    await w.given({ requests }, [[HERE, railsAccount("101")]]);
+    await erased(w, requests);
+    const remaining = async () =>
+      (
+        await queryRows(
+          w.db,
+          "SELECT id FROM egghead_MarketingOptOut WHERE kind <> 'key' ORDER BY id",
+        )
+      ).map((row) => row["id"]);
+    assert.deepEqual(await remaining(), ["r-other", "r-shared"]);
+
+    const pending = path.join(f.dir, `apply-${w.runs()}.jsonl.readback-sealed`);
+    let scans = 0;
+    const scan = async () => {
+      scans++;
+      const out = path.join(f.dir, `later-${scans}.jsonl`);
+      const code = await runCli(
+        [
+          "--readback-only",
+          pending,
+          "--readback-sha",
+          sha(await readFile(pending, "utf8")),
+          "--source-proof",
+          f.sourcePath,
+          "--source-sha",
+          sha(await readFile(f.sourcePath, "utf8")),
+          "--out",
+          out,
+        ],
+        w.env,
+        { http: emptyHttp, emit: f.emit, laterScanMs: 0 },
+      ).catch(errorCode);
+      const events = (await readFile(out, "utf8"))
+        .trim()
+        .split("\n")
+        .map((line) => z.looseObject({ event: z.string() }).parse(JSON.parse(line)));
+      const done = z
+        .object({ done: z.array(z.unknown()), notDone: z.array(z.object({ why: z.unknown() })) })
+        .parse(events.find(({ event }) => event === "people_done"));
+      const found = events.find(({ event }) => event === "refusals_after_delete");
+      // Nobody's number, hash or row id.
+      assert.doesNotMatch(JSON.stringify(found ?? null), /co_|profile-|late-|"e\d"|@/);
+      return {
+        code,
+        done: done.done.length,
+        why: done.notDone.map(({ why }) => why),
+        left: found?.["left"] ?? [],
+        later: found?.["later"] ?? [],
+      };
+    };
+    const clean = { code: 0, done: 1, why: [], left: [], later: [] };
+    const late = (id: string, event: string, kind: string, identifier: string, at: string) =>
+      w.db.execute(
+        "INSERT INTO egghead_MarketingOptOut (id,eventKey,kind,identifier,source,refusedAt) VALUES (?,?,?,?,'test',?)",
+        [id, event, kind, identifier, at],
+      );
+    const clear = async () => {
+      await w.db.execute("DELETE FROM egghead_MarketingOptOut WHERE id LIKE 'late-%'");
+      await w.db.execute("DELETE FROM egghead_MarketingSavedChoice");
+    };
+    const before = "2026-06-01 10:00:00.000";
+    const after = "2099-01-01 00:00:00.000";
+    // Another member's refusals are nobody's business here.
+    assert.deepEqual(await scan(), clean);
+
+    // Each way the list can name them. The number on the account counts in any spelling.
+    await sequence(
+      [
+        ["contact", "co_old"],
+        ["cio", "profile-old"],
+        ["address", await suppressionHmac(HERE, MARKETING_KEY)],
+      ] as const,
+      async ([kind, identifier]) => {
+        await late("late-1", "e9", kind, identifier, before);
+        assert.deepEqual(await scan(), notDone([refusal(kind, before)]));
+        await clear();
+      },
+    );
+
+    // A profile nobody knew is found through the refusal, and so are its saved choices.
+    await late("late-1", "e9", "contact", "co_old", before);
+    await late("late-2", "e9", "cio", "profile-new", before);
+    await choice("profile-new", "late-9", before);
+    await choice("profile-odd", "late-1", before);
+    assert.deepEqual(
+      await scan(),
+      notDone([
+        refusal("cio", before),
+        refusal("contact", before),
+        { kind: "saved-choice", source: null, at: before },
+        { kind: "saved-choice", source: null, at: before },
+      ]),
+    );
+    await clear();
+    await choice("profile-old", "gone", before);
+    assert.deepEqual(await scan(), notDone([{ kind: "saved-choice", source: null, at: before }]));
+    await clear();
+
+    // Said again well after the delete, from an old mail. That one stays, and they are done.
+    await late("late-1", "e9", "contact", "co_old", after);
+    await choice("profile-old", "late-1", after);
+    assert.deepEqual(await scan(), {
+      ...clean,
+      later: [refusal("contact", after), { kind: "saved-choice", source: null, at: after }],
+    });
+    // One from before is still one too many.
+    await late("late-2", "e8", "contact", "co_old", before);
+    assert.deepEqual(
+      await scan(),
+      notDone(
+        [refusal("contact", before)],
+        [refusal("contact", after), { kind: "saved-choice", source: null, at: after }],
+      ),
+    );
+    await clear();
+
+    // The number is another member's now, and an operator has checked that.
+    await w.db.execute(
+      "INSERT INTO egghead_MarketingOptOut (id,eventKey,kind,identifier,source,refusedAt) VALUES ('late-1','e7','user','other','operator-link',?),('late-2','e7','contact','co_old','operator-link',?)",
+      [before, before],
+    );
+    await late("late-3", "e9", "contact", "co_old", before);
+    assert.deepEqual(await scan(), clean);
+    // Their profile in the same refusal as this person's number isn't this person's either.
+    await clear();
+    await w.db.execute(
+      "INSERT INTO egghead_MarketingOptOut (id,eventKey,kind,identifier,source,refusedAt) VALUES ('late-1','e7','user','other','operator-link',?),('late-2','e7','cio','profile-theirs','operator-link',?)",
+      [before, before],
+    );
+    await late("late-3", "e9", "contact", "co_old", before);
+    await late("late-4", "e9", "cio", "profile-theirs", before);
+    assert.deepEqual(await scan(), notDone([refusal("contact", before)]));
   }));

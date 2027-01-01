@@ -22,6 +22,7 @@ import {
   legacyIndexRemaining,
 } from "./erasure-cb-legacy-index-db";
 import { assertNativeSignupErased } from "./erasure-cb-native-signup";
+import { CHOICES, refusalsLeft } from "./erasure-cb-late-refusals";
 const row = z.record(z.string(), scalar),
   snapshot = z.record(z.string(), z.array(row)),
   change = z.object({ table: z.string(), key: row, before: row, set: row.nullable() });
@@ -207,8 +208,9 @@ export async function finishReadback(input: {
         ).length
       )
         refuse("FINAL_USER_READBACK_FAILED");
-      await sequence(changeBatches(candidate.changes), (batch) =>
-        verifyBatch(input.getDb(), columns, batch, deadlineAt),
+      await sequence(
+        changeBatches(candidate.changes.filter(({ table }) => table !== CHOICES)),
+        (batch) => verifyBatch(input.getDb(), columns, batch, deadlineAt),
       );
       await assertNativeSignupErased(input.getDb(), columns, candidate, deadlineAt);
     } catch (error) {
@@ -276,6 +278,36 @@ export async function finishReadback(input: {
   );
   await journal({ event: "rediscovery", ...findings });
 
+  // What the scan can't see: a refusal that names them by a number or a hash only.
+  const refused = new Set<string>();
+  await sequence(plan.deleted, async (person) => {
+    try {
+      const { left, later } = await refusalsLeft({
+        db: input.getDb(),
+        columns,
+        key,
+        marketingKey: input.marketingKey,
+        person,
+        committedAt: committed.get(subjectOf(person)) ?? null,
+        requestsEndAfterMs: input.laterScanMs ?? LATER_SCAN_MS,
+        deadlineAt: performance.now() + input.readBudget,
+      });
+      if (left.length) refused.add(person.id);
+      if (left.length || later.length)
+        await journal({
+          event: "refusals_after_delete",
+          prefix: person.hmac.slice(0, 16),
+          subject: subjectOf(person),
+          left,
+          later,
+        });
+    } catch (error) {
+      if (!isReadBudgetError(error)) throw error;
+      pending.add(person.id);
+      await input.reconnect();
+    }
+  });
+
   // The answer for each person, so nobody has to put it together from the rest.
   // Before the held people are compared: a difference there stops the scan.
   const people = plan.deleted.map((person) => {
@@ -285,6 +317,7 @@ export async function finishReadback(input: {
       ...(findings.scanBlockers ? ["scan_incomplete"] : []),
       ...(pending.has(person.id) ? ["not_read"] : []),
       ...(onlyNewSignIn(findings.remaining, prefix) ? [] : ["rows_left"]),
+      ...(refused.has(person.id) ? ["refusal_left"] : []),
     ];
     return { prefix, subject: subjectOf(person), why };
   });
@@ -381,6 +414,7 @@ export async function finishReadback(input: {
   // Only now: what the scan found is about erased people, and the held ones
   // had to be compared either way.
   if (findings.unresolved) refuse("FINAL_SUPPRESSION_REDISCOVERY_FAILED");
+  if (refused.size) refuse("MARKETING_REFUSAL_LEFT_AFTER_DELETE");
   if (pending.size || remainingDeleteUsers) {
     await journal({
       event: "readback_incomplete",

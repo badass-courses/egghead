@@ -367,7 +367,7 @@ const marketingProfileKey = (row: Row) => JSON.stringify([row["kind"], row["iden
 
 /** Only direct member rows establish profile ownership. Copies neither
  * add an owner nor cancel another member's claim. */
-function marketingProfileOwners(stops: Row[]) {
+export function marketingProfileOwners(stops: Row[]) {
   const direct = new Map<string, Set<string>>();
   for (const row of stops) {
     if (row["kind"] !== "user" || row["originalId"] !== null) continue;
