@@ -70,7 +70,7 @@ export function courseRecords(seats: Seat[], events: EventRow[], lessons: Lesson
           finished: finished.size,
           total: ids?.size ?? 0,
           completed,
-          latest: completed ?? latest,
+          latest,
         });
     }
   }

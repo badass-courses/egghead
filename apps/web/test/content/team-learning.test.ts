@@ -113,3 +113,12 @@ it("uses the recorded completion date even when the curriculum has changed", () 
     { completed: start, latest: start, finished: 0, total: 0 },
   ]);
 });
+
+it("keeps later lessons in recent activity without redating the certificate", () => {
+  const course = { userId: "a", courseId: "c", title: "Types", lessonId: null, ms: start };
+  const later = { ...course, lessonId: "l", ms: current };
+  const curriculum = [{ courseId: "c", id: "l", position: 1, fields: { slug: "new" } }];
+  expect(courseRecords(seats, [later, course], curriculum)).toMatchObject([
+    { completed: start, latest: current, finished: 1, total: 1 },
+  ]);
+});

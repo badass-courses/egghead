@@ -232,7 +232,7 @@ function RecordList({
               {r.latest ? (
                 <time dateTime={new Date(r.latest).toISOString()}>
                   <span className="sr-only">
-                    {r.completed ? "Completed on " : "Last lesson on "}
+                    {r.completed === r.latest ? "Completed on " : "Last lesson on "}
                   </span>
                   {shortDate.format(r.latest)}
                 </time>
