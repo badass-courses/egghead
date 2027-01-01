@@ -115,6 +115,67 @@ void test("an ended plan paid before the deletion: marked in the dry run, delete
     assert.equal(await usersNamed(f, "target"), 0);
   }));
 
+/** Somebody asked for a sign-in link at the address right after the deletion, 777's. */
+async function besideNewer(f: Fixture, neverUsed: boolean) {
+  const billing = await payer(f);
+  await f.db.execute("DELETE FROM egghead_Purchase WHERE id='money'");
+  await f.db.execute("UPDATE egghead_User SET fields=? WHERE id='target'", [
+    JSON.stringify({ legacyRailsUserId: "777" }),
+  ]);
+  const [fact] = f.evidence.facts;
+  assert.ok(fact);
+  Object.assign(fact.evidence, {
+    authoritySource: "axiom-completed-deletion-start",
+    firstDeletionStartedAt: fact.evidence.erasureAt,
+    lastDeletionCompletedAt: fact.evidence.erasureAt,
+    preAxiomReadComplete: true,
+    preAxiomUnresolvedBindings: 0,
+    preAxiomLiveSubscriptions: 0,
+    resolvedRailsUserId: null,
+    railsUserCount: 2,
+    ownRailsUserId: "777",
+    newerRailsAccounts: [
+      { railsUserId: "888", createdAt: new Date(ERASED + 42_000).toISOString(), neverUsed },
+    ],
+    preAxiomBindings: [
+      {
+        railsUserId: "777",
+        optOutSource: "login",
+        scrambled: true,
+        namesClear: true,
+        canContact: false,
+        otherLiveUsers: 1,
+      },
+    ],
+  });
+  const bytes = sealEvidence(f.evidence, key);
+  await writeFile(f.railsPath, bytes);
+  f.args[f.args.indexOf("--rails-sha") + 1] = sha(bytes);
+  return billing;
+}
+void test("beside a newer account nobody used, the payment doesn't hold them, and they are deleted", async () =>
+  fixture(async (f) => {
+    const billing = await besideNewer(f, true);
+    const { code, target } = await dryRun(f, billing);
+    assert.equal(code, 0);
+    assert.equal(target?.group, "delete");
+    assert.ok(target.clearedDespiteEarlierPayment);
+    assert.equal(await apply(f, billing), 0);
+    assert.equal(await usersNamed(f, "target"), 0);
+  }));
+const held: [string, boolean, Rows][] = [
+  ["a newer account somebody used", false, []],
+  ["one nobody used, but with an open invoice", true, [{ id: "in_open", status: "open" }]],
+];
+for (const [name, neverUsed, invoices] of held)
+  void test(`beside ${name}, the payment holds them`, async () =>
+    fixture(async (f) => {
+      const billing = await besideNewer(f, neverUsed);
+      const { target } = await dryRun(f, { ...billing, invoices });
+      assert.equal(target?.group, "paid");
+      assert.equal(target.clearedDespiteEarlierPayment, undefined);
+    }));
+
 void test("an open dispute keeps them in paid", async () =>
   fixture(async (f) => {
     const billing = await payer(f);
