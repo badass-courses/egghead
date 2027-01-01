@@ -281,8 +281,8 @@ both stay off until a real stop is proven: `stop=seen topics=seen`. The relay's 
 README has the steps, under "Prove a real stop" and "Change the key". Follow only
 those, so that there's one order.
 
-After `not-found`, `found` or `unclear`, repair what was settled since the last
-line with `reads=works`:
+After `not-found`, `found`, `unclear` or `not-stopped`, repair what was settled or
+missed since the last line with `reads=works`:
 
 1. Get the check to work, with a real stop proven.
 2. Switch both on. While delivery is off, nobody takes the events of the next
@@ -290,13 +290,17 @@ line with `reads=works`:
    reports don't come in.
 3. Send the event `egghead/marketing.deliver` in Inngest with
    `{ "refusalId": "<row>" }` for every row logged as
-   `marketing_delivery missing_member_profile=1`. The job reads the profile again
-   and stops it if need be, no matter how old the row is or whether it's settled.
-   Send at most five events a minute and about 400 a day, so that normal
-   unsubscribes still get through.
+   `marketing_delivery missing_member_profile=1`, and for every row that's still
+   open (no `deliveredAt`, no `endedAt`) and older than seven days. The job reads
+   the profile again and stops it if need be, no matter how old the row is or
+   whether it's settled. Send at most three events a minute and about 250 a day,
+   so that normal unsubscribes still get through. Rows you send a second time
+   count, too.
 4. Check that each of these runs ends in `delivered`. `ended` is fine too: that
-   refusal no longer applies. Send every row again that ended in anything else. If
-   it ends the same way twice, look into it.
+   refusal no longer applies. If runs end in anything else, pause and find out why.
+   Then send those rows again. If one ends the same way twice, look into it. After
+   `missing-address`, sending it again can't help: the address isn't in the row.
+   The comparison in step 5 finds it.
 5. Run the full comparison for preference reports. One that found no profile saved
    nothing and only raised `marketing-report-identity`.
 
