@@ -103,8 +103,9 @@ type ReadCall = Exclude<RelayCall, { path: "/stop" }>;
 
 async function readAnswer(call: ReadCall): Promise<unknown> {
   const response = await askRelay(call);
-  // A search without a match is an empty list, never a 404.
-  if (response.status === 404 && call.path === "/person") return null;
+  // Nobody has this number. A search answers with an empty list instead, so its
+  // callers take this null for a failure.
+  if (response.status === 404) return null;
   if (response.status !== 200) throw new Error("Profile read unavailable");
   return response.json();
 }

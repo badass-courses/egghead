@@ -460,10 +460,12 @@ it.each([
   "relay.example.invalid",
 ])("without a proper address for the relay nothing is asked (%s)", async (value) => {
   vi.stubEnv("EGGHEAD_CUSTOMER_IO_RELAY_URL", value);
+  const ask = vi.fn();
+  vi.stubGlobal("fetch", ask);
   await POST(signed(preferences));
   const payload = api.send.mock.calls[0]?.[0].data.payload;
   await expect(checkPreference(payload)).rejects.toThrow(/^Preference check failed$/);
-  expect(api.fetch).not.toHaveBeenCalled();
+  expect(ask).not.toHaveBeenCalled();
 });
 
 it("preserves contact case on lookup and distinguishes a missing profile from mail enabled", async () => {
