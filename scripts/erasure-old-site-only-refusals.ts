@@ -1,3 +1,5 @@
+import { openedContacts } from "./erasure-cb-delivery-links";
+import { contactHash, linkTable } from "../apps/web/src/old-mail/identity";
 // Refusals of marketing mail (egghead_MarketingOptOut) for somebody who only ever had an
 // account on the old site, and the choices saved before we stopped their mail
 // (egghead_MarketingSavedChoice). They have no member id here, so only their address leads
@@ -169,10 +171,66 @@ export async function readRefusals(
   };
 }
 
+// Only the person's own login and unshared contact addresses reach here.
+// A contact found here can have earlier deliveries to an older address.
+// It proves nothing about ownership of any refusal.
+export async function readDeliveryLinks(
+  db: Db,
+  columns: readonly Column[],
+  hashes: string[],
+  key: string | null,
+  lock: "" | " FOR UPDATE",
+) {
+  if (!columns.some((c) => c.table === linkTable)) return [];
+  if (key === null) refuse("MARKETING_LIST_UNAVAILABLE");
+  const read = (column: string, values: string[]) =>
+    queryRows(db, `SELECT * FROM ${linkTable} WHERE ${among(column, values)}${lock}`, values);
+  const matches = await read("blockHash", hashes);
+  const contacts = openedContacts(matches);
+  const protectedHashes = new Set<string>();
+  if (contacts.length) {
+    const linked = await queryRows(
+      db,
+      `SELECT p.identifier AS contact FROM ${TABLE} p
+      JOIN ${TABLE} u ON u.eventKey=p.eventKey AND u.kind='user' AND u.originalId IS NULL
+      JOIN egghead_User m ON m.id=u.identifier
+      WHERE p.kind='contact' AND ${among("p.identifier", contacts)}${lock}`,
+      contacts,
+    );
+    const accounts = await queryRows(
+      db,
+      `SELECT legacyContactId AS contact FROM egghead_User WHERE ${among("legacyContactId", contacts)}${lock}`,
+      contacts,
+    );
+    for (const row of [...accounts, ...linked])
+      protectedHashes.add(contactHash(key, z.string().parse(row["contact"])));
+  }
+  const rows = z
+    .array(z.object({ deliveryHash: z.string(), contactHash: z.string().nullable() }))
+    .parse(matches)
+    .filter((r) => !r.contactHash || !protectedHashes.has(r.contactHash));
+  const own = [...new Set(rows.flatMap((r) => r.contactHash ?? []))];
+  const others = own.length ? await read("contactHash", own) : [];
+  return [
+    ...new Set([
+      ...rows.map((r) => r.deliveryHash),
+      ...others.map((r) => z.string().parse(r["deliveryHash"])),
+    ]),
+  ].toSorted();
+}
+
 /** Deletes exactly these. The block list has the address from then on. */
 export async function deleteRefusals(
   db: Db,
-  { ids, choices }: { readonly ids: readonly string[]; readonly choices: readonly string[] },
+  {
+    ids,
+    choices,
+    links,
+  }: {
+    readonly links: readonly string[];
+    readonly ids: readonly string[];
+    readonly choices: readonly string[];
+  },
 ) {
   const exactly = async (table: string, column: string, values: readonly string[]) => {
     if (!values.length) return;
@@ -183,6 +241,7 @@ export async function deleteRefusals(
     if (z.object({ affectedRows: z.number() }).parse(result).affectedRows !== values.length)
       refuse("OLD_SITE_ROWS_CHANGED");
   };
+  await exactly(linkTable, "deliveryHash", links);
   await exactly(CHOICES, "cioId", choices);
   await exactly(TABLE, "id", ids);
 }
