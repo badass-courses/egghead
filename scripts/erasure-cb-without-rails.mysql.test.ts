@@ -11,8 +11,9 @@ import {
   mysqlSignupRouteReaders,
   resolvePaidSignupRoute,
 } from "../apps/web/src/signup/signup-route";
+import { refusalsLeft } from "./erasure-cb-late-refusals";
 import { openPlan, sealPlan, type CliDependencies } from "./erasure-cb-pass";
-import { errorCode } from "./erasure-cb-evidence";
+import { errorCode, refuse } from "./erasure-cb-evidence";
 import { sha, TOMBSTONE } from "./erasure-cb-model";
 import { schemaSql } from "./erasure-cb-reads";
 import { inventory, queryRows } from "./erasure-cb-store";
@@ -1631,6 +1632,13 @@ const notDone = (left: unknown[], later: unknown[] = []) => ({
   later,
 });
 
+const deletedRow = (table: string, row: Record<string, string | null>) => ({
+  table,
+  key: {},
+  before: row,
+  set: null,
+});
+
 // The scan reads every text column for the account id and the address. These rows have neither.
 void test("the later scan finds a refusal that names them only by a number, and lets a new one stand", () =>
   inWorld(async (w, f) => {
@@ -1684,7 +1692,7 @@ void test("the later scan finds a refusal that names them only by a number, and 
 
     const pending = path.join(f.dir, `apply-${w.runs()}.jsonl.readback-sealed`);
     let scans = 0;
-    const scan = async () => {
+    const scan = async (deps: Partial<CliDependencies> = {}) => {
       scans++;
       const out = path.join(f.dir, `later-${scans}.jsonl`);
       const code = await runCli(
@@ -1701,7 +1709,7 @@ void test("the later scan finds a refusal that names them only by a number, and 
           out,
         ],
         w.env,
-        { http: emptyHttp, emit: f.emit, laterScanMs: 0 },
+        { http: emptyHttp, emit: f.emit, laterScanMs: 0, ...deps },
       ).catch(errorCode);
       const events = (await readFile(out, "utf8"))
         .trim()
@@ -1722,10 +1730,17 @@ void test("the later scan finds a refusal that names them only by a number, and 
       };
     };
     const clean = { code: 0, done: 1, why: [], left: [], later: [] };
-    const late = (id: string, event: string, kind: string, identifier: string, at: string) =>
+    const late = (
+      id: string,
+      event: string,
+      kind: string,
+      identifier: string,
+      at: string,
+      source = "test",
+    ) =>
       w.db.execute(
-        "INSERT INTO egghead_MarketingOptOut (id,eventKey,kind,identifier,source,refusedAt) VALUES (?,?,?,?,'test',?)",
-        [id, event, kind, identifier, at],
+        "INSERT INTO egghead_MarketingOptOut (id,eventKey,kind,identifier,source,refusedAt) VALUES (?,?,?,?,?,?)",
+        [id, event, kind, identifier, source, at],
       );
     const clear = async () => {
       await w.db.execute("DELETE FROM egghead_MarketingOptOut WHERE id LIKE 'late-%'");
@@ -1769,12 +1784,52 @@ void test("the later scan finds a refusal that names them only by a number, and 
     assert.deepEqual(await scan(), notDone([{ kind: "saved-choice", source: null, at: before }]));
     await clear();
 
-    // Said again well after the delete, from an old mail. That one stays, and they are done.
+    // The unknown profile stands in another refusal too. Without the first one nobody could
+    // find it any more, so it's in the same answer. So is the refusal a choice was saved for.
+    await late("late-1", "e9", "contact", "co_old", before);
+    await late("late-2", "e9", "cio", "profile-new", before);
+    await late("late-3", "e8", "cio", "profile-new", before);
+    await late("late-4", "e7", "contact", "co_new", before);
+    await choice("profile-new", "late-4", before);
+    assert.deepEqual(
+      await scan(),
+      notDone([
+        refusal("cio", before),
+        refusal("cio", before),
+        refusal("contact", before),
+        refusal("contact", before),
+        { kind: "saved-choice", source: null, at: before },
+      ]),
+    );
+    await clear();
+
+    // An import or a report can put the time it was saved on an old refusal. Only a click
+    // on our own page counts as said later, with what is saved for it.
     await late("late-1", "e9", "contact", "co_old", after);
+    await choice("profile-old", "late-1", after);
+    assert.deepEqual(
+      await scan(),
+      notDone([refusal("contact", after), { kind: "saved-choice", source: null, at: after }]),
+    );
+    await clear();
+
+    // What couldn't be read in time isn't shown to be gone.
+    const slow = await scan({
+      beforeRead: async (phase) => {
+        if (phase === "refusals-readback") refuse("TRANSACTION_READ_BUDGET_EXCEEDED");
+      },
+    });
+    assert.deepEqual([slow.done, slow.why], [0, [["not_read"]]]);
+
+    // Said again well after the delete, from an old mail. That one stays, and they are done.
+    await late("late-1", "e9", "contact", "co_old", after, "mail-page");
     await choice("profile-old", "late-1", after);
     assert.deepEqual(await scan(), {
       ...clean,
-      later: [refusal("contact", after), { kind: "saved-choice", source: null, at: after }],
+      later: [
+        refusal("contact", after, "mail-page"),
+        { kind: "saved-choice", source: null, at: after },
+      ],
     });
     // One from before is still one too many.
     await late("late-2", "e8", "contact", "co_old", before);
@@ -1782,7 +1837,7 @@ void test("the later scan finds a refusal that names them only by a number, and 
       await scan(),
       notDone(
         [refusal("contact", before)],
-        [refusal("contact", after), { kind: "saved-choice", source: null, at: after }],
+        [refusal("contact", after, "mail-page"), { kind: "saved-choice", source: null, at: after }],
       ),
     );
     await clear();
@@ -1802,5 +1857,71 @@ void test("the later scan finds a refusal that names them only by a number, and 
     );
     await late("late-3", "e9", "contact", "co_old", before);
     await late("late-4", "e9", "cio", "profile-theirs", before);
+    await choice("profile-theirs", "late-3", before);
     assert.deepEqual(await scan(), notDone([refusal("contact", before)]));
+    await clear();
+
+    // Each deleted row alone is enough to know a number. And without the exact time of the
+    // delete, nothing counts as said later.
+    const columns = await inventory(w.db);
+    const hmac = await suppressionHmac(HERE, key);
+    await late("late-1", "e9", "contact", "co_alone", after, "mail-page");
+    await late("late-2", "e8", "cio", "profile-alone", after, "mail-page");
+    const found = async (
+      table: string,
+      row: Record<string, string | null>,
+      committedAt: string | null = null,
+    ) =>
+      refusalsLeft({
+        db: w.db,
+        columns,
+        key,
+        marketingKey: MARKETING_KEY,
+        person: { id: "gone", hmac, changes: [deletedRow(table, row)] },
+        committedAt,
+        requestsEndAfterMs: 15 * 60000,
+        deadlineAt: performance.now() + 10000,
+      });
+    const contact = { left: [refusal("contact", after, "mail-page")], later: [] };
+    const profile = { left: [refusal("cio", after, "mail-page")], later: [] };
+    assert.deepEqual(
+      await found("egghead_User", { email: null, legacyContactId: "CO_Alone" }),
+      contact,
+    );
+    assert.deepEqual(
+      await found("egghead_MarketingOptOut", { kind: "contact", identifier: "co_alone" }),
+      contact,
+    );
+    assert.deepEqual(
+      await found("egghead_MarketingOptOut", { kind: "cio", identifier: "profile-alone" }),
+      profile,
+    );
+    assert.deepEqual(
+      await found("egghead_MarketingSavedChoice", { cioId: "profile-alone", refusalId: null }),
+      profile,
+    );
+    // A request from before the delete can still be under way for 15 minutes.
+    const linked = { kind: "contact", identifier: "co_alone" };
+    assert.deepEqual(
+      await found("egghead_MarketingOptOut", linked, "2098-12-31 23:45:00.000"),
+      contact,
+    );
+    assert.deepEqual(await found("egghead_MarketingOptOut", linked, "2098-12-31 23:44:59.999"), {
+      left: [],
+      later: contact.left,
+    });
+    // Without the list's key nobody can say that nothing is left.
+    await assert.rejects(
+      refusalsLeft({
+        db: w.db,
+        columns,
+        key,
+        marketingKey: undefined,
+        person: { id: "gone", hmac, changes: [] },
+        committedAt: null,
+        requestsEndAfterMs: 0,
+        deadlineAt: performance.now() + 10000,
+      }),
+      /MARKETING_LIST_UNAVAILABLE/,
+    );
   }));

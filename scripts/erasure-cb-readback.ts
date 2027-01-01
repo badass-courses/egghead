@@ -112,7 +112,7 @@ export async function finishReadback(input: {
   readBudget: number;
   laterScanMs?: number;
   beforeRead?: (
-    phase: "held-readback" | "deleted-readback" | "index-readback",
+    phase: "held-readback" | "deleted-readback" | "index-readback" | "refusals-readback",
     id: string,
     db: Db,
   ) => Promise<void>;
@@ -282,13 +282,15 @@ export async function finishReadback(input: {
   const refused = new Set<string>();
   await sequence(plan.deleted, async (person) => {
     try {
+      await input.beforeRead?.("refusals-readback", person.id, input.getDb());
+      const committedAt = committed.get(subjectOf(person)) ?? null;
       const { left, later } = await refusalsLeft({
         db: input.getDb(),
         columns,
         key,
         marketingKey: input.marketingKey,
         person,
-        committedAt: committed.get(subjectOf(person)) ?? null,
+        committedAt,
         requestsEndAfterMs: input.laterScanMs ?? LATER_SCAN_MS,
         deadlineAt: performance.now() + input.readBudget,
       });
@@ -298,6 +300,8 @@ export async function finishReadback(input: {
           event: "refusals_after_delete",
           prefix: person.hmac.slice(0, 16),
           subject: subjectOf(person),
+          // Without it nothing can be shown to be newer, so a new one is under `left` too.
+          deleteTimeKnown: committedAt !== null,
           left,
           later,
         });

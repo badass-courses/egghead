@@ -557,7 +557,8 @@ export type CliDependencies = {
       | "commit-check"
       | "held-readback"
       | "deleted-readback"
-      | "index-readback",
+      | "index-readback"
+      | "refusals-readback",
     id: string,
     db: Db,
   ) => Promise<void>;
