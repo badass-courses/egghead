@@ -264,6 +264,30 @@ for (const [name, sql] of Object.entries(LATE_ROWS))
         });
       }));
 
+void test("an invitation without a key seats nobody on a team whose owner was deleted", async () =>
+  fixture(async (f) => {
+    const inviteKey = "5d2b7c1e-0000-4000-8000-000000000001";
+    await seedEndedPlan(f);
+    await f.db.query(
+      `UPDATE egghead_Subscription SET fields = JSON_SET(fields, '$.membershipKind', 'team', '$.seats', 5, '$.membershipState.kind', 'team', '$.membershipState.seats', 5, '$.teamInviteKey', '${inviteKey}') WHERE id = 'local_saved'`,
+    );
+    await f.dry();
+    const apply = await f.applyArgs();
+    assert.equal(await runCli(apply.argv, f.env, { http, emit }), 0);
+    assert.equal(await usersNamed(f, "target"), 0);
+    await withSubscriptionWriter(f, {}, async (writer) => {
+      const accept = (key: string | null) => writer.accept("local_saved", key, "invited");
+      assert.equal(await accept(null), "not-found");
+      assert.equal(await accept(inviteKey), "not-found");
+      // Even if the row had its organization back and its plan ran, the key that stayed is enough.
+      await f.db.query(
+        "UPDATE egghead_Subscription SET organizationId = 'org_saved' WHERE id = 'local_saved'",
+      );
+      assert.equal(await accept(null), "not-found");
+      assert.equal(await accept(inviteKey), "assigned", "only the key was in the way");
+    });
+  }));
+
 void test("both subscription functions keep Inngest's retries", () => {
   for (const fn of [stripeCustomerSubscriptionUpdated, stripeSubscriptionCheckoutSessionComplete])
     assert.notEqual(fn.opts.retries, 0);

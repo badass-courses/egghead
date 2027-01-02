@@ -313,6 +313,7 @@ async function seedBuyer(input: {
 }
 
 const attemptToken = randomUUID();
+const inviteKey = "5d2b7c1e-0000-4000-8000-000000000001";
 const customerMarker = {
   egghead_owner: "cb",
   egghead_owner_timeline: "rails@0;cb@1764547200",
@@ -472,7 +473,6 @@ before(async () => {
     subscriptionFields: { ...fields("oddkey"), coupon: "FIXTURE" },
   });
   // Somebody who ran a team, alone in it now, and whose invitations had a key.
-  const inviteKey = "5d2b7c1e-0000-4000-8000-000000000001";
   await seedBuyer({
     id: "teamkey",
     subscriptionFields: { ...fields("teamkey"), membershipKind: "team", teamInviteKey: inviteKey },
@@ -1304,32 +1304,8 @@ void test("a subscription key outside the reviewed schema holds", async () => {
   assert.ok(oddkey.blockers.includes("unreviewed financial metadata: egghead_Subscription"));
 });
 
-void test("a team's invite key goes with its owner, and holds nobody up", async () => {
-  const plan = await capture();
-  const candidate = find(plan, "teamkey");
-  assert.equal(candidate.group, "delete");
-  assert.deepEqual(candidate.blockers, []);
-  const change = subscriptionChange(candidate);
-  assert.ok(change?.set && typeof change.set["fields"] === "string");
-  const expected = {
-    ...fields(ERASURE_SENTINEL_USER_ID),
-    membershipKind: "team",
-    membershipState: {
-      ...fields(ERASURE_SENTINEL_USER_ID).membershipState,
-      assignments: [],
-    },
-  };
-  assert.deepEqual(JSON.parse(change.set["fields"]), expected);
-  // Anything but a text in its place is read by a person first.
-  assert.ok(
-    find(plan, "teamkeyodd").blockers.includes(
-      "unreviewed financial metadata: egghead_Subscription",
-    ),
-  );
-  // And a team that still has members holds as before.
-  assert.ok(
-    find(plan, "teamkeyshared").blockers.includes("shared money ownership: egghead_Subscription"),
-  );
+/** Carry a plan out, read it back, and return the subscription's fields as stored. */
+async function applied(candidate: Candidate) {
   await db.beginTransaction();
   try {
     await sequence(candidate.changes, (entry) => mutate(db, entry));
@@ -1343,7 +1319,41 @@ void test("a team's invite key goes with its owner, and holds nobody up", async 
     `cb_sub_${candidate.hmac.slice(0, 12)}`,
   ]);
   assert.ok(stored && typeof stored["fields"] === "string");
-  assert.deepEqual(JSON.parse(stored["fields"]), expected);
+  return stored["fields"];
+}
+
+void test("a team's invite key stays as it is, and holds nobody up", async () => {
+  const plan = await capture();
+  const candidate = find(plan, "teamkey");
+  assert.equal(candidate.group, "delete");
+  assert.deepEqual(candidate.blockers, []);
+  const change = subscriptionChange(candidate);
+  assert.ok(change?.set && typeof change.set["fields"] === "string");
+  const expected = {
+    ...fields(ERASURE_SENTINEL_USER_ID),
+    membershipKind: "team",
+    membershipState: {
+      ...fields(ERASURE_SENTINEL_USER_ID).membershipState,
+      assignments: [],
+    },
+    teamInviteKey: inviteKey,
+  };
+  assert.deepEqual(JSON.parse(change.set["fields"]), expected);
+  // Anything else in its place is read by a person first.
+  assert.ok(
+    find(plan, "teamkeyodd").blockers.includes(
+      "unreviewed financial metadata: egghead_Subscription",
+    ),
+  );
+  // And a team that still has members holds as before.
+  assert.ok(
+    find(plan, "teamkeyshared").blockers.includes("shared money ownership: egghead_Subscription"),
+  );
+  const stored = await applied(candidate);
+  assert.deepEqual(JSON.parse(stored), expected);
+  assert.deepEqual(scrubSubscriptionFields(stored, "teamkey", ERASURE_SENTINEL_USER_ID), {
+    kind: "unchanged",
+  });
 });
 
 void test("what a team bought and a deleted customer's marker stay, and hold nobody up", async () => {
@@ -1352,7 +1362,7 @@ void test("what a team bought and a deleted customer's marker stay, and hold nob
   assert.deepEqual(candidate.blockers, []);
   const change = subscriptionChange(candidate);
   assert.ok(change?.set && typeof change.set["fields"] === "string");
-  assert.deepEqual(JSON.parse(change.set["fields"]), {
+  const expected = {
     ...fields(ERASURE_SENTINEL_USER_ID),
     membershipState: {
       ...fields(ERASURE_SENTINEL_USER_ID).membershipState,
@@ -1361,11 +1371,17 @@ void test("what a team bought and a deleted customer's marker stay, and hold nob
     teamCheckout: teamReceipt(),
     teamActivated: true,
     deletedStripeCustomerMarker: customerMarker,
+  };
+  assert.deepEqual(JSON.parse(change.set["fields"]), expected);
+  const stored = await applied(candidate);
+  assert.deepEqual(JSON.parse(stored), expected);
+  assert.deepEqual(scrubSubscriptionFields(stored, "bought", ERASURE_SENTINEL_USER_ID), {
+    kind: "unchanged",
   });
 });
 
 const marker = (value: unknown) => ({ [DELETED_CUSTOMER_MARKER_FIELD]: value });
-void test("a record of a purchase or a deleted customer in any other shape holds", () => {
+void test("anything kept whole holds in any other shape", () => {
   const scrub = (more: Record<string, unknown>) =>
     scrubSubscriptionFields(
       JSON.stringify({ ...fields("bought"), ...more }),
@@ -1381,6 +1397,10 @@ void test("a record of a purchase or a deleted customer in any other shape holds
     marker({}),
     marker({ egghead_owner: "rails" }),
     marker(customerMarker),
+    { teamInviteKey: inviteKey },
+    { membershipKind: "team" },
+    { membershipKind: undefined },
+    { membershipState: { ...fields("bought").membershipState, kind: "team" } },
   ])
     assert.equal(scrub(known), "scrubbed", JSON.stringify(known));
   for (const other of [
@@ -1399,6 +1419,16 @@ void test("a record of a purchase or a deleted customer in any other shape holds
     marker({ egghead_owner_timeline: "someone" }),
     marker({ egghead_owner_generation: "someone" }),
     marker(null),
+    { teamInviteKey: "someone@example.invalid" },
+    { teamInviteKey: null },
+    { membershipKind: "someone@example.invalid" },
+    { membershipKind: null },
+    {
+      membershipState: {
+        ...fields("bought").membershipState,
+        kind: "someone@example.invalid",
+      },
+    },
   ])
     assert.equal(scrub(other), "hold", JSON.stringify(other));
 });

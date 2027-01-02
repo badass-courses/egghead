@@ -17,14 +17,15 @@ import type { Cell } from "./erasure-cb-model";
 // identity keys, so without this every CourseBuilder subscriber held.
 //
 // The subject's ids go: owner ids become the erasure sentinel, and the
-// subject's own seat and retained entries are removed. So is a team's invite key:
-// it names nobody, and no invitation may outlive its owner. The plan shape (seats,
+// subject's own seat and retained entries are removed. The plan shape (seats,
 // kind, status, period, revision) stays as an accounting record. Any other
 // user's id holds as shared ownership, so a team with members is never
 // silently scrubbed, and any key outside this schema holds for review.
 //
-// Two records that name nobody stay whole, if they have exactly the shape known
-// here: what a team bought, and whose customer a deleted Stripe customer was.
+// Three things that name nobody stay whole, if they have exactly the shape known
+// here: what a team bought, whose customer a deleted Stripe customer was, and a
+// team's invite key. The key is random, and it has to stay: a team without one
+// takes the invitations made without one, so removing it would let those back in.
 // `handover` is left out on purpose. It names everybody who was on the team when it
 // moved, and it's the only way to give the team back. See the runbook.
 
@@ -59,6 +60,9 @@ const isCount = (value: unknown) => typeof value === "number" && Number.isFinite
 const isOptionalCount = (value: unknown) => value === undefined || isCount(value);
 const isNullableCount = (value: unknown) => value === null || isCount(value);
 const isId = (value: unknown): value is string => typeof value === "string" && value.length > 0;
+/** The kinds our code writes, in the fields and in `membershipState`. */
+const isKind = (value: unknown) =>
+  value === undefined || value === "individual" || value === "team";
 
 /** What a team bought: `receipt` in team-fulfillment.ts. Another version of it holds. */
 const teamReceipt = z.strictObject({
@@ -95,6 +99,7 @@ const deletedCustomer = z.strictObject({
     .optional(),
 });
 const KEPT = new Map<string, z.ZodType>([
+  [TEAM_INVITE_KEY_FIELD, z.uuid()],
   ["teamCheckout", teamReceipt],
   ["teamActivated", z.literal(true)],
   // The name is from deleted-customers.ts. Importing it would bring the writer's database along.
@@ -128,7 +133,7 @@ function membershipState(value: unknown, subject: string, sentinel: string): Jso
     "reduction",
   ]);
   expect(
-    (state["kind"] === undefined || typeof state["kind"] === "string") &&
+    isKind(state["kind"]) &&
       isOptionalCount(state["seats"]) &&
       (state["status"] === undefined || typeof state["status"] === "string") &&
       (state["currentPeriodEnd"] === undefined || isNullableCount(state["currentPeriodEnd"])),
@@ -155,12 +160,8 @@ function membershipState(value: unknown, subject: string, sentinel: string): Jso
             isCount(revision["observedAt"]) &&
             typeof revision["kind"] === "string",
         );
-        out[key] = {
-          id: String(revision["id"]),
-          createdAt: Number(revision["createdAt"]),
-          observedAt: Number(revision["observedAt"]),
-          kind: String(revision["kind"]),
-        };
+        // As stored: MySQL has its own order of keys, and another one would read as a change.
+        out[key] = z.json().parse(revision);
       }
     } else if (key === "reduction") {
       if (field === null) out[key] = null;
@@ -212,21 +213,16 @@ export function scrubSubscriptionFields(
       "seats",
       "membershipKind",
       "membershipState",
-      TEAM_INVITE_KEY_FIELD,
       ...KEPT.keys(),
     ]);
-    expect(
-      isOptionalCount(fields["seats"]) &&
-        (fields["membershipKind"] === undefined || typeof fields["membershipKind"] === "string"),
-    );
+    expect(isOptionalCount(fields["seats"]) && isKind(fields["membershipKind"]));
     const out: Record<string, Json> = {};
     for (const [key, field] of Object.entries(fields)) {
       const kept = KEPT.get(key);
       if (kept) {
         expect(kept.safeParse(field).success);
         out[key] = z.json().parse(field);
-      } else if (key === TEAM_INVITE_KEY_FIELD) expect(isId(field));
-      else if (key === "ownerId") out[key] = owner(field, subject, sentinel);
+      } else if (key === "ownerId") out[key] = owner(field, subject, sentinel);
       else if (key === "membershipState") out[key] = membershipState(field, subject, sentinel);
       else if (typeof field === "string" || typeof field === "number") out[key] = field;
       else throw new Hold(UNREVIEWED);
