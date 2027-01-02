@@ -4018,6 +4018,25 @@ describe("an old free account that comes back", () => {
     expect(inspect(logs)).not.toContain(OLD);
   });
 
+  it("the button switches a browser that's signed in to another account, and once used leaves it as it is", async () => {
+    oldAccounts();
+    await ask();
+    const form = button();
+    await memberFor(29.5);
+    const who = async () => (await request("session")).json();
+    const member = { user: { id: "existing", email: MEMBER } };
+    const old = { user: { id: "came-back", email: OLD } };
+    expect(await who()).toMatchObject(member);
+    expect(await press(form)).toBe(`${BASE}/lessons/intro?a=1`);
+    expect(await who()).toMatchObject(old);
+    // Used, from the member's browser once more.
+    await memberFor(29.5);
+    expect(await who()).toMatchObject(member);
+    expect(await press(form)).toBe(FAILED);
+    expect(await who()).toMatchObject(member);
+    assertPrivateLogs();
+  });
+
   it("off, everything is as it was: not one more read, no email, and a link already sent is dead", async () => {
     const old = oldAccounts();
     await ask();
