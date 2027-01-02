@@ -459,7 +459,7 @@ change DNS, grant team seats or replace imported subscription grants.
    Keep `EGGHEAD_RENEWAL_SEND_ENABLED` off until [separate approval](renewal/README.md#operator-activation-separately-approved).
    Stripe’s own upcoming-renewal email stays on when these notices start.
    Enabling them leaves checkout open.
-   Sync app `egghead-web` at `/api/inngest` and verify both
+   Sync app `egghead-web` with `scripts/inngest-sync.ts` and verify both
    `stripe-subscription-checkout-session-completed` and
    `egghead-stripe-customer-subscription-updated` on this exact deployment.
    Confirm their scoped triggers and delivery to each consumer. Verify

@@ -217,7 +217,7 @@ describe("server self-fetch under Vercel protection", () => {
 
   it("the cron Inngest refresh uses it", () => {
     expect(read("src/app/api/cron/route.ts")).toMatch(
-      /headers: selfFetchHeaders\(/,
+      /register\(url, key, selfFetchHeaders\(url\)\)/,
     );
   });
 });
