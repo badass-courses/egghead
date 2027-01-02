@@ -1042,7 +1042,15 @@ Money rows keep amounts, dates, status/refund state, product/seller attribution,
 - Seats, kind, status, period end, the Stripe revision event and the rest of `reduction` stay as the accounting record.
 - **Any other user's id holds** the subject as `shared money ownership: egghead_Subscription`, so a team owner with members is never silently scrubbed.
 - A team's invite key (`teamInviteKey`) goes.
+- What a team bought (`teamCheckout`, `teamActivated`) stays: the price, the seats, the country, the paid period and a hash. So does the ownership marker of a customer deleted in Stripe (`deletedStripeCustomerMarker`), which its late events still need. Neither names anybody, and another shape of either holds.
 - **Any key or shape outside that schema holds** as `unreviewed financial metadata: egghead_Subscription`.
+
+**A team that moved here from the old site holds on `handover`, and that's right.** The record names everybody who was on the team on the day it moved, and it's the only way to give the team back exactly as it was.
+
+- It also holds somebody who was on the team that day and left long ago.
+- **Nobody edits the record.** With one name taken out the team can't be given back, and a damaged record makes the site treat the team as not ours.
+- The release owner and Support look at the case together. Support answers the person while it waits.
+- The record can go as a whole once no team can move back to the old site any more. That's a change of its own. It never applies to a team that was given back.
 
 This applies on every path, Rails-erased pilot buyers included. Before it existed, every CourseBuilder-checkout subscriber held on these fields.
 

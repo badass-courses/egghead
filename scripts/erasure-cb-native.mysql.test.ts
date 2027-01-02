@@ -57,6 +57,9 @@ import {
   type Db,
 } from "./erasure-cb-store";
 import type { LegacyIndexAccess } from "./erasure-cb-legacy-index";
+import { scrubSubscriptionFields } from "./erasure-cb-subscription-fields";
+import { DELETED_CUSTOMER_MARKER_FIELD } from "../apps/web/src/subscriptions/deleted-customers";
+import type { VerifiedTeam } from "../apps/web/src/subscriptions/team-fulfillment";
 
 const key = "synthetic-native-fixture-key-not-a-credential";
 const asOf = Date.parse("2026-12-02T12:00:00Z");
@@ -220,7 +223,7 @@ async function seedBuyer(input: {
   id: string;
   source?: string;
   status?: string;
-  subscriptionFields?: SubscriptionFields & { coupon?: string; teamInviteKey?: unknown };
+  subscriptionFields?: SubscriptionFields & Record<string, unknown>;
   legacyRailsUserId?: string;
   facts?: RailsFacts;
   request?: boolean;
@@ -310,6 +313,26 @@ async function seedBuyer(input: {
 }
 
 const attemptToken = randomUUID();
+const customerMarker = {
+  egghead_owner: "cb",
+  egghead_owner_timeline: "rails@0;cb@1764547200",
+  egghead_owner_generation: "2",
+};
+/** The receipt CourseBuilder's checkout keeps of a team purchase. */
+function teamReceipt(): VerifiedTeam["receipt"] {
+  const quote = quoteTeam(
+    { interval: "annual", quantity: 5 },
+    { mode: "test", pinnedPrice: "price_annual", country: "US" },
+  );
+  assert.ok(quote);
+  return {
+    version: 1,
+    paidThrough: 1767225600,
+    origin: "signed",
+    attempt: "a".repeat(64),
+    quote,
+  };
+}
 /** A session, a versioned pending payment, its organization mirror and a sign-in link. */
 async function seedNativeLife(id: string, hmac: string) {
   await insert("Session", {
@@ -464,6 +487,37 @@ before(async () => {
   await seedBuyer({
     id: "teamkeyshared",
     subscriptionFields: { ...fields("teamkeyshared", ["member"]), teamInviteKey: inviteKey },
+  });
+  // Somebody who bought a team, and whose Stripe customer is deleted.
+  await seedBuyer({
+    id: "bought",
+    subscriptionFields: {
+      ...fields("bought"),
+      teamCheckout: teamReceipt(),
+      teamActivated: true,
+      [DELETED_CUSTOMER_MARKER_FIELD]: customerMarker,
+    },
+  });
+  // A team that moved here, and somebody who had a seat that day and left since.
+  await seedBuyer({ id: "hadseat" });
+  await seedBuyer({
+    id: "handedover",
+    subscriptionFields: {
+      ...fields("handedover"),
+      handover: {
+        state: "adopted",
+        source: "rails_account_subscription",
+        sourceId: "1",
+        organizationId: "org-fixture",
+        adoptedAt: 1764547200000,
+        releasedAt: null,
+        closedGrants: [
+          { id: "grant-org", userId: null },
+          { id: "grant-seat", userId: "hadseat" },
+        ],
+        clearedMemberships: [],
+      },
+    },
   });
   await seedBuyer({ id: "live", status: "active" });
   // Paused is resumable (Macroscope M4).
@@ -1290,6 +1344,72 @@ void test("a team's invite key goes with its owner, and holds nobody up", async 
   ]);
   assert.ok(stored && typeof stored["fields"] === "string");
   assert.deepEqual(JSON.parse(stored["fields"]), expected);
+});
+
+void test("what a team bought and a deleted customer's marker stay, and hold nobody up", async () => {
+  const candidate = find(await capture(), "bought");
+  assert.equal(candidate.group, "delete");
+  assert.deepEqual(candidate.blockers, []);
+  const change = subscriptionChange(candidate);
+  assert.ok(change?.set && typeof change.set["fields"] === "string");
+  assert.deepEqual(JSON.parse(change.set["fields"]), {
+    ...fields(ERASURE_SENTINEL_USER_ID),
+    membershipState: {
+      ...fields(ERASURE_SENTINEL_USER_ID).membershipState,
+      assignments: [],
+    },
+    teamCheckout: teamReceipt(),
+    teamActivated: true,
+    deletedStripeCustomerMarker: customerMarker,
+  });
+});
+
+const marker = (value: unknown) => ({ [DELETED_CUSTOMER_MARKER_FIELD]: value });
+void test("a record of a purchase or a deleted customer in any other shape holds", () => {
+  const scrub = (more: Record<string, unknown>) =>
+    scrubSubscriptionFields(
+      JSON.stringify({ ...fields("bought"), ...more }),
+      "bought",
+      ERASURE_SENTINEL_USER_ID,
+    ).kind;
+  const receipt = teamReceipt();
+  // The same call lets every known shape through.
+  for (const known of [
+    { teamCheckout: receipt, teamActivated: true },
+    { teamCheckout: { ...receipt, origin: "guest" } },
+    { teamCheckout: { ...receipt, quote: { ...receipt.quote, mode: "live" } } },
+    marker({}),
+    marker({ egghead_owner: "rails" }),
+    marker(customerMarker),
+  ])
+    assert.equal(scrub(known), "scrubbed", JSON.stringify(known));
+  for (const other of [
+    { teamCheckout: { ...receipt, version: 2 } },
+    { teamCheckout: { ...receipt, email: "someone@example.invalid" } },
+    { teamCheckout: { ...receipt, attempt: "someone" } },
+    { teamCheckout: { ...receipt, origin: "someone" } },
+    { teamCheckout: { ...receipt, quote: { ...receipt.quote, version: 2 } } },
+    { teamCheckout: { ...receipt, quote: { ...receipt.quote, note: "more" } } },
+    { teamCheckout: { ...receipt, quote: { ...receipt.quote, country: "Someone" } } },
+    { teamCheckout: null },
+    { teamActivated: false },
+    { teamActivated: "true" },
+    marker({ ...customerMarker, email: "someone@example.invalid" }),
+    marker({ egghead_owner: "someone" }),
+    marker({ egghead_owner_timeline: "someone" }),
+    marker({ egghead_owner_generation: "someone" }),
+    marker(null),
+  ])
+    assert.equal(scrub(other), "hold", JSON.stringify(other));
+});
+
+void test("a team that moved here holds its owner, and somebody who had a seat that day", async () => {
+  const plan = await capture();
+  for (const id of ["handedover", "hadseat"])
+    assert.ok(
+      find(plan, id).blockers.includes("unreviewed financial metadata: egghead_Subscription"),
+      id,
+    );
 });
 
 void test("a signed-in pilot buyer on the Rails path is scrubbed the same way, reduction included, and reads back", async () => {
