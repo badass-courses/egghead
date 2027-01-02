@@ -272,8 +272,10 @@ it("an answer from before the page was left doesn't count", async () => {
   header();
   request.mockResolvedValueOnce(nobody());
   shown(true);
-  header();
+  // It comes before the header is drawn again.
   early?.(member());
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  expect(header()).toEqual(UNKNOWN);
   await new Promise((resolve) => setTimeout(resolve, 5));
   expect(header()).toEqual(SIGNED_OUT);
 });
