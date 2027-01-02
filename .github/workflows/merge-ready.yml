@@ -180,6 +180,7 @@ jobs:
               ".github/workflows/merge-ready.yml")"
             echo "inngest-sync=$(changed \
               "scripts/inngest-sync*" \
+              "packages/core/src/job-registration.ts" \
               ".github/workflows/inngest-sync.yml" \
               ".github/workflows/merge-ready.yml")"
             echo "web-build=$(changed \

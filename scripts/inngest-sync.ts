@@ -1,38 +1,40 @@
 /**
- * Sync an app's Inngest functions after a production deploy.
+ * Sync an app's Inngest functions by hand, for example right after a production
+ * deploy. The builder's `/api/cron` does the same for both apps every 5 minutes.
  *
  * Inngest learns about new or changed functions only when an app is synced:
  * a `PUT` to its serve route. The serve handler (inngest 3.54.2,
  * `InngestCommHandler`, out-of-band sync) then registers with Inngest Cloud,
  * signed with the app's own signing key, and answers `{ message, modified }`.
- * The caller needs no secret.
  *
- * The handler registers the URL the PUT arrived on, so each app is synced at a
- * fixed production origin from the table below, never at a deployment URL
- * taken from an event payload. A deployment URL would re-point the app at one
- * immutable build. `egghead.io` must not appear here while it serves
- * egghead-next: that is a different Inngest app.
+ * Each app is synced at its fixed production origin from the table below and
+ * registers that same address. The website's is its own project address, not
+ * egghead.io. Both are also in `packages/core/src/job-registration.ts`; the test
+ * compares them.
+ *
+ * `EGGHEAD_JOB_SYNC_SECRET` (64 hex characters) goes along in a header, so that our
+ * own syncs can be told apart. Without it the sync still runs, with a warning.
  *
  * Run with plain Node 24 (type stripping), no install needed:
  *
- *   node scripts/inngest-sync.ts --project egghead-web
- *   node scripts/inngest-sync.ts --github-event        # reads GITHUB_EVENT_NAME / GITHUB_EVENT_PATH
+ *   EGGHEAD_JOB_SYNC_SECRET=… node scripts/inngest-sync.ts --project egghead-web
+ *   … --project egghead-web --project course-builder-egghead
  *
  * Success is HTTP 200 with `message: "Successfully registered"`. `modified` is
  * logged but means nothing for drift: Inngest answered `modified: true` to two
  * back-to-back syncs of an unchanged egghead-web on 2026-12-16.
  *
  * Output is the status code and the `message` field only. Response bodies can
- * carry configuration, so nothing else is printed.
+ * carry configuration, so nothing else is printed. A message that quotes our
+ * header or its value isn't printed either.
  */
-import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
 /** Vercel project name → production origin. Both serve Inngest at `/api/inngest`. */
 export const INNGEST_APPS = {
-  // apps/web: `serve(inngestConfig)`, no serveHost/servePath. The project's only domain.
+  // apps/web.
   "egghead-web": "https://egghead-web.vercel.app",
-  // apps/builder-egghead: same, and its `/api/cron` already self-syncs at COURSEBUILDER_URL.
+  // apps/builder-egghead.
   "course-builder-egghead": "https://builder.egghead.io",
 } as const;
 
@@ -40,6 +42,15 @@ export type InngestProject = keyof typeof INNGEST_APPS;
 
 export const SERVE_PATH = "/api/inngest";
 export const REGISTERED_MESSAGE = "Successfully registered";
+
+export const SYNC_HEADER = "x-egghead-job-sync";
+export const SYNC_SETTING = "EGGHEAD_JOB_SYNC_SECRET";
+
+/** Undefined when missing or malformed. Never print the value. */
+export function syncKey(env: Record<string, string | undefined>): string | undefined {
+  const value = env[SYNC_SETTING]?.trim();
+  return value && /^[0-9a-f]{64}$/i.test(value) ? value : undefined;
+}
 
 export function isInngestProject(value: unknown): value is InngestProject {
   return typeof value === "string" && Object.hasOwn(INNGEST_APPS, value);
@@ -77,8 +88,15 @@ function retryableStatus(status: number): boolean {
   return status >= 500 || status === 429 || status === 408;
 }
 
+/** Whether a text gives away our header, its value or a part of the value. */
+function quotesOurHeader(text: string, key: string | undefined): boolean {
+  const lower = text.toLowerCase();
+  if (lower.includes(SYNC_HEADER)) return true;
+  return key !== undefined && lower.includes(key.toLowerCase().slice(0, 8));
+}
+
 /** Read the SDK's `{ message, modified }` answer. Anything else is a failure. */
-export function interpretResponse(status: number, bodyText: string): SyncResult {
+export function interpretResponse(status: number, bodyText: string, key?: string): SyncResult {
   let message = "";
   let modified: unknown;
   try {
@@ -93,6 +111,7 @@ export function interpretResponse(status: number, bodyText: string): SyncResult 
   if (status === 200 && message === REGISTERED_MESSAGE && typeof modified === "boolean") {
     return { kind: "registered", status, message, modified };
   }
+  if (quotesOurHeader(message, key)) message = "(message withheld: it quotes our request)";
   return {
     kind: "failed",
     status,
@@ -105,6 +124,7 @@ export type SyncDeps = {
   readonly fetch: typeof fetch;
   readonly sleep: (ms: number) => Promise<void>;
   readonly log: (line: string) => void;
+  readonly key?: string | undefined;
 };
 
 export const DEFAULT_BACKOFF_MS = [5_000, 15_000, 45_000] as const;
@@ -122,11 +142,14 @@ export async function syncApp(
     try {
       const response = await deps.fetch(url, {
         method: "PUT",
-        headers: { "user-agent": "egghead-inngest-sync (GitHub Actions)" },
+        headers: {
+          "user-agent": "egghead-inngest-sync",
+          ...(deps.key ? { [SYNC_HEADER]: deps.key } : {}),
+        },
         redirect: "manual",
         signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       });
-      return interpretResponse(response.status, await response.text());
+      return interpretResponse(response.status, await response.text(), deps.key);
     } catch (error) {
       const name = error instanceof Error ? error.name : "Error";
       return {
@@ -152,142 +175,40 @@ export async function syncApp(
   return attempt(1);
 }
 
-/** A GitHub event, as far as this script reads it. */
-export type GithubEvent = { readonly name: string; readonly payload: unknown };
-
-function field(value: unknown, ...path: string[]): unknown {
-  let current = value;
-  for (const key of path) {
-    if (!isRecord(current) || !Object.hasOwn(current, key)) return undefined;
-    current = current[key];
-  }
-  return current;
-}
-
-/**
- * The builder's GitHub deployment environment, read back from real Vercel
- * deployments in this repo. The separator is an en dash (U+2013), not a hyphen;
- * the workflow's `if:` gate must use the same string.
- */
-export const BUILDER_DEPLOYMENT_ENVIRONMENT = "Production \u2013 course-builder-egghead";
-
-/** What a GitHub event asks for: one app to sync, or nothing and why. */
-export type Resolution =
-  | { readonly kind: "sync"; readonly project: InngestProject }
-  | { readonly kind: "ignored"; readonly reason: string };
-
-/** Show an event value in a reason: quoted, one line, short. */
-function shown(value: unknown): string {
-  return typeof value === "string" ? oneLine(JSON.stringify(value)) : `(${typeof value})`;
-}
-
-const ignored = (reason: string): Resolution => ({ kind: "ignored", reason });
-
-/**
- * Which app, if any, a GitHub event asks us to sync. Preview, beta and unknown
- * projects are ignored, with the reason.
- *
- * - `repository_dispatch` from Vercel (`vercel.deployment.success` or
- *   `.promoted`): `client_payload.environment` must be `production` and
- *   `client_payload.project.name` a project in the table.
- * - `deployment_status` (Vercel's GitHub Deployments; only the builder emits
- *   them in this repo): state `success` on exactly `BUILDER_DEPLOYMENT_ENVIRONMENT`.
- */
-export function resolveEvent(event: GithubEvent): Resolution {
-  if (event.name === "repository_dispatch") {
-    const action = field(event.payload, "action");
-    if (action !== "vercel.deployment.success" && action !== "vercel.deployment.promoted") {
-      return ignored(`dispatch type ${shown(action)} is not a Vercel success or promote`);
-    }
-    const environment = field(event.payload, "client_payload", "environment");
-    if (environment !== "production") {
-      return ignored(`Vercel environment ${shown(environment)} is not production`);
-    }
-    const project = field(event.payload, "client_payload", "project", "name");
-    return isInngestProject(project)
-      ? { kind: "sync", project }
-      : ignored(`Vercel project ${shown(project)} has no Inngest app here`);
-  }
-  if (event.name === "deployment_status") {
-    const state = field(event.payload, "deployment_status", "state");
-    if (state !== "success") return ignored(`deployment state ${shown(state)} is not success`);
-    const environment = field(event.payload, "deployment", "environment");
-    return environment === BUILDER_DEPLOYMENT_ENVIRONMENT
-      ? { kind: "sync", project: "course-builder-egghead" }
-      : ignored(
-          `deployment environment ${shown(environment)} is not ${JSON.stringify(BUILDER_DEPLOYMENT_ENVIRONMENT)}`,
-        );
-  }
-  return ignored(`event ${shown(event.name)} is not a deploy event`);
-}
-
-type Cli = { readonly projects: InngestProject[]; readonly ignoredReason?: string };
-
-function parseCli(argv: readonly string[], env: NodeJS.ProcessEnv): Cli | string {
+function parseCli(argv: readonly string[]): InngestProject[] | string {
   const projects: InngestProject[] = [];
-  let fromEvent = false;
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (arg === "--github-event") fromEvent = true;
-    else if (arg === "--project") {
-      const value = argv[i + 1];
-      i += 1;
-      if (!isInngestProject(value)) {
-        return `unknown --project ${JSON.stringify(value)}; expected one of ${Object.keys(INNGEST_APPS).join(", ")}`;
-      }
-      projects.push(value);
-    } else return `unknown argument ${JSON.stringify(arg)}`;
+  for (let i = 0; i < argv.length; i += 2) {
+    const value = argv[i + 1];
+    if (argv[i] !== "--project") return `unknown argument ${JSON.stringify(argv[i])}`;
+    if (!isInngestProject(value)) {
+      return `unknown --project ${JSON.stringify(value)}; expected one of ${Object.keys(INNGEST_APPS).join(", ")}`;
+    }
+    projects.push(value);
   }
-  if (fromEvent) {
-    const name = env["GITHUB_EVENT_NAME"];
-    const path = env["GITHUB_EVENT_PATH"];
-    if (!name || !path) return "--github-event needs GITHUB_EVENT_NAME and GITHUB_EVENT_PATH";
-    const payload: unknown = JSON.parse(readFileSync(path, "utf8"));
-    const resolution = resolveEvent({ name, payload });
-    if (resolution.kind === "ignored") return { projects, ignoredReason: resolution.reason };
-    projects.push(resolution.project);
-  } else if (projects.length === 0) {
-    return "pass --project <name> or --github-event";
-  }
-  return { projects };
+  return projects.length > 0 ? projects : "pass --project <name>, once for each app";
 }
 
 async function main(): Promise<number> {
-  const cli = parseCli(process.argv.slice(2), process.env);
-  if (typeof cli === "string") {
-    console.error(`::error title=inngest sync::${cli}`);
+  const projects = parseCli(process.argv.slice(2));
+  if (typeof projects === "string") {
+    console.error(projects);
     return 2;
   }
-  if (cli.projects.length === 0) {
-    // A green run with no PUT must say why, so a mislabelled event is visible.
-    console.log(
-      `::notice title=Inngest sync skipped::ignored: ${cli.ignoredReason ?? "no app to sync"}`,
-    );
-    return 0;
+  const key = syncKey(process.env);
+  if (!key) {
+    console.error(`${SYNC_SETTING} is missing or not 64 hex characters. Syncing without it.`);
   }
   const deps: SyncDeps = {
     fetch,
+    key,
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     log: (line) => console.log(line),
   };
-  const results = await Promise.all(
-    cli.projects.map(async (project) => ({ project, result: await syncApp(project, deps) })),
-  );
-  let exitCode = 0;
-  for (const { project, result } of results) {
-    if (result.kind === "failed") {
-      console.error(
-        `::error title=Inngest sync failed (${project})::${syncUrl(project)} answered status=${result.status ?? "none"} message=${JSON.stringify(result.message)}. ` +
-          "Inngest may not know this deploy's functions. Re-run this job, or sync the app in the Inngest dashboard.",
-      );
-      exitCode = 1;
-    } else {
-      console.log(
-        `::notice title=Inngest synced (${project})::${result.message}; modified=${result.modified}`,
-      );
-    }
-  }
-  return exitCode;
+  const results = await Promise.all(projects.map((project) => syncApp(project, deps)));
+  const failed = projects.filter((_project, index) => results[index]?.kind !== "registered");
+  if (failed.length === 0) return 0;
+  console.error(`Not registered: ${failed.join(", ")}. Inngest may not know its current jobs.`);
+  return 1;
 }
 
 const entry = process.argv[1];
