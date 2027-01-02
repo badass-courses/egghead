@@ -146,7 +146,7 @@ export function SiteFooter() {
         </div>
 
         <div className="flex flex-wrap items-center gap-x-5 gap-y-3 border-t border-border-soft bg-well-grad px-8 py-4 md:px-10">
-          <span className="text-xs font-bold text-muted-foreground">© 2013–2026 egghead.io</span>
+          <span className="text-xs font-bold text-muted-foreground">© 2013–2027 egghead.io</span>
           <span className="rotate-[-1deg] font-hand text-lg text-muted-foreground/80">
             the egg does not crack 🥚
           </span>

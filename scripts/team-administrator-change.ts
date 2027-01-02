@@ -5,12 +5,13 @@
 // Order of an apply, so a stop anywhere can be finished by running it again:
 //   1. The private receipt, before anything changes.
 //   2. One database transaction: lock the plan row, judge everything again, and
-//      move every record that names the administrator. From here the old one is
-//      out, and any Stripe event keeps the new one: the writer finds the row by
+//      move every record that names the administrator, with a new invite key.
+//      From here the old one is out, and any Stripe event keeps the new one: the writer finds the row by
 //      plan and customer, and takes the administrator from the row.
 //   3. Stripe, each value read back: the customer's address, so the old
 //      administrator can buy a plan of their own again, and their id where one
 //      is, so the new one can open billing.
+import { randomUUID } from "node:crypto";
 import { lstat } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -29,7 +30,11 @@ import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
 import { subscriptionStateSchema } from "../apps/web/src/subscriptions/lifecycle";
 import { customersReached } from "../apps/web/src/subscriptions/pilot";
 import { renewalRecipient } from "../apps/web/src/subscriptions/renewal/recipient";
-import { handoverState, isTeamSubscription } from "../apps/web/src/subscriptions/team-contracts";
+import {
+  handoverState,
+  isTeamSubscription,
+  TEAM_INVITE_KEY_FIELD,
+} from "../apps/web/src/subscriptions/team-contracts";
 import { readPaidPrivate, writeBridgePrivate } from "./access-bridge-private";
 import { connectFromEnvironment, type ChangeDeps } from "./member-email-change";
 import { EmailChangeRefused } from "./member-email-change-model";
@@ -393,9 +398,10 @@ async function moveTeam(
     const facts = { move, team, stripe, refusals };
     if (planText(draft(deps, request, receipt, facts, plan.createdAt)) !== planText(plan))
       refuse("PLAN_MISMATCH");
+    // With a new invite key: the person who ran the team until now knows its link.
     await db.query(
-      "UPDATE egghead_Subscription SET fields = JSON_SET(fields, '$.ownerId', ?, '$.membershipState.ownerId', ?) WHERE id = ?",
-      [move.to, move.to, request.subscriptionId],
+      `UPDATE egghead_Subscription SET fields = JSON_SET(fields, '$.ownerId', ?, '$.membershipState.ownerId', ?, '$.${TEAM_INVITE_KEY_FIELD}', ?) WHERE id = ?`,
+      [move.to, move.to, randomUUID(), request.subscriptionId],
     );
     await db.query("UPDATE egghead_MerchantCustomer SET userId = ? WHERE id = ?", [
       move.to,

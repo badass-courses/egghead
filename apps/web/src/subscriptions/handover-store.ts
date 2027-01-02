@@ -33,7 +33,7 @@
 // Production carries these keys (apps/builder-egghead/test/fixtures/live-schema.sql,
 // the 2026-12-10 schema readback).
 
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
@@ -77,7 +77,7 @@ import {
   type ReconcileOwnership,
   type Transaction,
 } from "./store";
-import { handoverRecordSchema, MAX_TEAM_SEATS } from "./team-contracts";
+import { handoverRecordSchema, MAX_TEAM_SEATS, TEAM_INVITE_KEY_FIELD } from "./team-contracts";
 import { getHandoverDatabase } from "./database";
 import { assertMembershipWritesAllowed, assertTeamWritesAllowed } from "./write-policy";
 
@@ -672,10 +672,15 @@ export function createHandoverStore(database: Database, clock: () => number = Da
               createdAt: date,
             });
           if (existing)
-            // A second adoption after a handback: the same rows, a fresh roster.
+            // A second adoption after a handback: the same rows, a fresh roster, and a new
+            // invite key, because somebody may have left in Rails meanwhile.
             await transaction
               .update(subscription)
-              .set({ organizationId: plan.organizationId, status: plan.state.status, fields })
+              .set({
+                organizationId: plan.organizationId,
+                status: plan.state.status,
+                fields: { ...fields, [TEAM_INVITE_KEY_FIELD]: randomUUID() },
+              })
               .where(eq(subscription.id, existing.subscriptionId));
           else {
             await transaction.insert(merchantSubscription).values({

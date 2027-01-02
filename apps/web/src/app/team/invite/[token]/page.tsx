@@ -181,7 +181,9 @@ async function TeamInviteContent({
   if (inviteDetails && !alreadyClaimed && inviteDetails.inviteKey !== payload.key)
     return <InviteUnavailable />;
 
-  if (status === "paused" || (inviteDetails?.inviteState === "paused" && !alreadyClaimed)) {
+  // The address may still say paused or claimed from an earlier try. Only the team's state now
+  // counts, so that trying again later works.
+  if (inviteDetails?.inviteState === "paused" && !alreadyClaimed) {
     return (
       <InviteMessage
         description="This team's seats are paused until the team owner sorts out billing or chooses who keeps a seat. Try this invitation again once the team is active. If it no longer works, the team owner can send you a new one."
@@ -192,7 +194,7 @@ async function TeamInviteContent({
     );
   }
 
-  if (status === "claimed" || inviteDetails?.inviteState === "full" || alreadyClaimed) {
+  if (inviteDetails?.inviteState === "full" || alreadyClaimed) {
     return (
       <InviteMessage
         description="This team seat has already been claimed. Reach out to the team owner for a new invitation."
@@ -294,12 +296,22 @@ async function TeamInviteContent({
             </Button>
           </form>
         ) : (
-          <Link
-            className="press inline-flex items-center justify-center rounded-xl border border-yolk-shadow/40 bg-yolk-grad px-7 pt-[15px] pb-[13px] font-extrabold text-yolk-foreground shadow-btn hover:shadow-btn-hover"
-            href={`/login?${callbackParams.toString()}`}
-          >
-            Sign in to accept
-          </Link>
+          <div className="grid gap-3">
+            <Link
+              className="press inline-flex items-center justify-center rounded-xl border border-yolk-shadow/40 bg-yolk-grad px-7 pt-[15px] pb-[13px] font-extrabold text-yolk-foreground shadow-btn hover:shadow-btn-hover"
+              href={`/login?${callbackParams.toString()}`}
+            >
+              Sign in to accept
+            </Link>
+            {payload.email === undefined ? (
+              <p className="text-pretty text-center text-sm font-semibold text-muted-foreground">
+                You need an egghead account to use this link.
+                {teamInviteSignInAvailable()
+                  ? " No account yet? Ask the team owner to invite your email address."
+                  : null}
+              </p>
+            ) : null}
+          </div>
         )}
 
         {!writesAllowed ? (

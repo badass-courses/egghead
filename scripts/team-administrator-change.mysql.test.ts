@@ -25,6 +25,7 @@ import { mapInOrder } from "../apps/web/src/subscriptions/grants/in-order";
 import type { SubscriptionSnapshot } from "../apps/web/src/subscriptions/lifecycle";
 import { billingOverlap, membershipPortal } from "../apps/web/src/subscriptions/pilot";
 import { renewalRecipient } from "../apps/web/src/subscriptions/renewal/recipient";
+import { teamInviteKey } from "../apps/web/src/subscriptions/team-contracts";
 import { fixtureStatements } from "./fixtures/erasure-cb/schema";
 import type { ChangeDeps } from "./member-email-change";
 import { privateScratchRoot } from "./private-scratch";
@@ -441,6 +442,12 @@ async function administrators(team: Team) {
     ...flagged.map((row) => row["userId"]),
   ];
 }
+async function inviteKey(team: Team) {
+  const [row] = await readRows("SELECT fields FROM egghead_Subscription WHERE id = ?", [
+    team.subscriptionId,
+  ]);
+  return teamInviteKey(row?.["fields"]);
+}
 const everywhere = (team: Team, who: Person) =>
   Array.from({ length: team.origin === "moved" ? 4 : 3 }, () => who.userId);
 async function storedState(team: Team) {
@@ -632,6 +639,7 @@ for (const origin of ["signed", "guest", "moved"] as const)
     // Someone who had no id in Stripe doesn't get one.
     assert.equal(run.dry["stripeIdMoves"], origin === "signed");
     assert.deepEqual(await administrators(team), everywhere(team, old), "a dry run writes nothing");
+    assert.equal(await inviteKey(team), null);
     assert.deepEqual(fake.state.writes, []);
     // The private plan shows both sides, for the person who approves it.
     const { customer, subscription } = z
@@ -677,8 +685,15 @@ for (const origin of ["signed", "guest", "moved"] as const)
 
     // Running it again changes nothing.
     const writes = fake.state.writes.length;
+    const made = await inviteKey(team);
     assert.deepEqual((await run.apply()).stripeChanged, []);
     assert.equal(fake.state.writes.length, writes);
+    assert.equal(await inviteKey(team), made);
+
+    // The old administrator's invite link is no longer the team's, and a second run left it.
+    const key = await inviteKey(team);
+    assert.ok(key);
+    assert.equal((await getOwnedTeamSubscription(next.userId))?.inviteKey, key);
 
     // The new administrator can take the old one's seat.
     const gone = await store.removeSeat({
@@ -1737,6 +1752,7 @@ for (const origin of ["signed", "guest", "moved"] as const)
     const undo = await change(fake, team, { undo: run.receipt });
     assert.deepEqual(undo.dry.refusals, []);
     assert.equal(undo.dry["undo"], true);
+    const changedKey = await inviteKey(team);
     assert.deepEqual(await administrators(team), everywhere(team, team.next));
     assert.equal((await undo.apply()).state, "undone");
     assert.deepEqual(await administrators(team), everywhere(team, team.old));
@@ -1745,7 +1761,11 @@ for (const origin of ["signed", "guest", "moved"] as const)
       (await renewalRecipient(db, team.stripeId, team.customerId))?.userId,
       team.old.userId,
     );
+    const key = await inviteKey(team);
+    assert.ok(key);
+    assert.notEqual(key, changedKey);
     assert.deepEqual((await undo.apply()).stripeChanged, []);
+    assert.equal(await inviteKey(team), key);
   });
 
 void test("an undo runs for a change that stopped, and for someone who never had a seat", async () => {

@@ -55,6 +55,7 @@ const { SubscriptionDataError, reportSubscriptionAlert } =
   await import("../apps/web/src/subscriptions/alerts");
 const { ACCESS_ENTITLEMENT_ROWS_SQL } = await import("../apps/web/src/access/evaluate");
 const { mapInOrder } = await import("../apps/web/src/subscriptions/grants/in-order");
+const { teamInviteKey } = await import("../apps/web/src/subscriptions/team-contracts");
 const lifecycle = await import("../apps/web/src/subscriptions/lifecycle");
 const { sweepOverCapacity } = await import("../apps/web/src/subscriptions/over-capacity-sweep");
 const {
@@ -755,6 +756,14 @@ await test("a handback restores exactly what adoption recorded, drift included, 
   const adopted = await adopt(team);
   assert.equal(adopted.status, "adopted");
   if (adopted.status !== "adopted") return;
+  const inviteKey = async () => {
+    const [row] = await rows("SELECT fields FROM egghead_Subscription WHERE id = ?", [
+      adopted.subscriptionId,
+    ]);
+    return teamInviteKey(row?.["fields"]);
+  };
+  // Nobody was invited here before the first handover.
+  assert.equal(await inviteKey(), null);
   const newcomer = `${RUN}-newcomer`;
   await pool.query("INSERT INTO egghead_User (id, email) VALUES (?, ?)", [
     newcomer,
@@ -812,13 +821,17 @@ await test("a handback restores exactly what adoption recorded, drift included, 
   assert.deepEqual(await release(team), { status: "already-released" });
   assert.deepEqual(changed(settled, await dump()), []);
 
-  // A second handover adopts the Rails roster as it now stands.
+  // A second handover adopts the Rails roster as it now stands, and earlier invitations end.
+  const firstTime = await inviteKey();
   assert.deepEqual(rowOf(await adopt(team)), {
     status: "adopted",
     subscriptionId: adopted.subscriptionId,
   });
   assert.deepEqual(await courseBuilderGrants(team), sorted([owner, a, b]));
   assert.deepEqual(await liveImported(team), []);
+  assert.ok(firstTime);
+  assert.match((await inviteKey()) ?? "", /^[0-9a-f-]{36}$/);
+  assert.notEqual(await inviteKey(), firstTime);
 });
 
 await test("a handback holds, writing nothing, without a fresh period end or when a recorded row moved", async () => {

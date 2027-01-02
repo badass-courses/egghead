@@ -28,6 +28,7 @@ import { TeamAccess } from "./team-access";
 import { teamPortal, refreshTeamBilling } from "../../subscriptions/team-portal";
 import { LearningRecords } from "./learning-records";
 import { TeamLearning } from "./learning";
+import { teamInviteSignInAvailable } from "../../subscriptions/team-invite-link";
 import { TeamInviteLink } from "./team-invite-link";
 
 // Server Actions inherit their page duration, including after() work.
@@ -404,6 +405,7 @@ async function TeamContent({ searchParams }: { searchParams: Promise<TeamSearchP
                   </p>
                   <TeamInviteLink
                     disabled={!writesAllowed || failed || team.availableSeats === 0}
+                    emailMakesAccount={teamInviteSignInAvailable()}
                     url={new URL(
                       `/team/invite/${createTeamInviteToken(team.id, team.inviteKey)}`,
                       getSiteUrl(),
