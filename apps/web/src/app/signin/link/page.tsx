@@ -1,6 +1,7 @@
 import { PendingAction } from "../../loading-states";
 import { Suspense } from "react";
 import { Container } from "@egghead/ui/container";
+import { getCurrentUser } from "../../../coursebuilder/current-user";
 import { parseSignInLinkSecret } from "../../../signup/link-code";
 import { oldAccountsBack, signInLinkNext } from "../../../signup/signin-link";
 import { LinkBehindHash } from "./link-behind-hash";
@@ -13,6 +14,14 @@ export const metadata = {
 
 type Props = { searchParams: Promise<Record<string, string | string[] | undefined>> };
 
+/** Null for everybody whose session isn't good any more, and when it can't be read. Nothing is
+ * read from the database without a session cookie, so a mail scanner costs nothing. The address
+ * may not stay in any cache: next.config.ts has the page's headers. */
+async function signedInAddress() {
+  const user = await getCurrentUser();
+  return (user?.id && user.email?.trim()) || null;
+}
+
 /** The button, or what to do without a link, from the link in the URL: request data,
  * so it renders under Suspense (Cache Components; PR 172 beta build).
  */
@@ -20,9 +29,9 @@ async function SignInLinkAction({ searchParams }: Props) {
   const query = await searchParams;
   // Only links sent before the code went behind the `#`.
   const secret = parseSignInLinkSecret(query["t"]);
-  const next = signInLinkNext(query["next"]);
-  if (secret) return <SignInButton name="t" next={next} value={secret} />;
-  return <LinkBehindHash next={next} oldAccounts={oldAccountsBack()} over={<NoLink />} />;
+  const to = { next: signInLinkNext(query["next"]), signedInAs: await signedInAddress() };
+  if (secret) return <SignInButton {...to} name="t" value={secret} />;
+  return <LinkBehindHash {...to} oldAccounts={oldAccountsBack()} over={<NoLink />} />;
 }
 
 /**
