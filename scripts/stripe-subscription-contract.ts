@@ -194,7 +194,7 @@ try {
       );
     }),
     check("team invite links are signed and optionally email-scoped", () => {
-      const genericToken = createTeamInviteToken("subscription_contract_fixture");
+      const genericToken = createTeamInviteToken("subscription_contract_fixture", null);
       const genericPayload = verifyTeamInviteToken(genericToken);
       assert.ok(genericPayload);
       assert.equal(genericPayload.subscriptionId, "subscription_contract_fixture");
@@ -202,6 +202,7 @@ try {
 
       const scopedToken = createTeamInviteToken(
         "subscription_contract_fixture",
+        null,
         "invitee@example.test",
       );
       const scopedPayload = verifyTeamInviteToken(scopedToken);

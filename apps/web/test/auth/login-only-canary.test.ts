@@ -4529,7 +4529,7 @@ const TEAM = "subscription-team-canary";
 const INVITEE = "invitee";
 async function inviteToken(email?: string, subscriptionId = TEAM) {
   const { createTeamInviteToken } = await import("../../src/subscriptions/team-invite-token");
-  return createTeamInviteToken(subscriptionId, email);
+  return createTeamInviteToken(subscriptionId, null, email);
 }
 function openInvites() {
   vi.stubEnv("EGGHEAD_TEAM_INVITE_SIGNIN_ENABLED", "1");
@@ -4538,6 +4538,7 @@ function openInvites() {
 type Claim = (invite: {
   subscriptionId: string;
   email: string;
+  key: string | null;
 }) => Promise<
   | { status: "assigned" | "already-assigned"; userId: string }
   | { status: "full" | "paused" | "not-found" | "refused" }
@@ -4565,7 +4566,7 @@ function creatingClaim(status: "assigned" | "already-assigned" = "assigned") {
 }
 async function seedInviteLink(email = UNKNOWN, secret = LINK_SECRET_43) {
   const { teamInviteLinkIdentifier } = await import("../../src/subscriptions/team-invite-link");
-  const identifier = teamInviteLinkIdentifier(secret, { subscriptionId: TEAM, email });
+  const identifier = teamInviteLinkIdentifier(secret, { subscriptionId: TEAM, email, key: null });
   fixture.tokens.set(identifier, {
     identifier,
     token: TEAM,
@@ -4633,6 +4634,8 @@ async function joinOnce(form: Record<string, string>, origin = BASE) {
 }
 type InviteFacts = {
   state?: "open" | "full" | "paused" | "closed" | null;
+  /** The team's invite key now. */
+  key?: string;
   route?:
     | { kind: "cb_new" }
     | { kind: "existing_cb_account" }
@@ -4655,13 +4658,15 @@ async function requestInvite(token: string, email: string, facts: InviteFacts = 
   // token for another team plans for that team (Astra r2 N1).
   const payload = verifyTeamInviteToken(token);
   if (!payload) throw new Error("fixture invite token did not verify");
-  const invite = { subscriptionId: payload.subscriptionId, email };
+  const invite = { subscriptionId: payload.subscriptionId, email, key: payload.key };
   const outcome = await deferTeamInviteSignIn(
     { inviteToken: token, invite, origin },
     () => ({
-      inviteState: async (subscriptionId) => {
+      team: async (subscriptionId) => {
         statesAskedFor.push(subscriptionId);
-        return facts.state === undefined ? "open" : facts.state;
+        return facts.state === null
+          ? null
+          : { inviteState: facts.state ?? "open", inviteKey: facts.key ?? null };
       },
       route: async () => facts.route ?? { kind: "cb_new" },
       existingUserId: (normalized) => existingUserId(auth(), normalized),
@@ -4711,7 +4716,7 @@ it("team invite: a first-time invitee asks, clicks once and is signed in on the 
   const click = await clickJoin({ t: linkCodeIn(link.hash) ?? "", invite: token }, claim);
   expect(click.status).toBe(302);
   expect(click.headers.get("location")).toBe(`${BASE}/profile?team=joined`);
-  expect(claim.mock.calls).toEqual([[{ subscriptionId: TEAM, email: UNKNOWN }]]);
+  expect(claim.mock.calls).toEqual([[{ subscriptionId: TEAM, email: UNKNOWN, key: null }]]);
   expect(await (await request("session")).json()).toMatchObject({
     user: { id: INVITEE, email: UNKNOWN },
   });
@@ -4820,11 +4825,11 @@ it.each([
     const outcome = await deferTeamInviteSignIn(
       {
         inviteToken: await inviteToken(MEMBER),
-        invite: { subscriptionId: TEAM, email: MEMBER },
+        invite: { subscriptionId: TEAM, email: MEMBER, key: null },
         origin: BASE,
       },
       () => ({
-        inviteState: async () => "open",
+        team: async () => ({ inviteState: "open", inviteKey: null }),
         route: async () => route,
         existingUserId: async () => (route.kind === "existing_cb_account" ? "existing" : null),
         holdsSeat: async () => false,
@@ -4909,6 +4914,7 @@ it("team invite: an existing account gets an ordinary sign-in link back to its i
 it.each([
   ["a tombstoned address", { route: { kind: "rails", reason: "suppressed" } }, UNKNOWN],
   ["a team with no open seat", { state: "full" }, UNKNOWN],
+  ["an invitation from before the team's new key", { key: "a-new-key" }, UNKNOWN],
   ["a team that is gone", { state: null }, UNKNOWN],
   ["an invite already accepted", { route: { kind: "existing_cb_account" }, seated: true }, MEMBER],
   // The route is decided before anyone looks for an account, so a member can get these.
@@ -5191,7 +5197,7 @@ it("team invite: a browser already signed in as someone else is signed in as the
   const claim = creatingClaim();
   const click = await clickJoin({ t: LINK_SECRET_43, invite: await inviteToken(UNKNOWN) }, claim);
   expect(click.headers.get("location")).toBe(`${BASE}/profile?team=joined`);
-  expect(claim.mock.calls).toEqual([[{ subscriptionId: TEAM, email: UNKNOWN }]]);
+  expect(claim.mock.calls).toEqual([[{ subscriptionId: TEAM, email: UNKNOWN, key: null }]]);
   expect(await (await request("session")).json()).toMatchObject({
     user: { id: INVITEE, email: UNKNOWN },
   });

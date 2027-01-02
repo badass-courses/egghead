@@ -2,20 +2,23 @@
 // action. Every accepted request answers the same way, whoever the address is;
 // what gets mailed (or not) is decided off the request path, tested in the
 // login-only canary suite.
+import { createHmac } from "node:crypto";
 import * as React from "react";
 import { renderToReadableStream, renderToStaticMarkup } from "react-dom/server";
-import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { OutboundEmail } from "../../src/coursebuilder/email-delivery";
 import { TEAM_OWNER_SEES } from "../../src/subscriptions/team-owner-sees";
 
 const deps = vi.hoisted(() => ({
   user: vi.fn<() => Promise<{ id: string; email: string } | null>>(async () => null),
   details: vi.fn(),
-  membership: vi.fn(async () => null),
+  membership: vi.fn<() => Promise<{ subscriptionId: string } | null>>(async () => null),
   defer: vi.fn<(input: unknown) => Promise<"accepted" | "busy">>(async () => "accepted"),
   available: true,
   writes: true,
   send: vi.fn<(email: OutboundEmail) => Promise<{ status: string }>>(),
+  grant: vi.fn<(input: unknown) => Promise<{ status: string }>>(),
+  renew: vi.fn<(input: unknown) => Promise<{ status: string }>>(),
 }));
 vi.mock("../../src/coursebuilder/email-delivery", async (original) => ({
   ...(await original<object>()),
@@ -28,6 +31,8 @@ vi.mock("../../src/coursebuilder/current-user", () => ({ getCurrentUser: deps.us
 vi.mock("../../src/subscriptions/team", () => ({
   getTeamInviteDetails: deps.details,
   getTeamMembershipForUser: deps.membership,
+  grantTeamSubscriptionSeat: deps.grant,
+  renewTeamInvites: deps.renew,
 }));
 vi.mock("../../src/subscriptions/team-invite-signin", () => ({
   deferTeamInviteSignIn: deps.defer,
@@ -60,16 +65,19 @@ vi.mock("next/navigation", () => ({
 }));
 
 vi.stubEnv("AUTH_SECRET", "synthetic-team-invite-secret");
-const { inviteTeamMember, requestTeamInviteSignIn } = await import("../../src/app/team/actions");
+const { acceptTeamInvite, inviteTeamMember, renewTeamInviteLink, requestTeamInviteSignIn } =
+  await import("../../src/app/team/actions");
 const { default: TeamInvitePage } = await import("../../src/app/team/invite/[token]/page");
-const { createTeamInviteToken } = await import("../../src/subscriptions/team-invite-token");
+const { createTeamInviteToken, verifyTeamInviteToken } =
+  await import("../../src/subscriptions/team-invite-token");
 const { emailScopedInvite } = await import("../../src/subscriptions/team-invite-link");
 const joinPage = await import("../../src/app/team/invite/[token]/join/page");
 const { JoinFrom } = await import("../../src/app/team/invite/[token]/join/join-behind-hash");
 
 const EMAIL = "invitee@example.test";
-const scoped = createTeamInviteToken("subscription-team", EMAIL);
-const copyLink = createTeamInviteToken("subscription-team");
+const scoped = createTeamInviteToken("subscription-team", null, EMAIL);
+const copyLink = createTeamInviteToken("subscription-team", null);
+const KEY = "5d2b7c1e-0000-4000-8000-000000000001";
 const path = (token: string) => `/team/invite/${encodeURIComponent(token)}`;
 const form = (token: string) => {
   const data = new FormData();
@@ -82,6 +90,7 @@ const ask = (token: string) =>
     (error: Error) => error.message,
   );
 const openTeam = {
+  inviteKey: null as string | null,
   inviteState: "open",
   productName: "egghead Pro",
   ownerId: "owner",
@@ -120,7 +129,7 @@ it("accepts a signed-out request for the invite's own address and answers check-
   expect(await ask(scoped)).toBe(`redirect:${path(scoped)}?status=check-email`);
   expect(deps.defer.mock.calls[0]?.[0]).toEqual({
     inviteToken: scoped,
-    invite: { subscriptionId: "subscription-team", email: EMAIL },
+    invite: { subscriptionId: "subscription-team", email: EMAIL, key: null },
     origin: "https://egghead.example.test",
   });
 });
@@ -272,6 +281,125 @@ it("the invitation email says it before the link, as text and as HTML", async ()
   }
 });
 
+// A team gets a new key when somebody leaves or the owner makes a new link.
+describe("an invitation from before the team's new key", () => {
+  const unavailable = "This invite is no longer available";
+  beforeEach(() => {
+    deps.details.mockResolvedValue({ ...openTeam, inviteKey: KEY });
+  });
+
+  it.each([
+    ["a visitor with an emailed one", null, scoped],
+    ["a visitor with a copied link", null, copyLink],
+    ["a member with an emailed one", { id: "member", email: EMAIL }, scoped],
+    ["a member with a copied link", { id: "member", email: EMAIL }, copyLink],
+    [
+      "a visitor with a key from in between",
+      null,
+      createTeamInviteToken("subscription-team", "other"),
+    ],
+  ])("sends %s to the owner and offers no button", async (_, user, token) => {
+    deps.user.mockResolvedValue(user);
+    const { html, errors } = await render(token);
+    expect(errors).toEqual([]);
+    expect(html).toContain(unavailable);
+    expect(html).not.toContain("<form");
+    expect(html).not.toContain("Sign in to accept");
+  });
+
+  it("still opens with the key the team has", async () => {
+    const { html } = await render(createTeamInviteToken("subscription-team", KEY, EMAIL));
+    expect(html).toContain("Email me a link to join");
+    expect(html).not.toContain(unavailable);
+  });
+
+  it("tells somebody who has the seat that it's taken, as before", async () => {
+    deps.user.mockResolvedValue({ id: "member", email: EMAIL });
+    deps.membership.mockResolvedValueOnce({ subscriptionId: "subscription-team" });
+    const { html } = await render(scoped);
+    expect(html).toContain("This invite was claimed");
+  });
+
+  it("promises nothing while the team is paused, because the key may change before it's over", async () => {
+    deps.details.mockResolvedValue({ ...openTeam, inviteState: "paused" });
+    const { html } = await render(scoped);
+    expect(html).toContain("This team is paused");
+    expect(html).toContain(
+      "Try this invitation again once the team is active. If it no longer works, the team owner can send you a new one.",
+    );
+  });
+
+  it("hands the invitation's own key to the seat writer, whose no means unavailable", async () => {
+    deps.user.mockResolvedValue({ id: "member", email: EMAIL });
+    deps.grant.mockResolvedValue({ status: "not-found" });
+    await expect(acceptTeamInvite(form(scoped))).rejects.toThrow(
+      `redirect:${path(scoped)}?error=unavailable`,
+    );
+    const current = createTeamInviteToken("subscription-team", KEY);
+    await acceptTeamInvite(form(current)).catch(() => {});
+    expect(deps.grant.mock.calls.map(([input]) => input)).toEqual([
+      expect.objectContaining({ invite: { key: null }, seatUserId: "member" }),
+      expect.objectContaining({ invite: { key: KEY }, seatUserId: "member" }),
+    ]);
+  });
+
+  it("an invitation by email carries the key the team has", async () => {
+    deps.user.mockResolvedValue({ id: "owner", email: "owner@example.test" });
+    deps.send.mockResolvedValue({ status: "sent" });
+    const data = new FormData();
+    data.set("subscriptionId", "subscription-team");
+    data.set("email", EMAIL);
+    await expect(inviteTeamMember(data)).rejects.toThrow("redirect:/team?notice=invite-sent");
+    const token = /\/team\/invite\/([\w.-]+)/.exec(deps.send.mock.calls[0]?.[0].text ?? "")?.[1];
+    expect(verifyTeamInviteToken(token ?? "")).toEqual({
+      subscriptionId: "subscription-team",
+      email: EMAIL,
+      key: KEY,
+    });
+  });
+});
+
+it.each([
+  ["renewed", "redirect:/team?notice=invites-renewed"],
+  ["not-found", "redirect:/team?error=team-unavailable"],
+])("a new link for the signed-in owner's team: %s", async (status, answer) => {
+  deps.user.mockResolvedValue({ id: "owner", email: "owner@example.test" });
+  deps.renew.mockResolvedValue({ status });
+  const data = new FormData();
+  data.set("subscriptionId", "subscription-team");
+  data.set("ownerId", "somebody-else");
+  await expect(renewTeamInviteLink(data)).rejects.toThrow(answer);
+  expect(deps.renew.mock.calls).toEqual([
+    [{ ownerId: "owner", subscriptionId: "subscription-team" }],
+  ]);
+});
+
+it("makes no new link for a visitor, without a team, or while team changes are closed", async () => {
+  const data = new FormData();
+  data.set("subscriptionId", "subscription-team");
+  await expect(renewTeamInviteLink(data)).rejects.toThrow("redirect:/login?callbackUrl=%2Fteam");
+  deps.user.mockResolvedValue({ id: "owner", email: "owner@example.test" });
+  await expect(renewTeamInviteLink(new FormData())).rejects.toThrow(
+    "redirect:/team?error=team-unavailable",
+  );
+  deps.writes = false;
+  await expect(renewTeamInviteLink(data)).rejects.toThrow("Team changes are closed");
+  expect(deps.renew).not.toHaveBeenCalled();
+});
+
+it("reads an invitation from before there were keys as one without", () => {
+  const earlier = { email: EMAIL, subscriptionId: "subscription-team" };
+  const payload = Buffer.from(JSON.stringify(earlier)).toString("base64url");
+  const signature = createHmac("sha256", "synthetic-team-invite-secret")
+    .update(payload)
+    .digest("base64url");
+  expect(verifyTeamInviteToken(`${payload}.${signature}`)).toEqual({
+    subscriptionId: "subscription-team",
+    email: EMAIL,
+    key: null,
+  });
+});
+
 // The answer must not say whether a link went out, so it can't reveal a
 // tombstone, a full team or an accepted invite.
 it.each(["open", "full", "paused", "closed"])(
@@ -287,9 +415,10 @@ it.each(["open", "full", "paused", "closed"])(
 );
 
 it("binds only an invite whose address login-only sign-in accepts as stored", () => {
-  expect(emailScopedInvite({ subscriptionId: "s", email: EMAIL })).toEqual({
+  expect(emailScopedInvite({ subscriptionId: "s", email: EMAIL, key: "k" })).toEqual({
     subscriptionId: "s",
     email: EMAIL,
+    key: "k",
   });
   for (const email of [
     undefined,
@@ -297,7 +426,7 @@ it("binds only an invite whose address login-only sign-in accepts as stored", ()
     " invitee@example.test",
     "a@b.test,c@d.test",
   ])
-    expect(emailScopedInvite({ subscriptionId: "s", email }), String(email)).toBeNull();
+    expect(emailScopedInvite({ subscriptionId: "s", email, key: null }), String(email)).toBeNull();
 });
 
 // Opus B2: the gone-team branch sits after check-email, so it can't leak.

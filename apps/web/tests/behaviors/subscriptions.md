@@ -155,6 +155,15 @@ unpaid, recovery and cancellation). `inviteTeamMember` refuses paused and closed
 unavailable. Owners of several teams can invite to any team they own: the action checks the
 owner of the submitted subscription, not the newest team.
 
+An invitation carries the key its team had when it was made (`fields.teamInviteKey`; a team
+without one goes with an invitation without one). The team gets a new key in the same write that
+takes somebody off the roster, and when the owner presses "Make a new link". Every earlier link
+and emailed invitation then stops working: the invite page says it's no longer available, no
+sign-in link is mailed for it, and the seat writer refuses it under the subscription lock.
+Somebody who already has a seat keeps it, whatever invitation they open. A new member, a renewal
+or a change of seats alone leaves the key as it is (native tests in `subscription-mysql` and
+`team-invite-signin.mysql`, render tests in `team-invite-signin` and `team-over-capacity-copy`).
+
 One membership row per user per organization. Under the subscription lock, the store locks the
 user's existing rows in the organization (`FOR UPDATE`) and reuses the oldest (personal,
 checkout or legacy); only when none exists does it insert one org-keyed row

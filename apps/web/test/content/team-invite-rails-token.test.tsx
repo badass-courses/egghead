@@ -54,8 +54,8 @@ it("recognises only the Rails team_invite_id shape", () => {
     ` ${RAILS_TOKEN}`,
     RAILS_TOKEN.replaceAll("-", ""),
     `${RAILS_TOKEN}.sig`,
-    createTeamInviteToken("sub_local_1"),
-    createTeamInviteToken("3f2b8c1e-9a4d-4e7b-8c2a-1d5e6f7a8b9c", "a@example.com"),
+    createTeamInviteToken("sub_local_1", null),
+    createTeamInviteToken("3f2b8c1e-9a4d-4e7b-8c2a-1d5e6f7a8b9c", null, "a@example.com"),
   ])
     expect(isRailsTeamInviteToken(token), token).toBe(false);
 });
@@ -86,6 +86,6 @@ it("an unrecognised non-UUID token still 404s", async () => {
 });
 
 it("a CourseBuilder token still reaches the CourseBuilder invite flow", async () => {
-  await render(createTeamInviteToken("sub_local_1"));
+  await render(createTeamInviteToken("sub_local_1", null));
   expect(getTeamInviteDetails).toHaveBeenCalledWith("sub_local_1");
 });

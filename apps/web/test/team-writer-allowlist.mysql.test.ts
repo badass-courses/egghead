@@ -146,10 +146,13 @@ describe("Constrained membership writer allowlist proof for production team writ
         "Team changes are closed",
       );
       await expect(
-        store.assignSeat({ subscriptionId: "sub_closed", ownerId: "o", userId: "u" }),
+        store.assignSeat({ subscriptionId: "sub_closed", ownerId: "o", userId: "u" }, null),
       ).rejects.toThrow("Team changes are closed");
       await expect(
         store.removeSeat({ subscriptionId: "sub_closed", ownerId: "o", userId: "u" }),
+      ).rejects.toThrow("Team changes are closed");
+      await expect(
+        store.renewInvites({ subscriptionId: "sub_closed", ownerId: "o" }),
       ).rejects.toThrow("Team changes are closed");
       await expect(
         store.prepareReduction({
@@ -481,27 +484,41 @@ describe("Constrained membership writer allowlist proof for production team writ
     // owns
     expect(await store.owns({ subscriptionId: fulfilled.subscriptionId })).toBe(true);
 
+    // renewInvites (rewrites the subscription's fields and nothing else)
+    expect(await store.renewInvites({ subscriptionId: fulfilled.subscriptionId, ownerId })).toEqual(
+      { status: "renewed" },
+    );
+
     // assignSeat (exercises multi-row IN and multi-row ON DUPLICATE KEY UPDATE)
     expect(
-      await store.assignSeat({
-        subscriptionId: fulfilled.subscriptionId,
-        ownerId,
-        userId: m1.id,
-      }),
+      await store.assignSeat(
+        {
+          subscriptionId: fulfilled.subscriptionId,
+          ownerId,
+          userId: m1.id,
+        },
+        null,
+      ),
     ).toEqual({ status: "assigned" });
     expect(
-      await store.assignSeat({
-        subscriptionId: fulfilled.subscriptionId,
-        ownerId,
-        userId: m2.id,
-      }),
+      await store.assignSeat(
+        {
+          subscriptionId: fulfilled.subscriptionId,
+          ownerId,
+          userId: m2.id,
+        },
+        null,
+      ),
     ).toEqual({ status: "assigned" });
     expect(
-      await store.assignSeat({
-        subscriptionId: fulfilled.subscriptionId,
-        ownerId,
-        userId: m3.id,
-      }),
+      await store.assignSeat(
+        {
+          subscriptionId: fulfilled.subscriptionId,
+          ownerId,
+          userId: m3.id,
+        },
+        null,
+      ),
     ).toEqual({ status: "assigned" });
 
     // prepareReduction (retaining owner + m1 for a 2-seat reduction)

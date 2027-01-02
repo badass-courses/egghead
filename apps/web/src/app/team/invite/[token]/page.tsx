@@ -134,6 +134,15 @@ export default function TeamInvitePage(props: {
   );
 }
 
+function InviteUnavailable() {
+  return (
+    <InviteMessage
+      description="Reach out to the team owner for a new invitation."
+      title="This invite is no longer available"
+    />
+  );
+}
+
 async function TeamInviteContent({
   params,
   searchParams,
@@ -168,10 +177,14 @@ async function TeamInviteContent({
   }
   const alreadyClaimed = currentMembership?.subscriptionId === payload.subscriptionId;
 
+  // An invitation from before the team's last change of members or link.
+  if (inviteDetails && !alreadyClaimed && inviteDetails.inviteKey !== payload.key)
+    return <InviteUnavailable />;
+
   if (status === "paused" || (inviteDetails?.inviteState === "paused" && !alreadyClaimed)) {
     return (
       <InviteMessage
-        description="This team's seats are paused until the team owner sorts out billing or chooses who keeps a seat. Your invitation will work once the team is active again."
+        description="This team's seats are paused until the team owner sorts out billing or chooses who keeps a seat. Try this invitation again once the team is active. If it no longer works, the team owner can send you a new one."
         ownerEmail={inviteDetails?.ownerEmail ?? null}
         ownerName={inviteDetails?.ownerName ?? null}
         title="This team is paused"
@@ -191,12 +204,7 @@ async function TeamInviteContent({
   }
 
   if (!inviteDetails || inviteDetails.inviteState === "closed" || error === "unavailable") {
-    return (
-      <InviteMessage
-        description="Reach out to the team owner for a new invitation."
-        title="This invite is no longer available"
-      />
-    );
+    return <InviteUnavailable />;
   }
 
   const emailMatches = !currentUser?.id || teamInviteMatchesEmail(payload, currentUser.email ?? "");

@@ -121,7 +121,11 @@ and check the plan and the card in Stripe two hours after it.
    `"state":"done"` means our database and Stripe agree. `foundSince` must be empty.
    If it isn't, see [below](#if-foundsince-isnt-empty).
 
-6. Keep the whole folder. `receipt.json` is the only way to undo.
+6. Before telling the customer it's done, have the new administrator press "Make a new
+   link" on `/team`. The team's earlier invite link and every invitation nobody has
+   accepted yet stop working, so they send those people a new one.
+
+7. Keep the whole folder. `receipt.json` is the only way to undo.
 
 ## If it stops partway
 
@@ -209,7 +213,8 @@ EGGHEAD_TEAM_ADMINISTRATOR_CHANGE_APPROVED=true pnpm team:administrator-change \
   --database "$DATABASE" --branch "$BRANCH" --apply --expect-plan "$PLAN_SHA"
 ```
 
-`"state":"undone"` means everything agrees. Check `foundSince` here too.
+`"state":"undone"` means everything agrees. Check `foundSince` here too. Then have the
+old administrator press "Make a new link" on `/team`, as in step 6 above.
 
 **Two hours after every undo, check the plan and the cards in Stripe.** The new
 administrator may have had a billing page open, and a card they add there after the

@@ -17,6 +17,23 @@ export const teamSubscriptionFieldsSchema = z.object({
 
 export type TeamSubscriptionFields = z.infer<typeof teamSubscriptionFieldsSchema>;
 
+/**
+ * `fields.teamInviteKey`: an invitation carries the key its team had when it was made, and only
+ * works while the team still has that one. The seat writer makes a new key when somebody leaves
+ * the team or the owner asks for a new link. A team without a key goes with an invitation
+ * without one.
+ */
+export const TEAM_INVITE_KEY_FIELD = "teamInviteKey";
+
+export function teamInviteKey(fields: unknown): string | null {
+  const key = z.object({ [TEAM_INVITE_KEY_FIELD]: z.unknown() }).safeParse(fields).data?.[
+    TEAM_INVITE_KEY_FIELD
+  ];
+  if (key === undefined) return null;
+  // Only the seat writer sets it. Anything but a text matches no earlier invitation.
+  return typeof key === "string" ? key : "unreadable";
+}
+
 const recordId = z.string().min(1).max(191);
 
 /**

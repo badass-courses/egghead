@@ -523,7 +523,7 @@ async function assess(
 async function createAccount(deps: ChangeDeps, tx: Transaction, plan: OldTeamPlan) {
   const { db } = deps;
   const result = await claimTeamInviteSeat(
-    { subscriptionId: plan.team.stripeSubscriptionId, email: plan.person.email },
+    { subscriptionId: plan.team.stripeSubscriptionId, email: plan.person.email, key: null },
     {
       route: (email) => routeForNew(db, email),
       claim: async ({ resolveUser }) => {

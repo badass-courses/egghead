@@ -40,7 +40,12 @@ export function teamInviteSignInAvailable(
 }
 
 /** The invite an invitee link is bound to: email-scoped invites only. */
-export type BoundTeamInvite = { readonly subscriptionId: string; readonly email: string };
+export type BoundTeamInvite = {
+  readonly subscriptionId: string;
+  readonly email: string;
+  /** The team's invite key when the invite was made. The seat claim compares it. */
+  readonly key: string | null;
+};
 
 /**
  * The binding a signed invite offers an invitee link, or null. A copy-link
@@ -53,7 +58,7 @@ export function emailScopedInvite(payload: TeamInvitePayload): BoundTeamInvite |
   if (payload.email === undefined) return null;
   const parsed = parseBetaAuthEmail(payload.email);
   return parsed.success && parsed.data === payload.email
-    ? { subscriptionId: payload.subscriptionId, email: payload.email }
+    ? { subscriptionId: payload.subscriptionId, email: payload.email, key: payload.key }
     : null;
 }
 

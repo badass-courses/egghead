@@ -48,8 +48,10 @@ export type TeamInviteSignInPlan =
   | { readonly kind: TeamInviteNoteKind };
 
 export type TeamInviteSignInDeps = {
-  /** The invite's seat state, null when the team is gone or not CourseBuilder's. */
-  readonly inviteState: (subscriptionId: string) => Promise<InviteSeatState | null>;
+  /** The team's seat state and invite key now, null when it's gone or not CourseBuilder's. */
+  readonly team: (
+    subscriptionId: string,
+  ) => Promise<{ readonly inviteState: InviteSeatState; readonly inviteKey: string | null } | null>;
   /** The identity route for the invited address. */
   readonly route: (emailNormalized: string) => Promise<SignupRoute>;
   readonly existingUserId: (emailNormalized: string) => Promise<string | null>;
@@ -92,7 +94,7 @@ function signInUrl(origin: string, secret: string, inviteToken: string) {
  * none. The browser already has its neutral response, so a tombstone, a gone
  * seat, an accepted invite and a sent link look the same from outside.
  *
- * - The seat must still be open on a CourseBuilder-owned team.
+ * - The seat must still be open on a CourseBuilder-owned team, and the invite current.
  * - A tombstone sends nothing and is silent. Any other Rails route logs a
  *   fixed line for Support and gets a short note with Support's address: ask
  *   for another address, or try again later when the cause is ours. The note
@@ -114,7 +116,8 @@ export async function planTeamInviteSignIn(
   },
   deps: TeamInviteSignInDeps,
 ): Promise<TeamInviteSignInPlan | null> {
-  if ((await deps.inviteState(input.invite.subscriptionId)) !== "open") return null;
+  const team = await deps.team(input.invite.subscriptionId);
+  if (team?.inviteState !== "open" || team.inviteKey !== input.invite.key) return null;
   const route = await deps.route(input.invite.email);
   const now = deps.now();
   const seated = async (userId: string | null) =>
@@ -215,11 +218,11 @@ const auth = () => getAuthMysqlPool("deferred-token");
 export function runtimeTeamInviteSignInDeps(): TeamInviteSignInDeps {
   const sql = getMembershipSqlClient();
   return {
-    inviteState: async (subscriptionId) => {
+    team: async (subscriptionId) => {
       const details = await getTeamInviteDetails(subscriptionId);
       if (!details) return null;
       // Invites change who holds a seat, so they follow the same ownership seam as writes.
-      return (await getSubscriptionStore().owns({ subscriptionId })) ? details.inviteState : null;
+      return (await getSubscriptionStore().owns({ subscriptionId })) ? details : null;
     },
     route: (emailNormalized) =>
       routeOrOldPlanUnread(() =>

@@ -14,6 +14,7 @@ export type InviteClaimDeps = AccountDeps & {
   readonly route: (emailNormalized: string) => Promise<SignupRoute>;
   readonly claim: (input: {
     subscriptionId: string;
+    inviteKey: string | null;
     resolveUser: (transaction: Transaction) => Promise<string | null>;
   }) => Promise<InviteClaimResult>;
 };
@@ -34,6 +35,7 @@ export async function claimTeamInviteSeat(
   if (route.kind === "rails") return { status: "refused" };
   return deps.claim({
     subscriptionId: invite.subscriptionId,
+    inviteKey: invite.key,
     resolveUser: (transaction) =>
       accountAtAddress(transaction, { email: invite.email, route }, deps),
   });

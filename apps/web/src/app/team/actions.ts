@@ -21,6 +21,7 @@ import {
   getTeamInviteDetails,
   grantTeamSubscriptionSeat,
   removeTeamSubscriptionSeat,
+  renewTeamInvites,
 } from "../../subscriptions/team";
 import {
   createTeamInviteToken,
@@ -90,6 +91,7 @@ export async function acceptTeamInvite(formData: FormData) {
   if (inviteDetails.inviteState === "full") redirect(`${invitePath}?status=claimed`);
 
   const result = await grantTeamSubscriptionSeat({
+    invite: { key: payload.key },
     ownerId: inviteDetails.ownerId,
     seatUserId: currentUser.id,
     subscriptionId: payload.subscriptionId,
@@ -140,6 +142,7 @@ export async function claimTeamSeat(formData: FormData) {
   if (!subscriptionId.success) redirect("/team?error=team-unavailable");
 
   const result = await grantTeamSubscriptionSeat({
+    invite: null,
     ownerId: currentUser.id,
     seatUserId: currentUser.id,
     subscriptionId: subscriptionId.data,
@@ -187,7 +190,7 @@ export async function inviteTeamMember(formData: FormData) {
   if (!(await getSubscriptionStore().owns({ subscriptionId: subscriptionId.data })))
     redirect("/team?error=team-unavailable");
 
-  const token = createTeamInviteToken(subscriptionId.data, email.data);
+  const token = createTeamInviteToken(subscriptionId.data, inviteDetails.inviteKey, email.data);
   const inviteUrl = new URL(`/team/invite/${token}`, getSiteUrl()).toString();
 
   try {
@@ -203,6 +206,25 @@ export async function inviteTeamMember(formData: FormData) {
   }
 
   redirect("/team?notice=invite-sent");
+}
+
+export async function renewTeamInviteLink(formData: FormData) {
+  assertTeamWritesAllowed();
+
+  const currentUser = await getCurrentUser();
+  if (!currentUser?.id) redirect("/login?callbackUrl=%2Fteam");
+
+  const subscriptionId = subscriptionIdSchema.safeParse(formData.get("subscriptionId"));
+  if (!subscriptionId.success) redirect("/team?error=team-unavailable");
+
+  const result = await renewTeamInvites({
+    ownerId: currentUser.id,
+    subscriptionId: subscriptionId.data,
+  });
+  if (result.status !== "renewed") redirect("/team?error=team-unavailable");
+
+  refreshTeamPages();
+  redirect("/team?notice=invites-renewed");
 }
 
 export async function removeTeamMember(formData: FormData) {

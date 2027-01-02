@@ -40,6 +40,8 @@ if (!safety.database.endsWith("_test") || !/^[a-z0-9_]+$/.test(safety.database))
 
 const { getMembershipDatabase } = await import("../apps/web/src/subscriptions/database");
 const { createSubscriptionStore } = await import("../apps/web/src/subscriptions/store");
+const { teamInviteKey } = await import("../apps/web/src/subscriptions/team-contracts");
+const { mapInOrder } = await import("../apps/web/src/subscriptions/grants/in-order");
 const { subscriptionGrantId } = await import("../apps/web/src/subscriptions/access");
 const { normalizeStripeBillingSnapshot } =
   await import("../apps/web/src/subscriptions/stripe-billing");
@@ -286,7 +288,7 @@ await test("concurrent seat claims on one team never exceed purchased capacity",
   const claimants = Array.from({ length: 12 }, (_, index) => `claimant-${index}`);
   const results = await Promise.all(
     claimants.map((userId) =>
-      store.assignSeat({ subscriptionId: seeded.subscriptionId, ownerId: "owner", userId }),
+      store.assignSeat({ subscriptionId: seeded.subscriptionId, ownerId: "owner", userId }, null),
     ),
   );
   const statuses = results.map((result) => result.status);
@@ -375,11 +377,14 @@ await test("a failure inside the projection rolls back every statement in MySQL 
   );
   try {
     await assert.rejects(
-      store.assignSeat({
-        subscriptionId: seeded.subscriptionId,
-        ownerId: "owner",
-        userId: "poison",
-      }),
+      store.assignSeat(
+        {
+          subscriptionId: seeded.subscriptionId,
+          ownerId: "owner",
+          userId: "poison",
+        },
+        null,
+      ),
       /synthetic grant failure/,
     );
   } finally {
@@ -391,11 +396,14 @@ await test("a failure inside the projection rolls back every statement in MySQL 
   assert.deepEqual(await membershipUsers(seeded), ["member-a", "owner"]);
   assert.equal(
     (
-      await store.assignSeat({
-        subscriptionId: seeded.subscriptionId,
-        ownerId: "owner",
-        userId: "poison",
-      })
+      await store.assignSeat(
+        {
+          subscriptionId: seeded.subscriptionId,
+          ownerId: "owner",
+          userId: "poison",
+        },
+        null,
+      )
     ).status,
     "assigned",
   );
@@ -702,8 +710,85 @@ await test("somebody who left a team and came back joined on the day they came b
   assert.equal(await joined(), NOW - 1000);
   assert.equal((await store.removeSeat(seat)).status, "removed");
   assert.equal(await joined(), undefined);
-  assert.equal((await store.assignSeat(seat)).status, "assigned");
+  assert.equal((await store.assignSeat(seat, null)).status, "assigned");
   assert.equal(await joined(), NOW);
+});
+
+await test("a team gets a new invite key when somebody leaves or the owner asks, and only then", async () => {
+  const people = ["key-owner", "key-a", "key-b", "key-c"].map((name) => `${name}-${RUN}`);
+  const [owner = "", a = "", b = "", c = ""] = people;
+  const seeded = await seed({ seats: 4, assigned: [owner, a, b] });
+  const { subscriptionId } = seeded;
+  const key = async () => {
+    const [found] = await rows("SELECT fields FROM egghead_Subscription WHERE id = ?", [
+      subscriptionId,
+    ]);
+    return teamInviteKey(found?.["fields"]);
+  };
+  const change = (seats: number, id: string, createdAt: number) =>
+    reconcileAs(billing(seeded, { seats, event: { id, createdAt } }));
+  const seat = (userId: string) => ({ subscriptionId, ownerId: owner, userId });
+
+  assert.equal(await key(), null);
+  assert.equal((await change(4, `evt_key_1_${RUN}`, 100)).status, "applied");
+  assert.equal((await store.assignSeat(seat(c), { key: null })).status, "assigned");
+  assert.equal(await key(), null);
+
+  assert.equal((await store.removeSeat(seat(c))).status, "removed");
+  const first = await key();
+  assert.ok(first);
+  assert.equal((await store.assignSeat(seat(c), { key: null })).status, "not-found");
+  // Nobody left, so nothing changes: a renewal, somebody with a seat, the owner's own.
+  assert.equal((await change(4, `evt_key_2_${RUN}`, 200)).status, "applied");
+  assert.equal((await store.assignSeat(seat(a), { key: null })).status, "already-assigned");
+  assert.equal(await key(), first);
+
+  assert.equal((await store.renewInvites({ ownerId: a, subscriptionId })).status, "not-found");
+  assert.equal(await key(), first);
+  assert.equal((await store.renewInvites({ ownerId: owner, subscriptionId })).status, "renewed");
+  const second = await key();
+  assert.ok(second);
+  assert.notEqual(second, first);
+  assert.equal((await store.assignSeat(seat(c), { key: first })).status, "not-found");
+  // What the invite page and /team read.
+  await pool.query("INSERT INTO egghead_User (id, email) VALUES (?, ?)", [
+    owner,
+    `${owner}@example.test`,
+  ]);
+  assert.equal((await getTeamInviteDetails(subscriptionId))?.inviteKey, second);
+  assert.equal((await getOwnedTeamSubscription(owner))?.inviteKey, second);
+
+  // Fewer seats than people, then the owner chooses who stays.
+  assert.equal((await change(2, `evt_key_3_${RUN}`, 300)).status, "applied");
+  assert.equal(await key(), second);
+  const kept = { subscriptionId, ownerId: owner, seats: 2, retainedUserIds: [owner, b] };
+  assert.equal((await store.prepareReduction(kept)).status, "prepared");
+  const third = await key();
+  assert.ok(third);
+  assert.notEqual(third, second);
+  assert.equal((await change(3, `evt_key_4_${RUN}`, 400)).status, "applied");
+  assert.equal((await store.assignSeat(seat(a), { key: second })).status, "not-found");
+  assert.equal((await store.assignSeat(seat(a), { key: third })).status, "assigned");
+  // Somebody joining a team that has a key leaves it as it is.
+  assert.equal(await key(), third);
+});
+
+await test("somebody leaving and an invitation from before, at once: the invitation never wins afterwards", async () => {
+  const names = ["race-owner", "race-a", "race-b"].map((name) => `${name}-${RUN}`);
+  const [owner = "", a = "", b = ""] = names;
+  await mapInOrder([...Array(6).keys()], async () => {
+    const { subscriptionId } = await seed({ seats: 2, assigned: [owner, a] });
+    // The team is full until `a` leaves, and from then on the key is a new one.
+    const [left, taken] = await Promise.all([
+      store.removeSeat({ subscriptionId, ownerId: owner, userId: a }),
+      store.assignSeat({ subscriptionId, ownerId: owner, userId: b }, { key: null }),
+    ]);
+    assert.equal(left.status, "removed");
+    assert.notEqual(taken.status, "assigned");
+    // Whichever came first, the seat is free now, and the invitation still doesn't get it.
+    const late = { subscriptionId, ownerId: owner, userId: b };
+    assert.equal((await store.assignSeat(late, { key: null })).status, "not-found");
+  });
 });
 
 await test("a legacy row's owner page reads every grant, so it agrees with the seat writer", async () => {
@@ -758,11 +843,14 @@ await test("a legacy row's owner page reads every grant, so it agrees with the s
     page?.members.map((member) => member.userId),
     [owner],
   );
-  const attempt = await store.assignSeat({
-    subscriptionId: seeded.subscriptionId,
-    ownerId: owner,
-    userId: `legacy-newcomer-${RUN}`,
-  });
+  const attempt = await store.assignSeat(
+    {
+      subscriptionId: seeded.subscriptionId,
+      ownerId: owner,
+      userId: `legacy-newcomer-${RUN}`,
+    },
+    null,
+  );
   assert.equal(attempt.status, "full");
 });
 
@@ -951,7 +1039,10 @@ await test("commands ask the seam with the row's Stripe identity before taking t
     () => NOW,
     async () => false,
   );
-  assert.equal((await refusing.assignSeat({ ...command, userId: "member-b" })).status, "not-found");
+  assert.equal(
+    (await refusing.assignSeat({ ...command, userId: "member-b" }, null)).status,
+    "not-found",
+  );
   assert.deepEqual(await activeGrantUsers(seeded), ["owner"]);
 });
 
@@ -1251,7 +1342,7 @@ await test("a plain team, never handed over, runs owns, seat commands and reconc
       ownerId: "owner",
       userId: `plain-${RUN}`,
     };
-    assert.equal((await store.assignSeat(seat)).status, "assigned");
+    assert.equal((await store.assignSeat(seat, null)).status, "assigned");
     assert.deepEqual(await activeGrantUsers(seeded), ["owner", seat.userId].toSorted());
     assert.equal((await store.removeSeat(seat)).status, "removed");
     assert.equal(
@@ -1383,11 +1474,14 @@ await test("concurrent writers in one organization all apply: lock conflicts ret
   // Seat commands race each other and a renewal on every team.
   const commands = await Promise.all(
     teams.flatMap((seeded, index) => [
-      store.assignSeat({
-        subscriptionId: seeded.subscriptionId,
-        ownerId: `dl-owner-${index}`,
-        userId: `dl-new-${index}`,
-      }),
+      store.assignSeat(
+        {
+          subscriptionId: seeded.subscriptionId,
+          ownerId: `dl-owner-${index}`,
+          userId: `dl-new-${index}`,
+        },
+        null,
+      ),
       store.removeSeat({
         subscriptionId: seeded.subscriptionId,
         ownerId: `dl-owner-${index}`,

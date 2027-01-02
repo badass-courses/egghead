@@ -2158,7 +2158,7 @@ void test("team readback survives a seat assignment committed just after reading
       const roster = await getOwnedTeamSubscription(id);
       if (++reads === 1) {
         assert.equal(roster?.usedSeats, 1);
-        await teamStore.assignSeat({ subscriptionId, ownerId: id, userId: invitee });
+        await teamStore.assignSeat({ subscriptionId, ownerId: id, userId: invitee }, null);
       }
       return roster;
     },
@@ -2177,7 +2177,7 @@ void test("team replay after intent retention and a seat change preserves the or
     invitee,
     invitee + "@example.invalid",
   ]);
-  await teamStore.assignSeat({ subscriptionId, ownerId: userId, userId: invitee });
+  await teamStore.assignSeat({ subscriptionId, ownerId: userId, userId: invitee }, null);
   await pool.query("DELETE FROM egghead_NativeSignupIntent WHERE identityHmac=?", [
     order.identityHmac,
   ]);
@@ -3525,7 +3525,7 @@ for (const signedIn of [true, false])
           `${onlyExtra}@example.invalid`,
         ]);
         const seat = (id: string, to: string) =>
-          teamStore.assignSeat({ subscriptionId: id, ownerId: userId, userId: to });
+          teamStore.assignSeat({ subscriptionId: id, ownerId: userId, userId: to }, null);
         assert.equal((await seat(subscriptionId, member)).status, "assigned");
         assert.equal((await seat(extra.id, member)).status, "assigned");
         assert.equal((await seat(extra.id, onlyExtra)).status, "assigned");
