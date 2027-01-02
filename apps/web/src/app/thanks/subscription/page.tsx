@@ -1,3 +1,4 @@
+import { NotKept } from "../../not-kept";
 import { SkeletonBox } from "skullet/react";
 import { contentReturnPath } from "@egghead/core/content-return";
 import { checkoutConfirmation, checkoutSessionId } from "../../../subscriptions/confirmation-path";
@@ -298,6 +299,7 @@ export default function SubscriptionThanksPage(props: Props) {
       className="content-center gap-y-0 py-[clamp(2.5rem,8vh,6rem)]"
       size="narrow"
     >
+      <NotKept />
       <Suspense
         fallback={
           <section aria-busy="true" className={panel}>

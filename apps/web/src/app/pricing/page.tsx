@@ -1,3 +1,4 @@
+import { NotKept } from "../not-kept";
 import { sitePage, pageMetadata, StructuredData } from "../../content/page-head";
 import { SkeletonBox } from "skullet/react";
 import { contentReturnPath, returnQuery } from "@egghead/core/content-return";
@@ -332,6 +333,7 @@ async function ResolvedPricingState({ searchParams }: PricingProps) {
 
   return (
     <section className={subscriptionPanelClassName}>
+      {user ? <NotKept /> : null}
       <header className="grid gap-3 text-center">
         <h1 className="text-balance text-4xl font-black tracking-tight">Membership</h1>
         {/* The team page would only tell a team's owner that they have access. */}

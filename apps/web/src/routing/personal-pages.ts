@@ -1,6 +1,7 @@
 /** Pages that show something about the person who is signed in. The browser doesn't keep a
  * copy, so going back after signing out asks the server again. A new page like that belongs
- * here; test/content/personal-pages.test.ts finds the ones that are missing. */
+ * here and renders `NotKept` (app/not-kept.tsx), for who came to it by a link of the site.
+ * test/content/personal-pages.test.ts finds the ones that are missing. */
 export const PERSONAL_PAGES = [
   "/profile",
   "/profile/progress",

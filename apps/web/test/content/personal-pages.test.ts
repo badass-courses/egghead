@@ -57,6 +57,13 @@ it("every page that reads who is signed in is under the rule, or says why it isn
   );
 });
 
+it("every page under the rule also has the part that covers coming to it inside the site", () => {
+  const has = (one: string) => /<NotKept \/>/.test(code(join(app, one, "page.tsx")));
+  expect([...PERSONAL_PAGES, ...PERSONAL_WHEN_SIGNED_IN].filter((one) => !has(one))).toEqual([]);
+  // A visitor's pricing page is never loaded again by itself.
+  expect(code(join(app, "pricing/page.tsx"))).toContain("{user ? <NotKept /> : null}");
+});
+
 it("only current-user.ts reads the session, so the list above can go by it", () => {
   const readers = readdirSync(src, { recursive: true, encoding: "utf8" }).filter(
     (file) =>
