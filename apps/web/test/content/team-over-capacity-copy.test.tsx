@@ -190,7 +190,10 @@ it("the owner's link carries the team's invite key, and a new link is a button a
 it.each([
   ["seat-removed", "send a new one to anyone who hasn’t joined yet"],
   ["access-confirmed", "Earlier invite links and invitations no longer work"],
-  ["invites-renewed", "Your new invite link is ready"],
+  [
+    "invites-renewed",
+    "Your team has a new invite link. Earlier links and invitations no longer work.",
+  ],
 ])("after %s the owner reads what became of the invitations", async (notice, text) => {
   mocks.team.mockResolvedValue(team(state("active", FUTURE)));
   expect(await html(<TeamPage searchParams={Promise.resolve({ notice })} />)).toContain(text);

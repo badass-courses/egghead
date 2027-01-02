@@ -146,7 +146,7 @@ describe("Constrained membership writer allowlist proof for production team writ
         "Team changes are closed",
       );
       await expect(
-        store.assignSeat({ subscriptionId: "sub_closed", ownerId: "o", userId: "u" }),
+        store.assignSeat({ subscriptionId: "sub_closed", ownerId: "o", userId: "u" }, null),
       ).rejects.toThrow("Team changes are closed");
       await expect(
         store.removeSeat({ subscriptionId: "sub_closed", ownerId: "o", userId: "u" }),
@@ -491,25 +491,34 @@ describe("Constrained membership writer allowlist proof for production team writ
 
     // assignSeat (exercises multi-row IN and multi-row ON DUPLICATE KEY UPDATE)
     expect(
-      await store.assignSeat({
-        subscriptionId: fulfilled.subscriptionId,
-        ownerId,
-        userId: m1.id,
-      }),
+      await store.assignSeat(
+        {
+          subscriptionId: fulfilled.subscriptionId,
+          ownerId,
+          userId: m1.id,
+        },
+        null,
+      ),
     ).toEqual({ status: "assigned" });
     expect(
-      await store.assignSeat({
-        subscriptionId: fulfilled.subscriptionId,
-        ownerId,
-        userId: m2.id,
-      }),
+      await store.assignSeat(
+        {
+          subscriptionId: fulfilled.subscriptionId,
+          ownerId,
+          userId: m2.id,
+        },
+        null,
+      ),
     ).toEqual({ status: "assigned" });
     expect(
-      await store.assignSeat({
-        subscriptionId: fulfilled.subscriptionId,
-        ownerId,
-        userId: m3.id,
-      }),
+      await store.assignSeat(
+        {
+          subscriptionId: fulfilled.subscriptionId,
+          ownerId,
+          userId: m3.id,
+        },
+        null,
+      ),
     ).toEqual({ status: "assigned" });
 
     // prepareReduction (retaining owner + m1 for a 2-seat reduction)

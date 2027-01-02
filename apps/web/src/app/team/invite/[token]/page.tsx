@@ -184,7 +184,7 @@ async function TeamInviteContent({
   if (status === "paused" || (inviteDetails?.inviteState === "paused" && !alreadyClaimed)) {
     return (
       <InviteMessage
-        description="This team's seats are paused until the team owner sorts out billing or chooses who keeps a seat. Your invitation will work once the team is active again."
+        description="This team's seats are paused until the team owner sorts out billing or chooses who keeps a seat. Try this invitation again once the team is active. If it no longer works, the team owner can send you a new one."
         ownerEmail={inviteDetails?.ownerEmail ?? null}
         ownerName={inviteDetails?.ownerName ?? null}
         title="This team is paused"

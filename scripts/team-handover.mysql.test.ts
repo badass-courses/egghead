@@ -776,11 +776,14 @@ await test("a handback restores exactly what adoption recorded, drift included, 
   );
   assert.equal(
     (
-      await store.assignSeat({
-        subscriptionId: adopted.subscriptionId,
-        ownerId: owner,
-        userId: newcomer,
-      })
+      await store.assignSeat(
+        {
+          subscriptionId: adopted.subscriptionId,
+          ownerId: owner,
+          userId: newcomer,
+        },
+        null,
+      )
     ).status,
     "assigned",
   );
@@ -1220,7 +1223,7 @@ await test("after a handback, assigning a seat and inviting are refused before a
     ownerId: team.owner,
     userId: `${RUN}-${team.n}-x`,
   };
-  assert.equal((await watched.assignSeat(seat)).status, "not-found");
+  assert.equal((await watched.assignSeat(seat, null)).status, "not-found");
   assert.equal(
     (await watched.removeSeat({ ...seat, userId: team.members[1] ?? "" })).status,
     "not-found",
@@ -1821,7 +1824,7 @@ await test("/team dates a taken-over seat from when the person joined, not from 
   assert.deepEqual(await joined(), [PLAN_DAY, JOINED, IMPORTED, undefined]);
 
   // Somebody who joins here gets seat and membership in one go.
-  assert.equal((await store.assignSeat(onTeamPage(team, newcomer))).status, "assigned");
+  assert.equal((await store.assignSeat(onTeamPage(team, newcomer), null)).status, "assigned");
   const joinedHere = await membershipOf(newcomer);
   assert.ok(joinedHere > IMPORTED);
   assert.deepEqual(await joined(), [PLAN_DAY, JOINED, IMPORTED, joinedHere]);
@@ -2457,7 +2460,7 @@ await test("a handback takes off somebody an operator took off and the team brou
   await takenOffHere(team, gone);
   assert.equal((await adopt(team)).status, "adopted");
   assert.equal(await hasAccess(gone), false);
-  assert.equal((await store.assignSeat(onTeamPage(team, gone))).status, "assigned");
+  assert.equal((await store.assignSeat(onTeamPage(team, gone), null)).status, "assigned");
   assert.equal(await hasAccess(gone), true);
   const asked = await readPeopleSinceMove(team.stripeSubscriptionId);
   assert.deepEqual([asked?.added, asked?.takenOff], [1, 0]);
@@ -2474,7 +2477,9 @@ await test("people since a move: as many as before but others, a full circle, an
   assert.ok(one && two);
   assert.equal((await adopt(team)).status, "adopted");
   const seat = async (change: "assignSeat" | "removeSeat", userId: string) =>
-    store[change](onTeamPage(team, userId));
+    change === "assignSeat"
+      ? store.assignSeat(onTeamPage(team, userId), null)
+      : store.removeSeat(onTeamPage(team, userId));
   await seat("removeSeat", one);
   const first = await readPeopleSinceMove(team.stripeSubscriptionId);
   await seat("assignSeat", one);

@@ -626,11 +626,9 @@ export function createSubscriptionStore(
       assertTeamWritesAllowed();
       return (await owned(idSchema.parse(input.subscriptionId))) !== null;
     },
-    /** With an invitation, only while its key is still the team's. */
-    async assignSeat(
-      input: z.infer<typeof commandSchema>,
-      invite: { key: string | null } | null = null,
-    ) {
+    /** With an invitation, only while its key is still the team's. Null when the owner takes a
+     * seat themselves. */
+    async assignSeat(input: z.infer<typeof commandSchema>, invite: { key: string | null } | null) {
       assertTeamWritesAllowed();
       const parsed = commandSchema.parse(input);
       return command(parsed.subscriptionId, async (stored, save) => {
