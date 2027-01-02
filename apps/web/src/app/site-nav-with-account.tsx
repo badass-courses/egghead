@@ -200,8 +200,9 @@ export function SiteNavWithAccount({ freeMode = false }: { freeMode?: boolean })
     const take = (account: NavAccountState) => {
       setState(account);
       const before = lastAccount.current;
-      // Undefined is "the server didn't say": no reason to drop anything or to forget.
-      const now = account.accountKey === undefined ? before : account.accountKey;
+      // A name without a key is "the server didn't say which account": no reason to drop
+      // anything or to forget. Nobody is nobody, with or without one.
+      const now = account.displayName === null ? null : (account.accountKey ?? before);
       lastAccount.current = now;
       const signedOutHere = open.current !== null && compare(open.current, account);
       if (signedOutHere) tellOtherTabsSignedOut();

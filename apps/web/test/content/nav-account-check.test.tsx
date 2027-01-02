@@ -787,20 +787,27 @@ it("somebody else with the same name is still somebody else", async () => {
   expect(dropPersonalPages).toHaveBeenCalledOnce();
 });
 
-it("a server that doesn't say which account it is drops nothing, and nothing is forgotten", async () => {
+it("a name without saying which account drops nothing, and nothing is forgotten", async () => {
   await settled(member);
   later();
-  await settled(() => says("Somebody Else"));
-  later();
-  await settled(() => says(null));
   // The name and the rest show as usual.
-  expect(header()).toEqual(SIGNED_OUT);
+  expect((await settled(() => says("Somebody Else"))).account).toMatch(/^Somebody Else/);
   expect(dropPersonalPages).not.toHaveBeenCalled();
   later();
   await settled(member);
   expect(dropPersonalPages).not.toHaveBeenCalled();
   later();
   await settled(another);
+  expect(dropPersonalPages).toHaveBeenCalledOnce();
+});
+
+it("nobody is nobody, also from a server that doesn't say which account: dropped once", async () => {
+  await settled(member);
+  later();
+  expect(await settled(() => says(null))).toEqual(SIGNED_OUT);
+  expect(dropPersonalPages).toHaveBeenCalledOnce();
+  later();
+  await settled(() => says(null));
   expect(dropPersonalPages).toHaveBeenCalledOnce();
 });
 
