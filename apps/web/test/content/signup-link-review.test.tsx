@@ -84,7 +84,9 @@ it("keeps a link's code when a link on the page changes the address", () => {
 });
 
 const button = (hash: string | null) =>
-  renderToStaticMarkup(<LinkFrom hash={hash} next="/" oldAccounts over={<p>expired</p>} />);
+  renderToStaticMarkup(
+    <LinkFrom hash={hash} next="/" oldAccounts over={<p>expired</p>} signedInAs={null} />,
+  );
 it("never shows one link's button for another link, even a damaged one", () => {
   const code = "A".repeat(43);
   const damaged = ["", "#", "#t=", "#t", "#a", "#a=", "#a=not%20one", `#t=${code.slice(1)}`];

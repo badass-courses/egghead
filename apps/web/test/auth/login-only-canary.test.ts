@@ -1073,6 +1073,97 @@ describe("the account check when a session can't be read", () => {
   });
 });
 
+describe("the page behind a sign-in link, for a browser that's signed in", () => {
+  /** What the server sends. */
+  async function linkPage() {
+    const [{ createElement }, { renderToReadableStream }, { default: SignInLinkPage }] =
+      await Promise.all([
+        import("react"),
+        import("react-dom/server"),
+        import("../../src/app/signin/link/page"),
+      ]);
+    const searchParams = Promise.resolve({ t: LINK_SECRET, next: RESUME });
+    const stream = await renderToReadableStream(createElement(SignInLinkPage, { searchParams }));
+    await stream.allReady;
+    return new Response(stream).text();
+  }
+  /** That browser's cookies, as the page gets them. */
+  const arrive = () =>
+    fixture.headers.set(
+      "cookie",
+      [...fixture.cookies].map(([name, value]) => `${name}=${value}`).join("; "),
+    );
+
+  it("says who is signed in, and uses nothing up", async () => {
+    await memberFor(29.5);
+    arrive();
+    const link = await seedSignInLink();
+    const before = fixture.sql.length;
+    const page = await linkPage();
+    expect(page).toContain(MEMBER);
+    expect(page).toContain("Continue");
+    // It only reads, and never the link.
+    const asked = fixture.sql.slice(before).map(({ sql }) => sql);
+    expect(asked.length).toBeGreaterThan(0);
+    expect(
+      asked.filter((sql) => !sql.startsWith("select ") || sql.includes("VerificationToken")),
+    ).toEqual([]);
+    expect(fixture.tokens.has(link)).toBe(true);
+    assertPrivateLogs();
+  });
+
+  it("reads nothing without a session cookie", async () => {
+    await memberFor(29.5);
+    fixture.cookies.clear();
+    arrive();
+    const before = fixture.sql.length;
+    expect(await linkPage()).toContain("One more step");
+    expect(fixture.sql.length).toBe(before);
+  });
+
+  it.each<[string, () => Promise<unknown> | void]>([
+    ["a session that was ended", () => fixture.sessions.clear()],
+    [
+      "a session that is over",
+      () => {
+        for (const session of fixture.sessions.values()) session["expires"] = new Date(0);
+      },
+    ],
+    ["a blocked address", async () => fixture.suppressed.add(await suppressionHmac(MEMBER, KEY))],
+    [
+      "a session that can't be read",
+      () => {
+        fixture.failOn = readsSession;
+      },
+    ],
+  ])("%s gets the page of a visitor", async (_what, arrange) => {
+    const visitor = await linkPage();
+    await memberFor(29.5);
+    arrive();
+    expect(await linkPage()).toContain(MEMBER);
+    await arrange();
+    expect(await linkPage()).toBe(visitor);
+    expect(visitor).not.toContain(MEMBER);
+  });
+
+  it("the button switches to the link's account, and a used link leaves the browser as it is", async () => {
+    await memberFor(29.5);
+    const user = fixture.users.get("existing");
+    fixture.users.set("buyer", { ...user, id: "buyer", email: "buyer-canary@example.test" });
+    await seedSignInLink({ userId: "buyer" });
+    const who = async () => (await request("session")).json();
+    expect(await who()).toMatchObject({ user: { id: "existing", email: MEMBER } });
+    expect((await clickSignInLink()).headers.get("location")).toBe(`${BASE}${RESUME}`);
+    const buyer = { user: { id: "buyer", email: "buyer-canary@example.test" } };
+    expect(await who()).toMatchObject(buyer);
+    expect((await clickSignInLink()).headers.get("location")).toBe(
+      `${BASE}/login?error=Verification`,
+    );
+    expect(await who()).toMatchObject(buyer);
+    assertPrivateLogs();
+  });
+});
+
 /** What `/api/auth/session` answers, and what it does to the member's cookie. */
 async function sessionAnswer(options: Parameters<typeof request>[1] = {}) {
   const response = await request("session", options);

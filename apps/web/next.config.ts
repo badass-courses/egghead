@@ -48,6 +48,11 @@ const nextConfig: NextConfig = {
         source,
         headers: [{ key: "Referrer-Policy", value: "strict-origin" }],
       })),
+      // It says who is signed in, so no browser may keep it for after they sign out.
+      {
+        source: "/signin/link",
+        headers: [{ key: "Cache-Control", value: "private, no-store" }],
+      },
       // A shared profile's address opens it, so it isn't sent on to other sites.
       // strict-origin for the reason below: a browser keeps this page's policy for the
       // pages opened from it.

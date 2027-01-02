@@ -18,6 +18,8 @@ const privateAuthHeaders = [
     source,
     headers: [{ key: "Referrer-Policy", value: "strict-origin" }],
   })),
+  // The page says who is signed in.
+  { source: "/signin/link", headers: [{ key: "Cache-Control", value: "private, no-store" }] },
   // The address of a shared profile opens it.
   {
     source: "/profile/share/:path*",

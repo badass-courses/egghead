@@ -137,7 +137,9 @@ it("check-your-email promises a link only to an address with an account, and say
   );
   expect(html).toContain('href="mailto:support@egghead.io"');
   // It quotes the page behind the link, so both have to say the same.
-  const button = renderToStaticMarkup(<SignInButton name="t" next="/" value="code" />);
+  const button = renderToStaticMarkup(
+    <SignInButton name="t" next="/" signedInAs={null} value="code" />,
+  );
   const quoted = [/<h1[^>]*>([^<]+)</, /<button[^>]*>([^<]+)</].map(
     (words) => words.exec(button)?.[1],
   );
