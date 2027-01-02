@@ -157,7 +157,8 @@ owner of the submitted subscription, not the newest team.
 
 An invitation carries the key its team had when it was made (`fields.teamInviteKey`; a team
 without one goes with an invitation without one). The team gets a new key in the same write that
-takes somebody off the roster, and when the owner presses "Make a new link". Every earlier link
+takes somebody off the roster, and when the owner presses "Make a new link". A change of the
+team's administrator, its undo, and a second handover after a handback make one too. Every earlier link
 and emailed invitation then stops working: the invite page says it's no longer available, no
 sign-in link is mailed for it, and the seat writer refuses it under the subscription lock.
 Somebody who already has a seat keeps it, whatever invitation they open. A new member, a renewal

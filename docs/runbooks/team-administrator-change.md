@@ -14,6 +14,8 @@ Support decides who may ask, and checks it. This page starts after that.
    address of the team's own, such as an accounts inbox, stays.
 3. The account id on the Stripe customer and plan, if the old administrator's is
    there.
+4. The team's invite link. The earlier one, and every invitation nobody has accepted
+   yet, stop working. An undo changes it again.
 
 Seats, the price, the renewal date, the card and past invoices stay as they are.
 **The old administrator keeps their seat.** The new one can remove it on the team
@@ -28,6 +30,8 @@ Stripe id.
   team's past invoices.** Ask them to put their own card in.
 - **They must be on the team already.** If they aren't, the current administrator
   invites them first.
+- **Earlier invitations stop working.** The new administrator finds the new link on the
+  team page, and sends it to anyone who hasn't joined yet.
 - **If they pay for a plan of their own, that one has to end first.** They can stop it
   and get a refund, or let it run out. We make the change after that.
 - **The old administrator can buy a plan of their own once their seat is removed.** If
@@ -121,11 +125,7 @@ and check the plan and the card in Stripe two hours after it.
    `"state":"done"` means our database and Stripe agree. `foundSince` must be empty.
    If it isn't, see [below](#if-foundsince-isnt-empty).
 
-6. Before telling the customer it's done, have the new administrator press "Make a new
-   link" on `/team`. The team's earlier invite link and every invitation nobody has
-   accepted yet stop working, so they send those people a new one.
-
-7. Keep the whole folder. `receipt.json` is the only way to undo.
+6. Keep the whole folder. `receipt.json` is the only way to undo.
 
 ## If it stops partway
 
@@ -213,8 +213,7 @@ EGGHEAD_TEAM_ADMINISTRATOR_CHANGE_APPROVED=true pnpm team:administrator-change \
   --database "$DATABASE" --branch "$BRANCH" --apply --expect-plan "$PLAN_SHA"
 ```
 
-`"state":"undone"` means everything agrees. Check `foundSince` here too. Then have the
-old administrator press "Make a new link" on `/team`, as in step 6 above.
+`"state":"undone"` means everything agrees. Check `foundSince` here too.
 
 **Two hours after every undo, check the plan and the cards in Stripe.** The new
 administrator may have had a billing page open, and a card they add there after the
