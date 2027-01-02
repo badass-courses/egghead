@@ -181,7 +181,9 @@ async function TeamInviteContent({
   if (inviteDetails && !alreadyClaimed && inviteDetails.inviteKey !== payload.key)
     return <InviteUnavailable />;
 
-  if (status === "paused" || (inviteDetails?.inviteState === "paused" && !alreadyClaimed)) {
+  // The address may still say paused or claimed from an earlier try. Only the team's state now
+  // counts, so that trying again later works.
+  if (inviteDetails?.inviteState === "paused" && !alreadyClaimed) {
     return (
       <InviteMessage
         description="This team's seats are paused until the team owner sorts out billing or chooses who keeps a seat. Try this invitation again once the team is active. If it no longer works, the team owner can send you a new one."
@@ -192,7 +194,7 @@ async function TeamInviteContent({
     );
   }
 
-  if (status === "claimed" || inviteDetails?.inviteState === "full" || alreadyClaimed) {
+  if (inviteDetails?.inviteState === "full" || alreadyClaimed) {
     return (
       <InviteMessage
         description="This team seat has already been claimed. Reach out to the team owner for a new invitation."

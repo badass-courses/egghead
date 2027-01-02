@@ -320,6 +320,30 @@ describe("an invitation from before the team's new key", () => {
     expect(html).toContain("This invite was claimed");
   });
 
+  it.each(["paused", "claimed"])(
+    "opens again once there's a seat, although the address still says %s",
+    async (status) => {
+      const current = createTeamInviteToken("subscription-team", KEY, EMAIL);
+      const { html } = await render(current, { status });
+      expect(html).toContain("Email me a link to join");
+      expect(html).not.toContain("This team is paused");
+      expect(html).not.toContain("This invite was claimed");
+    },
+  );
+
+  it.each([
+    ["paused", "This team is paused"],
+    ["full", "This invite was claimed"],
+  ])("goes by a team that is %s, whatever the address says", async (inviteState, title) => {
+    deps.details.mockResolvedValue({ ...openTeam, inviteState });
+    for (const { html } of await Promise.all([
+      render(scoped),
+      render(scoped, { status: "claimed" }),
+      render(scoped, { status: "paused" }),
+    ]))
+      expect(html).toContain(title);
+  });
+
   it("promises nothing while the team is paused, because the key may change before it's over", async () => {
     deps.details.mockResolvedValue({ ...openTeam, inviteState: "paused" });
     const { html } = await render(scoped);
