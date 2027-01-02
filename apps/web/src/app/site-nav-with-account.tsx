@@ -14,6 +14,7 @@ import {
   type NavAccountChange,
   type NavAccountState,
 } from "../coursebuilder/nav-account";
+import { dropPersonalPages } from "./not-kept";
 import { SiteNavView } from "./site-nav";
 
 const postClaim = () =>
@@ -105,7 +106,8 @@ function settles(change: OpenChange, account: NavAccountState) {
 // the site is an ordinary navigation and keeps its minute.
 //
 // Once the server says that nobody is signed in any more, the other open tabs hear of it.
-// They share the session, so they show it at once and ask nothing.
+// They share the session, so they show it at once and ask nothing. A document that has shown
+// a personal page is loaded again then, in this tab and in the others: see not-kept.tsx.
 export function SiteNavWithAccount({ freeMode = false }: { freeMode?: boolean }) {
   const pathname = usePathname();
   const router = useRouter();
@@ -145,6 +147,7 @@ export function SiteNavWithAccount({ freeMode = false }: { freeMode?: boolean })
       if (inFlight.current) lastStartedAt.current = null;
       dropCheck();
       setState(ANONYMOUS_NAV_ACCOUNT);
+      dropPersonalPages();
     });
     const broughtBack = (event: PageTransitionEvent) => {
       if (!event.persisted) return;
@@ -180,9 +183,11 @@ export function SiteNavWithAccount({ freeMode = false }: { freeMode?: boolean })
 
     const compare = (change: OpenChange, account: NavAccountState) => {
       if (!settles(change, account)) return askLater(change);
-      if (change.signsOut && account.displayName === null) tellOtherTabsSignedOut();
       clearTimeout(change.timer);
       open.current = null;
+      if (!change.signsOut || account.displayName !== null) return;
+      tellOtherTabsSignedOut();
+      dropPersonalPages();
     };
 
     const load = () => {

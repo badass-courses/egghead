@@ -58,8 +58,16 @@ it("it holds for the rest of the document's life, and once is enough", async () 
   expect(reload).toHaveBeenCalledOnce();
 });
 
+it("after a sign-out it is hidden and loaded again at once", async () => {
+  const { dropPersonalPages } = await import("../../src/app/not-kept");
+  await shown();
+  dropPersonalPages();
+  expect(done).toEqual(["display none important", "reload"]);
+});
+
 it("a document without such a page is never touched", async () => {
-  await import("../../src/app/not-kept");
+  const { dropPersonalPages } = await import("../../src/app/not-kept");
   for (const type of events) browser(type, true);
+  dropPersonalPages();
   expect(done).toEqual([]);
 });

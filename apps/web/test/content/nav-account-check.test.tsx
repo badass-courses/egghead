@@ -67,6 +67,10 @@ vi.mock("next/link", () => ({
   ),
 }));
 
+/** What the header does with a document that has shown a personal page. */
+const dropPersonalPages = vi.hoisted(() => vi.fn());
+vi.mock("../../src/app/not-kept", () => ({ dropPersonalPages }));
+
 import { NavAccountFollows } from "../../src/app/nav-account-follows";
 import { SiteNavWithAccount } from "../../src/app/site-nav-with-account";
 
@@ -165,6 +169,7 @@ beforeEach(() => {
   request.mockReset().mockRejectedValue(new Error("Not expected"));
   vi.stubGlobal("React", React);
   stored.length = 0;
+  dropPersonalPages.mockReset();
   vi.stubGlobal("window", Object.assign(new EventTarget(), { localStorage }));
   vi.stubGlobal("fetch", request);
 });
@@ -674,7 +679,11 @@ it("tells the other tabs once the server says that nobody is signed in, and keep
   await after(5);
   // Still signed in, so there's nothing to tell yet.
   expect(stored).toEqual([]);
+  expect(dropPersonalPages).not.toHaveBeenCalled();
+  // The others hear of it first: this document may be on its way out after that.
+  dropPersonalPages.mockImplementationOnce(() => expect(stored).toHaveLength(2));
   await after(LATER);
+  expect(dropPersonalPages).toHaveBeenCalledOnce();
   expect(stored).toEqual([
     [KEY, expect.stringMatching(/^\d+$/)],
     [KEY, null],
@@ -684,6 +693,7 @@ it("tells the other tabs once the server says that nobody is signed in, and keep
   window.dispatchEvent(new Event("focus"));
   await after(5);
   expect(stored).toHaveLength(2);
+  expect(dropPersonalPages).toHaveBeenCalledOnce();
 });
 
 it.each([
@@ -700,6 +710,7 @@ it.each([
   await after(5);
   await after(LATER);
   expect(stored).toEqual([]);
+  expect(dropPersonalPages).not.toHaveBeenCalled();
 });
 
 it("a browser that lets us store nothing signs out all the same", async () => {
@@ -717,6 +728,7 @@ it("a browser that lets us store nothing signs out all the same", async () => {
   request.mockResolvedValueOnce(nobody());
   home();
   expect(await after(5)).toEqual(SIGNED_OUT);
+  expect(dropPersonalPages).toHaveBeenCalledOnce();
   // The answer has settled it, so there's no later check either.
   await nothingMore(2);
 });
@@ -728,8 +740,10 @@ it("a sign-out in another tab shows here at once, without asking", async () => {
   heard(KEY, null);
   heard(null, null);
   expect(header()).toEqual(MEMBER);
+  expect(dropPersonalPages).not.toHaveBeenCalled();
   heard(KEY, "1");
   expect(header()).toEqual(SIGNED_OUT);
+  expect(dropPersonalPages).toHaveBeenCalledOnce();
   expect(request).toHaveBeenCalledOnce();
   // This tab passes nothing on, and its next check comes a minute after the last.
   expect(stored).toEqual([]);
