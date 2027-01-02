@@ -15,10 +15,10 @@
  * `EGGHEAD_JOB_SYNC_SECRET` (64 hex characters) goes along in a header, so that our
  * own syncs can be told apart. Without it the sync still runs, with a warning.
  *
- * Run with plain Node 24 (type stripping), no install needed:
+ * Run with plain Node 24 (type stripping), no install needed. The setting has to be
+ * in the environment already; don't type its value in front of the command:
  *
- *   EGGHEAD_JOB_SYNC_SECRET=… node scripts/inngest-sync.ts --project egghead-web
- *   … --project egghead-web --project course-builder-egghead
+ *   node scripts/inngest-sync.ts --project egghead-web --project course-builder-egghead
  *
  * Success is HTTP 200 with `message: "Successfully registered"`. `modified` is
  * logged but means nothing for drift: Inngest answered `modified: true` to two
