@@ -815,7 +815,7 @@ it("lets a new buyer sign up from an old classic link on the apex", async () => 
 it("tells everyone who asked for a link which email to open, and where to write if nothing comes", () => {
   const html = renderToStaticMarkup(<CheckEmailPage />);
   expect(html).toContain(
-    "If you’ve asked more than once, open the newest email. If no new one comes, use the last one we sent. Its link works once within 24 hours.",
+    "If you’ve asked more than once, open the newest email. If no new one comes, the last one we sent may still work: its link works once, within 24 hours.",
   );
   // No one time is right for everybody.
   expect(html).not.toContain("wait");
