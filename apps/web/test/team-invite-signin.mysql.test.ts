@@ -470,7 +470,11 @@ describe("an invitation goes with the key its team has", () => {
 
     const key = await keyOf(t.subscriptionId);
     expect(key).toMatch(/^[0-9a-f-]{36}$/);
-    const result = await claimTeamInviteSeat({ ...invite, key }, deps(cbNew));
+    const current = { ...invite, key };
+    const next = await issueTeamInviteLink(auth(), { ...current, now: new Date() });
+    const clicked = await ConsumedTeamInviteLink.consume(next, current, new Date());
+    assert.ok(clicked);
+    const result = await claimTeamInviteSeat(clicked.invite, deps(cbNew));
     expect(result.status).toBe("assigned");
     // Somebody with a seat keeps it, whatever invitation they open.
     assert.ok("userId" in result);
