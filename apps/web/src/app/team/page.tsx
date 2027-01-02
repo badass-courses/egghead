@@ -72,7 +72,7 @@ function teamNoticeMessage(notice: string | undefined) {
   if (notice === "seat-removed")
     return "The seat is available for someone new. Earlier invite links and invitations no longer work, so send a new one to anyone who hasn’t joined yet.";
   if (notice === "invites-renewed")
-    return "Your new invite link is ready. Earlier links and invitations no longer work.";
+    return "Your team has a new invite link. Earlier links and invitations no longer work.";
   if (notice === "invite-sent") return "Invitation sent. The seat is claimed when they accept.";
   return null;
 }

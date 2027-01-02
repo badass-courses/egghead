@@ -320,6 +320,15 @@ describe("an invitation from before the team's new key", () => {
     expect(html).toContain("This invite was claimed");
   });
 
+  it("promises nothing while the team is paused, because the key may change before it's over", async () => {
+    deps.details.mockResolvedValue({ ...openTeam, inviteState: "paused" });
+    const { html } = await render(scoped);
+    expect(html).toContain("This team is paused");
+    expect(html).toContain(
+      "Try this invitation again once the team is active. If it no longer works, the team owner can send you a new one.",
+    );
+  });
+
   it("hands the invitation's own key to the seat writer, whose no means unavailable", async () => {
     deps.user.mockResolvedValue({ id: "member", email: EMAIL });
     deps.grant.mockResolvedValue({ status: "not-found" });

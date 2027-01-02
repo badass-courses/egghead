@@ -447,7 +447,7 @@ await test("a renewal reads the locked roster after removal, not a memoized webh
 await test("invalid inputs are rejected before opening a transaction", async () => {
   seed(1);
   await assert.rejects(
-    store.assignSeat({ subscriptionId: "", ownerId: "owner", userId: "member-0" }),
+    store.assignSeat({ subscriptionId: "", ownerId: "owner", userId: "member-0" }, null),
   );
   assert.equal(arraySchema.parse(statements).length, 0);
 });
@@ -618,7 +618,10 @@ await test("commands ask the seam with the subscription's Stripe identity before
   );
   const command = { subscriptionId: "local-subscription", ownerId: "owner", userId: "member-1" };
   assert.equal((await foreign.removeSeat(command)).status, "not-found");
-  assert.equal((await foreign.assignSeat({ ...command, userId: "member-9" })).status, "not-found");
+  assert.equal(
+    (await foreign.assignSeat({ ...command, userId: "member-9" }, null)).status,
+    "not-found",
+  );
   assert.equal(await foreign.owns({ subscriptionId: "local-subscription" }), false);
   assert.deepEqual(
     asked,
@@ -861,7 +864,10 @@ await test("a marker read failure makes /team commands unavailable with an alert
   const command = { subscriptionId: "local-subscription", ownerId: "owner", userId: "member-1" };
   try {
     assert.equal((await outage.removeSeat(command)).status, "not-found");
-    assert.equal((await outage.assignSeat({ ...command, userId: "member-9" })).status, "not-found");
+    assert.equal(
+      (await outage.assignSeat({ ...command, userId: "member-9" }, null)).status,
+      "not-found",
+    );
     assert.equal(await outage.owns({ subscriptionId: "local-subscription" }), false);
   } finally {
     console.error = original;
@@ -880,7 +886,7 @@ await test("seat assignment re-checks the locked row: an ended or non-current ro
   seed(1);
   rowStatus = "canceled";
   const command = { subscriptionId: "local-subscription", ownerId: "owner", userId: "member-9" };
-  assert.equal((await store.assignSeat(command)).status, "not-found");
+  assert.equal((await store.assignSeat(command, null)).status, "not-found");
   // The stored period has ended.
   seed(1);
   fields = {
@@ -890,7 +896,7 @@ await test("seat assignment re-checks the locked row: an ended or non-current ro
       currentPeriodEnd: 1,
     },
   };
-  assert.equal((await store.assignSeat(command)).status, "not-found");
+  assert.equal((await store.assignSeat(command, null)).status, "not-found");
   // Suspended billing in the stored state.
   seed(1);
   fields = {
@@ -900,12 +906,12 @@ await test("seat assignment re-checks the locked row: an ended or non-current ro
       status: "unpaid",
     },
   };
-  assert.equal((await store.assignSeat(command)).status, "not-found");
+  assert.equal((await store.assignSeat(command, null)).status, "not-found");
   assert.equal(
     statements.some((sql) => sql.startsWith("update") || sql.startsWith("insert")),
     false,
   );
   // An active row with a current period still assigns.
   seed(1);
-  assert.equal((await store.assignSeat(command)).status, "assigned");
+  assert.equal((await store.assignSeat(command, null)).status, "assigned");
 });
