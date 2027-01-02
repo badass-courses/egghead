@@ -45,7 +45,8 @@ export function TeamInviteLink({ disabled, url }: { disabled: boolean; url: stri
         </Button>
       </div>
       <p className="text-xs text-muted-foreground" id="team-invite-link-help">
-        Anyone with this link can claim one of your available seats.
+        Anyone with an egghead account can use this link to claim one of your available seats. To
+        invite someone without an account, send it to their email address below.
       </p>
     </div>
   );

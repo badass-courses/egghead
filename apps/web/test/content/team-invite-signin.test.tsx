@@ -73,6 +73,7 @@ const { createTeamInviteToken, verifyTeamInviteToken } =
 const { emailScopedInvite } = await import("../../src/subscriptions/team-invite-link");
 const joinPage = await import("../../src/app/team/invite/[token]/join/page");
 const { JoinFrom } = await import("../../src/app/team/invite/[token]/join/join-behind-hash");
+const { TeamInviteLink } = await import("../../src/app/team/team-invite-link");
 
 const EMAIL = "invitee@example.test";
 const scoped = createTeamInviteToken("subscription-team", null, EMAIL);
@@ -238,6 +239,40 @@ it.each([
   const { html, errors } = await render(token);
   expect(errors).toEqual([]);
   expect(before(html, button)).toBe(true);
+});
+
+// Signing in makes no account, so a copied link is no use to somebody without one.
+describe("who a copied link is for", () => {
+  const needsAccount =
+    "You need an egghead account to use this link. No account yet? Ask the team owner to invite your email address.";
+
+  it("is said under the button to a signed-out visitor", async () => {
+    const { html, errors } = await render(copyLink);
+    expect(errors).toEqual([]);
+    expect(html.indexOf(needsAccount)).toBeGreaterThan(html.indexOf("Sign in to accept"));
+  });
+
+  it("isn't said on an invitation with an address, also while its links are off", async () => {
+    expect((await render(scoped)).html).not.toContain(needsAccount);
+    deps.available = false;
+    const { html } = await render(scoped);
+    expect(html).toContain("Sign in to accept");
+    expect(html).not.toContain(needsAccount);
+  });
+
+  it("isn't said to somebody who is signed in", async () => {
+    deps.user.mockResolvedValue({ id: "member", email: EMAIL });
+    const { html } = await render(copyLink);
+    expect(html).toContain("Accept team invitation</button>");
+    expect(html).not.toContain(needsAccount);
+  });
+
+  it("is said to the owner beside the link", () => {
+    const html = renderToStaticMarkup(<TeamInviteLink disabled={false} url="https://x.invalid" />);
+    expect(html).toContain(
+      "Anyone with an egghead account can use this link to claim one of your available seats. To invite someone without an account, send it to their email address below.",
+    );
+  });
 });
 
 it.each([
