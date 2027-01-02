@@ -744,6 +744,18 @@ await test("a team gets a new invite key when somebody leaves or the owner asks,
   assert.ok(second);
   assert.notEqual(second, first);
   assert.equal((await store.assignSeat(seat(c), { key: first })).status, "not-found");
+  // The same through the functions the invite page and /team call.
+  const accept = (invite: { key: string | null }) =>
+    subscriptionTeam.grantTeamSubscriptionSeat({
+      subscriptionId,
+      ownerId: owner,
+      seatUserId: c,
+      invite,
+    });
+  assert.equal((await accept({ key: first })).status, "not-found");
+  assert.equal((await accept({ key: null })).status, "not-found");
+  assert.equal((await getTeamInviteDetails(subscriptionId))?.inviteKey, second);
+  assert.equal((await getOwnedTeamSubscription(owner))?.inviteKey, second);
 
   // Fewer seats than people, then the owner chooses who stays.
   assert.equal((await change(2, `evt_key_3_${RUN}`, 300)).status, "applied");
