@@ -4,6 +4,7 @@ import { Container } from "@egghead/ui/container";
 import { getCurrentUser } from "../../../coursebuilder/current-user";
 import { parseSignInLinkSecret } from "../../../signup/link-code";
 import { oldAccountsBack, signInLinkNext } from "../../../signup/signin-link";
+import { NotKept } from "../../not-kept";
 import { LinkBehindHash } from "./link-behind-hash";
 import { LinkHeading, NoLink, ONE_MORE_STEP, SignInButton } from "./sign-in-button";
 
@@ -16,7 +17,7 @@ type Props = { searchParams: Promise<Record<string, string | string[] | undefine
 
 /** Null for everybody whose session isn't good any more, and when it can't be read. Nothing is
  * read from the database without a session cookie, so a mail scanner costs nothing. The address
- * may not stay in any cache: next.config.ts has the page's headers. */
+ * may not stay in any cache: see routing/personal-pages.ts. */
 async function signedInAddress() {
   const user = await getCurrentUser();
   return (user?.id && user.email?.trim()) || null;
@@ -30,8 +31,16 @@ async function SignInLinkAction({ searchParams }: Props) {
   // Only links sent before the code went behind the `#`.
   const secret = parseSignInLinkSecret(query["t"]);
   const to = { next: signInLinkNext(query["next"]), signedInAs: await signedInAddress() };
-  if (secret) return <SignInButton {...to} name="t" value={secret} />;
-  return <LinkBehindHash {...to} oldAccounts={oldAccountsBack()} over={<NoLink />} />;
+  return (
+    <>
+      {to.signedInAs === null ? null : <NotKept />}
+      {secret ? (
+        <SignInButton {...to} name="t" value={secret} />
+      ) : (
+        <LinkBehindHash {...to} oldAccounts={oldAccountsBack()} over={<NoLink />} />
+      )}
+    </>
+  );
 }
 
 /**

@@ -1,3 +1,4 @@
+import { NotKept } from "../../not-kept";
 import { SkeletonBox } from "skullet/react";
 import { ProfileRows } from "../profile-loading";
 import type { Metadata } from "next";
@@ -94,9 +95,12 @@ export default function ProgressPage({
   searchParams: Promise<ProgressSearchParams>;
 }) {
   return (
-    <Suspense fallback={<ProgressFallback />}>
-      <ProgressContent searchParams={searchParams} />
-    </Suspense>
+    <>
+      <NotKept />
+      <Suspense fallback={<ProgressFallback />}>
+        <ProgressContent searchParams={searchParams} />
+      </Suspense>
+    </>
   );
 }
 

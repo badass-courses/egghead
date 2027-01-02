@@ -67,13 +67,22 @@ vi.mock("next/link", () => ({
   ),
 }));
 
+/** What the header does with a document that has shown a personal page. */
+const dropPersonalPages = vi.hoisted(() => vi.fn());
+vi.mock("../../src/app/not-kept", () => ({ dropPersonalPages }));
+
 import { NavAccountFollows } from "../../src/app/nav-account-follows";
 import { SiteNavWithAccount } from "../../src/app/site-nav-with-account";
 
 const MINUTE = 60_000;
 const request = vi.fn<(url: string, init?: RequestInit) => Promise<Response>>();
-const member = () => Response.json({ displayName: "Synthetic", hasProSubscription: true });
-const nobody = () => Response.json({ displayName: null, hasProSubscription: false });
+/** An answer for this account. Without a key it's from a server that doesn't say which one. */
+const says = (displayName: string | null, accountKey?: string | null) =>
+  Response.json({ displayName, hasProSubscription: displayName !== null, accountKey });
+const member = () => says("Synthetic", "key-of-a");
+const renamed = () => says("Renamed", "key-of-a");
+const another = () => says("Somebody Else", "key-of-b");
+const nobody = () => says(null, null);
 const failures: [string, () => Promise<Response>][] = [
   ["a 500", async () => new Response("Internal Server Error", { status: 500 })],
   // A body that would read as an account, had the status been good.
@@ -101,6 +110,8 @@ const endless = async (_url: string, init?: RequestInit) =>
     }),
   );
 
+/** Everything the header drew in this test. */
+const shownHtml: string[] = [];
 function header() {
   hooks.turn.slot = 0;
   hooks.turn.effect = 0;
@@ -110,6 +121,7 @@ function header() {
       {page.form.is ? <NavAccountFollows signsOut={page.form.is === "sign-out"} /> : null}
     </>,
   );
+  shownHtml.push(html);
   // What is gone from the page stops after the header's own effects, and before any starts.
   for (const gone of hooks.kept.effects.splice(hooks.turn.effect)) gone.stop?.();
   for (const effect of hooks.turn.due.splice(0)) effect.stop = effect.run();
@@ -165,6 +177,8 @@ beforeEach(() => {
   request.mockReset().mockRejectedValue(new Error("Not expected"));
   vi.stubGlobal("React", React);
   stored.length = 0;
+  shownHtml.length = 0;
+  dropPersonalPages.mockReset();
   vi.stubGlobal("window", Object.assign(new EventTarget(), { localStorage }));
   vi.stubGlobal("fetch", request);
 });
@@ -229,6 +243,63 @@ it("somebody who signed out in another tab is signed out after the next good che
   // A failure after that doesn't bring the member back.
   later();
   expect(await settled(async () => new Response(null, { status: 500 }))).toEqual(SIGNED_OUT);
+});
+
+/** The browser shows this page again: from memory, or loaded like any other. */
+const shown = (persisted: boolean) =>
+  window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted }));
+
+it("a page brought back from memory drops the name and checks once, whatever the minute says", async () => {
+  await settled(member);
+  let answer: ((response: Response) => void) | undefined;
+  request.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+  shown(true);
+  expect(header()).toEqual(UNKNOWN);
+  window.dispatchEvent(new Event("focus"));
+  expect(header()).toEqual(UNKNOWN);
+  expect(request).toHaveBeenCalledTimes(2);
+  answer?.(nobody());
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  expect(header()).toEqual(SIGNED_OUT);
+  // The next time it comes back it asks again, and a member is a member.
+  request.mockResolvedValueOnce(member());
+  shown(true);
+  header();
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  expect(header()).toEqual(MEMBER);
+  expect(request).toHaveBeenCalledTimes(3);
+});
+
+it.each(failures)("no name stays when that check fails: %s", async (_how, failed) => {
+  await settled(member);
+  request.mockImplementationOnce(failed);
+  shown(true);
+  header();
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  expect(header()).toEqual(FAILED_FIRST);
+  expect(request).toHaveBeenCalledTimes(2);
+});
+
+it("an answer from before the page was left doesn't count", async () => {
+  let early: ((response: Response) => void) | undefined;
+  request.mockReturnValueOnce(new Promise((resolve) => (early = resolve)));
+  header();
+  request.mockResolvedValueOnce(nobody());
+  shown(true);
+  // It comes before the header is drawn again.
+  early?.(member());
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  expect(header()).toEqual(UNKNOWN);
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  expect(header()).toEqual(SIGNED_OUT);
+});
+
+it("a page that was loaded, or reached inside the site, asks no more than before", async () => {
+  await settled(member);
+  shown(false);
+  page.pathname = "/courses";
+  expect(header()).toEqual(MEMBER);
+  expect(request).toHaveBeenCalledOnce();
 });
 
 it("a failed check waits its minute like any other", async () => {
@@ -510,9 +581,7 @@ it("a new name whose page was left early gets one later check, whatever the firs
   await memberAt("name");
   stopTheClock();
   send();
-  request
-    .mockResolvedValueOnce(member())
-    .mockResolvedValueOnce(Response.json({ displayName: "Renamed", hasProSubscription: true }));
+  request.mockResolvedValueOnce(member()).mockResolvedValueOnce(renamed());
   expect(home()).toEqual(MEMBER);
   expect(await after(5)).toEqual(MEMBER);
   expect((await after(LATER)).account).toMatch(/^Renamed\s+Pro$/);
@@ -523,9 +592,7 @@ it("a new name whose check fails is looked at once more", async () => {
   await memberAt("name");
   stopTheClock();
   send();
-  request
-    .mockImplementationOnce(failing)
-    .mockResolvedValueOnce(Response.json({ displayName: "Renamed", hasProSubscription: true }));
+  request.mockImplementationOnce(failing).mockResolvedValueOnce(renamed());
   page.form.pending = false;
   header();
   expect(await after(5)).toEqual(MEMBER);
@@ -617,7 +684,11 @@ it("tells the other tabs once the server says that nobody is signed in, and keep
   await after(5);
   // Still signed in, so there's nothing to tell yet.
   expect(stored).toEqual([]);
+  expect(dropPersonalPages).not.toHaveBeenCalled();
+  // The others hear of it first: this document may be on its way out after that.
+  dropPersonalPages.mockImplementationOnce(() => expect(stored).toHaveLength(2));
   await after(LATER);
+  expect(dropPersonalPages).toHaveBeenCalledOnce();
   expect(stored).toEqual([
     [KEY, expect.stringMatching(/^\d+$/)],
     [KEY, null],
@@ -627,13 +698,15 @@ it("tells the other tabs once the server says that nobody is signed in, and keep
   window.dispatchEvent(new Event("focus"));
   await after(5);
   expect(stored).toHaveLength(2);
+  expect(dropPersonalPages).toHaveBeenCalledOnce();
 });
 
 it.each([
-  ["a new name", "name", member],
-  ["a new name, and nobody is signed in any more", "name", nobody],
-  ["a sign-out that didn't get through", "sign-out", member],
-] as const)("tells the other tabs nothing about %s", async (_what, form, answer) => {
+  ["a new name", "name", member, 0],
+  // Signed out somewhere else, so only this document drops what it has.
+  ["a new name, and nobody is signed in any more", "name", nobody, 1],
+  ["a sign-out that didn't get through", "sign-out", member, 0],
+] as const)("tells the other tabs nothing about %s", async (_what, form, answer, drops) => {
   await memberAt(form);
   stopTheClock();
   send();
@@ -643,6 +716,7 @@ it.each([
   await after(5);
   await after(LATER);
   expect(stored).toEqual([]);
+  expect(dropPersonalPages).toHaveBeenCalledTimes(drops);
 });
 
 it("a browser that lets us store nothing signs out all the same", async () => {
@@ -660,6 +734,7 @@ it("a browser that lets us store nothing signs out all the same", async () => {
   request.mockResolvedValueOnce(nobody());
   home();
   expect(await after(5)).toEqual(SIGNED_OUT);
+  expect(dropPersonalPages).toHaveBeenCalledOnce();
   // The answer has settled it, so there's no later check either.
   await nothingMore(2);
 });
@@ -671,8 +746,10 @@ it("a sign-out in another tab shows here at once, without asking", async () => {
   heard(KEY, null);
   heard(null, null);
   expect(header()).toEqual(MEMBER);
+  expect(dropPersonalPages).not.toHaveBeenCalled();
   heard(KEY, "1");
   expect(header()).toEqual(SIGNED_OUT);
+  expect(dropPersonalPages).toHaveBeenCalledOnce();
   expect(request).toHaveBeenCalledOnce();
   // This tab passes nothing on, and its next check comes a minute after the last.
   expect(stored).toEqual([]);
@@ -680,6 +757,184 @@ it("a sign-out in another tab shows here at once, without asking", async () => {
   expect(request).toHaveBeenCalledOnce();
   later();
   expect(await settled(member)).toEqual(MEMBER);
+});
+
+it("finds out by its own check that nobody is signed in any more: drops personal pages, once", async () => {
+  await settled(member);
+  expect(dropPersonalPages).not.toHaveBeenCalled();
+  later();
+  expect(await settled(nobody)).toEqual(SIGNED_OUT);
+  expect(dropPersonalPages).toHaveBeenCalledOnce();
+  // Nobody signed out here, so there's nothing to tell the others.
+  expect(stored).toEqual([]);
+});
+
+it("somebody else is signed in by now: drops personal pages, once", async () => {
+  await settled(member);
+  later();
+  expect((await settled(another)).account).toMatch(/^Somebody Else/);
+  expect(dropPersonalPages).toHaveBeenCalledOnce();
+  later();
+  await settled(another);
+  expect(dropPersonalPages).toHaveBeenCalledOnce();
+  expect(stored).toEqual([]);
+});
+
+it("somebody else with the same name is still somebody else", async () => {
+  await settled(member);
+  later();
+  expect(await settled(() => says("Synthetic", "key-of-b"))).toEqual(MEMBER);
+  expect(dropPersonalPages).toHaveBeenCalledOnce();
+});
+
+it("a name without saying which account drops nothing, and nothing is forgotten", async () => {
+  await settled(member);
+  later();
+  // The name and the rest show as usual.
+  expect((await settled(() => says("Somebody Else"))).account).toMatch(/^Somebody Else/);
+  expect(dropPersonalPages).not.toHaveBeenCalled();
+  later();
+  await settled(member);
+  expect(dropPersonalPages).not.toHaveBeenCalled();
+  later();
+  await settled(another);
+  expect(dropPersonalPages).toHaveBeenCalledOnce();
+});
+
+it("nobody is nobody, also from a server that doesn't say which account: dropped once", async () => {
+  await settled(member);
+  later();
+  expect(await settled(() => says(null))).toEqual(SIGNED_OUT);
+  expect(dropPersonalPages).toHaveBeenCalledOnce();
+  later();
+  await settled(() => says(null));
+  expect(dropPersonalPages).toHaveBeenCalledOnce();
+});
+
+it("the account's key stays out of the page", async () => {
+  await settled(member);
+  expect(JSON.stringify(header())).toContain("Synthetic");
+  expect(shownHtml.at(-1)).toContain("Synthetic");
+  expect(shownHtml.join()).not.toContain("key-of-");
+  expect(JSON.stringify(request.mock.calls)).not.toContain("key-of-");
+});
+
+it("somebody else sends a form in this tab: drops personal pages", async () => {
+  await memberAt("name");
+  stopTheClock();
+  send();
+  request.mockResolvedValueOnce(another());
+  page.form.pending = false;
+  header();
+  expect((await after(5)).account).toMatch(/^Somebody Else/);
+  expect(dropPersonalPages).toHaveBeenCalledOnce();
+});
+
+it("somebody else is there before this tab's own sign-out is confirmed: drops them too", async () => {
+  await memberAt("sign-out");
+  stopTheClock();
+  send();
+  request.mockResolvedValueOnce(another());
+  home();
+  await after(5);
+  expect(dropPersonalPages).toHaveBeenCalledOnce();
+  expect(stored).toEqual([]);
+});
+
+it.each([
+  ["at once", true, [renamed]],
+  ["with the later check, because the page was left early", false, [member, renamed]],
+  ["with the later check, after one that failed", true, [() => failing(), renamed]],
+  ["only after both checks", false, [member, member, renamed]],
+] as const)("a new name drops nothing: it comes %s", async (_when, over, answers) => {
+  await memberAt("name");
+  stopTheClock();
+  send();
+  for (const give of answers) request.mockImplementationOnce(async () => give());
+  if (over) {
+    page.form.pending = false;
+    header();
+  } else home();
+  await after(5);
+  await after(LATER);
+  await after(MINUTE);
+  if (answers.length === 3) window.dispatchEvent(new Event("focus"));
+  expect((await after(5)).account).toMatch(/^Renamed/);
+  expect(dropPersonalPages).not.toHaveBeenCalled();
+});
+
+it("a new name drops nothing either when it comes before the form is idle", async () => {
+  await memberAt("name");
+  later();
+  send();
+  // A check of the minute, while the form still runs.
+  expect((await settled(renamed)).account).toMatch(/^Renamed/);
+  expect(dropPersonalPages).not.toHaveBeenCalled();
+});
+
+it.each(["here", "in another tab"])(
+  "signed out %s, and then somebody signs in: the account before that is no second reason",
+  async (where) => {
+    await memberAt("sign-out");
+    stopTheClock();
+    if (where === "here") {
+      send();
+      request.mockResolvedValueOnce(nobody());
+      home();
+      await after(5);
+    } else heard(KEY, "1");
+    expect(dropPersonalPages).toHaveBeenCalledOnce();
+    await after(MINUTE);
+    request.mockResolvedValueOnce(another());
+    window.dispatchEvent(new Event("focus"));
+    expect((await after(5)).account).toMatch(/^Somebody Else/);
+    expect(dropPersonalPages).toHaveBeenCalledOnce();
+  },
+);
+
+it("nobody from the start is never a reason to load the page again", async () => {
+  await settled(nobody);
+  later();
+  await settled(nobody);
+  expect(dropPersonalPages).not.toHaveBeenCalled();
+});
+
+it.each(failures)("%s after a name drops nothing", async (_what, failure) => {
+  await settled(member);
+  later();
+  expect(await settled(failure)).toEqual(MEMBER);
+  expect(dropPersonalPages).not.toHaveBeenCalled();
+});
+
+it("a sign-out whose last check still had the name: the next answer without one drops them", async () => {
+  await memberAt("sign-out");
+  stopTheClock();
+  send();
+  request.mockResolvedValueOnce(member()).mockResolvedValueOnce(member());
+  home();
+  await after(5);
+  expect(await after(LATER)).toEqual(MEMBER);
+  expect(dropPersonalPages).not.toHaveBeenCalled();
+  await after(MINUTE);
+  request.mockResolvedValueOnce(nobody());
+  window.dispatchEvent(new Event("focus"));
+  expect(await after(5)).toEqual(SIGNED_OUT);
+  expect(dropPersonalPages).toHaveBeenCalledOnce();
+  await nothingMore(4);
+});
+
+it("signed out before any answer came: the one that confirms it drops them", async () => {
+  page.pathname = "/profile";
+  page.form.is = "sign-out";
+  stopTheClock();
+  request.mockImplementationOnce(silent);
+  header();
+  send();
+  request.mockImplementation(async () => nobody());
+  home();
+  expect(await after(5)).toEqual(SIGNED_OUT);
+  expect(dropPersonalPages).toHaveBeenCalledOnce();
+  expect(stored).toHaveLength(2);
 });
 
 it("an answer from before the other tab's sign-out can't bring the name back", async () => {
@@ -737,9 +992,7 @@ it("a new name is there at once, and the old one stays until then", async () => 
   await memberAt("name");
   stopTheClock();
   send();
-  request.mockResolvedValueOnce(
-    Response.json({ displayName: "Renamed", hasProSubscription: true }),
-  );
+  request.mockResolvedValueOnce(renamed());
   page.form.pending = false;
   header();
   expect(header()).toEqual(MEMBER);

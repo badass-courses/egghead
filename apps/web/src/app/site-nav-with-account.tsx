@@ -14,6 +14,7 @@ import {
   type NavAccountChange,
   type NavAccountState,
 } from "../coursebuilder/nav-account";
+import { dropPersonalPages } from "./not-kept";
 import { SiteNavView } from "./site-nav";
 
 const postClaim = () =>
@@ -100,8 +101,14 @@ function settles(change: OpenChange, account: NavAccountState) {
 // form goes, or it can fail. Then the minute isn't used up, and it is made once
 // more by itself, NAV_ACCOUNT_LATER_MS later. See `settles`.
 //
+// A page that the browser brings back from memory is as it was left, and somebody may have
+// signed out since. So the name goes, and the account is checked at once. Going back inside
+// the site is an ordinary navigation and keeps its minute.
+//
 // Once the server says that nobody is signed in any more, the other open tabs hear of it.
-// They share the session, so they show it at once and ask nothing.
+// They share the session, so they show it at once and ask nothing. A document that has shown
+// a personal page is loaded again then, in this tab and in the others: see not-kept.tsx.
+// So is one that finds out by its own check: it belongs to the account in the last answer.
 export function SiteNavWithAccount({ freeMode = false }: { freeMode?: boolean }) {
   const pathname = usePathname();
   const router = useRouter();
@@ -110,6 +117,9 @@ export function SiteNavWithAccount({ freeMode = false }: { freeMode?: boolean })
   const inFlight = useRef<AbortController | null>(null);
   /** The last change in this document, until an answer settles it. */
   const open = useRef<OpenChange | null>(null);
+  /** The account in the last answer in this document that said which one it is. After a fresh
+   * load there is none, so a page for nobody isn't loaded again and again. */
+  const lastAccount = useRef<string | null>(null);
   /** Each new number here is checked at once, whatever the minute says. */
   const [asked, setAsked] = useState(0);
   const askedBefore = useRef(0);
@@ -140,9 +150,19 @@ export function SiteNavWithAccount({ freeMode = false }: { freeMode?: boolean })
       // A check that's dropped doesn't count. Somebody can be signed in again by now.
       if (inFlight.current) lastStartedAt.current = null;
       dropCheck();
+      lastAccount.current = null;
       setState(ANONYMOUS_NAV_ACCOUNT);
+      dropPersonalPages();
     });
+    const broughtBack = (event: PageTransitionEvent) => {
+      if (!event.persisted) return;
+      dropCheck();
+      setState(null);
+      setAsked((last) => last + 1);
+    };
+    window.addEventListener("pageshow", broughtBack);
     return () => {
+      window.removeEventListener("pageshow", broughtBack);
       stop();
       stopOthers();
       forget();
@@ -166,11 +186,27 @@ export function SiteNavWithAccount({ freeMode = false }: { freeMode?: boolean })
       }, NAV_ACCOUNT_LATER_MS);
     };
 
+    /** Says whether the answer confirms that somebody signed out here. */
     const compare = (change: OpenChange, account: NavAccountState) => {
-      if (!settles(change, account)) return askLater(change);
-      if (change.signsOut && account.displayName === null) tellOtherTabsSignedOut();
+      if (!settles(change, account)) {
+        askLater(change);
+        return false;
+      }
       clearTimeout(change.timer);
       open.current = null;
+      return change.signsOut && account.displayName === null;
+    };
+
+    const take = (account: NavAccountState) => {
+      setState(account);
+      const before = lastAccount.current;
+      // A name without a key is "the server didn't say which account": no reason to drop
+      // anything or to forget. Nobody is nobody, with or without one.
+      const now = account.displayName === null ? null : (account.accountKey ?? before);
+      lastAccount.current = now;
+      const signedOutHere = open.current !== null && compare(open.current, account);
+      if (signedOutHere) tellOtherTabsSignedOut();
+      if (signedOutHere || (before !== null && now !== before)) dropPersonalPages();
     };
 
     const load = () => {
@@ -181,9 +217,7 @@ export function SiteNavWithAccount({ freeMode = false }: { freeMode?: boolean })
       inFlight.current = current;
       readNavAccount(current.signal, () => router.refresh())
         .then((account) => {
-          if (current.signal.aborted) return account;
-          setState(account);
-          if (open.current) compare(open.current, account);
+          if (!current.signal.aborted) take(account);
           return account;
         })
         .catch(() => {

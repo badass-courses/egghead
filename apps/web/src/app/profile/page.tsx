@@ -1,3 +1,4 @@
+import { NotKept } from "../not-kept";
 import { ProfileLoading } from "./profile-loading";
 import { teamEntryReady } from "../../subscriptions/team-review";
 import { TEAM_PRICING } from "../../subscriptions/team-pricing";
@@ -108,9 +109,12 @@ export default function ProfilePage({
   searchParams: Promise<ProfileSearchParams>;
 }) {
   return (
-    <Suspense fallback={<ProfileLoading label="Loading your profile" />}>
-      <ProfileContent searchParams={searchParams} />
-    </Suspense>
+    <>
+      <NotKept />
+      <Suspense fallback={<ProfileLoading label="Loading your profile" />}>
+        <ProfileContent searchParams={searchParams} />
+      </Suspense>
+    </>
   );
 }
 

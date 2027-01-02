@@ -1,3 +1,4 @@
+import { NotKept } from "../not-kept";
 import { SkeletonBox } from "skullet/react";
 import type { Metadata } from "next";
 import { teamEntryReady } from "../../subscriptions/team-review";
@@ -101,9 +102,12 @@ function TeamLoadingState() {
 
 export default function TeamPage({ searchParams }: { searchParams: Promise<TeamSearchParams> }) {
   return (
-    <Suspense fallback={<TeamLoadingState />}>
-      <TeamContent searchParams={searchParams} />
-    </Suspense>
+    <>
+      <NotKept />
+      <Suspense fallback={<TeamLoadingState />}>
+        <TeamContent searchParams={searchParams} />
+      </Suspense>
+    </>
   );
 }
 

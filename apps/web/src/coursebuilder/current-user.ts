@@ -36,6 +36,7 @@ export type CurrentUserReadModel = {
   };
 };
 
+/** What a browser may know its own account by: always the same for one account, and not its id. */
 function hashUserId(userId: string) {
   return createHash("sha1").update(`coursebuilder-user:${userId}`).digest("hex").slice(0, 16);
 }
@@ -83,6 +84,7 @@ export async function getCurrentUserWithAccess() {
 
   return {
     userId: sessionUser.id,
+    accountKey: hashUserId(sessionUser.id),
     displayName: sessionUser.name?.trim() || "Account",
     hasProSubscription: access.granted,
   };
