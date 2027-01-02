@@ -8,6 +8,8 @@ import { LinkHeading, ONE_MORE_STEP, SignInButton } from "./sign-in-button";
 
 type Props = {
   readonly next: string;
+  /** The address this browser is signed in with. */
+  readonly signedInAs: string | null;
   /** What to show when there is no link in the address. */
   readonly over: ReactNode;
   /** Whether a link that brings an old account back works. */
@@ -18,6 +20,7 @@ type Props = {
 export function LinkFrom({
   hash,
   next,
+  signedInAs,
   over,
   oldAccounts,
 }: Props & { readonly hash: string | null }) {
@@ -28,10 +31,11 @@ export function LinkFrom({
         <CheckingLink label="Checking your sign-in link" />
       </>
     );
+  const to = { next, signedInAs };
   const secret = parseSignInLinkSecret(linkCodeIn(hash));
-  if (secret) return <SignInButton name="t" next={next} value={secret} />;
+  if (secret) return <SignInButton {...to} name="t" value={secret} />;
   const sealed = oldAccounts ? sealedAddressIn(hash) : null;
-  return sealed ? <SignInButton name="a" next={next} value={sealed} /> : over;
+  return sealed ? <SignInButton {...to} name="a" value={sealed} /> : over;
 }
 
 /** The button for a link whose code is behind the `#`. */

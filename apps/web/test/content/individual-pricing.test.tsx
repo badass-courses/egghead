@@ -1212,9 +1212,15 @@ it("the sign-in link page has the same button for a link that brings an old acco
   expect(waiting).not.toMatch(/<button|<form/);
   expect(waiting).toContain(">One more step</h1>");
   // Then the browser puts it into the same form.
-  const from = (hash: string, oldAccounts = true) =>
+  const from = (hash: string, oldAccounts = true, signedInAs: string | null = null) =>
     renderToStaticMarkup(
-      <LinkFrom hash={hash} next="/lessons/intro" oldAccounts={oldAccounts} over={over} />,
+      <LinkFrom
+        hash={hash}
+        next="/lessons/intro"
+        oldAccounts={oldAccounts}
+        over={over}
+        signedInAs={signedInAs}
+      />,
     );
   const button = from(`#t=${code}`);
   // It can't be taken for the login page, whose heading and button say "Sign in".
@@ -1228,6 +1234,14 @@ it("the sign-in link page has the same button for a link that brings an old acco
   expect(from(`#a=${sealed}`)).toBe(
     button.replace(`name="t" value="${code}"`, `name="a" value="${sealed}"`),
   );
+  // Signed in already, they hear as whom, and can still use either link.
+  const signedIn = from(`#t=${code}`, true, "ann@example.invalid");
+  expect(from(`#a=${sealed}`, true, "ann@example.invalid")).toBe(
+    signedIn.replace(`name="t" value="${code}"`, `name="a" value="${sealed}"`),
+  );
+  mocks.user.mockResolvedValue({ id: "ann", email: "ann@example.invalid" });
+  const earlier = await linkPage({ t: code, next: "/lessons/intro" });
+  expect(earlier.replaceAll("<!-- -->", "")).toContain(signedIn);
   // Off, a link of that kind is over.
   expect(from(`#a=${sealed}`, false)).toBe(over);
   for (const hash of [
@@ -1243,6 +1257,34 @@ it("the sign-in link page has the same button for a link that brings an old acco
     `#next=${code}`,
   ])
     expect(from(hash)).toBe(over);
+});
+
+const formIn = (html: string) => /<form.*?<button/.exec(html)?.[0];
+it("the sign-in link page tells somebody signed in as whom, and where to go on", async () => {
+  const linkPage = (next: string) =>
+    markup(<SignInLinkPage searchParams={Promise.resolve({ t: "a".repeat(43), next })} />);
+  const visitor = await linkPage("/team/invite/synthetic.code");
+  mocks.user.mockResolvedValue({ id: "ann", email: "ann@example.invalid" });
+  const html = await linkPage("/team/invite/synthetic.code");
+  expect(readable(html)).toContain(
+    "You’re already signed in This browser is signed in as ann@example.invalid . Continue Is this link for another account? Sign in with this link",
+  );
+  expect(readable(html)).not.toMatch(/Finish signing in|Press the button/);
+  // It goes on without using the link, to where the link leads.
+  expect(html).toMatch(/<a [^>]*href="\/team\/invite\/synthetic\.code"[^>]*>Continue<\/a>/);
+  // And the button sends the very form everybody else gets.
+  expect(formIn(html)).toContain('method="post"');
+  expect(formIn(html)).toBe(formIn(visitor));
+  // One check says where both lead.
+  for (const refused of await Promise.all(unsafeCallbacks.map(linkPage))) {
+    expect(refused).toMatch(/<a [^>]*href="\/"[^>]*>Continue<\/a>/);
+    expect(refused).toContain('name="next" value="/"');
+  }
+  // Without an address to show, it's the page everybody else gets.
+  const nobody = [null, { id: "ann" }, { id: "ann", email: " " }, { email: "ann@example.invalid" }];
+  for (const user of nobody) mocks.user.mockResolvedValueOnce(user);
+  const pages = await Promise.all(nobody.map(() => linkPage("/team/invite/synthetic.code")));
+  expect(new Set(pages)).toEqual(new Set([visitor]));
 });
 
 it("the sign-in link page without a link says it didn't work, and where to get a new one", () => {

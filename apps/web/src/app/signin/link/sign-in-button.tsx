@@ -23,16 +23,62 @@ export function NoLink() {
   );
 }
 
-/** The one button that uses an emailed link. `name` says which kind of link `value` is from. */
-export function SignInButton({
+type EmailedLink = {
+  /** Which kind of link `value` is from. */
+  readonly name: "t" | "a";
+  readonly value: string;
+  readonly next: string;
+};
+
+/** The one form that uses an emailed link. */
+function LinkForm({
   name,
   value,
   next,
-}: {
-  name: "t" | "a";
-  value: string;
-  next: string;
-}) {
+  button,
+  variant,
+}: EmailedLink & { readonly button: string; readonly variant: "yolk" | "ghost" }) {
+  return (
+    <form action="/signin/link/continue" method="post">
+      <input name={name} type="hidden" value={value} />
+      <input name="next" type="hidden" value={next} />
+      <Button className="w-full" type="submit" variant={variant}>
+        {button}
+      </Button>
+    </form>
+  );
+}
+
+/** For somebody signed in already. We can't know whose link it is before it's used, and it may
+ * be for another account. So this says who is signed in, and the link still works. "Continue"
+ * is a plain link: it goes where the emailed one leads, and nothing opens that page before they
+ * do. */
+function AlreadySignedIn({ email, ...link }: EmailedLink & { readonly email: string }) {
+  return (
+    <>
+      <LinkHeading>You’re already signed in</LinkHeading>
+      <p className="font-semibold text-muted-foreground">
+        This browser is signed in as{" "}
+        <strong className="text-foreground [overflow-wrap:anywhere]">{email}</strong>.
+      </p>
+      <a
+        className="press inline-flex items-center justify-center rounded-xl border border-yolk-shadow/40 bg-yolk-grad px-7 pt-[15px] pb-[13px] font-extrabold text-yolk-foreground shadow-btn hover:shadow-btn-hover"
+        href={link.next}
+      >
+        Continue
+      </a>
+      <p className="text-muted-foreground">Is this link for another account?</p>
+      <LinkForm {...link} button="Sign in with this link" variant="ghost" />
+    </>
+  );
+}
+
+/** The button that uses an emailed link. */
+export function SignInButton({
+  signedInAs,
+  ...link
+}: EmailedLink & { readonly signedInAs: string | null }) {
+  if (signedInAs !== null) return <AlreadySignedIn {...link} email={signedInAs} />;
   return (
     <>
       <LinkHeading>{ONE_MORE_STEP}</LinkHeading>
@@ -40,14 +86,8 @@ export function SignInButton({
       <p className="font-semibold text-muted-foreground">
         Opening the link doesn’t sign you in. Press the button to finish.
       </p>
-      <form action="/signin/link/continue" method="post">
-        <input name={name} type="hidden" value={value} />
-        <input name="next" type="hidden" value={next} />
-        {/* The header's "Sign in" is yellow too, and leads away from here. */}
-        <Button className="w-full" type="submit" variant="yolk">
-          Finish signing in
-        </Button>
-      </form>
+      {/* The header's "Sign in" is yellow too, and leads away from here. */}
+      <LinkForm {...link} button="Finish signing in" variant="yolk" />
     </>
   );
 }

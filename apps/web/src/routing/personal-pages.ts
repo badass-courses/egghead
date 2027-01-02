@@ -8,6 +8,7 @@ export const PERSONAL_PAGES = [
   "/team",
   "/invoices",
   "/thanks/subscription",
+  "/signin/link",
 ];
 
 /** Personal only for somebody signed in. A visitor's browser may keep these, so that coming

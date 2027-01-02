@@ -14,9 +14,14 @@ const privateAuthHeaders = [
     ],
   })),
   // Personal pages, and pricing only for a browser with a session cookie, whole or in parts.
-  ...["/profile", "/profile/progress", "/team", "/invoices", "/thanks/subscription"].map(
-    (source) => ({ source, headers: [{ key: "Cache-Control", value: "private, no-store" }] }),
-  ),
+  ...[
+    "/profile",
+    "/profile/progress",
+    "/team",
+    "/invoices",
+    "/thanks/subscription",
+    "/signin/link",
+  ].map((source) => ({ source, headers: [{ key: "Cache-Control", value: "private, no-store" }] })),
   ...[
     "__Secure-authjs.session-token",
     "__Secure-authjs.session-token.0",
