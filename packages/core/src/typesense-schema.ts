@@ -49,3 +49,43 @@ export const EGGHEAD_TYPESENSE_COLLECTION_SCHEMA: TypesenseCollectionSchema = {
   ],
   default_sorting_field: "updated_at_timestamp",
 };
+
+export function assertStagedTypesenseSchema(
+  name: string,
+  schema: {
+    name: string;
+    enable_nested_fields?: boolean;
+    default_sorting_field?: string;
+    fields?: {
+      name: string;
+      type: string;
+      index?: boolean;
+      optional?: boolean;
+      facet?: boolean;
+      sort?: boolean;
+    }[];
+  },
+) {
+  const expected = EGGHEAD_TYPESENSE_COLLECTION_SCHEMA;
+  const fields = new Map(schema.fields?.map((field) => [field.name, field]));
+  // Refuse aliases and schemas that cannot support the learner queries.
+  if (
+    schema.name !== name ||
+    !schema.enable_nested_fields ||
+    schema.default_sorting_field !== expected.default_sorting_field ||
+    !expected.fields.every((required) => {
+      const field = fields.get(required.name);
+      // Typesense reserves id and can omit it from retrieved schemas.
+      if (!field) return required.name === "id";
+      return (
+        field.type === required.type &&
+        field.index !== false &&
+        (field.optional ?? false) === (required.optional ?? false) &&
+        (field.facet ?? false) === (required.facet ?? false) &&
+        (required.sort === undefined || field.sort === required.sort)
+      );
+    })
+  ) {
+    throw new Error("Incompatible staged Typesense collection");
+  }
+}
