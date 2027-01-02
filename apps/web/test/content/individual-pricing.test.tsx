@@ -1219,6 +1219,8 @@ it("the sign-in link page has the same button for a link that brings an old acco
   expect(readable(button)).toBe(
     "One more step Press the button and you’re signed in. Finish signing in",
   );
+  // Posted, so the code is never in the address of a request.
+  expect(button).toContain('<form action="/signin/link/continue" method="post">');
   expect(usual).toContain(button);
   expect(from(`#t=${code}`, false)).toBe(button);
   expect(from(`#a=${sealed}`)).toBe(
