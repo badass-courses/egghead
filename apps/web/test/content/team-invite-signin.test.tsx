@@ -270,7 +270,7 @@ describe("who a copied link is for", () => {
   it("is said to the owner beside the link", () => {
     const html = renderToStaticMarkup(<TeamInviteLink disabled={false} url="https://x.invalid" />);
     expect(html).toContain(
-      "Anyone with an egghead account can use this link to claim one of your available seats. To invite someone without an account, send it to their email address below.",
+      "Anyone with an egghead account can use this link to claim one of your available seats. To invite someone without an account, enter their email address below.",
     );
   });
 });
