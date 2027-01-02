@@ -1041,6 +1041,7 @@ Money rows keep amounts, dates, status/refund state, product/seller attribution,
 - The subject's own entries leave `assignments` and `retainedUserIds`.
 - Seats, kind, status, period end, the Stripe revision event and the rest of `reduction` stay as the accounting record.
 - **Any other user's id holds** the subject as `shared money ownership: egghead_Subscription`, so a team owner with members is never silently scrubbed.
+- A team's invite key (`teamInviteKey`) goes.
 - **Any key or shape outside that schema holds** as `unreviewed financial metadata: egghead_Subscription`.
 
 This applies on every path, Rails-erased pilot buyers included. Before it existed, every CourseBuilder-checkout subscriber held on these fields.

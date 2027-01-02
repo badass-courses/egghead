@@ -220,7 +220,7 @@ async function seedBuyer(input: {
   id: string;
   source?: string;
   status?: string;
-  subscriptionFields?: SubscriptionFields | (SubscriptionFields & { coupon: string });
+  subscriptionFields?: SubscriptionFields & { coupon?: string; teamInviteKey?: unknown };
   legacyRailsUserId?: string;
   facts?: RailsFacts;
   request?: boolean;
@@ -442,11 +442,28 @@ before(async () => {
   });
   await plantEmailChange("solo", "solo-before@example.invalid", "solo@example.invalid", "done");
   // Another member once had solo's address. Their record outlives solo.
-  await plantEmailChange("team", "solo@example.invalid", "team@example.invalid", "done");
-  await seedBuyer({ id: "team", subscriptionFields: fields("team", ["member"]) });
+  await plantEmailChange("teamlead", "solo@example.invalid", "teamlead@example.invalid", "done");
+  await seedBuyer({ id: "teamlead", subscriptionFields: fields("teamlead", ["member"]) });
   await seedBuyer({
     id: "oddkey",
     subscriptionFields: { ...fields("oddkey"), coupon: "FIXTURE" },
+  });
+  // Somebody who ran a team, alone in it now, and whose invitations had a key.
+  const inviteKey = "5d2b7c1e-0000-4000-8000-000000000001";
+  await seedBuyer({
+    id: "teamkey",
+    subscriptionFields: { ...fields("teamkey"), membershipKind: "team", teamInviteKey: inviteKey },
+  });
+  await seedBuyer({
+    id: "teamkeyodd",
+    subscriptionFields: {
+      ...fields("teamkeyodd"),
+      teamInviteKey: { for: "someone@example.invalid" },
+    },
+  });
+  await seedBuyer({
+    id: "teamkeyshared",
+    subscriptionFields: { ...fields("teamkeyshared", ["member"]), teamInviteKey: inviteKey },
   });
   await seedBuyer({ id: "live", status: "active" });
   // Paused is resumable (Macroscope M4).
@@ -635,7 +652,7 @@ void test("a solo native buyer is erased, its money kept de-linked, and readback
   );
   assert.deepEqual(
     remaining["egghead_MemberEmailChange"]?.map((row) => [row["userId"], row["oldHmac"]]),
-    [["team", solo.hmac]],
+    [["teamlead", solo.hmac]],
   );
   assert.ok(remaining["egghead_ErasureSuppression"]?.some((row) => row["hmac"] === solo.hmac));
   const subscription = remaining["egghead_Subscription"]?.find(
@@ -1219,7 +1236,7 @@ void test("the change table joins to users whatever the database's default colla
 });
 
 void test("a team owner holds rather than scrubbing a member's seat", async () => {
-  const team = find(await capture(), "team");
+  const team = find(await capture(), "teamlead");
   assert.ok(team.blockers.includes("shared money ownership: egghead_Subscription"));
   const held = resolveHolds({ candidates: [team], blockers: [] });
   assert.equal(
@@ -1231,6 +1248,48 @@ void test("a team owner holds rather than scrubbing a member's seat", async () =
 void test("a subscription key outside the reviewed schema holds", async () => {
   const oddkey = find(await capture(), "oddkey");
   assert.ok(oddkey.blockers.includes("unreviewed financial metadata: egghead_Subscription"));
+});
+
+void test("a team's invite key goes with its owner, and holds nobody up", async () => {
+  const plan = await capture();
+  const candidate = find(plan, "teamkey");
+  assert.equal(candidate.group, "delete");
+  assert.deepEqual(candidate.blockers, []);
+  const change = subscriptionChange(candidate);
+  assert.ok(change?.set && typeof change.set["fields"] === "string");
+  const expected = {
+    ...fields(ERASURE_SENTINEL_USER_ID),
+    membershipKind: "team",
+    membershipState: {
+      ...fields(ERASURE_SENTINEL_USER_ID).membershipState,
+      assignments: [],
+    },
+  };
+  assert.deepEqual(JSON.parse(change.set["fields"]), expected);
+  // Anything but a text in its place is read by a person first.
+  assert.ok(
+    find(plan, "teamkeyodd").blockers.includes(
+      "unreviewed financial metadata: egghead_Subscription",
+    ),
+  );
+  // And a team that still has members holds as before.
+  assert.ok(
+    find(plan, "teamkeyshared").blockers.includes("shared money ownership: egghead_Subscription"),
+  );
+  await db.beginTransaction();
+  try {
+    await sequence(candidate.changes, (entry) => mutate(db, entry));
+    await sequence(candidate.changes, (entry) => verifyChange(db, entry));
+    await db.commit();
+  } catch (error) {
+    await db.rollback();
+    throw error;
+  }
+  const [stored] = await queryRows(db, "SELECT fields FROM egghead_Subscription WHERE id = ?", [
+    `cb_sub_${candidate.hmac.slice(0, 12)}`,
+  ]);
+  assert.ok(stored && typeof stored["fields"] === "string");
+  assert.deepEqual(JSON.parse(stored["fields"]), expected);
 });
 
 void test("a signed-in pilot buyer on the Rails path is scrubbed the same way, reduction included, and reads back", async () => {
@@ -1293,7 +1352,7 @@ void test("a request for anyone Rails knew holds, and a native row without a req
   assert.equal(norequest.authoritySource, undefined);
   // Without the file, every native subject waits.
   const unfiled = await capture({ requests: [] });
-  assert.equal(find(unfiled, "team").group, "erasure-time-unknown");
+  assert.equal(find(unfiled, "teamlead").group, "erasure-time-unknown");
 });
 
 void test("the suppression writer adds only new rows and refuses any existing one, lifted or not", async () => {

@@ -1,3 +1,4 @@
+import { TEAM_INVITE_KEY_FIELD } from "../apps/web/src/subscriptions/team-contracts";
 import type { Cell } from "./erasure-cb-model";
 
 // Reviewed field-level scrub for `egghead_Subscription.fields` (Piston,
@@ -8,7 +9,8 @@ import type { Cell } from "./erasure-cb-model";
 // identity keys, so without this every CourseBuilder subscriber held.
 //
 // The subject's ids go: owner ids become the erasure sentinel, and the
-// subject's own seat and retained entries are removed. The plan shape (seats,
+// subject's own seat and retained entries are removed. So is a team's invite key:
+// it names nobody, and no invitation may outlive its owner. The plan shape (seats,
 // kind, status, period, revision) stays as an accounting record. Any other
 // user's id holds as shared ownership, so a team with members is never
 // silently scrubbed, and any key outside this schema holds for review.
@@ -151,14 +153,21 @@ export function scrubSubscriptionFields(
     return { kind: "hold", reason: UNREVIEWED };
   }
   try {
-    const fields = record(parsed, ["ownerId", "seats", "membershipKind", "membershipState"]);
+    const fields = record(parsed, [
+      "ownerId",
+      "seats",
+      "membershipKind",
+      "membershipState",
+      TEAM_INVITE_KEY_FIELD,
+    ]);
     expect(
       isOptionalCount(fields["seats"]) &&
         (fields["membershipKind"] === undefined || typeof fields["membershipKind"] === "string"),
     );
     const out: Record<string, Json> = {};
     for (const [key, field] of Object.entries(fields)) {
-      if (key === "ownerId") out[key] = owner(field, subject, sentinel);
+      if (key === TEAM_INVITE_KEY_FIELD) expect(isId(field));
+      else if (key === "ownerId") out[key] = owner(field, subject, sentinel);
       else if (key === "membershipState") out[key] = membershipState(field, subject, sentinel);
       else if (typeof field === "string" || typeof field === "number") out[key] = field;
       else throw new Hold(UNREVIEWED);
