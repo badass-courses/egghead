@@ -290,7 +290,11 @@ export class ConsumedTeamInviteLink {
   private constructor(key: typeof CONSUMED_INVITE, invite: BoundTeamInvite) {
     if (key !== CONSUMED_INVITE || !invite.subscriptionId || !invite.email)
       throw new Error("Invite link was not consumed");
-    this.#invite = Object.freeze({ subscriptionId: invite.subscriptionId, email: invite.email });
+    this.#invite = Object.freeze({
+      subscriptionId: invite.subscriptionId,
+      email: invite.email,
+      key: invite.key,
+    });
     ConsumedTeamInviteLink.#unminted.add(this);
     Object.freeze(this);
   }

@@ -711,11 +711,11 @@ void test("who the pricing page's form and an invitation's button may email when
       const plan = await planTeamInviteSignIn(
         {
           inviteToken: "synthetic-invite",
-          invite: { subscriptionId: "synthetic-team", email },
+          invite: { subscriptionId: "synthetic-team", email, key: null },
           origin: "https://egghead.example",
         },
         {
-          inviteState: async () => "open",
+          team: async () => ({ inviteState: "open", inviteKey: null }),
           // A later answer of the route, once the block list has let the address through.
           route: async (emailNormalized) => {
             const route = await resolvePaidSignupRoute(

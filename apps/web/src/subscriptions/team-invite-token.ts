@@ -13,6 +13,8 @@ const teamInvitePayloadSchema = z.object({
     .transform((email) => email.toLowerCase())
     .optional(),
   subscriptionId: z.string().min(1).max(191),
+  /** The team's invite key when this was made (`teamInviteKey`). */
+  key: z.string().min(1).max(64).nullable().default(null),
 });
 
 export type TeamInvitePayload = z.infer<typeof teamInvitePayloadSchema>;
@@ -21,8 +23,8 @@ function signPayload(encodedPayload: string) {
   return createHmac("sha256", requireAuthSecret()).update(encodedPayload).digest("base64url");
 }
 
-export function createTeamInviteToken(subscriptionId: string, email?: string) {
-  const payload = teamInvitePayloadSchema.parse({ email, subscriptionId });
+export function createTeamInviteToken(subscriptionId: string, key: string | null, email?: string) {
+  const payload = teamInvitePayloadSchema.parse({ email, subscriptionId, key });
   const encodedPayload = Buffer.from(JSON.stringify(payload)).toString("base64url");
 
   return `${encodedPayload}.${signPayload(encodedPayload)}`;

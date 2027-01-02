@@ -18,7 +18,7 @@ import {
   subscriptionGrantId,
 } from "./access";
 import { reportSubscriptionWarning } from "./alerts";
-import { isTeamSubscription, teamSubscriptionFieldsSchema } from "./team-contracts";
+import { isTeamSubscription, teamInviteKey, teamSubscriptionFieldsSchema } from "./team-contracts";
 import {
   LEGACY_GRANT_READ_LIMIT,
   rowAvailableSeats,
@@ -58,6 +58,7 @@ export type OwnedTeamSubscription = {
   version?: string;
   signedTestTeam?: boolean;
   id: string;
+  inviteKey: string | null;
   members: TeamSubscriptionMember[];
   ownerHasSeat: boolean;
   ownerId: string;
@@ -77,6 +78,7 @@ export type TeamMembershipAccess = {
 
 export type TeamInviteDetails = TeamMembershipAccess & {
   availableSeats: number;
+  inviteKey: string | null;
   inviteState: InviteSeatState;
   totalSeats: number;
 };
@@ -183,6 +185,7 @@ export async function getTeamInviteDetails(
   };
   return {
     availableSeats: rowAvailableSeats(row),
+    inviteKey: teamInviteKey(teamSubscription.fields),
     inviteState: rowInviteState(row),
     ownerEmail: owner?.email ?? null,
     ownerId: fields.data.ownerId,
@@ -400,6 +403,7 @@ export async function getOwnedTeamSubscription(
       ownedSubscription.fields?.["teamActivated"] === true &&
       signedTestReceipt.safeParse(ownedSubscription.fields["teamCheckout"]).success,
     id: ownedSubscription.id,
+    inviteKey: teamInviteKey(ownedSubscription.fields),
     members,
     ownerHasSeat: members.some((member) => member.isOwner),
     ownerId: parsedFields.ownerId,
@@ -411,11 +415,21 @@ export async function getOwnedTeamSubscription(
 }
 
 export async function grantTeamSubscriptionSeat(input: {
+  /** The invitation this seat is taken with, or null when the owner takes one themselves. */
+  invite: { key: string | null } | null;
   ownerId: string;
   seatUserId: string;
   subscriptionId: string;
 }) {
-  return getSubscriptionStore().assignSeat({ ...input, userId: input.seatUserId });
+  return getSubscriptionStore().assignSeat(
+    { ownerId: input.ownerId, subscriptionId: input.subscriptionId, userId: input.seatUserId },
+    input.invite,
+  );
+}
+
+/** A new invite link for the owner's team. Every earlier invitation stops working. */
+export async function renewTeamInvites(input: { ownerId: string; subscriptionId: string }) {
+  return getSubscriptionStore().renewInvites(input);
 }
 
 export async function removeTeamSubscriptionSeat(input: {

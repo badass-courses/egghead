@@ -1,5 +1,5 @@
 import { rosterVersion } from "./roster-version";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { and, asc, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { z } from "zod";
 
@@ -46,6 +46,8 @@ import {
   handoverState,
   MAX_TEAM_SEATS,
   subscriptionCheckoutQuantitySchema,
+  TEAM_INVITE_KEY_FIELD,
+  teamInviteKey,
 } from "./team-contracts";
 
 export type Database = ReturnType<typeof getMembershipDatabase>;
@@ -417,6 +419,10 @@ export async function persist(
         seats: state.seats,
         membershipKind: state.kind,
         membershipState: state,
+        // Whoever leaves, by whatever way, may still have an invitation to this team.
+        ...(state.kind === "team" && departedUserIds.length
+          ? { [TEAM_INVITE_KEY_FIELD]: randomUUID() }
+          : {}),
       },
     })
     .where(eq(subscription.id, subscriptionId));
@@ -620,7 +626,11 @@ export function createSubscriptionStore(
       assertTeamWritesAllowed();
       return (await owned(idSchema.parse(input.subscriptionId))) !== null;
     },
-    async assignSeat(input: z.infer<typeof commandSchema>) {
+    /** With an invitation, only while its key is still the team's. */
+    async assignSeat(
+      input: z.infer<typeof commandSchema>,
+      invite: { key: string | null } | null = null,
+    ) {
       assertTeamWritesAllowed();
       const parsed = commandSchema.parse(input);
       return command(parsed.subscriptionId, async (stored, save) => {
@@ -630,6 +640,9 @@ export function createSubscriptionStore(
         if (!stripeSubscriptionGrantsAccess(stored.row.status))
           return { status: "not-found" } as const;
         const result = assignSubscriptionSeat(stored.state, parsed.ownerId, parsed.userId, now);
+        if (result.status === "already-assigned") return { status: result.status };
+        if (invite && invite.key !== teamInviteKey(stored.fields))
+          return { status: "not-found" } as const;
         if (result.status === "assigned") await save(result.state, now);
         return { status: result.status };
       });
@@ -645,10 +658,13 @@ export function createSubscriptionStore(
      * The invite's state is re-read here, from the locked row, because the
      * link was mailed up to 24 hours earlier: a team paused or closed since
      * then seats nobody. A full team still reaches the assignment, which
-     * answers `full`, or `already-assigned` for an invitee already seated.
+     * answers `full`, or `already-assigned` for an invitee already seated. The
+     * invite's key is compared here too, and a key that isn't the team's any more
+     * seats nobody new.
      */
     async claimInvitedSeat(input: {
       subscriptionId: string;
+      inviteKey: string | null;
       resolveUser: (transaction: Transaction) => Promise<string | null>;
     }) {
       assertTeamWritesAllowed();
@@ -668,6 +684,8 @@ export function createSubscriptionStore(
           // Already seated: nothing new was written for them, so keep it.
           if (result.status === "already-assigned")
             return { status: "already-assigned", userId } as const;
+          if (input.inviteKey !== teamInviteKey(stored.fields))
+            throw new InviteClaimRollback("not-found");
           if (result.status !== "assigned") throw new InviteClaimRollback(result.status);
           await save(result.state, now);
           return { status: "assigned", userId } as const;
@@ -686,6 +704,20 @@ export function createSubscriptionStore(
         const result = removeSubscriptionSeat(stored.state, parsed.ownerId, parsed.userId);
         if (result.status === "removed") await save(result.state, clock());
         return { status: result.status };
+      });
+    },
+    /** A new invite key for the owner's team, so every earlier invitation stops working. */
+    async renewInvites(input: { ownerId: string; subscriptionId: string }) {
+      assertTeamWritesAllowed();
+      const ownerId = idSchema.parse(input.ownerId);
+      return command(idSchema.parse(input.subscriptionId), async (stored, _save, transaction) => {
+        if (stored.state.kind !== "team" || stored.state.ownerId !== ownerId)
+          return { status: "not-found" } as const;
+        await transaction
+          .update(subscription)
+          .set({ fields: { ...stored.fields, [TEAM_INVITE_KEY_FIELD]: randomUUID() } })
+          .where(eq(subscription.id, stored.row.id));
+        return { status: "renewed" } as const;
       });
     },
     async prepareReduction(input: z.infer<typeof reductionSchema>) {

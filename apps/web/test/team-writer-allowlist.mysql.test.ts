@@ -152,6 +152,9 @@ describe("Constrained membership writer allowlist proof for production team writ
         store.removeSeat({ subscriptionId: "sub_closed", ownerId: "o", userId: "u" }),
       ).rejects.toThrow("Team changes are closed");
       await expect(
+        store.renewInvites({ subscriptionId: "sub_closed", ownerId: "o" }),
+      ).rejects.toThrow("Team changes are closed");
+      await expect(
         store.prepareReduction({
           subscriptionId: "sub_closed",
           ownerId: "o",
@@ -480,6 +483,11 @@ describe("Constrained membership writer allowlist proof for production team writ
 
     // owns
     expect(await store.owns({ subscriptionId: fulfilled.subscriptionId })).toBe(true);
+
+    // renewInvites (rewrites the subscription's fields and nothing else)
+    expect(await store.renewInvites({ subscriptionId: fulfilled.subscriptionId, ownerId })).toEqual(
+      { status: "renewed" },
+    );
 
     // assignSeat (exercises multi-row IN and multi-row ON DUPLICATE KEY UPDATE)
     expect(

@@ -33,6 +33,7 @@ import type { SignupRoute } from "../src/signup/signup-route";
 import { getMembershipDatabase } from "../src/subscriptions/database";
 import type { SubscriptionState } from "../src/subscriptions/lifecycle";
 import { createSubscriptionStore } from "../src/subscriptions/store";
+import { teamInviteKey } from "../src/subscriptions/team-contracts";
 import { claimTeamInviteSeat } from "../src/subscriptions/team-invite-claim";
 import {
   issueTeamInviteLink,
@@ -155,7 +156,7 @@ async function team(seats: number) {
       JSON.stringify({ ownerId, seats, membershipKind: "team", membershipState: state }),
     ],
   );
-  return { subscriptionId, ownerId, email: `invitee-${n}@example.invalid`, n };
+  return { subscriptionId, ownerId, email: `invitee-${n}@example.invalid`, key: null, n };
 }
 
 async function seated(subscriptionId: string) {
@@ -189,7 +190,7 @@ const cbNew: SignupRoute = { kind: "cb_new" };
 describe("invitee link binding", () => {
   it("opens only for the exact secret, subscription and address, once", async () => {
     const t = await team(3);
-    const invite: BoundTeamInvite = { subscriptionId: t.subscriptionId, email: t.email };
+    const invite: BoundTeamInvite = { subscriptionId: t.subscriptionId, email: t.email, key: null };
     const secret = await issueTeamInviteLink(auth(), { ...invite, now: new Date() });
     const now = new Date();
     // Another address or another team finds no row and leaves the real one intact.
@@ -221,7 +222,7 @@ describe("invitee link binding", () => {
 
   it("refuses an expired link and a row whose token names another team, burning both", async () => {
     const t = await team(3);
-    const invite: BoundTeamInvite = { subscriptionId: t.subscriptionId, email: t.email };
+    const invite: BoundTeamInvite = { subscriptionId: t.subscriptionId, email: t.email, key: null };
     const stale = await issueTeamInviteLink(auth(), {
       ...invite,
       now: new Date(Date.now() - 25 * 3600 * 1000),
@@ -314,7 +315,7 @@ describe("invitee seat claim", () => {
   }, 15000);
   it("creates the invited account with its personal organization and seats it, then mints once", async () => {
     const t = await team(3);
-    const invite = { subscriptionId: t.subscriptionId, email: t.email };
+    const invite = { subscriptionId: t.subscriptionId, email: t.email, key: null };
     const result = await claimTeamInviteSeat(invite, deps(cbNew));
     assert.ok("userId" in result);
     expect(result.status).toBe("assigned");
@@ -343,7 +344,7 @@ describe("invitee seat claim", () => {
     const t = await team(3);
     const existing = `existing-${t.n}`;
     await pool().query("INSERT INTO egghead_User (id, email) VALUES (?, ?)", [existing, t.email]);
-    const invite = { subscriptionId: t.subscriptionId, email: t.email };
+    const invite = { subscriptionId: t.subscriptionId, email: t.email, key: null };
     expect(await claimTeamInviteSeat(invite, deps({ kind: "existing_cb_account" }))).toEqual({
       status: "assigned",
       userId: existing,
@@ -369,7 +370,7 @@ describe("invitee seat claim", () => {
     const before = await seated(t.subscriptionId);
     expect(
       await claimTeamInviteSeat(
-        { subscriptionId: t.subscriptionId, email: t.email },
+        { subscriptionId: t.subscriptionId, email: t.email, key: null },
         deps({ kind: "existing_cb_account" }),
       ),
     ).toEqual({ status: "refused" });
@@ -379,7 +380,7 @@ describe("invitee seat claim", () => {
 
   it("never mints for an account whose address is not the invite's", async () => {
     const t = await team(3);
-    const invite = { subscriptionId: t.subscriptionId, email: t.email };
+    const invite = { subscriptionId: t.subscriptionId, email: t.email, key: null };
     const secret = await issueTeamInviteLink(auth(), { ...invite, now: new Date() });
     const consumed = await ConsumedTeamInviteLink.consume(secret, invite, new Date());
     assert.ok(consumed);
@@ -403,7 +404,7 @@ describe("invitee seat claim", () => {
       const before = await seated(t.subscriptionId);
       expect(
         await claimTeamInviteSeat(
-          { subscriptionId: t.subscriptionId, email: t.email },
+          { subscriptionId: t.subscriptionId, email: t.email, key: null },
           deps(route, suppressed),
         ),
       ).toEqual({ status });
@@ -416,13 +417,13 @@ describe("invitee seat claim", () => {
     const t = await team(3);
     expect(
       await claimTeamInviteSeat(
-        { subscriptionId: t.subscriptionId, email: t.email },
+        { subscriptionId: t.subscriptionId, email: t.email, key: null },
         deps({ kind: "rails", reason: "suppressed" }),
       ),
     ).toEqual({ status: "refused" });
     expect(
       await claimTeamInviteSeat(
-        { subscriptionId: "subscription-missing", email: t.email },
+        { subscriptionId: "subscription-missing", email: t.email, key: null },
         deps(cbNew),
       ),
     ).toEqual({ status: "not-found" });
@@ -445,6 +446,60 @@ async function editTeamState(subscriptionId: string, edit: Record<string, unknow
   ]);
 }
 
+describe("an invitation goes with the key its team has", () => {
+  const keyOf = async (subscriptionId: string) => {
+    const [row] = await rows("SELECT fields FROM egghead_Subscription WHERE id = ?", [
+      subscriptionId,
+    ]);
+    return teamInviteKey(row?.["fields"]);
+  };
+
+  it("once the team has a new one, an earlier invitation seats nobody and leaves no account", async () => {
+    const t = await team(3);
+    const invite = { subscriptionId: t.subscriptionId, email: t.email, key: null };
+    const secret = await issueTeamInviteLink(auth(), { ...invite, now: new Date() });
+    expect(await store().renewInvites(t)).toEqual({ status: "renewed" });
+    const before = await seated(t.subscriptionId);
+    const consumed = await ConsumedTeamInviteLink.consume(secret, invite, new Date());
+    assert.ok(consumed);
+    expect(await claimTeamInviteSeat(consumed.invite, deps(cbNew))).toEqual({
+      status: "not-found",
+    });
+    expect(await usersWith(t.email)).toEqual([]);
+    expect(await seated(t.subscriptionId)).toEqual(before);
+
+    const key = await keyOf(t.subscriptionId);
+    expect(key).toMatch(/^[0-9a-f-]{36}$/);
+    const result = await claimTeamInviteSeat({ ...invite, key }, deps(cbNew));
+    expect(result.status).toBe("assigned");
+    // Somebody with a seat keeps it, whatever invitation they open.
+    assert.ok("userId" in result);
+    expect(await claimTeamInviteSeat(invite, deps(cbNew))).toEqual({
+      status: "already-assigned",
+      userId: result.userId,
+    });
+  });
+
+  it("somebody taken off the team doesn't come back with the invitation they had", async () => {
+    const t = await team(3);
+    const invite = { subscriptionId: t.subscriptionId, email: t.email, key: null };
+    const joined = await claimTeamInviteSeat(invite, deps(cbNew));
+    assert.ok("userId" in joined);
+    const seat = { subscriptionId: t.subscriptionId, ownerId: t.ownerId, userId: joined.userId };
+    expect(await store().removeSeat(seat)).toEqual({ status: "removed" });
+    const existing = deps({ kind: "existing_cb_account" });
+    expect(await claimTeamInviteSeat(invite, existing)).toEqual({ status: "not-found" });
+    expect(await store().assignSeat(seat, { key: null })).toEqual({ status: "not-found" });
+    expect(await seated(t.subscriptionId)).toEqual([t.ownerId]);
+    // Invited again, they join again.
+    const key = await keyOf(t.subscriptionId);
+    expect(await claimTeamInviteSeat({ ...invite, key }, existing)).toEqual({
+      status: "assigned",
+      userId: joined.userId,
+    });
+  });
+});
+
 describe("invitee claim after the mail went out (Opus B1)", () => {
   // A seat cut below the roster pauses invites until the owner picks who stays;
   // a canceled state closes them. Both seat nobody even without this check
@@ -457,7 +512,7 @@ describe("invitee claim after the mail went out (Opus B1)", () => {
     "a team %s after the link was issued seats nobody and creates no account",
     async (_, edit, answer) => {
       const t = await team(3);
-      const invite = { subscriptionId: t.subscriptionId, email: t.email };
+      const invite = { subscriptionId: t.subscriptionId, email: t.email, key: null };
       const secret = await issueTeamInviteLink(auth(), { ...invite, now: new Date() });
       await editTeamState(
         t.subscriptionId,
@@ -489,7 +544,7 @@ describe("invitee claim after the mail went out (Opus B1)", () => {
     const t = await team(3);
     await editTeamState(t.subscriptionId, { seats: 2 });
     const result = await claimTeamInviteSeat(
-      { subscriptionId: t.subscriptionId, email: t.email },
+      { subscriptionId: t.subscriptionId, email: t.email, key: null },
       deps(cbNew),
     );
     expect(result.status).toBe("assigned");
@@ -513,7 +568,7 @@ describe("invitee claim refuses a banned account", () => {
     const before = await seated(t.subscriptionId);
     expect(
       await claimTeamInviteSeat(
-        { subscriptionId: t.subscriptionId, email: t.email },
+        { subscriptionId: t.subscriptionId, email: t.email, key: null },
         deps({ kind: "existing_cb_account" }),
       ),
     ).toEqual({ status: "refused" });
@@ -1538,7 +1593,7 @@ describe("invitee last-seat race (Astra r2 N2)", () => {
     const b = `b-${t.email}`;
     const results = await Promise.all(
       [a, b].map((email) =>
-        claimTeamInviteSeat({ subscriptionId: t.subscriptionId, email }, deps(cbNew)),
+        claimTeamInviteSeat({ subscriptionId: t.subscriptionId, email, key: null }, deps(cbNew)),
       ),
     );
     const statuses = results.map((result) => result.status).toSorted();

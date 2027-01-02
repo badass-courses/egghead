@@ -21,6 +21,7 @@ import {
   claimTeamSeat,
   inviteTeamMember,
   removeTeamMember,
+  renewTeamInviteLink,
   manageTeamSubscription,
 } from "./actions";
 import { TeamAccess } from "./team-access";
@@ -65,9 +66,13 @@ function teamErrorMessage(error: string | undefined) {
 }
 
 function teamNoticeMessage(notice: string | undefined) {
-  if (notice === "access-confirmed") return "Team access updated.";
+  if (notice === "access-confirmed")
+    return "Team access updated. Earlier invite links and invitations no longer work.";
   if (notice === "seat-claimed") return "Your seat is active. Welcome to the team.";
-  if (notice === "seat-removed") return "The seat is available for someone new.";
+  if (notice === "seat-removed")
+    return "The seat is available for someone new. Earlier invite links and invitations no longer work, so send a new one to anyone who hasn’t joined yet.";
+  if (notice === "invites-renewed")
+    return "Your new invite link is ready. Earlier links and invitations no longer work.";
   if (notice === "invite-sent") return "Invitation sent. The seat is claimed when they accept.";
   return null;
 }
@@ -400,10 +405,26 @@ async function TeamContent({ searchParams }: { searchParams: Promise<TeamSearchP
                   <TeamInviteLink
                     disabled={!writesAllowed || failed || team.availableSeats === 0}
                     url={new URL(
-                      `/team/invite/${createTeamInviteToken(team.id)}`,
+                      `/team/invite/${createTeamInviteToken(team.id, team.inviteKey)}`,
                       getSiteUrl(),
                     ).toString()}
                   />
+                  <form action={renewTeamInviteLink} className="mt-3 grid gap-2">
+                    <input name="subscriptionId" type="hidden" value={team.id} />
+                    <Button
+                      aria-describedby="team-new-link-help"
+                      className="w-full"
+                      disabled={!writesAllowed || failed}
+                      type="submit"
+                      variant="ghost"
+                    >
+                      Make a new link
+                    </Button>
+                    <p className="text-xs text-muted-foreground" id="team-new-link-help">
+                      The old link stops working, and so does every invitation nobody has accepted
+                      yet.
+                    </p>
+                  </form>
 
                   <form
                     action={inviteTeamMember}

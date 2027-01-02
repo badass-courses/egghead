@@ -24,6 +24,7 @@ const team = {
   totalSeats: 8,
   capacityReviewRequired: false,
   capacityAccessKept: false,
+  inviteKey: null,
   members: [],
   productName: "Team",
 };

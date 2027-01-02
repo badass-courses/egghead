@@ -52,6 +52,7 @@ vi.mock("../../src/subscriptions/team", () => ({
   getOwnedTeamSubscription: deps.owned,
   getTeamMembershipForUser: async () => null,
   getTeamInviteDetails: async () => ({
+    inviteKey: null,
     inviteState: "open",
     productName: "egghead Pro",
     ownerEmail: "owner@example.test",
@@ -72,6 +73,7 @@ vi.mock("../../src/app/team/actions", () => ({
   inviteTeamMember: vi.fn(),
   prepareTeamSeatReduction: vi.fn(),
   removeTeamMember: vi.fn(),
+  renewTeamInviteLink: vi.fn(),
   requestTeamInviteSignIn: vi.fn(),
 }));
 
@@ -84,7 +86,7 @@ const { default: InvitePage } = await import("../../src/app/team/invite/[token]/
 const { createTeamInviteToken } = await import("../../src/subscriptions/team-invite-token");
 
 const query = Promise.resolve({});
-const invite = () => createTeamInviteToken("subscription-team", EMAIL);
+const invite = () => createTeamInviteToken("subscription-team", null, EMAIL);
 const forms: [string, string, () => React.ReactNode, string][] = [
   ["/profile", "Sign out", () => ProfilePage({ searchParams: query }), "signed-out"],
   ["/logout", "Sign out", () => LogoutPage(), "signed-out"],
@@ -120,6 +122,7 @@ beforeEach(() => {
     capacityReviewRequired: false,
     capacityAccessKept: false,
     id: "team_row",
+    inviteKey: null,
     members: [],
     ownerHasSeat: false,
     ownerId: "owner",

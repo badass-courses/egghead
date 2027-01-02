@@ -91,6 +91,7 @@ const ownedTeam: OwnedTeamSubscription = {
   capacityReviewRequired: false,
   capacityAccessKept: false,
   id: "team_row",
+  inviteKey: null,
   members: [],
   ownerHasSeat: true,
   ownerId: "owner",

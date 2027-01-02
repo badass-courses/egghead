@@ -62,7 +62,7 @@ vi.mock("../../src/access/evaluate", () => ({
 }));
 vi.mock("../../src/subscriptions/team", () => ({ getOwnedTeamSubscription: mocks.team }));
 vi.mock("../../src/subscriptions/team-invite-token", () => ({
-  createTeamInviteToken: () => "synthetic-token",
+  createTeamInviteToken: (id: string, key: string | null) => `synthetic-token-${id}-${key}`,
 }));
 vi.mock("../../src/subscriptions/billing", () => ({
   membershipIntervalLabel: (interval: string) => interval,
@@ -80,6 +80,7 @@ vi.mock("../../src/app/team/actions", () => ({
   claimTeamSeat: vi.fn(),
   inviteTeamMember: vi.fn(),
   removeTeamMember: vi.fn(),
+  renewTeamInviteLink: vi.fn(),
   prepareTeamSeatReduction: vi.fn(),
 }));
 import PricingPage from "../../src/app/pricing/page";
@@ -108,6 +109,7 @@ function team(input: SubscriptionState): OwnedTeamSubscription {
     ...overCapacityFlags(input, NOW),
     availableSeats: 0,
     id: "team-subscription",
+    inviteKey: null,
     members: ["owner", "a", "b"].map((userId) => ({
       email: `${userId}@example.test`,
       entitlementId: `ent-${userId}`,
@@ -174,6 +176,25 @@ it.each(
 
 const learningPage = (view = "learning", member?: string) =>
   html(<TeamPage searchParams={Promise.resolve(member ? { view, member } : { view })} />);
+
+it("the owner's link carries the team's invite key, and a new link is a button away", async () => {
+  const open = { ...team(state("active", FUTURE)), capacityReviewRequired: false };
+  mocks.team.mockResolvedValue({ ...open, availableSeats: 1, inviteKey: "the-key" });
+  const body = await pages.team();
+  expect(body).toContain("/team/invite/synthetic-token-team-subscription-the-key");
+  const button = /<button[^>]*aria-describedby="team-new-link-help"[^>]*>Make a new link<\/button>/;
+  expect(button.exec(body)?.[0]).not.toMatch(/ disabled(?:=|>)/);
+  expect(body).toContain("so does every invitation nobody has accepted");
+});
+
+it.each([
+  ["seat-removed", "send a new one to anyone who hasn’t joined yet"],
+  ["access-confirmed", "Earlier invite links and invitations no longer work"],
+  ["invites-renewed", "Your new invite link is ready"],
+])("after %s the owner reads what became of the invitations", async (notice, text) => {
+  mocks.team.mockResolvedValue(team(state("active", FUTURE)));
+  expect(await html(<TeamPage searchParams={Promise.resolve({ notice })} />)).toContain(text);
+});
 
 it("keeps capacity review visible and loads learning only on its owner view", async () => {
   const owned = team(state("active", FUTURE));
