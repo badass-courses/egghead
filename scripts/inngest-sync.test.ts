@@ -160,6 +160,7 @@ void test("never prints our header or its value, whatever comes back", async () 
   const quoted = `refused: ${SYNC_HEADER.toUpperCase()}: ${KEY.toUpperCase()}`;
   const answers: Array<Response | Error> = [
     new Response(JSON.stringify({ message: quoted }), { status: 403 }),
+    new Response(JSON.stringify({ message: `no ${SYNC_HEADER}` }), { status: 403 }),
     // The value alone, and cut off inside the 200 characters that get printed.
     new Response(JSON.stringify({ message: KEY }), { status: 400 }),
     new Response(JSON.stringify({ message: `${"x".repeat(180)}${KEY}` }), { status: 400 }),
