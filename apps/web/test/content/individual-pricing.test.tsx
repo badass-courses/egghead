@@ -813,11 +813,13 @@ it("lets a new buyer sign up from an old classic link on the apex", async () => 
   );
 });
 
-it("tells everyone who asked for a link where to write if nothing comes", () => {
+it("tells everyone who asked for a link which email to open, and where to write if nothing comes", () => {
   const html = renderToStaticMarkup(<CheckEmailPage />);
   expect(html).toContain(
-    "We limit how often we send these emails. If you’ve asked more than once, wait 15 minutes and try again.",
+    "If you’ve asked more than once, open the newest email. If no new one comes, try the last one we sent, or ask again later.",
   );
+  // No one time is right for everybody.
+  expect(html).not.toMatch(/\d+ minutes/);
   expect(html).toContain("Nothing after a few minutes? Email");
   expect(html).toContain('href="mailto:support@egghead.io"');
 });
