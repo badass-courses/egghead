@@ -4,7 +4,7 @@ import type { ReactNode } from "react";
 import { linkCodeIn, parseSignInLinkSecret } from "../../../signup/link-code";
 import { sealedAddressIn } from "../../../signup/sealed-address";
 import { CheckingLink, useLinkHash } from "../../link-hash";
-import { SignInButton } from "./sign-in-button";
+import { LinkHeading, ONE_MORE_STEP, SignInButton } from "./sign-in-button";
 
 type Props = {
   readonly next: string;
@@ -21,7 +21,13 @@ export function LinkFrom({
   over,
   oldAccounts,
 }: Props & { readonly hash: string | null }) {
-  if (hash === null) return <CheckingLink label="Checking your sign-in link" />;
+  if (hash === null)
+    return (
+      <>
+        <LinkHeading>{ONE_MORE_STEP}</LinkHeading>
+        <CheckingLink label="Checking your sign-in link" />
+      </>
+    );
   const secret = parseSignInLinkSecret(linkCodeIn(hash));
   if (secret) return <SignInButton name="t" next={next} value={secret} />;
   const sealed = oldAccounts ? sealedAddressIn(hash) : null;
