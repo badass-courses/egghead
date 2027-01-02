@@ -240,6 +240,42 @@ it.each([
   expect(before(html, button)).toBe(true);
 });
 
+// Signing in makes no account, so a copied link is no use to somebody without one.
+describe("who a copied link is for", () => {
+  const needsAccount = "You need an egghead account to use this link.";
+  const askOwner = `${needsAccount} No account yet? Ask the team owner to invite your email address.`;
+
+  it("is said under the button to a signed-out visitor", async () => {
+    const { html: marked, errors } = await render(copyLink);
+    expect(errors).toEqual([]);
+    const html = marked.replaceAll("<!-- -->", "");
+    expect(html.indexOf(askOwner)).toBeGreaterThan(html.indexOf("Sign in to accept"));
+  });
+
+  // Then an emailed invitation makes no account either.
+  it("sends nobody to the owner while invitee links are off", async () => {
+    deps.available = false;
+    const { html } = await render(copyLink);
+    expect(html).toContain(`${needsAccount}</p>`);
+    expect(html).not.toContain("No account yet?");
+  });
+
+  it("isn't said on an invitation with an address, also while its links are off", async () => {
+    expect((await render(scoped)).html).not.toContain(needsAccount);
+    deps.available = false;
+    const { html } = await render(scoped);
+    expect(html).toContain("Sign in to accept");
+    expect(html).not.toContain(needsAccount);
+  });
+
+  it("isn't said to somebody who is signed in", async () => {
+    deps.user.mockResolvedValue({ id: "member", email: EMAIL });
+    const { html } = await render(copyLink);
+    expect(html).toContain("Accept team invitation</button>");
+    expect(html).not.toContain(needsAccount);
+  });
+});
+
 it.each([
   ["Robin Vale", ">Robin Vale</p>"],
   [null, ">owner@example.test</a>"],
@@ -318,6 +354,30 @@ describe("an invitation from before the team's new key", () => {
     deps.membership.mockResolvedValueOnce({ subscriptionId: "subscription-team" });
     const { html } = await render(scoped);
     expect(html).toContain("This invite was claimed");
+  });
+
+  it.each(["paused", "claimed"])(
+    "opens again once there's a seat, although the address still says %s",
+    async (status) => {
+      const current = createTeamInviteToken("subscription-team", KEY, EMAIL);
+      const { html } = await render(current, { status });
+      expect(html).toContain("Email me a link to join");
+      expect(html).not.toContain("This team is paused");
+      expect(html).not.toContain("This invite was claimed");
+    },
+  );
+
+  it.each([
+    ["paused", "This team is paused"],
+    ["full", "This invite was claimed"],
+  ])("goes by a team that is %s, whatever the address says", async (inviteState, title) => {
+    deps.details.mockResolvedValue({ ...openTeam, inviteState });
+    for (const { html } of await Promise.all([
+      render(scoped),
+      render(scoped, { status: "claimed" }),
+      render(scoped, { status: "paused" }),
+    ]))
+      expect(html).toContain(title);
   });
 
   it("promises nothing while the team is paused, because the key may change before it's over", async () => {

@@ -14,6 +14,8 @@ Support decides who may ask, and checks it. This page starts after that.
    address of the team's own, such as an accounts inbox, stays.
 3. The account id on the Stripe customer and plan, if the old administrator's is
    there.
+4. The team's invite link. Earlier invitations stop working: see
+   [Invite again](#invite-again-every-time).
 
 Seats, the price, the renewal date, the card and past invoices stay as they are.
 **The old administrator keeps their seat.** The new one can remove it on the team
@@ -28,6 +30,7 @@ Stripe id.
   team's past invoices.** Ask them to put their own card in.
 - **They must be on the team already.** If they aren't, the current administrator
   invites them first.
+- **Earlier invitations stop working.** See [Invite again](#invite-again-every-time).
 - **If they pay for a plan of their own, that one has to end first.** They can stop it
   and get a refund, or let it run out. We make the change after that.
 - **The old administrator can buy a plan of their own once their seat is removed.** If
@@ -59,6 +62,8 @@ and check the plan and the card in Stripe two hours after it.
   PRIVATE="$(mktemp -d "${CUSTODY:?}/team-administrator-change-XXXXXX")"
   ```
 
+- `EGGHEAD_TEAM_INVITE_SIGNIN_ENABLED` is on for the site: see
+  [Invite again](#invite-again-every-time).
 - A line in the private list of folders: the case, both account ids and the folder.
 
 ## Make the change
@@ -121,21 +126,29 @@ and check the plan and the card in Stripe two hours after it.
    `"state":"done"` means our database and Stripe agree. `foundSince` must be empty.
    If it isn't, see [below](#if-foundsince-isnt-empty).
 
-6. Before telling the customer it's done, have the new administrator press "Make a new
-   link" on `/team`. The team's earlier invite link and every invitation nobody has
-   accepted yet stop working, so they send those people a new one.
+6. Keep the whole folder. `receipt.json` is the only way to undo.
 
-7. Keep the whole folder. `receipt.json` is the only way to undo.
+## Invite again, every time
+
+After every change and every undo, also one that stopped partway, **the person who can
+open the team page now invites again everybody who hasn't joined yet.** Support tells
+them to. Treat every earlier invitation as dead. A second one does no harm.
+
+- People who already have an egghead account can use the link on the team page.
+- Everybody else needs an invitation by email, from the same page.
+  `EGGHEAD_TEAM_INVITE_SIGNIN_ENABLED` has to be on for that. Check it before the change.
 
 ## If it stops partway
 
 **Run the same command again, with the same files, one run at a time.** It picks up
 where it stopped, also after 24 hours. Running it after it finished changes nothing.
 
-`CHANGE_PENDING` means the team already has its new administrator and Stripe isn't
-finished. Run it again soon. Until it says `done`, the new administrator may not be
-able to open the billing page, and neither can the old one. A renewal, a failed
-payment or a cancellation in between is safe.
+`CHANGE_PENDING` means the team already has its new administrator, or after an undo the
+old one, and Stripe isn't finished. Run it again soon. Until it says `done` or `undone`,
+maybe neither of the two can open the billing page. A renewal, a failed payment or a
+cancellation in between is safe.
+
+Then see [Invite again](#invite-again-every-time).
 
 `COMMIT_UNKNOWN` means the database didn't say whether it saved the change. Run the
 same command again to find out.
@@ -213,8 +226,9 @@ EGGHEAD_TEAM_ADMINISTRATOR_CHANGE_APPROVED=true pnpm team:administrator-change \
   --database "$DATABASE" --branch "$BRANCH" --apply --expect-plan "$PLAN_SHA"
 ```
 
-`"state":"undone"` means everything agrees. Check `foundSince` here too. Then have the
-old administrator press "Make a new link" on `/team`, as in step 6 above.
+`"state":"undone"` means everything agrees. Check `foundSince` here too.
+
+Then see [Invite again](#invite-again-every-time).
 
 **Two hours after every undo, check the plan and the cards in Stripe.** The new
 administrator may have had a billing page open, and a card they add there after the

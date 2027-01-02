@@ -20,8 +20,9 @@ export type TeamSubscriptionFields = z.infer<typeof teamSubscriptionFieldsSchema
 /**
  * `fields.teamInviteKey`: an invitation carries the key its team had when it was made, and only
  * works while the team still has that one. The seat writer makes a new key when somebody leaves
- * the team or the owner asks for a new link. A team without a key goes with an invitation
- * without one.
+ * the team or the owner asks for a new link. So do a change of the team's administrator, and a
+ * handover of a team that was handed back. A team without a key goes with an invitation without
+ * one.
  */
 export const TEAM_INVITE_KEY_FIELD = "teamInviteKey";
 
