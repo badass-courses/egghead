@@ -1244,7 +1244,7 @@ it("the sign-in link page has the same button for a link that brings an old acco
 it("the sign-in link page without a link says to open the newest email", () => {
   const html = renderToStaticMarkup(<NoLink />);
   expect(readable(html)).toBe(
-    "Open the link in your email Open the link in the newest email from us. If it opens a page with a button, you’re not signed in until you press it. Sign in another way",
+    "Check your email Open the link in the newest email from us. If it opens a page with a button, you’re not signed in until you press it. Sign in another way",
   );
   expect(html).toContain('href="/login"');
   expect(html).not.toMatch(/<button|<form/);

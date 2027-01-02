@@ -13,7 +13,7 @@ export const ONE_MORE_STEP = "One more step";
 export function NoLink() {
   return (
     <>
-      <LinkHeading>Open the link in your email</LinkHeading>
+      <LinkHeading>Check your email</LinkHeading>
       <p className="font-semibold text-muted-foreground">{OPEN_NEWEST_LINK}</p>
       <Link className="underline" href="/login">
         Sign in another way
