@@ -33,15 +33,9 @@ export function isLiveDeployment(env: Environment = process.env): boolean {
   return env["VERCEL_ENV"] === "production";
 }
 
-/**
- * What the SDK gets to see of a `PUT`. It registers the address a request arrived
- * on, so on live it gets a new request for the app's one address, with nothing
- * from the incoming one. Local runs and previews keep their own address.
- */
-export function registrationRequest(
-  app: JobApp,
-  request: Request,
-  env: Environment = process.env,
-): Request {
-  return isLiveDeployment(env) ? new Request(jobAddress(app), { method: "PUT" }) : request;
+/** Whether a URL names either app's live host, whatever its path. */
+export function isLiveJobHost(url: string): boolean {
+  if (!URL.canParse(url)) return false;
+  const { hostname } = new URL(url);
+  return Object.values(ORIGINS).some((origin) => new URL(origin).hostname === hostname);
 }

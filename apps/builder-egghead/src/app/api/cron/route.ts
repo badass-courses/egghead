@@ -2,6 +2,7 @@ import { headers } from 'next/headers'
 import { selfFetchHeaders } from '@/server/self-fetch'
 import {
 	isLiveDeployment,
+	isLiveJobHost,
 	JOB_SYNC_HEADER,
 	jobAddress,
 	jobSyncKey,
@@ -17,7 +18,7 @@ const REQUEST_TIMEOUT_MS = 90_000
  * Registers the background jobs of both apps with Inngest, every 5 minutes, so
  * a deploy's new or changed jobs are known within that time. Only on live:
  * anywhere else the builder registers itself at its configured address, without
- * our key, and never the website.
+ * our key, and never at a live one.
  */
 export async function GET() {
 	const requestHeaders = await headers()
@@ -28,7 +29,12 @@ export async function GET() {
 		return new Response(null, { status: 401 })
 	}
 	if (!isLiveDeployment()) {
-		await registerBuilder(`${process.env.COURSEBUILDER_URL}/api/inngest`)
+		const url = `${process.env.COURSEBUILDER_URL}/api/inngest`
+		if (isLiveJobHost(url)) {
+			console.error(
+				'[jobs] Not live, so nothing was registered at the live address alert=job-sync-failed-builder',
+			)
+		} else await registerBuilder(url)
 		return new Response(null, { status: 200 })
 	}
 	const key = jobSyncKey()

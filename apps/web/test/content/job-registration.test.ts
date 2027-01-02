@@ -124,17 +124,35 @@ it("hands job calls and the status page over as they came", async () => {
   expect(h.registered).toEqual([]);
 });
 
-it("keeps the address of a local run", async () => {
+/** As Next hands a request to a route: every method bound to the original. */
+const asNextDoes = (request: NextRequest) =>
+  new Proxy(request, {
+    get(target, name) {
+      const value: unknown = Reflect.get(target, name, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+
+it("off live, hands the incoming request over untouched", async () => {
   vi.stubEnv("VERCEL_ENV", undefined);
+  // The website's route is closed on a preview of its own, so this is the local case.
   vi.stubEnv("EGGHEAD_RUNTIME", "local");
   const { PUT } = await import("../../src/app/api/inngest/route");
-  await PUT(call("PUT", "http://localhost:3008/api/inngest", {}, "{}"), undefined);
+  const request = asNextDoes(call("PUT", "http://localhost:3008/api/inngest"));
+  expect(() => new NextRequest(request)).toThrow();
+  const response = await PUT(request, undefined);
+  expect(await response.json()).toEqual({ message: "Successfully registered", modified: true });
+  expect(h.seen[0]).toBe(request);
   expect(h.registered).toEqual([
     expect.objectContaining({ url: "http://localhost:3008/api/inngest" }),
   ]);
-  const [request] = h.seen;
-  if (!(request instanceof Request)) throw new Error("The SDK saw no request");
-  expect(request.headers.get("host")).toBe("localhost:3008");
+});
+
+it("on live, copes with the request as Next hands it over", async () => {
+  const { PUT } = await import("../../src/app/api/inngest/route");
+  const request = asNextDoes(call("PUT", "https://elsewhere.example.invalid/api/inngest"));
+  expect((await PUT(request, undefined)).status).toBe(200);
+  expect(h.registered).toEqual([expect.objectContaining({ url: ADDRESS })]);
 });
 
 it("still answers 404 on beta", async () => {

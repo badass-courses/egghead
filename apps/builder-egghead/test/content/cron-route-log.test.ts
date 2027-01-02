@@ -185,6 +185,19 @@ describe("GET /api/cron", () => {
     },
   );
 
+  it.each(["https://builder.egghead.io", "https://egghead-web.vercel.app/", "http://BUILDER.egghead.io"])(
+    "off live it calls nothing when it is configured with the live address %s",
+    async (configured) => {
+      vi.stubEnv("VERCEL_ENV", "preview");
+      vi.stubEnv("COURSEBUILDER_URL", configured);
+      const { response, calls } = await run();
+
+      expect(response.status).toBe(200);
+      expect(calls).toEqual([]);
+      expect(lines).toEqual([["error", expect.stringMatching(/alert=job-sync-failed-builder$/)]]);
+    },
+  );
+
   it("refuses without the cron secret and logs nothing", async () => {
     requestHeaders.current = new Headers();
     const { response, calls } = await run();
