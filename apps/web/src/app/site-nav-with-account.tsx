@@ -108,7 +108,9 @@ function settles(change: OpenChange, account: NavAccountState) {
 // Once the server says that nobody is signed in any more, the other open tabs hear of it.
 // They share the session, so they show it at once and ask nothing. A document that has shown
 // a personal page is loaded again then, in this tab and in the others: see not-kept.tsx.
-// So is one that finds out by its own check, after an earlier answer had a name.
+// So is one that finds out by its own check: it belongs to the person the server last named,
+// until a form in it changes that name. Two people with the same name, or without one, look
+// like the same person here.
 export function SiteNavWithAccount({ freeMode = false }: { freeMode?: boolean }) {
   const pathname = usePathname();
   const router = useRouter();
@@ -117,9 +119,9 @@ export function SiteNavWithAccount({ freeMode = false }: { freeMode?: boolean })
   const inFlight = useRef<AbortController | null>(null);
   /** The last change in this document, until an answer settles it. */
   const open = useRef<OpenChange | null>(null);
-  /** Whether the last answer in this document had a name. After a fresh load there is none, so
-   * a page for nobody isn't loaded again and again. */
-  const hadName = useRef(false);
+  /** The name in the last answer in this document. After a fresh load there is none, so a page
+   * for nobody isn't loaded again and again. */
+  const lastName = useRef<string | null>(null);
   /** Each new number here is checked at once, whatever the minute says. */
   const [asked, setAsked] = useState(0);
   const askedBefore = useRef(0);
@@ -150,6 +152,7 @@ export function SiteNavWithAccount({ freeMode = false }: { freeMode?: boolean })
       // A check that's dropped doesn't count. Somebody can be signed in again by now.
       if (inFlight.current) lastStartedAt.current = null;
       dropCheck();
+      lastName.current = null;
       setState(ANONYMOUS_NAV_ACCOUNT);
       dropPersonalPages();
     });
@@ -198,11 +201,15 @@ export function SiteNavWithAccount({ freeMode = false }: { freeMode?: boolean })
 
     const take = (account: NavAccountState) => {
       setState(account);
+      const before = lastName.current;
+      const now = account.displayName;
+      lastName.current = now;
+      // Looked at first, because this answer may settle the change.
+      const renamedHere = now !== null && open.current?.signsOut === false;
       const signedOutHere = open.current !== null && compare(open.current, account);
       if (signedOutHere) tellOtherTabsSignedOut();
-      const before = hadName.current;
-      hadName.current = account.displayName !== null;
-      if (signedOutHere || (before && !hadName.current)) dropPersonalPages();
+      const somebodyElse = before !== null && now !== before && !renamedHere;
+      if (signedOutHere || somebodyElse) dropPersonalPages();
     };
 
     const load = () => {

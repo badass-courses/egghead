@@ -77,6 +77,7 @@ import { SiteNavWithAccount } from "../../src/app/site-nav-with-account";
 const MINUTE = 60_000;
 const request = vi.fn<(url: string, init?: RequestInit) => Promise<Response>>();
 const member = () => Response.json({ displayName: "Synthetic", hasProSubscription: true });
+const another = () => Response.json({ displayName: "Somebody Else", hasProSubscription: true });
 const nobody = () => Response.json({ displayName: null, hasProSubscription: false });
 const failures: [string, () => Promise<Response>][] = [
   ["a 500", async () => new Response("Internal Server Error", { status: 500 })],
@@ -763,6 +764,69 @@ it("finds out by its own check that nobody is signed in any more: drops personal
   // Nobody signed out here, so there's nothing to tell the others.
   expect(stored).toEqual([]);
 });
+
+it("somebody else is signed in by now: drops personal pages, once", async () => {
+  await settled(member);
+  later();
+  expect((await settled(another)).account).toMatch(/^Somebody Else/);
+  expect(dropPersonalPages).toHaveBeenCalledOnce();
+  later();
+  await settled(another);
+  expect(dropPersonalPages).toHaveBeenCalledOnce();
+  expect(stored).toEqual([]);
+});
+
+it("somebody else is there before this tab's own sign-out is confirmed: drops them too", async () => {
+  await memberAt("sign-out");
+  stopTheClock();
+  send();
+  request.mockResolvedValueOnce(another());
+  home();
+  await after(5);
+  expect(dropPersonalPages).toHaveBeenCalledOnce();
+  expect(stored).toEqual([]);
+});
+
+it.each([
+  ["at once", true, [another]],
+  ["with the later check, because the page was left early", false, [member, another]],
+  ["with the later check, after one that failed", true, [() => failing(), another]],
+] as const)(
+  "a name changed in this tab drops nothing: it comes %s",
+  async (_when, over, answers) => {
+    await memberAt("name");
+    stopTheClock();
+    send();
+    for (const answer of answers) request.mockImplementationOnce(async () => answer());
+    if (over) {
+      page.form.pending = false;
+      header();
+    } else home();
+    await after(5);
+    expect((await after(LATER)).account).toMatch(/^Somebody Else/);
+    expect(dropPersonalPages).not.toHaveBeenCalled();
+  },
+);
+
+it.each(["here", "in another tab"])(
+  "signed out %s, and then somebody signs in: the name before that is no second reason",
+  async (where) => {
+    await memberAt("sign-out");
+    stopTheClock();
+    if (where === "here") {
+      send();
+      request.mockResolvedValueOnce(nobody());
+      home();
+      await after(5);
+    } else heard(KEY, "1");
+    expect(dropPersonalPages).toHaveBeenCalledOnce();
+    await after(MINUTE);
+    request.mockResolvedValueOnce(another());
+    window.dispatchEvent(new Event("focus"));
+    expect((await after(5)).account).toMatch(/^Somebody Else/);
+    expect(dropPersonalPages).toHaveBeenCalledOnce();
+  },
+);
 
 it("nobody from the start is never a reason to load the page again", async () => {
   await settled(nobody);
