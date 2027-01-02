@@ -1,4 +1,6 @@
+import { isLiveDeployment, jobAddress } from "@egghead/core/job-registration";
 import { serve } from "inngest/next";
+import { NextRequest } from "next/server";
 
 import { inngestConfig } from "../../../inngest/config";
 import { isReadOnlyBeta } from "../../../runtime";
@@ -17,4 +19,13 @@ function withoutBeta<Args extends unknown[]>(handler: (...args: Args) => Promise
 
 export const GET = withoutBeta(handlers.GET);
 export const POST = withoutBeta(handlers.POST);
-export const PUT = withoutBeta(handlers.PUT);
+// The SDK registers the jobs at the address of the request it gets. On live that is
+// a new one for our one address, with nothing from the incoming request. Elsewhere
+// it gets the incoming one untouched: Next hands over a Proxy, which can't be copied
+// into a new request.
+export const PUT = withoutBeta((request: NextRequest, context: unknown) =>
+  handlers.PUT(
+    isLiveDeployment() ? new NextRequest(jobAddress("web"), { method: "PUT" }) : request,
+    context,
+  ),
+);

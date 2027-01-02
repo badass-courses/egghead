@@ -16,6 +16,7 @@
     "./team-session": "./src/team-session.ts",
     "./membership-request": "./src/membership-request.ts",
     "./content-refresh": "./src/content-refresh.ts",
+    "./job-registration": "./src/job-registration.ts",
     "./erasure-read-indexes": "./src/erasure-read-indexes.ts",
     "./erasure-sentinel": "./src/erasure-sentinel.ts",
     "./erasure-suppression": "./src/erasure-suppression.ts",

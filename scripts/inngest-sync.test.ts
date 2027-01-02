@@ -2,10 +2,18 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
-  BUILDER_DEPLOYMENT_ENVIRONMENT,
+  JOB_SYNC_HEADER,
+  JOB_SYNC_SETTING,
+  jobAddress,
+  jobSyncKey,
+} from "@egghead/core/job-registration";
+
+import {
   interpretResponse,
-  resolveEvent,
+  SYNC_HEADER,
+  SYNC_SETTING,
   syncApp,
+  syncKey,
   syncUrl,
   type SyncDeps,
 } from "./inngest-sync";
@@ -109,79 +117,98 @@ void test("does not retry a 4xx", async () => {
   assert.deepEqual(d.slept, []);
 });
 
-const dispatch = (action: string, environment: string, name: string) => ({
-  name: "repository_dispatch",
-  payload: {
-    action,
-    client_payload: { environment, project: { name }, url: "https://evil.example" },
-  },
-});
+const KEY = "c0".repeat(32);
 
-const sync = (project: string) => ({ kind: "sync", project });
-
-void test("Vercel repository_dispatch: production success or promote of a known project only", () => {
-  assert.deepEqual(
-    resolveEvent(dispatch("vercel.deployment.success", "production", "egghead-web")),
-    sync("egghead-web"),
-  );
-  assert.deepEqual(
-    resolveEvent(dispatch("vercel.deployment.promoted", "production", "course-builder-egghead")),
-    sync("course-builder-egghead"),
-  );
-});
-
-void test("an ignored dispatch says why", () => {
-  assert.deepEqual(resolveEvent(dispatch("vercel.deployment.error", "production", "egghead-web")), {
-    kind: "ignored",
-    reason: 'dispatch type "vercel.deployment.error" is not a Vercel success or promote',
-  });
-  assert.deepEqual(resolveEvent(dispatch("vercel.deployment.success", "preview", "egghead-web")), {
-    kind: "ignored",
-    reason: 'Vercel environment "preview" is not production',
-  });
-  for (const name of ["beta-egghead", "egghead-io-nextjs", "toString"]) {
-    assert.deepEqual(resolveEvent(dispatch("vercel.deployment.success", "production", name)), {
-      kind: "ignored",
-      reason: `Vercel project "${name}" has no Inngest app here`,
-    });
+void test("the script and the apps agree on addresses, header and setting", () => {
+  assert.equal(syncUrl("egghead-web"), jobAddress("web"));
+  assert.equal(syncUrl("course-builder-egghead"), jobAddress("builder"));
+  assert.equal(SYNC_HEADER, JOB_SYNC_HEADER);
+  assert.equal(SYNC_SETTING, JOB_SYNC_SETTING);
+  for (const value of [undefined, "", "short", KEY, ` ${KEY}\n`, `${KEY}\n${KEY}`]) {
+    assert.equal(syncKey({ [SYNC_SETTING]: value }), jobSyncKey({ [JOB_SYNC_SETTING]: value }));
   }
-  assert.deepEqual(resolveEvent({ name: "repository_dispatch", payload: { action: 7 } }), {
-    kind: "ignored",
-    reason: "dispatch type (number) is not a Vercel success or promote",
-  });
+  assert.equal(syncKey({ [SYNC_SETTING]: ` ${KEY}\n` }), KEY);
+  assert.equal(syncKey({ [SYNC_SETTING]: `${KEY}\n${KEY}` }), undefined);
 });
 
-const status = (state: string, environment: string) => ({
-  name: "deployment_status",
-  payload: { deployment_status: { state }, deployment: { environment } },
-});
-
-void test("the builder environment is the en-dash label Vercel posts", () => {
-  assert.equal(BUILDER_DEPLOYMENT_ENVIRONMENT, "Production \u2013 course-builder-egghead");
-  assert.deepEqual(
-    resolveEvent(status("success", "Production \u2013 course-builder-egghead")),
-    sync("course-builder-egghead"),
+void test("sends our key with every try, and never logs it or follows a redirect", async () => {
+  const sent: Array<[string | null, string | undefined]> = [];
+  const lines: string[] = [];
+  const answers = [new Response("{}", { status: 502 }), registered(true)];
+  const result = await syncApp(
+    "egghead-web",
+    {
+      key: KEY,
+      sleep: async () => {},
+      log: (line) => {
+        lines.push(line);
+      },
+      fetch: async (_input, init) => {
+        sent.push([new Headers(init?.headers).get(SYNC_HEADER), init?.redirect]);
+        return answers.shift() ?? Response.error();
+      },
+    },
+    [1],
   );
+  assert.equal(result.kind, "registered");
+  assert.deepEqual(sent, Array(2).fill([KEY, "manual"]));
+  assert.equal(lines.length, 2);
+  assert.ok(!lines.join("\n").includes(KEY));
 });
 
-void test("an ignored deployment_status says why", () => {
-  assert.deepEqual(resolveEvent(status("pending", BUILDER_DEPLOYMENT_ENVIRONMENT)), {
-    kind: "ignored",
-    reason: 'deployment state "pending" is not success',
-  });
-  for (const environment of [
-    "Production - course-builder-egghead",
-    "Preview \u2013 course-builder-egghead",
-    "Production \u2013 beta-egghead",
-  ]) {
-    const resolution = resolveEvent(status("success", environment));
-    assert.equal(resolution.kind, "ignored");
-    assert.ok(
-      resolution.kind === "ignored" && resolution.reason.startsWith("deployment environment "),
-    );
+void test("never prints our header or its value, whatever comes back", async () => {
+  const quoted = `refused: ${SYNC_HEADER.toUpperCase()}: ${KEY.toUpperCase()}`;
+  const answers: Array<Response | Error> = [
+    new Response(JSON.stringify({ message: quoted }), { status: 403 }),
+    new Response(JSON.stringify({ message: `no ${SYNC_HEADER}` }), { status: 403 }),
+    // The value alone, and cut off inside the 200 characters that get printed.
+    new Response(JSON.stringify({ message: KEY }), { status: 400 }),
+    new Response(JSON.stringify({ message: `${"x".repeat(180)}${KEY}` }), { status: 400 }),
+    new Response(JSON.stringify({ message: "no", headers: { [SYNC_HEADER]: KEY } }), {
+      status: 403,
+    }),
+    new Response(`<html>${quoted}</html>`, { status: 403 }),
+    new Response(`<html>${quoted}</html>`, { status: 200 }),
+    new Response(null, { status: 307, headers: { location: `https://example.invalid/?${KEY}` } }),
+    new TypeError(`Headers.append: "${KEY}" is an invalid header value.`),
+  ];
+  const printed = await Promise.all(
+    answers.map(async (answer) => {
+      const lines: string[] = [];
+      const result = await syncApp(
+        "egghead-web",
+        {
+          key: KEY,
+          sleep: async () => {},
+          log: (line) => {
+            lines.push(line);
+          },
+          fetch: async () => {
+            if (answer instanceof Error) throw answer;
+            return answer;
+          },
+        },
+        [],
+      );
+      assert.equal(result.kind, "failed");
+      return [...lines, result.message].join("\n");
+    }),
+  );
+  for (const text of printed) {
+    assert.match(text, /^egghead-web attempt 1\/1: status=/);
+    assert.doesNotMatch(text, /c0c0|x-egghead-job-sync/i);
   }
-  assert.deepEqual(resolveEvent({ name: "push", payload: {} }), {
-    kind: "ignored",
-    reason: 'event "push" is not a deploy event',
+});
+
+void test("without a key it syncs as before, without the header", async () => {
+  const sent: boolean[] = [];
+  const result = await syncApp("egghead-web", {
+    ...deps([]),
+    fetch: async (_input, init) => {
+      sent.push(new Headers(init?.headers).has(SYNC_HEADER));
+      return registered(true);
+    },
   });
+  assert.equal(result.kind, "registered");
+  assert.deepEqual(sent, [false]);
 });
