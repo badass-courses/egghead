@@ -13,6 +13,20 @@ const privateAuthHeaders = [
       { key: "Pragma", value: "no-cache" },
     ],
   })),
+  // Personal pages, and pricing only for a browser with a session cookie, whole or in parts.
+  ...["/profile", "/profile/progress", "/team", "/invoices", "/thanks/subscription"].map(
+    (source) => ({ source, headers: [{ key: "Cache-Control", value: "private, no-store" }] }),
+  ),
+  ...[
+    "__Secure-authjs.session-token",
+    "__Secure-authjs.session-token.0",
+    "authjs.session-token",
+    "authjs.session-token.0",
+  ].map((key) => ({
+    source: "/pricing",
+    has: [{ type: "cookie", key }],
+    headers: [{ key: "Cache-Control", value: "private, no-store" }],
+  })),
   // So do sign-in and continue-to-checkout links, and what their buttons answer.
   ...["/signin/link/:path*", "/signup/checkout"].map((source) => ({
     source,

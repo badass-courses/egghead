@@ -231,6 +231,61 @@ it("somebody who signed out in another tab is signed out after the next good che
   expect(await settled(async () => new Response(null, { status: 500 }))).toEqual(SIGNED_OUT);
 });
 
+/** The browser shows this page again: from memory, or loaded like any other. */
+const shown = (persisted: boolean) =>
+  window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted }));
+
+it("a page brought back from memory drops the name and checks once, whatever the minute says", async () => {
+  await settled(member);
+  let answer: ((response: Response) => void) | undefined;
+  request.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+  shown(true);
+  expect(header()).toEqual(UNKNOWN);
+  window.dispatchEvent(new Event("focus"));
+  expect(header()).toEqual(UNKNOWN);
+  expect(request).toHaveBeenCalledTimes(2);
+  answer?.(nobody());
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  expect(header()).toEqual(SIGNED_OUT);
+  // The next time it comes back it asks again, and a member is a member.
+  request.mockResolvedValueOnce(member());
+  shown(true);
+  header();
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  expect(header()).toEqual(MEMBER);
+  expect(request).toHaveBeenCalledTimes(3);
+});
+
+it.each(failures)("no name stays when that check fails: %s", async (_how, failed) => {
+  await settled(member);
+  request.mockImplementationOnce(failed);
+  shown(true);
+  header();
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  expect(header()).toEqual(FAILED_FIRST);
+  expect(request).toHaveBeenCalledTimes(2);
+});
+
+it("an answer from before the page was left doesn't count", async () => {
+  let early: ((response: Response) => void) | undefined;
+  request.mockReturnValueOnce(new Promise((resolve) => (early = resolve)));
+  header();
+  request.mockResolvedValueOnce(nobody());
+  shown(true);
+  header();
+  early?.(member());
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  expect(header()).toEqual(SIGNED_OUT);
+});
+
+it("a page that was loaded, or reached inside the site, asks no more than before", async () => {
+  await settled(member);
+  shown(false);
+  page.pathname = "/courses";
+  expect(header()).toEqual(MEMBER);
+  expect(request).toHaveBeenCalledOnce();
+});
+
 it("a failed check waits its minute like any other", async () => {
   await settled(async () => new Response(null, { status: 500 }));
   window.dispatchEvent(new Event("focus"));

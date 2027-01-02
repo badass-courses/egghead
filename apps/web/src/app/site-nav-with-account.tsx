@@ -100,6 +100,10 @@ function settles(change: OpenChange, account: NavAccountState) {
 // form goes, or it can fail. Then the minute isn't used up, and it is made once
 // more by itself, NAV_ACCOUNT_LATER_MS later. See `settles`.
 //
+// A page that the browser brings back from memory is as it was left, and somebody may have
+// signed out since. So the name goes, and the account is checked at once. Going back inside
+// the site is an ordinary navigation and keeps its minute.
+//
 // Once the server says that nobody is signed in any more, the other open tabs hear of it.
 // They share the session, so they show it at once and ask nothing.
 export function SiteNavWithAccount({ freeMode = false }: { freeMode?: boolean }) {
@@ -142,7 +146,15 @@ export function SiteNavWithAccount({ freeMode = false }: { freeMode?: boolean })
       dropCheck();
       setState(ANONYMOUS_NAV_ACCOUNT);
     });
+    const broughtBack = (event: PageTransitionEvent) => {
+      if (!event.persisted) return;
+      dropCheck();
+      setState(null);
+      setAsked((last) => last + 1);
+    };
+    window.addEventListener("pageshow", broughtBack);
     return () => {
+      window.removeEventListener("pageshow", broughtBack);
       stop();
       stopOthers();
       forget();

@@ -4,6 +4,7 @@ import {
   beforeFilesRewritesForNextConfig,
   legacyRedirectsForNextConfig,
 } from "./src/routing/legacy-redirects";
+import { personalPageHeaders } from "./src/routing/personal-pages";
 import { RAILS_HOST_CONDITION } from "./src/routing/rails-host";
 
 // Captured while Next builds the routes manifest, not from each request's env.
@@ -42,6 +43,7 @@ const nextConfig: NextConfig = {
           { key: "Pragma", value: "no-cache" },
         ],
       })),
+      ...personalPageHeaders(),
       // A sign-in link and a continue-to-checkout link sent before have their secret in ?t=
       // too, for a button whose POST needs its Origin (the join link's note below).
       ...["/signin/link/:path*", "/signup/checkout"].map((source) => ({
