@@ -2,6 +2,7 @@ import { contentReturnPath } from "@egghead/core/content-return";
 import CheckEmailPage from "../../src/app/pricing/check-email/page";
 import { LinkFrom } from "../../src/app/signin/link/link-behind-hash";
 import SignInLinkPage from "../../src/app/signin/link/page";
+import { NoLink } from "../../src/app/signin/link/sign-in-button";
 import { continueNativeSignupCheckout } from "../../src/app/signup/checkout/actions";
 import SignupCheckoutPage from "../../src/app/signup/checkout/page";
 import { reviewSignupLink } from "../../src/app/signup/checkout/review-action";
@@ -1151,6 +1152,12 @@ it("does not reuse a Stripe attempt with different return URLs", () => {
   });
 });
 
+const readable = (html: string) =>
+  html
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
 async function markup(element: React.ReactElement) {
   const stream = await renderToReadableStream(element);
   await stream.allReady;
@@ -1197,19 +1204,25 @@ it("the sign-in link page has the same button for a link that brings an old acco
     markup(<SignInLinkPage searchParams={Promise.resolve(query)} />);
   const usual = await linkPage({ t: code, next: "/lessons/intro" });
   expect(usual).toContain(`name="t" value="${code}"`);
-  const over = "This link has expired or was already used.";
+  const over = "No link here.";
   // The server never sees that part, so it says what to do if no script runs, and offers no
   // button that would do nothing.
   const waiting = await linkPage({ next: "/lessons/intro" });
   expect(waiting).toContain("turn on JavaScript in your browser");
   expect(waiting).not.toMatch(/<button|<form/);
-  expect(waiting).not.toContain(over);
+  expect(waiting).toContain(">One more step</h1>");
   // Then the browser puts it into the same form.
   const from = (hash: string, oldAccounts = true) =>
     renderToStaticMarkup(
       <LinkFrom hash={hash} next="/lessons/intro" oldAccounts={oldAccounts} over={over} />,
     );
   const button = from(`#t=${code}`);
+  // It can't be taken for the login page, whose heading and button say "Sign in".
+  expect(readable(button)).toBe(
+    "One more step Opening the link doesn’t sign you in. Press the button to finish. Finish signing in",
+  );
+  // Posted, so the code is never in the address of a request.
+  expect(button).toContain('<form action="/signin/link/continue" method="post">');
   expect(usual).toContain(button);
   expect(from(`#t=${code}`, false)).toBe(button);
   expect(from(`#a=${sealed}`)).toBe(
@@ -1230,6 +1243,15 @@ it("the sign-in link page has the same button for a link that brings an old acco
     `#next=${code}`,
   ])
     expect(from(hash)).toBe(over);
+});
+
+it("the sign-in link page without a link says it didn't work, and where to get a new one", () => {
+  const html = renderToStaticMarkup(<NoLink />);
+  expect(readable(html)).toBe(
+    "This link didn’t work It’s incomplete or no longer valid. Get a new link",
+  );
+  expect(html).toContain('href="/login"');
+  expect(html).not.toMatch(/<button|<form/);
 });
 
 it.each(invalidReturns)(
