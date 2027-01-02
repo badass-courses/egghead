@@ -40,6 +40,7 @@ import { SiteNavView } from "../../src/app/site-nav";
 import RootLayout from "../../src/app/layout";
 import LoginPage from "../../src/app/login/page";
 import CheckYourEmailPage from "../../src/app/check-your-email/page";
+import { SignInButton } from "../../src/app/signin/link/sign-in-button";
 import { feedbackForResult } from "../../src/progress/lesson-progress-provider";
 import { getLessonProgressSnapshot } from "../../src/content/lesson-progress-read";
 
@@ -127,14 +128,20 @@ it("check-your-email promises a link only to an address with an account, and say
       "Sign in",
       "Check your email",
       "If we have an account for that address, a sign-in link is on its way.",
-      "Open the link in the newest email from us. If it opens a page with a button, you’re not signed in until you press it.",
-      "It can take a minute. If no new email comes, use the last one we sent. Its link works once within 24 hours.",
+      "Open the link in our newest sign-in email. If the page says “One more step”, press “Finish signing in”.",
+      "It can take a minute. If no new email comes, an earlier one may still work: each link works once, within 24 hours.",
       "No email at all? Check your spam folder, then try any other address you’ve used with egghead, such as the one on your GitHub account.",
       "Still nothing? Email support@egghead.io and we’ll look for your account.",
       "Free lessons play without signing in.",
     ].join(" "),
   );
   expect(html).toContain('href="mailto:support@egghead.io"');
+  // It quotes the page behind the link, so both have to say the same.
+  const button = renderToStaticMarkup(<SignInButton name="t" next="/" value="code" />);
+  const quoted = [/<h1[^>]*>([^<]+)</, /<button[^>]*>([^<]+)</].map(
+    (words) => words.exec(button)?.[1],
+  );
+  expect([...html.matchAll(/“([^”]+)”/g)].map(([, words]) => words)).toEqual(quoted);
   // No request input: the page can't tell one address from another.
   expect(CheckYourEmailPage).toHaveLength(0);
 });

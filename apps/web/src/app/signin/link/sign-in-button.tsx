@@ -1,6 +1,5 @@
 import { Button } from "@egghead/ui/button";
 import Link from "next/link";
-import { OPEN_NEWEST_LINK } from "../../../signup/open-newest-link";
 
 export function LinkHeading({ children }: { readonly children: string }) {
   return <h1 className="text-balance text-3xl font-black tracking-tight">{children}</h1>;
@@ -10,14 +9,15 @@ export function LinkHeading({ children }: { readonly children: string }) {
  * for "opening the link was enough". */
 export const ONE_MORE_STEP = "One more step";
 
-/** Instead of the button, when the address has no link in it. */
+/** Instead of the button, when the address has no link in it, or one we can't read. They may
+ * have opened the newest email already, so don't send them back to it. */
 export function NoLink() {
   return (
     <>
-      <LinkHeading>Check your email</LinkHeading>
-      <p className="font-semibold text-muted-foreground">{OPEN_NEWEST_LINK}</p>
+      <LinkHeading>This link didn’t work</LinkHeading>
+      <p className="font-semibold text-muted-foreground">It’s incomplete or no longer valid.</p>
       <Link className="underline" href="/login">
-        Sign in another way
+        Get a new link
       </Link>
     </>
   );
@@ -36,7 +36,10 @@ export function SignInButton({
   return (
     <>
       <LinkHeading>{ONE_MORE_STEP}</LinkHeading>
-      <p className="font-semibold text-muted-foreground">Press the button and you’re signed in.</p>
+      {/* Never the words "you're signed in": that's all some people read before they leave. */}
+      <p className="font-semibold text-muted-foreground">
+        Opening the link doesn’t sign you in. Press the button to finish.
+      </p>
       <form action="/signin/link/continue" method="post">
         <input name={name} type="hidden" value={value} />
         <input name="next" type="hidden" value={next} />

@@ -1217,7 +1217,7 @@ it("the sign-in link page has the same button for a link that brings an old acco
   const button = from(`#t=${code}`);
   // It can't be taken for the login page, whose heading and button say "Sign in".
   expect(readable(button)).toBe(
-    "One more step Press the button and you’re signed in. Finish signing in",
+    "One more step Opening the link doesn’t sign you in. Press the button to finish. Finish signing in",
   );
   // Posted, so the code is never in the address of a request.
   expect(button).toContain('<form action="/signin/link/continue" method="post">');
@@ -1243,10 +1243,10 @@ it("the sign-in link page has the same button for a link that brings an old acco
     expect(from(hash)).toBe(over);
 });
 
-it("the sign-in link page without a link says to open the newest email", () => {
+it("the sign-in link page without a link says it didn't work, and where to get a new one", () => {
   const html = renderToStaticMarkup(<NoLink />);
   expect(readable(html)).toBe(
-    "Check your email Open the link in the newest email from us. If it opens a page with a button, you’re not signed in until you press it. Sign in another way",
+    "This link didn’t work It’s incomplete or no longer valid. Get a new link",
   );
   expect(html).toContain('href="/login"');
   expect(html).not.toMatch(/<button|<form/);
