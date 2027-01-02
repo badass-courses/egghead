@@ -14,6 +14,7 @@ const mocks = vi.hoisted(() => ({
   execute: vi.fn(),
   refresh: vi.fn(),
   portal: vi.fn(),
+  inviteSignIn: vi.fn(),
 }));
 vi.mock("../../src/db/local-docker", async (original) => ({
   ...(await original<typeof import("../../src/db/local-docker")>()),
@@ -63,6 +64,9 @@ vi.mock("../../src/access/evaluate", () => ({
 vi.mock("../../src/subscriptions/team", () => ({ getOwnedTeamSubscription: mocks.team }));
 vi.mock("../../src/subscriptions/team-invite-token", () => ({
   createTeamInviteToken: (id: string, key: string | null) => `synthetic-token-${id}-${key}`,
+}));
+vi.mock("../../src/subscriptions/team-invite-link", () => ({
+  teamInviteSignInAvailable: mocks.inviteSignIn,
 }));
 vi.mock("../../src/subscriptions/billing", () => ({
   membershipIntervalLabel: (interval: string) => interval,
@@ -331,4 +335,17 @@ it("rereads the verified roster on return and offers a retry when Stripe is unav
   expect(body).toContain("Manage subscription");
   expect(body).not.toContain("Remove</button>");
   expect(await returned()).toContain("Try again");
+});
+
+it.each([
+  ["and how to invite somebody without one", true],
+  ["and no way that wouldn't work, while invitee links are off", false],
+])("tells the owner that a copied link needs an account, %s", async (_, available) => {
+  mocks.inviteSignIn.mockReturnValue(available);
+  mocks.team.mockResolvedValue(team(state("active", FUTURE)));
+  const said =
+    "Anyone with an egghead account can use this link to claim one of your available seats.";
+  const byEmail = " To invite someone without an account, enter their email address below.";
+  const body = (await pages.team()).replaceAll("<!-- -->", "");
+  expect(body).toContain(`${said}${available ? byEmail : ""}</p>`);
 });

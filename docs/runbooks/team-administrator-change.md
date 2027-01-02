@@ -15,7 +15,8 @@ Support decides who may ask, and checks it. This page starts after that.
 3. The account id on the Stripe customer and plan, if the old administrator's is
    there.
 4. The team's invite link. The earlier one, and every invitation nobody has accepted
-   yet, stop working. An undo changes it again.
+   yet, stop working. An undo changes it again, if the change had reached our database.
+   If it hadn't, the earlier link never stopped working.
 
 Seats, the price, the renewal date, the card and past invoices stay as they are.
 **The old administrator keeps their seat.** The new one can remove it on the team
@@ -31,7 +32,8 @@ Stripe id.
 - **They must be on the team already.** If they aren't, the current administrator
   invites them first.
 - **Earlier invitations stop working.** The new administrator finds the new link on the
-  team page, and sends it to anyone who hasn't joined yet.
+  team page, and sends it to people who already have an egghead account. Everybody else
+  who hasn't joined yet gets a new invitation by email, from the same page.
 - **If they pay for a plan of their own, that one has to end first.** They can stop it
   and get a refund, or let it run out. We make the change after that.
 - **The old administrator can buy a plan of their own once their seat is removed.** If
@@ -186,6 +188,10 @@ administrator would get somebody else's card. **First find out whose card it is.
 - **The new administrator's:** ask them, then remove it in Stripe.
 - **The old administrator's own,** added after an undo that stopped partway: ask them,
   remove it, finish the undo, and have them add it again before the next renewal.
+
+**Tell the old administrator to invite again everybody who hasn't joined yet.** The
+invitations from before the undo no longer work, unless the change never reached our
+database.
 
 Until the old administrator adds a card, a renewal can fail. Tell
 the new administrator that invoices from their time stay on the team's customer, where

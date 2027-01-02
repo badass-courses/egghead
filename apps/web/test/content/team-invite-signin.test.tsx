@@ -73,7 +73,6 @@ const { createTeamInviteToken, verifyTeamInviteToken } =
 const { emailScopedInvite } = await import("../../src/subscriptions/team-invite-link");
 const joinPage = await import("../../src/app/team/invite/[token]/join/page");
 const { JoinFrom } = await import("../../src/app/team/invite/[token]/join/join-behind-hash");
-const { TeamInviteLink } = await import("../../src/app/team/team-invite-link");
 
 const EMAIL = "invitee@example.test";
 const scoped = createTeamInviteToken("subscription-team", null, EMAIL);
@@ -243,13 +242,22 @@ it.each([
 
 // Signing in makes no account, so a copied link is no use to somebody without one.
 describe("who a copied link is for", () => {
-  const needsAccount =
-    "You need an egghead account to use this link. No account yet? Ask the team owner to invite your email address.";
+  const needsAccount = "You need an egghead account to use this link.";
+  const askOwner = `${needsAccount} No account yet? Ask the team owner to invite your email address.`;
 
   it("is said under the button to a signed-out visitor", async () => {
-    const { html, errors } = await render(copyLink);
+    const { html: marked, errors } = await render(copyLink);
     expect(errors).toEqual([]);
-    expect(html.indexOf(needsAccount)).toBeGreaterThan(html.indexOf("Sign in to accept"));
+    const html = marked.replaceAll("<!-- -->", "");
+    expect(html.indexOf(askOwner)).toBeGreaterThan(html.indexOf("Sign in to accept"));
+  });
+
+  // Then an emailed invitation makes no account either.
+  it("sends nobody to the owner while invitee links are off", async () => {
+    deps.available = false;
+    const { html } = await render(copyLink);
+    expect(html).toContain(`${needsAccount}</p>`);
+    expect(html).not.toContain("No account yet?");
   });
 
   it("isn't said on an invitation with an address, also while its links are off", async () => {
@@ -265,13 +273,6 @@ describe("who a copied link is for", () => {
     const { html } = await render(copyLink);
     expect(html).toContain("Accept team invitation</button>");
     expect(html).not.toContain(needsAccount);
-  });
-
-  it("is said to the owner beside the link", () => {
-    const html = renderToStaticMarkup(<TeamInviteLink disabled={false} url="https://x.invalid" />);
-    expect(html).toContain(
-      "Anyone with an egghead account can use this link to claim one of your available seats. To invite someone without an account, enter their email address below.",
-    );
   });
 });
 

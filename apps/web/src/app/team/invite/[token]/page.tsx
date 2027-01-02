@@ -305,8 +305,10 @@ async function TeamInviteContent({
             </Link>
             {payload.email === undefined ? (
               <p className="text-pretty text-center text-sm font-semibold text-muted-foreground">
-                You need an egghead account to use this link. No account yet? Ask the team owner to
-                invite your email address.
+                You need an egghead account to use this link.
+                {teamInviteSignInAvailable()
+                  ? " No account yet? Ask the team owner to invite your email address."
+                  : null}
               </p>
             ) : null}
           </div>

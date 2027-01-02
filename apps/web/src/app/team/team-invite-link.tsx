@@ -3,7 +3,16 @@
 import { useEffect, useRef, useState } from "react";
 import { Button } from "@egghead/ui/button";
 
-export function TeamInviteLink({ disabled, url }: { disabled: boolean; url: string }) {
+export function TeamInviteLink({
+  disabled,
+  emailMakesAccount,
+  url,
+}: {
+  disabled: boolean;
+  /** Whether an emailed invitation also works for somebody without an account. */
+  emailMakesAccount: boolean;
+  url: string;
+}) {
   const [copyStatus, setCopyStatus] = useState<"idle" | "copied" | "failed">("idle");
   const timeoutRef = useRef<number | undefined>(undefined);
 
@@ -45,8 +54,10 @@ export function TeamInviteLink({ disabled, url }: { disabled: boolean; url: stri
         </Button>
       </div>
       <p className="text-xs text-muted-foreground" id="team-invite-link-help">
-        Anyone with an egghead account can use this link to claim one of your available seats. To
-        invite someone without an account, enter their email address below.
+        Anyone with an egghead account can use this link to claim one of your available seats.
+        {emailMakesAccount
+          ? " To invite someone without an account, enter their email address below."
+          : null}
       </p>
     </div>
   );
