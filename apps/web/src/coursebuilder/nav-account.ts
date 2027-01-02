@@ -9,18 +9,23 @@
 export type NavAccountState = {
   displayName: string | null;
   hasProSubscription: boolean;
+  /** Which account this is, to tell one from another. The nav compares it and nothing else: it
+   * is never shown, logged or sent. Not there when the server didn't say. */
+  accountKey?: string | null;
 };
 
 export const ANONYMOUS_NAV_ACCOUNT: NavAccountState = {
   displayName: null,
   hasProSubscription: false,
+  accountKey: null,
 };
 
 export function navAccountState(
-  account: { displayName: string; hasProSubscription: boolean } | null,
+  account: { displayName: string; hasProSubscription: boolean; accountKey: string } | null,
 ): NavAccountState {
   if (!account) return ANONYMOUS_NAV_ACCOUNT;
-  return { displayName: account.displayName, hasProSubscription: account.hasProSubscription };
+  const { displayName, hasProSubscription, accountKey } = account;
+  return { displayName, hasProSubscription, accountKey };
 }
 
 export function navAccountResponse(state: NavAccountState) {
@@ -36,7 +41,10 @@ export function parseNavAccountState(value: unknown): NavAccountState | null {
   const { displayName, hasProSubscription } = value;
   if (displayName !== null && typeof displayName !== "string") return null;
   if (typeof hasProSubscription !== "boolean") return null;
-  return { displayName, hasProSubscription };
+  const accountKey = "accountKey" in value ? value.accountKey : undefined;
+  return accountKey === null || typeof accountKey === "string"
+    ? { displayName, hasProSubscription, accountKey }
+    : { displayName, hasProSubscription };
 }
 
 /** What a form in this document did to the account the nav shows. */

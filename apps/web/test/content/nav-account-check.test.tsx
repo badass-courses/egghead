@@ -76,9 +76,13 @@ import { SiteNavWithAccount } from "../../src/app/site-nav-with-account";
 
 const MINUTE = 60_000;
 const request = vi.fn<(url: string, init?: RequestInit) => Promise<Response>>();
-const member = () => Response.json({ displayName: "Synthetic", hasProSubscription: true });
-const another = () => Response.json({ displayName: "Somebody Else", hasProSubscription: true });
-const nobody = () => Response.json({ displayName: null, hasProSubscription: false });
+/** An answer for this account. Without a key it's from a server that doesn't say which one. */
+const says = (displayName: string | null, accountKey?: string | null) =>
+  Response.json({ displayName, hasProSubscription: displayName !== null, accountKey });
+const member = () => says("Synthetic", "key-of-a");
+const renamed = () => says("Renamed", "key-of-a");
+const another = () => says("Somebody Else", "key-of-b");
+const nobody = () => says(null, null);
 const failures: [string, () => Promise<Response>][] = [
   ["a 500", async () => new Response("Internal Server Error", { status: 500 })],
   // A body that would read as an account, had the status been good.
@@ -106,6 +110,8 @@ const endless = async (_url: string, init?: RequestInit) =>
     }),
   );
 
+/** Everything the header drew in this test. */
+const shownHtml: string[] = [];
 function header() {
   hooks.turn.slot = 0;
   hooks.turn.effect = 0;
@@ -115,6 +121,7 @@ function header() {
       {page.form.is ? <NavAccountFollows signsOut={page.form.is === "sign-out"} /> : null}
     </>,
   );
+  shownHtml.push(html);
   // What is gone from the page stops after the header's own effects, and before any starts.
   for (const gone of hooks.kept.effects.splice(hooks.turn.effect)) gone.stop?.();
   for (const effect of hooks.turn.due.splice(0)) effect.stop = effect.run();
@@ -170,6 +177,7 @@ beforeEach(() => {
   request.mockReset().mockRejectedValue(new Error("Not expected"));
   vi.stubGlobal("React", React);
   stored.length = 0;
+  shownHtml.length = 0;
   dropPersonalPages.mockReset();
   vi.stubGlobal("window", Object.assign(new EventTarget(), { localStorage }));
   vi.stubGlobal("fetch", request);
@@ -573,9 +581,7 @@ it("a new name whose page was left early gets one later check, whatever the firs
   await memberAt("name");
   stopTheClock();
   send();
-  request
-    .mockResolvedValueOnce(member())
-    .mockResolvedValueOnce(Response.json({ displayName: "Renamed", hasProSubscription: true }));
+  request.mockResolvedValueOnce(member()).mockResolvedValueOnce(renamed());
   expect(home()).toEqual(MEMBER);
   expect(await after(5)).toEqual(MEMBER);
   expect((await after(LATER)).account).toMatch(/^Renamed\s+Pro$/);
@@ -586,9 +592,7 @@ it("a new name whose check fails is looked at once more", async () => {
   await memberAt("name");
   stopTheClock();
   send();
-  request
-    .mockImplementationOnce(failing)
-    .mockResolvedValueOnce(Response.json({ displayName: "Renamed", hasProSubscription: true }));
+  request.mockImplementationOnce(failing).mockResolvedValueOnce(renamed());
   page.form.pending = false;
   header();
   expect(await after(5)).toEqual(MEMBER);
@@ -776,6 +780,49 @@ it("somebody else is signed in by now: drops personal pages, once", async () => 
   expect(stored).toEqual([]);
 });
 
+it("somebody else with the same name is still somebody else", async () => {
+  await settled(member);
+  later();
+  expect(await settled(() => says("Synthetic", "key-of-b"))).toEqual(MEMBER);
+  expect(dropPersonalPages).toHaveBeenCalledOnce();
+});
+
+it("a server that doesn't say which account it is drops nothing, and nothing is forgotten", async () => {
+  await settled(member);
+  later();
+  await settled(() => says("Somebody Else"));
+  later();
+  await settled(() => says(null));
+  // The name and the rest show as usual.
+  expect(header()).toEqual(SIGNED_OUT);
+  expect(dropPersonalPages).not.toHaveBeenCalled();
+  later();
+  await settled(member);
+  expect(dropPersonalPages).not.toHaveBeenCalled();
+  later();
+  await settled(another);
+  expect(dropPersonalPages).toHaveBeenCalledOnce();
+});
+
+it("the account's key stays out of the page", async () => {
+  await settled(member);
+  expect(JSON.stringify(header())).toContain("Synthetic");
+  expect(shownHtml.at(-1)).toContain("Synthetic");
+  expect(shownHtml.join()).not.toContain("key-of-");
+  expect(JSON.stringify(request.mock.calls)).not.toContain("key-of-");
+});
+
+it("somebody else sends a form in this tab: drops personal pages", async () => {
+  await memberAt("name");
+  stopTheClock();
+  send();
+  request.mockResolvedValueOnce(another());
+  page.form.pending = false;
+  header();
+  expect((await after(5)).account).toMatch(/^Somebody Else/);
+  expect(dropPersonalPages).toHaveBeenCalledOnce();
+});
+
 it("somebody else is there before this tab's own sign-out is confirmed: drops them too", async () => {
   await memberAt("sign-out");
   stopTheClock();
@@ -788,28 +835,38 @@ it("somebody else is there before this tab's own sign-out is confirmed: drops th
 });
 
 it.each([
-  ["at once", true, [another]],
-  ["with the later check, because the page was left early", false, [member, another]],
-  ["with the later check, after one that failed", true, [() => failing(), another]],
-] as const)(
-  "a name changed in this tab drops nothing: it comes %s",
-  async (_when, over, answers) => {
-    await memberAt("name");
-    stopTheClock();
-    send();
-    for (const answer of answers) request.mockImplementationOnce(async () => answer());
-    if (over) {
-      page.form.pending = false;
-      header();
-    } else home();
-    await after(5);
-    expect((await after(LATER)).account).toMatch(/^Somebody Else/);
-    expect(dropPersonalPages).not.toHaveBeenCalled();
-  },
-);
+  ["at once", true, [renamed]],
+  ["with the later check, because the page was left early", false, [member, renamed]],
+  ["with the later check, after one that failed", true, [() => failing(), renamed]],
+  ["only after both checks", false, [member, member, renamed]],
+] as const)("a new name drops nothing: it comes %s", async (_when, over, answers) => {
+  await memberAt("name");
+  stopTheClock();
+  send();
+  for (const give of answers) request.mockImplementationOnce(async () => give());
+  if (over) {
+    page.form.pending = false;
+    header();
+  } else home();
+  await after(5);
+  await after(LATER);
+  await after(MINUTE);
+  if (answers.length === 3) window.dispatchEvent(new Event("focus"));
+  expect((await after(5)).account).toMatch(/^Renamed/);
+  expect(dropPersonalPages).not.toHaveBeenCalled();
+});
+
+it("a new name drops nothing either when it comes before the form is idle", async () => {
+  await memberAt("name");
+  later();
+  send();
+  // A check of the minute, while the form still runs.
+  expect((await settled(renamed)).account).toMatch(/^Renamed/);
+  expect(dropPersonalPages).not.toHaveBeenCalled();
+});
 
 it.each(["here", "in another tab"])(
-  "signed out %s, and then somebody signs in: the name before that is no second reason",
+  "signed out %s, and then somebody signs in: the account before that is no second reason",
   async (where) => {
     await memberAt("sign-out");
     stopTheClock();
@@ -928,9 +985,7 @@ it("a new name is there at once, and the old one stays until then", async () => 
   await memberAt("name");
   stopTheClock();
   send();
-  request.mockResolvedValueOnce(
-    Response.json({ displayName: "Renamed", hasProSubscription: true }),
-  );
+  request.mockResolvedValueOnce(renamed());
   page.form.pending = false;
   header();
   expect(header()).toEqual(MEMBER);

@@ -426,14 +426,28 @@ describe("Rails offline · CourseBuilder sessions and content", () => {
       viewer(id, ["paid", "team", "gift"]);
       const response = await currentUser(new Request(apex + "/api/current-user"));
       expect(response.status).toBe(200);
-      expect(await response.json()).toMatchObject({
+      const answer = await response.json();
+      expect(answer).toMatchObject({
         requestTimeRailsFallback: false,
-        user: id ? { identitySource: "coursebuilder-authjs", access: { granted: paid } } : null,
+        user: id
+          ? {
+              id: expect.stringMatching(/^[0-9a-f]{16}$/),
+              identitySource: "coursebuilder-authjs",
+              access: { granted: paid },
+            }
+          : null,
       });
+      const { user } = answer;
       const nav = await navAccount();
       expect(nav.status).toBe(200);
       expect(nav.headers.get("cache-control")).toContain("no-store");
-      expect(await nav.json()).toEqual({ displayName: id, hasProSubscription: paid });
+      // The same key as in the answer above, and never the account's own id.
+      expect(await nav.json()).toEqual({
+        displayName: id,
+        hasProSubscription: paid,
+        accountKey: user?.id ?? null,
+      });
+      expect(user?.id).not.toBe(id);
       const overview = await render(
         await Course({ params: Promise.resolve({ slug: course.fields.slug }) }),
       );

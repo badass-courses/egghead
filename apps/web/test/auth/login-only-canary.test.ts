@@ -953,9 +953,14 @@ async function accountCheck(days: number) {
 }
 const MEMBER_ANSWER = {
   status: 200,
-  body: '{"displayName":"Synthetic","hasProSubscription":true}',
+  body: expect.stringMatching(
+    /^\{"displayName":"Synthetic","hasProSubscription":true,"accountKey":"[0-9a-f]{16}"\}$/,
+  ),
 };
-const NOBODY_ANSWER = { status: 200, body: '{"displayName":null,"hasProSubscription":false}' };
+const NOBODY_ANSWER = {
+  status: 200,
+  body: '{"displayName":null,"hasProSubscription":false,"accountKey":null}',
+};
 const UNREAD_ANSWER = { status: 503, body: "" };
 /** A session with its member, by the cookie. A new session's read-back has no member in it. */
 const readsSession = (sql: string) =>

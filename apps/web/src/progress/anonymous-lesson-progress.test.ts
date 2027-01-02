@@ -44,7 +44,12 @@ vi.mock("../free-mode", () => ({ isEggheadFreeMode: () => false }));
 vi.mock("../coursebuilder/current-user", () => ({
   getCurrentUser: async () => state.user,
   getCurrentUserWithAccess: async () =>
-    state.user && { userId: state.user.id, displayName: "Learner", hasProSubscription: false },
+    state.user && {
+      userId: state.user.id,
+      accountKey: "synthetic-key",
+      displayName: "Learner",
+      hasProSubscription: false,
+    },
 }));
 vi.mock("../content/course", () => ({
   getCourseBySlug: async (slug: string) =>
@@ -384,7 +389,11 @@ describe("sign-in away from a lesson", () => {
     state.cookie = JSON.stringify(ids);
     const account = await GET();
     expect(account.headers.get("X-Egghead-Claim-Lessons")).toBe("1");
-    expect(await account.json()).toEqual({ displayName: "Learner", hasProSubscription: false });
+    expect(await account.json()).toEqual({
+      displayName: "Learner",
+      hasProSubscription: false,
+      accountKey: "synthetic-key",
+    });
     expect((await claim()).status).toBe(202);
     expect(state.saved).toEqual([]);
     state.save = async () => {

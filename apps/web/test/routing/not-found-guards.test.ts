@@ -298,16 +298,28 @@ void describe("nav account state", () => {
     const response = navAccountResponse(navAccountState(null));
     assert.equal(response.status, 200);
     assert.equal(response.headers.get("cache-control"), "private, no-store");
-    assert.deepEqual(await response.json(), { displayName: null, hasProSubscription: false });
+    assert.deepEqual(await response.json(), {
+      displayName: null,
+      hasProSubscription: false,
+      accountKey: null,
+    });
   });
 
-  void test("signed in returns only displayName and hasProSubscription", async () => {
-    const response = navAccountResponse(
-      navAccountState({ displayName: "Ada", hasProSubscription: true }),
-    );
+  void test("signed in returns only the name, the access and the account's key", async () => {
+    const account = {
+      userId: "synthetic-id",
+      accountKey: "synthetic-key",
+      displayName: "Ada",
+      hasProSubscription: true,
+    };
+    const response = navAccountResponse(navAccountState(account));
     assert.equal(response.status, 200);
     assert.equal(response.headers.get("cache-control"), "private, no-store");
-    assert.deepEqual(await response.json(), { displayName: "Ada", hasProSubscription: true });
+    assert.deepEqual(await response.json(), {
+      displayName: "Ada",
+      hasProSubscription: true,
+      accountKey: "synthetic-key",
+    });
   });
 
   void test("the nav refreshes at most once a minute", () => {
@@ -323,6 +335,13 @@ void describe("nav account state", () => {
       displayName: "Ada",
       hasProSubscription: false,
     });
+    const ada = { displayName: "Ada", hasProSubscription: false };
+    assert.deepEqual(parseNavAccountState({ ...ada, accountKey: "k" }), {
+      ...ada,
+      accountKey: "k",
+    });
+    // A key of another kind is as good as none.
+    assert.deepEqual(parseNavAccountState({ ...ada, accountKey: 1 }), ada);
     assert.equal(parseNavAccountState({ displayName: 1, hasProSubscription: false }), null);
     assert.equal(parseNavAccountState({ displayName: "Ada" }), null);
     assert.equal(parseNavAccountState(null), null);
