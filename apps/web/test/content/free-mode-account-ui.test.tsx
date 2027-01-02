@@ -124,10 +124,12 @@ it("check-your-email promises a link only to an address with an account, and say
       .trim(),
   ).toBe(
     [
-      "One more step",
+      "Sign in",
       "Check your email",
-      "If we have an account for that address, a sign-in link is on its way. It works once.",
-      "It can take a minute. If nothing arrives, check your spam folder, then try any other address you’ve used with egghead, such as the one on your GitHub account.",
+      "If we have an account for that address, a sign-in link is on its way.",
+      "Open the link in the newest email from us. If it opens a page with a button, you’re not signed in until you press it.",
+      "It can take a minute. If no new email comes, use the last one we sent. Its link works once within 24 hours.",
+      "No email at all? Check your spam folder, then try any other address you’ve used with egghead, such as the one on your GitHub account.",
       "Still nothing? Email support@egghead.io and we’ll look for your account.",
       "Free lessons play without signing in.",
     ].join(" "),
