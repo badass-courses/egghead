@@ -128,6 +128,8 @@ and check the plan and the card in Stripe two hours after it.
 
 6. Keep the whole folder. `receipt.json` is the only way to undo.
 
+7. See [Invite again](#invite-again-every-time).
+
 ## Invite again, every time
 
 After every change and every undo, also one that stopped partway, **the person who can
@@ -136,7 +138,8 @@ them to. Treat every earlier invitation as dead. A second one does no harm.
 
 - People who already have an egghead account can use the link on the team page.
 - Everybody else needs an invitation by email, from the same page.
-  `EGGHEAD_TEAM_INVITE_SIGNIN_ENABLED` has to be on for that. Check it before the change.
+  `EGGHEAD_TEAM_INVITE_SIGNIN_ENABLED` has to be on for that. Check it before every
+  change and every undo, and keep it on until they have joined.
 
 ## If it stops partway
 
@@ -151,7 +154,8 @@ cancellation in between is safe.
 Then see [Invite again](#invite-again-every-time).
 
 `COMMIT_UNKNOWN` means the database didn't say whether it saved the change. Run the
-same command again to find out.
+same command again to find out. [Invite again](#invite-again-every-time) after that run,
+even if you already did.
 
 If `CHANGE_PENDING` comes with one of these codes, running it again won't help yet:
 

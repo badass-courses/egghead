@@ -1,3 +1,12 @@
+import { PRO_PRODUCT } from "@egghead/core/membership-offer";
+import {
+  OWNER_GENERATION_METADATA_KEY,
+  OWNER_METADATA_KEY,
+  OWNER_TIMELINE_METADATA_KEY,
+  parseTimeline,
+} from "@egghead/core/owner-timeline";
+import { z } from "zod";
+import { TEAM_INVITE_KEY_FIELD } from "../apps/web/src/subscriptions/team-contracts";
 import type { Cell } from "./erasure-cb-model";
 
 // Reviewed field-level scrub for `egghead_Subscription.fields` (Piston,
@@ -12,6 +21,13 @@ import type { Cell } from "./erasure-cb-model";
 // kind, status, period, revision) stays as an accounting record. Any other
 // user's id holds as shared ownership, so a team with members is never
 // silently scrubbed, and any key outside this schema holds for review.
+//
+// Three things that name nobody stay whole, if they have exactly the shape known
+// here: what a team bought, whose customer a deleted Stripe customer was, and a
+// team's invite key. The key is random, and it has to stay: a team without one
+// takes the invitations made without one, so removing it would let those back in.
+// `handover` is left out on purpose. It names everybody who was on the team when it
+// moved, and it's the only way to give the team back. See the runbook.
 
 export type SubscriptionFieldsScrub =
   | { readonly kind: "unchanged" }
@@ -44,6 +60,51 @@ const isCount = (value: unknown) => typeof value === "number" && Number.isFinite
 const isOptionalCount = (value: unknown) => value === undefined || isCount(value);
 const isNullableCount = (value: unknown) => value === null || isCount(value);
 const isId = (value: unknown): value is string => typeof value === "string" && value.length > 0;
+/** The kinds our code writes, in the fields and in `membershipState`. */
+const isKind = (value: unknown) =>
+  value === undefined || value === "individual" || value === "team";
+
+/** What a team bought: `receipt` in team-fulfillment.ts. Another version of it holds. */
+const teamReceipt = z.strictObject({
+  version: z.literal(1),
+  paidThrough: z.int().positive(),
+  origin: z.enum(["guest", "signed"]),
+  attempt: z.string().regex(/^[0-9a-f]{64}$/),
+  quote: z.strictObject({
+    version: z.literal(1),
+    site: z.literal("egghead.io"),
+    mode: z.enum(["test", "live"]),
+    product: z.literal(PRO_PRODUCT),
+    localPrice: z.string().regex(new RegExp(`^${PRO_PRODUCT}-(monthly|quarterly|annual)$`)),
+    pinnedPrice: z.string().regex(/^price_[a-zA-Z0-9]+$/),
+    interval: z.enum(["monthly", "quarterly", "annual"]),
+    country: z.string().regex(/^[A-Z]{2}$/),
+    currency: z.literal("usd"),
+    quantity: z.int().positive(),
+    unitCents: z.int().nonnegative(),
+    totalCents: z.int().nonnegative(),
+    discount: z.literal("none"),
+  }),
+});
+/** Who owned a customer deleted in Stripe, for its late events. Empty without a marker. */
+const deletedCustomer = z.strictObject({
+  [OWNER_METADATA_KEY]: z.enum(["rails", "cb"]).optional(),
+  [OWNER_TIMELINE_METADATA_KEY]: z
+    .string()
+    .refine((value) => parseTimeline(value) !== null)
+    .optional(),
+  [OWNER_GENERATION_METADATA_KEY]: z
+    .string()
+    .regex(/^\d{1,15}$/)
+    .optional(),
+});
+const KEPT = new Map<string, z.ZodType>([
+  [TEAM_INVITE_KEY_FIELD, z.uuid()],
+  ["teamCheckout", teamReceipt],
+  ["teamActivated", z.literal(true)],
+  // The name is from deleted-customers.ts. Importing it would bring the writer's database along.
+  ["deletedStripeCustomerMarker", deletedCustomer],
+]);
 
 /** An owner id: the subject's becomes the sentinel; anyone else's holds. */
 function owner(value: unknown, subject: string, sentinel: string): string {
@@ -72,7 +133,7 @@ function membershipState(value: unknown, subject: string, sentinel: string): Jso
     "reduction",
   ]);
   expect(
-    (state["kind"] === undefined || typeof state["kind"] === "string") &&
+    isKind(state["kind"]) &&
       isOptionalCount(state["seats"]) &&
       (state["status"] === undefined || typeof state["status"] === "string") &&
       (state["currentPeriodEnd"] === undefined || isNullableCount(state["currentPeriodEnd"])),
@@ -99,12 +160,8 @@ function membershipState(value: unknown, subject: string, sentinel: string): Jso
             isCount(revision["observedAt"]) &&
             typeof revision["kind"] === "string",
         );
-        out[key] = {
-          id: String(revision["id"]),
-          createdAt: Number(revision["createdAt"]),
-          observedAt: Number(revision["observedAt"]),
-          kind: String(revision["kind"]),
-        };
+        // As stored: MySQL has its own order of keys, and another one would read as a change.
+        out[key] = z.json().parse(revision);
       }
     } else if (key === "reduction") {
       if (field === null) out[key] = null;
@@ -151,14 +208,21 @@ export function scrubSubscriptionFields(
     return { kind: "hold", reason: UNREVIEWED };
   }
   try {
-    const fields = record(parsed, ["ownerId", "seats", "membershipKind", "membershipState"]);
-    expect(
-      isOptionalCount(fields["seats"]) &&
-        (fields["membershipKind"] === undefined || typeof fields["membershipKind"] === "string"),
-    );
+    const fields = record(parsed, [
+      "ownerId",
+      "seats",
+      "membershipKind",
+      "membershipState",
+      ...KEPT.keys(),
+    ]);
+    expect(isOptionalCount(fields["seats"]) && isKind(fields["membershipKind"]));
     const out: Record<string, Json> = {};
     for (const [key, field] of Object.entries(fields)) {
-      if (key === "ownerId") out[key] = owner(field, subject, sentinel);
+      const kept = KEPT.get(key);
+      if (kept) {
+        expect(kept.safeParse(field).success);
+        out[key] = z.json().parse(field);
+      } else if (key === "ownerId") out[key] = owner(field, subject, sentinel);
       else if (key === "membershipState") out[key] = membershipState(field, subject, sentinel);
       else if (typeof field === "string" || typeof field === "number") out[key] = field;
       else throw new Hold(UNREVIEWED);

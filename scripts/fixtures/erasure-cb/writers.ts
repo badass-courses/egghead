@@ -170,6 +170,8 @@ export async function withSubscriptionWriter(
   run: (writer: {
     deliver: (event: "canceled" | "renewed", subscription: string, customer: string) => unknown;
     attempts: () => number;
+    /** Somebody accepts an invitation to a team that Stripe says is ours. */
+    accept: (subscriptionId: string, inviteKey: string | null, userId: string) => Promise<string>;
   }) => Promise<void>,
 ) {
   const url = new URL(f.raw);
@@ -211,6 +213,11 @@ export async function withSubscriptionWriter(
   try {
     await run({
       attempts: () => attempts,
+      accept: async (subscriptionId, inviteKey, userId) => {
+        const ours = createSubscriptionStore(database, Date.now, async () => true);
+        const resolveUser = async () => userId;
+        return (await ours.claimInvitedSeat({ subscriptionId, inviteKey, resolveUser })).status;
+      },
       deliver: (event, subscription, customer) =>
         handleSubscriptionBillingEvent(
           {

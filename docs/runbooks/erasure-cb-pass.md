@@ -1041,7 +1041,20 @@ Money rows keep amounts, dates, status/refund state, product/seller attribution,
 - The subject's own entries leave `assignments` and `retainedUserIds`.
 - Seats, kind, status, period end, the Stripe revision event and the rest of `reduction` stay as the accounting record.
 - **Any other user's id holds** the subject as `shared money ownership: egghead_Subscription`, so a team owner with members is never silently scrubbed.
+- A team's invite key (`teamInviteKey`) stays. It's random and names nobody. Without it, the team would take invitations from before teams had keys.
+- What a team bought (`teamCheckout`, `teamActivated`) stays: the price, the seats, the country, the paid period and a hash.
+  - The hash is a SHA-256 over the Stripe ids of the checkout, customer, subscription and invoice, and what our checkout noted in Stripe: the offer, and the buyer's account id or the number of their checkout here.
+  - **It names nobody, but it isn't anonymous.** Whoever already has all of those can work it out again and see that it matches.
+- The ownership marker of a customer deleted in Stripe (`deletedStripeCustomerMarker`) stays. Its late events still need it, and it names nobody.
+- Another shape of any of these holds, and so does a kind other than `individual` or `team`.
 - **Any key or shape outside that schema holds** as `unreviewed financial metadata: egghead_Subscription`.
+
+**A team that moved here from the old site holds on `handover`, and that's right.** The record names everybody who was on the team on the day it moved, and it's the only way to give the team back exactly as it was.
+
+- It also holds somebody who was on the team that day and left long ago.
+- **Nobody edits the record.** With one name taken out the team can't be given back, and a damaged record makes the site treat the team as not ours.
+- **The release owner decides each case within 30 days of the request,** together with Support. Support answers the person while it waits.
+- The record can go as a whole once no team can move back to the old site any more. That's a change of its own. It never applies to a team that was given back.
 
 This applies on every path, Rails-erased pilot buyers included. Before it existed, every CourseBuilder-checkout subscriber held on these fields.
 
