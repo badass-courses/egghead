@@ -697,10 +697,11 @@ it("tells the other tabs once the server says that nobody is signed in, and keep
 });
 
 it.each([
-  ["a new name", "name", member],
-  ["a new name, and nobody is signed in any more", "name", nobody],
-  ["a sign-out that didn't get through", "sign-out", member],
-] as const)("tells the other tabs nothing about %s", async (_what, form, answer) => {
+  ["a new name", "name", member, 0],
+  // Signed out somewhere else, so only this document drops what it has.
+  ["a new name, and nobody is signed in any more", "name", nobody, 1],
+  ["a sign-out that didn't get through", "sign-out", member, 0],
+] as const)("tells the other tabs nothing about %s", async (_what, form, answer, drops) => {
   await memberAt(form);
   stopTheClock();
   send();
@@ -710,7 +711,7 @@ it.each([
   await after(5);
   await after(LATER);
   expect(stored).toEqual([]);
-  expect(dropPersonalPages).not.toHaveBeenCalled();
+  expect(dropPersonalPages).toHaveBeenCalledTimes(drops);
 });
 
 it("a browser that lets us store nothing signs out all the same", async () => {
@@ -751,6 +752,61 @@ it("a sign-out in another tab shows here at once, without asking", async () => {
   expect(request).toHaveBeenCalledOnce();
   later();
   expect(await settled(member)).toEqual(MEMBER);
+});
+
+it("finds out by its own check that nobody is signed in any more: drops personal pages, once", async () => {
+  await settled(member);
+  expect(dropPersonalPages).not.toHaveBeenCalled();
+  later();
+  expect(await settled(nobody)).toEqual(SIGNED_OUT);
+  expect(dropPersonalPages).toHaveBeenCalledOnce();
+  // Nobody signed out here, so there's nothing to tell the others.
+  expect(stored).toEqual([]);
+});
+
+it("nobody from the start is never a reason to load the page again", async () => {
+  await settled(nobody);
+  later();
+  await settled(nobody);
+  expect(dropPersonalPages).not.toHaveBeenCalled();
+});
+
+it.each(failures)("%s after a name drops nothing", async (_what, failure) => {
+  await settled(member);
+  later();
+  expect(await settled(failure)).toEqual(MEMBER);
+  expect(dropPersonalPages).not.toHaveBeenCalled();
+});
+
+it("a sign-out whose last check still had the name: the next answer without one drops them", async () => {
+  await memberAt("sign-out");
+  stopTheClock();
+  send();
+  request.mockResolvedValueOnce(member()).mockResolvedValueOnce(member());
+  home();
+  await after(5);
+  expect(await after(LATER)).toEqual(MEMBER);
+  expect(dropPersonalPages).not.toHaveBeenCalled();
+  await after(MINUTE);
+  request.mockResolvedValueOnce(nobody());
+  window.dispatchEvent(new Event("focus"));
+  expect(await after(5)).toEqual(SIGNED_OUT);
+  expect(dropPersonalPages).toHaveBeenCalledOnce();
+  await nothingMore(4);
+});
+
+it("signed out before any answer came: the one that confirms it drops them", async () => {
+  page.pathname = "/profile";
+  page.form.is = "sign-out";
+  stopTheClock();
+  request.mockImplementationOnce(silent);
+  header();
+  send();
+  request.mockImplementation(async () => nobody());
+  home();
+  expect(await after(5)).toEqual(SIGNED_OUT);
+  expect(dropPersonalPages).toHaveBeenCalledOnce();
+  expect(stored).toHaveLength(2);
 });
 
 it("an answer from before the other tab's sign-out can't bring the name back", async () => {

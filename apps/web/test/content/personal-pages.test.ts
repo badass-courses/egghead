@@ -39,8 +39,8 @@ function imported(file: string) {
   );
 }
 
-/** The page, and what Next puts around it or beside it: files of these names in its own folder
- * and in each one above, and in the `@` folders there. */
+/** The page, and the files of these three names in its own folder, in each one above, and
+ * directly in the `@` folders there. Nothing else that Next may show with it. */
 function renderedWith(page: string) {
   const files = [page];
   for (let folder = dirname(page); folder.startsWith(app); folder = dirname(folder))

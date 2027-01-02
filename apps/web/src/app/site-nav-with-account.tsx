@@ -108,6 +108,7 @@ function settles(change: OpenChange, account: NavAccountState) {
 // Once the server says that nobody is signed in any more, the other open tabs hear of it.
 // They share the session, so they show it at once and ask nothing. A document that has shown
 // a personal page is loaded again then, in this tab and in the others: see not-kept.tsx.
+// So is one that finds out by its own check, after an earlier answer had a name.
 export function SiteNavWithAccount({ freeMode = false }: { freeMode?: boolean }) {
   const pathname = usePathname();
   const router = useRouter();
@@ -116,6 +117,9 @@ export function SiteNavWithAccount({ freeMode = false }: { freeMode?: boolean })
   const inFlight = useRef<AbortController | null>(null);
   /** The last change in this document, until an answer settles it. */
   const open = useRef<OpenChange | null>(null);
+  /** Whether the last answer in this document had a name. After a fresh load there is none, so
+   * a page for nobody isn't loaded again and again. */
+  const hadName = useRef(false);
   /** Each new number here is checked at once, whatever the minute says. */
   const [asked, setAsked] = useState(0);
   const askedBefore = useRef(0);
@@ -181,13 +185,24 @@ export function SiteNavWithAccount({ freeMode = false }: { freeMode?: boolean })
       }, NAV_ACCOUNT_LATER_MS);
     };
 
+    /** Says whether the answer confirms that somebody signed out here. */
     const compare = (change: OpenChange, account: NavAccountState) => {
-      if (!settles(change, account)) return askLater(change);
+      if (!settles(change, account)) {
+        askLater(change);
+        return false;
+      }
       clearTimeout(change.timer);
       open.current = null;
-      if (!change.signsOut || account.displayName !== null) return;
-      tellOtherTabsSignedOut();
-      dropPersonalPages();
+      return change.signsOut && account.displayName === null;
+    };
+
+    const take = (account: NavAccountState) => {
+      setState(account);
+      const signedOutHere = open.current !== null && compare(open.current, account);
+      if (signedOutHere) tellOtherTabsSignedOut();
+      const before = hadName.current;
+      hadName.current = account.displayName !== null;
+      if (signedOutHere || (before && !hadName.current)) dropPersonalPages();
     };
 
     const load = () => {
@@ -198,9 +213,7 @@ export function SiteNavWithAccount({ freeMode = false }: { freeMode?: boolean })
       inFlight.current = current;
       readNavAccount(current.signal, () => router.refresh())
         .then((account) => {
-          if (current.signal.aborted) return account;
-          setState(account);
-          if (open.current) compare(open.current, account);
+          if (!current.signal.aborted) take(account);
           return account;
         })
         .catch(() => {
