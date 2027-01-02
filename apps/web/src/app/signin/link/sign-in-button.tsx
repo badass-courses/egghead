@@ -1,3 +1,4 @@
+import { Button } from "@egghead/ui/button";
 import Link from "next/link";
 import { OPEN_NEWEST_LINK } from "../../../signup/open-newest-link";
 
@@ -39,12 +40,10 @@ export function SignInButton({
       <form action="/signin/link/continue" method="post">
         <input name={name} type="hidden" value={value} />
         <input name="next" type="hidden" value={next} />
-        <button
-          className="w-full rounded-md bg-foreground px-4 py-3 font-bold text-background"
-          type="submit"
-        >
+        {/* The header's "Sign in" is yellow too, and leads away from here. */}
+        <Button className="w-full" type="submit" variant="yolk">
           Finish signing in
-        </button>
+        </Button>
       </form>
     </>
   );
