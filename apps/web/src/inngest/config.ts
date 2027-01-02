@@ -1,3 +1,5 @@
+import { teamGraceSweep } from "./team-grace";
+import { teamGraceEnabled } from "../subscriptions/write-policy";
 import { isReadOnlyBeta } from "../runtime";
 import { inngest } from "./client";
 import { disputePathCheck } from "./dispute-path-check";
@@ -34,6 +36,7 @@ export const inngestConfig = {
         grantConfigurationRecovery,
         nativeSignupRetention,
         teamOverCapacitySweep,
+        ...(teamGraceEnabled() ? [teamGraceSweep] : []),
         ...(reportsEnabled() ? [marketingPreferenceCheck] : []),
         ...(deliveryEnabled() ? [marketingDeliver, marketingRecover] : []),
         ...(testProfileNamed() ? [marketingRelayCheck] : []),

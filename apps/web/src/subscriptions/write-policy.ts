@@ -62,3 +62,11 @@ export function teamWritesAllowed() {
     return false;
   }
 }
+
+export function teamGraceEnabled() {
+  return (
+    process.env["EGGHEAD_TEAM_GRACE_ENABLED"] === "1" &&
+    !productionWriterRequested() &&
+    teamWritesAllowed()
+  );
+}

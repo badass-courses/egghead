@@ -68,7 +68,11 @@ function teamPortalConfigured(team: OwnedTeamSubscription) {
   );
 }
 
-async function readTeam(team: OwnedTeamSubscription) {
+type BillingTeam = Pick<
+  OwnedTeamSubscription,
+  "id" | "ownerId" | "stripeSubscriptionId" | "signedTestTeam"
+>;
+async function readTeam(team: BillingTeam) {
   assertTeamWritesAllowed();
   if (!team.signedTestTeam || productionWriterRequested()) return null;
   const observedAt = Date.now();
@@ -126,10 +130,18 @@ async function readTeam(team: OwnedTeamSubscription) {
   return { stripe, sub, customer, quote, item, observedAt };
 }
 
-export async function refreshTeamBilling(team: OwnedTeamSubscription) {
+export async function refreshTeamBilling(team: BillingTeam) {
+  return (await observeTeamBilling(team)) !== null;
+}
+
+export async function verifyTeamRevision(team: BillingTeam) {
+  return (await observeTeamBilling(team))?.revision;
+}
+
+async function observeTeamBilling(team: BillingTeam) {
   try {
     const current = await readTeam(team);
-    if (!current) return false;
+    if (!current) return null;
     const snapshot = normalizeStripeBillingSnapshot(current.sub, {
       id: randomUUID(),
       kind: "subscription_update",
@@ -141,9 +153,10 @@ export async function refreshTeamBilling(team: OwnedTeamSubscription) {
       { owner: "cb", stripeCustomerId: current.customer },
       { id: team.id, ownerId: team.ownerId },
     );
-    return result.status === "applied" || result.status === "unchanged";
+    if (result.status === "applied") return { revision: snapshot.event.id };
+    return result.status === "unchanged" ? { revision: undefined } : null;
   } catch {
-    return false;
+    return null;
   }
 }
 

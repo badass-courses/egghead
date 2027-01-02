@@ -636,3 +636,160 @@ await test("a main-era bulk:false row raised to 3 seats keeps its members, in co
   });
   assert.equal(solo.kind, "individual");
 });
+
+await test("team grace advances through reminders once and never overrides paid access", async () => {
+  const { graceDeadline, gracePhase, isGracePhase, trackGrace, DAY } =
+    await import("../apps/web/src/subscriptions/team-grace");
+  const over = trackGrace(
+    { ...teamWith(["a", "b", "c"]), seats: 2, currentPeriodEnd: now / 1000 + (10 * DAY) / 1000 },
+    now,
+  );
+  const deadline = graceDeadline(now);
+  assert.equal(over.grace?.startedAt, now);
+  for (const day of [0, 3, 6] as const) {
+    const at = now + day * DAY;
+    assert.deepEqual({ ...gracePhase(over, at) }, { _tag: "Remind", day, deadline });
+    assert.ok(
+      isGracePhase("Waiting")(
+        gracePhase({ ...over, grace: { startedAt: now, notified: day } }, at),
+      ),
+    );
+  }
+  assert.ok(
+    isGracePhase("Waiting")(
+      gracePhase({ ...over, grace: { startedAt: now, notified: 6 } }, deadline - 1),
+    ),
+  );
+  assert.ok(isGracePhase("Enforce")(gracePhase(over, deadline)));
+  assert.ok(isGracePhase("Waiting")(gracePhase(over, now + 10 * DAY)));
+  assert.ok(isGracePhase("Waiting")(gracePhase({ ...over, status: "unpaid" }, deadline)));
+  assert.equal(trackGrace({ ...over, seats: 3 }, now + DAY).grace, undefined);
+});
+
+await test("activity protects only seated owners, then recency, tenure and stable ties", async () => {
+  const { retainedByActivity } = await import("../apps/web/src/subscriptions/team-grace");
+  const activity = new Map([
+    ["a", 10],
+    ["b", 11],
+  ]);
+  const team = { ...teamWith(["c", "a", "b", "owner"], 4), seats: 2 };
+  assert.deepEqual(retainedByActivity(team, activity), ["owner", "b"]);
+  const unseated = { ...team, ownerId: "billing" };
+  assert.deepEqual(retainedByActivity(unseated, activity), ["b", "a"]);
+  const ties = unseated.assignments.map((a) => (a.userId === "c" ? { ...a, assignedAt: 1 } : a));
+  for (const assignments of [ties, ties.toReversed()]) {
+    assert.deepEqual(retainedByActivity({ ...unseated, assignments }, new Map()), ["c", "a"]);
+  }
+});
+
+await test("the Effect worker verifies billing before reminders and before removals", async () => {
+  const { Effect } = await import("effect");
+  const { TeamGrace, BillingUnavailable, reviewTeam, DAY } =
+    await import("../apps/web/src/subscriptions/team-grace");
+  const start = Date.now();
+  const current = {
+    ...teamWith(["a", "b", "c"]),
+    seats: 2,
+    currentPeriodEnd: Math.floor(start / 1000) + 86400,
+  };
+  const calls: string[] = [];
+  const run = (age: number, verified: boolean) =>
+    Effect.runPromiseExit(
+      Effect.provideService(
+        reviewTeam({ ...current, grace: { startedAt: start - age, notified: -1 } }),
+        TeamGrace,
+        {
+          verify: Effect.gen(function* () {
+            calls.push("read");
+            if (!verified) return yield* new BillingUnavailable();
+            return "fresh";
+          }),
+          remind: (revision, day) =>
+            Effect.sync(() => {
+              calls.push(revision + " reminder " + day);
+            }),
+          enforce: (revision) =>
+            Effect.sync(() => {
+              calls.push(revision + " enforce");
+            }),
+        },
+      ),
+    );
+  await run(3 * DAY, true);
+  await run(9 * DAY, false);
+  await run(9 * DAY, true);
+  assert.deepEqual(calls, ["read", "fresh reminder 3", "read", "read", "fresh enforce"]);
+});
+
+await test("the seventh Pacific calendar day ends at 11:59 PM across both clock changes", async () => {
+  const { graceDeadline } = await import("../apps/web/src/subscriptions/team-grace");
+  for (const [start, cutoff] of [
+    ["2027-01-01T18:27:54.647Z", "2027-01-09T07:59:00.000Z"],
+    ["2027-03-08T06:30:00Z", "2027-03-15T06:59:00.000Z"],
+    ["2027-11-01T06:30:00Z", "2027-11-08T07:59:00.000Z"],
+  ] as const)
+    assert.equal(new Date(graceDeadline(Date.parse(start))).toISOString(), cutoff);
+});
+
+await test("the team reminder uses separate paragraphs, a team link and signature in both formats", async () => {
+  const { teamGraceEmail } = await import("../apps/web/src/subscriptions/team-grace-email");
+  const { subject, text, html } = teamGraceEmail(
+    { ...teamWith(["a", "b", "c", "d", "e"], 5), seats: 3 },
+    Date.parse("2027-01-09T07:59:00Z"),
+    new URL("http://localhost:3008/team"),
+  );
+  assert.equal(subject, "Choose who keeps team access to egghead");
+  const paragraphs = [
+    "hey there,",
+    "Choose who keeps access by Fri, Jan 8, 2027 at 11:59 PM PT. Your team has 5 members and 3 paid seats.",
+    "Otherwise, members with no completed lessons since joining lose access first, followed by those whose last completion was longest ago.",
+    "A seated owner keeps access. You can also add seats.",
+  ];
+  assert.deepEqual(text.split("\n\n"), [
+    ...paragraphs,
+    "Manage team seats: http://localhost:3008/team",
+    "- egghead",
+  ]);
+  assert.deepEqual(
+    html.split("\n"),
+    [...paragraphs, '<a href="http://localhost:3008/team">Manage team seats</a>', "- egghead"].map(
+      (line) => `<p>${line}</p>`,
+    ),
+  );
+});
+
+await test("the team reminder greets the owner by first name and escapes HTML", async () => {
+  const { teamGraceEmail } = await import("../apps/web/src/subscriptions/team-grace-email");
+  const render = (name: string | null) =>
+    teamGraceEmail(state(), now, new URL("http://localhost:3008/team"), name);
+  for (const name of [null, "  "]) assert.ok(render(name).text.startsWith("hey there,\n\n"));
+  assert.ok(render("  Alex  Smith ").html.startsWith("<p>hey Alex,</p>"));
+  const escaped = render("A&B<test>");
+  assert.ok(escaped.text.startsWith("hey A&B<test>,"));
+  assert.ok(escaped.html.startsWith("<p>hey A&amp;B&lt;test&gt;,</p>"));
+});
+
+await test("only the final reminder uses urgent copy and it follows Pacific midnight", async () => {
+  const { teamGraceEmail } = await import("../apps/web/src/subscriptions/team-grace-email");
+  const render = (day: 3 | 6, at: string) =>
+    teamGraceEmail(
+      state(),
+      Date.parse("2027-01-09T07:59:00Z"),
+      new URL("http://localhost:3008/team"),
+      "Zac Jones",
+      day,
+      Date.parse(at),
+    );
+  const early = render(3, "2027-01-04T18:27:54Z");
+  assert.equal(early.subject, "Choose who keeps team access to egghead");
+  assert.ok(early.text.startsWith("hey Zac,\n\nChoose who keeps access by"));
+  const final = render(6, "2027-01-08T07:59:59Z");
+  assert.equal(final.subject, "Final reminder: Choose who keeps team access to egghead");
+  const opening =
+    "You have until tomorrow to choose who keeps access. The deadline is Fri, Jan 8, 2027 at 11:59 PM PT.";
+  assert.ok(final.text.startsWith("hey Zac,\n\n" + opening));
+  assert.ok(final.html.includes("<p>" + opening));
+  const late = render(6, "2027-01-08T08:00:00Z");
+  assert.ok(late.text.includes("Today is the last day to choose who keeps access."));
+  assert.ok(!late.html.includes("tomorrow"));
+});

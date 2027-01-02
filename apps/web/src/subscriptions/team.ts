@@ -1,3 +1,5 @@
+import { formerMembers, graceTeam } from "./team-history";
+import { graceDeadline } from "./team-grace";
 import { z } from "zod";
 import { rosterVersion } from "./roster-version";
 import { and, desc, eq, gt, inArray, isNull, or } from "drizzle-orm";
@@ -56,6 +58,8 @@ export type OwnedTeamSubscription = {
   /** Over capacity and still granting access (the lifecycle's paid-through rule). */
   capacityAccessKept: boolean;
   version?: string;
+  graceDeadline?: number;
+  former?: Awaited<ReturnType<typeof formerMembers>>;
   signedTestTeam?: boolean;
   id: string;
   members: TeamSubscriptionMember[];
@@ -387,6 +391,12 @@ export async function getOwnedTeamSubscription(
   const usedSeats = roster ? roster.assignments.length : members.length;
 
   return {
+    ...(roster && roster.ownerId === userId && graceTeam(ownedSubscription.fields)
+      ? {
+          former: await formerMembers(ownedSubscription.id, roster),
+          ...(roster.grace ? { graceDeadline: graceDeadline(roster.grace.startedAt) } : {}),
+        }
+      : {}),
     learningEnabled: state !== null && subscriptionGrantsAccess(state, row.now),
     availableSeats: state ? subscriptionAvailableSeats(state, row.now) : 0,
     ...(state

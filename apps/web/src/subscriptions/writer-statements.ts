@@ -1,3 +1,4 @@
+import { teamGraceEnabled } from "./write-policy";
 import { markerSql } from "../marketing/marker";
 import {
   isOldAccountLinkIdentifier,
@@ -226,6 +227,15 @@ export function allowedMembershipStatement(sql: string) {
   if (sql === copyMarketing || sql === markerSql)
     return process.env["EGGHEAD_MARKETING_OPT_OUT"] === "true";
   if (sql.length > 16_384) return false;
+  if (
+    sql.includes("`egghead_TeamSeatHistory`") &&
+    teamGraceEnabled() &&
+    (sql.replace(/(\(default, \?, \?, \?, \?, \?, \?\))(?:, \1){1,99}$/, "$1") ===
+      "insert into `egghead_TeamSeatHistory` (`id`, `subscriptionId`, `userId`, `joinedAt`, `removedAt`, `removedBy`, `reason`) values (default, ?, ?, ?, ?, ?, ?)" ||
+      sql ===
+        "select `id` from `egghead_TeamSeatHistory` where (`egghead_TeamSeatHistory`.`subscriptionId` = ? and `egghead_TeamSeatHistory`.`userId` = ?) order by `egghead_TeamSeatHistory`.`id` desc limit ? for update")
+  )
+    return true;
   return membershipStatements.has(statementTemplate(sql));
 }
 
