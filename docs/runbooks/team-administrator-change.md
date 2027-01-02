@@ -31,9 +31,10 @@ Stripe id.
   team's past invoices.** Ask them to put their own card in.
 - **They must be on the team already.** If they aren't, the current administrator
   invites them first.
-- **Earlier invitations stop working.** The new administrator finds the new link on the
-  team page, and sends it to people who already have an egghead account. Everybody else
-  who hasn't joined yet gets a new invitation by email, from the same page.
+- **Earlier invitations stop working.** Everybody who hasn't joined yet needs a new one,
+  and the new administrator sends it from the team page. The link there is for people who
+  already have an egghead account. An emailed invitation is for everybody else, while
+  `EGGHEAD_TEAM_INVITE_SIGNIN_ENABLED` is on.
 - **If they pay for a plan of their own, that one has to end first.** They can stop it
   and get a refund, or let it run out. We make the change after that.
 - **The old administrator can buy a plan of their own once their seat is removed.** If
@@ -189,10 +190,6 @@ administrator would get somebody else's card. **First find out whose card it is.
 - **The old administrator's own,** added after an undo that stopped partway: ask them,
   remove it, finish the undo, and have them add it again before the next renewal.
 
-**Tell the old administrator to invite again everybody who hasn't joined yet.** The
-invitations from before the undo no longer work, unless the change never reached our
-database.
-
 Until the old administrator adds a card, a renewal can fail. Tell
 the new administrator that invoices from their time stay on the team's customer, where
 the old one can open them.
@@ -220,6 +217,10 @@ EGGHEAD_TEAM_ADMINISTRATOR_CHANGE_APPROVED=true pnpm team:administrator-change \
 ```
 
 `"state":"undone"` means everything agrees. Check `foundSince` here too.
+
+From the moment the undo has moved the team in our database, the invitations from before
+it no longer work, also if it ends in `CHANGE_PENDING`. **Once it's finished, tell the
+old administrator to invite again everybody who hasn't joined yet.**
 
 **Two hours after every undo, check the plan and the cards in Stripe.** The new
 administrator may have had a billing page open, and a card they add there after the
