@@ -6,7 +6,9 @@ export const metadata = {
   robots: { index: false, follow: false },
 };
 
-/** The one response every native signup start gets, whatever happens next. */
+/** The one response every native signup start gets, whatever happens next. It names no
+ * waiting time, because no one time is right for everybody. When no new email goes, no new link
+ * was made either, so the last one still works. */
 export default function CheckEmailPage() {
   return (
     <Container as="main" className="content-center py-[clamp(2.5rem,8vh,6rem)]" size="narrow">
@@ -16,8 +18,8 @@ export default function CheckEmailPage() {
           We&rsquo;ve emailed you a link to continue. It may take a minute to arrive.
         </p>
         <p className="text-sm text-muted-foreground">
-          We limit how often we send these emails. If you&rsquo;ve asked more than once, wait 15
-          minutes and try again.
+          If you&rsquo;ve asked more than once, open the newest email. If no new one comes, use the
+          last one we sent. Its link works once within 24 hours.
         </p>
         <p className="text-sm text-muted-foreground">
           {CHECK_EMAIL_HELP}{" "}
